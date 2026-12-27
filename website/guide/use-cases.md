@@ -4,7 +4,7 @@ description: iphone-control 典型使用场景、实战 Prompt 示例，以及�
 
 # 使用场景与方案对比
 
-装好 iphone-control 后，除了简单点按，它最常被用在下面四类场景中。所有场景都可以在 Linux 或 macOS 上以单个 Rust 二进制运行，支持 USB 与 Wi-Fi，iOS 27 及以上手机端零安装、免 Apple ID。
+装好 iphone-control 后，除了简单点按，它最常被用在下面四类场景中。所有场景都可以在 Linux、macOS 或 Windows 11（实验性）上以单个 Rust 二进制运行，支持 USB 与 Wi-Fi，iOS 27 及以上手机端零安装、免 Apple ID。
 
 ## 典型场景
 

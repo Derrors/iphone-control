@@ -78,8 +78,7 @@ pub fn write_anchor(a: &Anchor) -> io::Result<()> {
 /// `registry.lock` in the registry directory, waited for up to `wait` (an error of kind `WouldBlock` then). Taken by
 /// every command that changes the registry or the services, and by an update for its whole run; never by a daemon
 pub fn lock_registry(dir: &Path, wait: std::time::Duration) -> io::Result<ictl_fs::FileLock> {
-    use ictl_fs::unixfs::DirBuilderExt;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    ictl_fs::ensure_private_dir(dir)?;
     let mut f = ictl_fs::open_lock_file(&dir.join("registry.lock"), 0o600)?;
     let deadline = std::time::Instant::now() + wait;
     loop {
@@ -104,13 +103,12 @@ pub fn lock_path(root: &Path, name: &str) -> PathBuf {
 /// The instance `name`'s lifecycle lock, if no one holds it: held by its daemon for as long as it runs, and by
 /// `instance remove` while it removes the instance. Never waits
 pub fn try_lock(root: &Path, name: &str) -> io::Result<Option<ictl_fs::FileLock>> {
-    use ictl_fs::unixfs::DirBuilderExt;
     if !valid_name(name) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("not an instance name: {name:?}")));
     }
     let p = lock_path(root, name);
     if let Some(dir) = p.parent() {
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        ictl_fs::ensure_private_dir(dir)?;
     }
     match ictl_fs::FileLock::try_lock_exclusive(&p) {
         Ok(lock) => Ok(Some(lock)),
@@ -161,8 +159,7 @@ pub fn check_anchor(root: &Path) -> Result<Option<Anchor>, String> {
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    canon(a) == canon(b)
+    ictl_fs::same_path(a, b)
 }
 
 /// A named instance's managed keys ([`MANAGED`])
@@ -413,7 +410,7 @@ pub fn resolve(
         (env::UDID, m.udid.clone()),
     ];
     let same = |k: &str, a: &str, b: &str| {
-        if k == env::UDID { a.eq_ignore_ascii_case(b) } else { Path::new(a) == Path::new(b) }
+        if k == env::UDID { a.eq_ignore_ascii_case(b) } else { ictl_fs::same_path(Path::new(a), Path::new(b)) }
     };
     let conflict = |k: &str, from: String, got: &str, want: &str| {
         ictl_l10n::trf!(
@@ -792,5 +789,182 @@ mod tests {
             paths_for_in(&env(true, &[("XDG_RUNTIME_DIR", "/run/user/0")]), data_root, "ipad"),
             (PathBuf::from("/data/root/instances/ipad"), PathBuf::from("/run/iphone-control/instances/ipad/ctl.sock"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn instance_lock_dirs_are_private_and_refuse_symlinks() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = tmp.path().join("cfg/instances");
+        let _reg_lock = lock_registry(&reg, std::time::Duration::ZERO).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&reg).unwrap().mode() & 0o777, 0o700);
+        drop(_reg_lock);
+        std::fs::set_permissions(&reg, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let _reg_lock = lock_registry(&reg, std::time::Duration::ZERO).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&reg).unwrap().mode() & 0o777, 0o700);
+
+        let target = tmp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let reg_link = tmp.path().join("reg-link");
+        symlink(&target, &reg_link).unwrap();
+        assert_eq!(
+            lock_registry(&reg_link, std::time::Duration::ZERO).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::symlink_metadata(&target).unwrap().mode() & 0o777, 0o775);
+
+        let root = tmp.path().join("root");
+        let locks_dir = root.join("instance-locks");
+        let _inst_lock = try_lock(&root, "ipad").unwrap().expect("free lock");
+        assert_eq!(std::fs::symlink_metadata(&locks_dir).unwrap().mode() & 0o777, 0o700);
+        drop(_inst_lock);
+        std::fs::set_permissions(&locks_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let _inst_lock = try_lock(&root, "ipad").unwrap().expect("free lock");
+        assert_eq!(std::fs::symlink_metadata(&locks_dir).unwrap().mode() & 0o777, 0o700);
+
+        let root2 = tmp.path().join("root2");
+        std::fs::create_dir(&root2).unwrap();
+        symlink(&target, root2.join("instance-locks")).unwrap();
+        assert_eq!(try_lock(&root2, "ipad").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::symlink_metadata(&target).unwrap().mode() & 0o777, 0o775);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn instance_lock_dirs_close_permissive_parent_acl() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("icacls")
+                .arg(tmp.path())
+                .args(["/grant", "*S-1-1-0:(OI)(CI)M"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let assert_private = |dir: &Path| {
+            let f = ictl_fs::unixfs::open_no_follow(
+                std::fs::OpenOptions::new().read(true),
+                ictl_fs::unixfs::O_DIRECTORY,
+                dir,
+            )
+            .unwrap();
+            assert!(ictl_fs::win_acl::only_mine_to_write(&f).unwrap(), "{}", dir.display());
+            drop(f);
+            assert!(!ictl_fs::win_acl::make_private(dir).unwrap(), "{}", dir.display());
+        };
+
+        let reg = tmp.path().join("cfg/instances");
+        let _reg_lock = lock_registry(&reg, std::time::Duration::ZERO).unwrap();
+        assert_private(&reg);
+
+        let root = tmp.path().join("root");
+        let _inst_lock = try_lock(&root, "ipad").unwrap().expect("free lock");
+        assert_private(&root.join("instance-locks"));
+    }
+
+    /// Managed socket/data-dir conflict detection and `same_dir` agree on normalized equivalent paths even before the
+    /// instance directory or socket file exists (symlinks/trailing slashes on Unix; 8.3 short paths, `\\?\`, forward
+    /// slashes, and casing on Windows), while still rejecting distinct paths.
+    #[test]
+    fn managed_path_conflict_uses_normalized_paths_before_creation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("long instance root directory");
+        std::fs::create_dir(&base).unwrap();
+        let reg_dir = tmp.path().join("registry");
+        std::fs::create_dir(&reg_dir).unwrap();
+
+        let canonical_base = ictl_fs::normalize_path(&base);
+        let data_dir = canonical_base.join("instances").join("ipad");
+        let socket = data_dir.join("ctl.sock");
+        let r = Registered {
+            name: "ipad".into(),
+            managed: Managed {
+                socket: socket.clone(),
+                data_dir: data_dir.clone(),
+                udid: "00008020-00BB00BB00BB00BB".into(),
+                port: 8203,
+                id: "3f2a".into(),
+            },
+            settings: Vec::new(),
+        };
+        std::fs::write(reg_dir.join("ipad.env"), render(&r).unwrap()).unwrap();
+        let ipad = Invocation { instance: Some("ipad".into()), ..Default::default() };
+
+        #[cfg(unix)]
+        {
+            let alias = tmp.path().join("alias-root");
+            std::os::unix::fs::symlink(&base, &alias).unwrap();
+            let alias_data = alias.join("instances/ipad/");
+            let alias_sock = alias.join("instances/ipad/sub/../ctl.sock");
+            assert!(same_dir(&data_dir, &alias_data));
+            let via_cli =
+                Invocation { socket: Some(alias_sock.clone()), data_dir: Some(alias_data.clone()), ..ipad.clone() };
+            assert_eq!(run(&via_cli, &[], &[], &reg_dir).unwrap().name.as_deref(), Some("ipad"));
+            let via_env = [
+                (env::SOCKET, alias_sock.to_string_lossy().into_owned()),
+                (env::DATA_DIR, alias_data.to_string_lossy().into_owned()),
+            ];
+            let env_refs: Vec<(&str, &str)> = via_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            assert_eq!(run(&ipad, &[], &env_refs, &reg_dir).unwrap().name.as_deref(), Some("ipad"));
+
+            let other = Invocation { socket: Some(canonical_base.join("instances/ipad/other.sock")), ..ipad };
+            assert!(run(&other, &[], &[], &reg_dir).unwrap_err().contains("--socket"));
+        }
+
+        #[cfg(windows)]
+        {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::{OsStrExt, OsStringExt};
+            use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+            let short_of = |p: &Path| -> PathBuf {
+                let wide: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+                // SAFETY: `wide` is NUL-terminated; null/0 queries required UTF-16 buffer length.
+                let needed = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+                assert!(needed > 0, "GetShortPathNameW failed: {}", io::Error::last_os_error());
+                let mut buf = vec![0u16; needed as usize];
+                // SAFETY: `buf` holds `needed` UTF-16 code units as queried above.
+                let written = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+                assert!(written > 0 && written < needed, "GetShortPathNameW failed: {}", io::Error::last_os_error());
+                OsString::from_wide(&buf[..written as usize]).into()
+            };
+
+            let short_base = short_of(&canonical_base);
+            let verbatim_base = std::fs::canonicalize(&base).unwrap();
+            let variants = [
+                (short_base.join("instances").join("ipad"), short_base.join("instances").join("ipad").join("ctl.sock")),
+                (
+                    verbatim_base.join("instances").join("ipad"),
+                    verbatim_base.join("instances").join("ipad").join("ctl.sock"),
+                ),
+                (
+                    PathBuf::from(data_dir.to_string_lossy().replace('\\', "/").to_lowercase()),
+                    PathBuf::from(socket.to_string_lossy().replace('\\', "/").to_uppercase()),
+                ),
+            ];
+            for (alt_data, alt_sock) in variants {
+                assert!(same_dir(&data_dir, &alt_data), "{}", alt_data.display());
+                let via_cli =
+                    Invocation { socket: Some(alt_sock.clone()), data_dir: Some(alt_data.clone()), ..ipad.clone() };
+                assert_eq!(run(&via_cli, &[], &[], &reg_dir).unwrap().name.as_deref(), Some("ipad"));
+                let sock_s = alt_sock.to_string_lossy().into_owned();
+                let data_s = alt_data.to_string_lossy().into_owned();
+                assert_eq!(
+                    run(&ipad, &[], &[(env::SOCKET, sock_s.as_str()), (env::DATA_DIR, data_s.as_str())], &reg_dir)
+                        .unwrap()
+                        .name
+                        .as_deref(),
+                    Some("ipad")
+                );
+            }
+
+            let other =
+                Invocation { socket: Some(canonical_base.join("instances").join("ipad").join("other.sock")), ..ipad };
+            assert!(run(&other, &[], &[], &reg_dir).unwrap_err().contains("--socket"));
+        }
     }
 }

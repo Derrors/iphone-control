@@ -1,10 +1,10 @@
 ---
-description: What is iphone-control? A single Rust binary MCP server for controlling real iPhones and iPads over USB or Wi-Fi from Linux or macOS — native on iOS 27+, auto-resigning WDA on iOS 17–26.
+description: What is iphone-control? A single Rust binary MCP server for controlling real iPhones and iPads over USB or Wi-Fi from Linux, macOS, or Windows 11 (experimental) — native on iOS 27+, auto-resigning WDA on iOS 17–26.
 ---
 
 # What is iphone-control?
 
-iphone-control lets an AI agent such as Claude or Codex operate a real iPhone or iPad over USB or Wi-Fi from a Linux machine or a Mac: look at the screen, tap buttons, type, open apps — like a person holding the phone.
+iphone-control lets an AI agent such as Claude or Codex operate a real iPhone or iPad over USB or Wi-Fi from a Linux machine, a Mac, or Windows 11 (experimental): look at the screen, tap buttons, type, open apps — like a person holding the phone.
 
 It works as a set of [MCP](https://modelcontextprotocol.io) (Model Context Protocol) tools, so any MCP client — Claude Code, Codex, Claude Desktop, Cursor and others — can use it directly.
 

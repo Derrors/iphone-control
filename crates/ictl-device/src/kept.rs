@@ -144,10 +144,6 @@ fn classify_kept_service_error(err: &IdeviceError) -> KeptServiceErrorAction {
         | IdeviceError::DeveloperModeNotEnabled
         | IdeviceError::ServiceNotFound => KeptServiceErrorAction::KeepAndFail,
 
-        IdeviceError::UnknownErrorType(msg) if msg == "InvalidService" || msg.starts_with("InvalidService ") => {
-            KeptServiceErrorAction::KeepAndFail
-        }
-
         _ => KeptServiceErrorAction::DropAndRetry,
     }
 }
@@ -671,8 +667,6 @@ mod tests {
             IdeviceError::DeviceLocked,
             IdeviceError::DeveloperModeNotEnabled,
             IdeviceError::ServiceNotFound,
-            IdeviceError::UnknownErrorType("InvalidService".into()),
-            IdeviceError::UnknownErrorType("InvalidService (not mounted)".into()),
         ] {
             assert_eq!(
                 classify_kept_service_error(&err),
@@ -689,6 +683,8 @@ mod tests {
             IdeviceError::Timeout,
             IdeviceError::UnexpectedResponse("short".into()),
             IdeviceError::UnknownErrorType("StartServiceError".into()),
+            IdeviceError::UnknownErrorType("InvalidService".into()),
+            IdeviceError::UnknownErrorType("InvalidService (not mounted)".into()),
             IdeviceError::UnknownErrorType("InvalidServiceExtra".into()),
         ] {
             assert_eq!(
@@ -802,18 +798,18 @@ mod tests {
         assert_eq!(slot.lock().unwrap().as_ref().map(|h| h.client.id), Some(1));
         assert!(drops.lock().unwrap().is_empty());
 
-        // 2) Warm hit 60 s later returns InvalidService (KeepAndFail): does NOT retry and refreshes `used`.
+        // 2) Warm hit 60 s later returns ServiceNotFound (KeepAndFail): does NOT retry and refreshes `used`.
         *clock.lock().unwrap() = t0 + Duration::from_secs(60);
         let err = start_service_kept(
             || slot.lock().unwrap().take(),
             |h| *slot.lock().unwrap() = Some(h),
             now,
-            async |_c| Err::<usize, _>(IdeviceError::UnknownErrorType("InvalidService".into())),
+            async |_c| Err::<usize, _>(IdeviceError::ServiceNotFound),
             || async { panic!("KeepAndFail must not open a fresh lockdown session") },
         )
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("InvalidService"), "{err}");
+        assert!(err.to_string().contains("service not found"), "{err}");
         assert_eq!(slot.lock().unwrap().as_ref().map(|h| h.client.id), Some(1));
         assert!(drops.lock().unwrap().is_empty());
 
@@ -1708,12 +1704,15 @@ mod tests {
             );
             assert!(kept.lock().unwrap().lockdown.is_some());
 
-            // 2) Device-state rejection (InvalidService) keeps session warm without opening a 2nd StartSession.
-            state.next_action.lock().unwrap().push_back(LockScript::Error("InvalidService"));
-            let err = start_service_stream_on(&provider, &kept, "com.apple.missing").await.unwrap_err();
-            assert!(err.to_string().contains("InvalidService"), "{err}");
-            assert_eq!(state.start_sessions.load(Ordering::SeqCst), 1);
-            assert!(kept.lock().unwrap().lockdown.is_some());
+            // 2) Device-state rejection (raw wire InvalidService / InvalidService suffix -> idevice::ServiceNotFound)
+            //    keeps session warm without opening a 2nd StartSession.
+            for raw in ["InvalidService", "InvalidService (not mounted)"] {
+                state.next_action.lock().unwrap().push_back(LockScript::Error(raw));
+                let err = start_service_stream_on(&provider, &kept, "com.apple.missing").await.unwrap_err();
+                assert!(err.to_string().contains("service not found"), "{raw}: {err}");
+                assert_eq!(state.start_sessions.load(Ordering::SeqCst), 1, "{raw} must not reconnect");
+                assert!(kept.lock().unwrap().lockdown.is_some());
+            }
 
             // 3) SessionInactive on kept Wi-Fi lockdown transparently opens session #2 and succeeds.
             state.next_action.lock().unwrap().push_back(LockScript::Error("SessionInactive"));
@@ -2268,11 +2267,18 @@ mod tests {
             let eof = || std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "peer closed");
             assert!(matches!(map_service_tls_error(IdeviceError::Socket(eof()), true), DeviceError::Io(_)));
             assert!(matches!(map_service_tls_error(IdeviceError::Socket(eof()), false), DeviceError::Idevice(_)));
-            let unreachable = || std::io::Error::new(std::io::ErrorKind::NetworkUnreachable, "no route");
+            let adapter_closed = || {
+                std::io::Error::new(
+                    std::io::ErrorKind::NetworkUnreachable,
+                    crate::AdapterClosedError::new("adapter closed"),
+                )
+            };
             assert!(matches!(
-                map_service_tls_error(IdeviceError::Socket(unreachable()), true),
+                map_service_tls_error(IdeviceError::Socket(adapter_closed()), true),
                 DeviceError::TunnelClosed(_)
             ));
+            let os_unreachable = || std::io::Error::new(std::io::ErrorKind::NetworkUnreachable, "no route");
+            assert!(matches!(map_service_tls_error(IdeviceError::Socket(os_unreachable()), true), DeviceError::Io(_)));
             assert!(matches!(
                 map_service_tls_error(IdeviceError::DeviceIdentityVerification, true),
                 DeviceError::IdentityVerification

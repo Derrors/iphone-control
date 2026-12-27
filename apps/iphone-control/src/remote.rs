@@ -11,17 +11,17 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use ictl_daemon::protocol::{TaskEvent, TaskInfo, TaskOpened};
+use ictl_protocol::{TaskEvent, TaskInfo, TaskOpened};
 use serde_json::{Value, json};
 
 /// The viewer's login token for `task run --url`
-pub const LOGIN_ENV: &str = ictl_daemon::protocol::env::VIEWER_TOKEN;
+pub const LOGIN_ENV: &str = ictl_protocol::env::VIEWER_TOKEN;
 /// Given to the command: the viewer it works through
-pub const URL_ENV: &str = ictl_daemon::protocol::env::URL;
+pub const URL_ENV: &str = ictl_protocol::env::URL;
 /// Given to the command: the viewer's MCP endpoint, for an agent that connects by URL
-pub const MCP_URL_ENV: &str = ictl_daemon::protocol::env::MCP_URL;
+pub const MCP_URL_ENV: &str = ictl_protocol::env::MCP_URL;
 /// Given to the command when `--ca` was: the certificate to trust
-pub const CA_ENV: &str = ictl_daemon::protocol::env::CA;
+pub const CA_ENV: &str = ictl_protocol::env::CA;
 
 /// A viewer on another machine
 pub struct Remote {
@@ -32,6 +32,9 @@ pub struct Remote {
     /// `None`: only the task's token (`task finish` from inside the command)
     login: Option<String>,
 }
+
+/// TCP keepalive interval for long-lived HTTP/SSE connections to a remote viewer (S6-keepalive).
+const REMOTE_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 
 impl Remote {
     /// `url`: the viewer's address; `ca`: a certificate to trust besides the system's (the viewer's self-signed one)
@@ -60,7 +63,8 @@ impl Remote {
         let mut b = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10));
+            .connect_timeout(Duration::from_secs(10))
+            .tcp_keepalive(REMOTE_TCP_KEEPALIVE);
         if let Some(ca) = ca {
             let pem = std::fs::read(ca).with_context(|| ca.display().to_string())?;
             let cert = reqwest::Certificate::from_pem(&pem).with_context(|| ca.display().to_string())?;
@@ -163,7 +167,7 @@ impl Remote {
     pub async fn finish(&self, token: &str, ok: bool, summary: &str) -> anyhow::Result<()> {
         let r = self
             .post("/api/agent/tasks/finish", &json!({"ok": ok, "summary": summary}))
-            .header(ictl_daemon::protocol::TASK_TOKEN_HEADER, token)
+            .header(ictl_protocol::TASK_TOKEN_HEADER, token)
             .timeout(Duration::from_secs(15))
             .send()
             .await
@@ -380,6 +384,7 @@ mod tests {
 
     #[test]
     fn reads_server_sent_events() {
+        assert_eq!(REMOTE_TCP_KEEPALIVE, Duration::from_secs(30));
         assert!(parse_event(": ping\n\n").is_none());
         let e = parse_event("event: opened\ndata: {\"id\":\"a\",\"token\":\"b\"}\n\n").unwrap();
         assert_eq!((e.event.as_str(), e.data["token"].as_str()), ("opened", Some("b")));

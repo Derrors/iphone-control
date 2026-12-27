@@ -262,7 +262,14 @@ fn place(els: &[Element], keyboard: &HashSet<i64>, web: &HashSet<i64>) -> Vec<Op
 
 /// Text as WDA's XML gave it: no control characters but line breaks, no whitespace around it
 fn text(s: &str) -> String {
-    s.chars().filter(|c| *c == '\n' || u32::from(*c) >= 0x20).collect::<String>().trim().to_owned()
+    // Fast path: in UTF-8, scalar values `< 0x20` are exclusively single-byte ASCII bytes `< 0x20`.
+    // When none (except `\n`) are present, filtering is an identity and we can trim directly without a second String.
+    if s.bytes().all(|b| b >= 0x20 || b == b'\n') {
+        return s.trim().to_owned();
+    }
+    let filtered: String = s.chars().filter(|c| *c == '\n' || u32::from(*c) >= 0x20).collect();
+    let trimmed = filtered.trim();
+    if trimmed.len() == filtered.len() { filtered } else { trimmed.to_owned() }
 }
 
 /// An element's value as its node shows it: its value, or its placeholder
@@ -476,7 +483,16 @@ pub fn to_node(
         .map(|e| (e.traits & trait_bit::STATUS_BAR == 0).then_some(e.frame.unwrap_or_default()))
         .collect();
     let shown = inherit_skips(overlays, shown);
-    out.children.extend(children_of(overlays, &shown));
+    let over = children_of(overlays, &shown);
+    match flat_paste_prompt(overlays, &shown) {
+        Some((title, frame)) => {
+            let a = Element { label: title.to_owned(), enabled: true, visible: true, ..Default::default() };
+            let mut alert = node("Alert", &a, frame);
+            alert.children = over;
+            out.children.push(alert);
+        }
+        None => out.children.extend(over),
+    }
     Source { roots: vec![out], incomplete: false, app_pid: None, app_bundle: None }
 }
 
@@ -553,6 +569,23 @@ fn looks_like_dialog(app: &[Element]) -> bool {
         && kinds.iter().filter(|k| **k == "Button").count() >= 2
         && kinds.contains(&"StaticText")
         && !kinds.iter().any(|k| matches!(*k, "Icon" | "Key" | "SecureTextField" | "Cell" | "Alert"))
+}
+
+/// The paste prompt drawn over an app without an alert element around it: its title and the box around its parts. An
+/// iPad's SpringBoard answers just two texts and two buttons («Spotlight quiere pegar desde
+/// dtpasteboardd», iPad mini 6, iPadOS 27.3), where an iPhone's come inside an Alert
+fn flat_paste_prompt<'a>(overlays: &'a [Element], shown: &[Option<Frame>]) -> Option<(&'a str, Frame)> {
+    let parts: Vec<(usize, Frame)> = shown.iter().enumerate().filter_map(|(i, f)| f.map(|f| (i, f))).collect();
+    if parts.iter().any(|(i, _)| kind(&overlays[*i]) == "Alert")
+        || !parts.iter().any(|(i, _)| kind(&overlays[*i]) == "Button")
+    {
+        return None;
+    }
+    let title = parts
+        .iter()
+        .map(|(i, _)| &overlays[*i])
+        .find(|e| kind(e) == "StaticText" && e.label.contains("dtpasteboardd"))?;
+    Some((&title.label, keys_box(&parts)?))
 }
 
 /// Elements under a left-out element are left out too
@@ -877,6 +910,30 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_prompt_over_an_app_without_its_alert_reads_as_one() {
+        let app = [el(10, 1, None, "Spotlight", 2, (0.0, 0.0, 1133.0, 744.0))];
+        let mut time = el(39, 9, None, "14:03", 48, (0.0, 0.0, 80.0, 30.0));
+        time.traits = trait_bit::STATUS_BAR;
+        let mut over = vec![
+            time,
+            el(39, 1, None, "Spotlight quiere pegar desde dtpasteboardd", 48, (436.5, 282.5, 260.0, 42.5)),
+            el(39, 2, None, "¿Quieres permitirlo?", 48, (436.5, 332.0, 260.0, 18.0)),
+            el(39, 3, None, "Permitir pegar", 9, (422.5, 370.5, 288.0, 48.0)),
+            el(39, 4, None, "No permitir pegar", 9, (422.5, 426.5, 288.0, 48.0)),
+        ];
+        let alert = |over: &[Element]| {
+            to_node(&app, over, 1133.0, 744.0, &HashSet::new(), false).nodes().find(|n| n.kind == "Alert").cloned()
+        };
+        let a = alert(&over).expect("an alert");
+        assert_eq!(a.label, "Spotlight quiere pegar desde dtpasteboardd");
+        assert_eq!(a.children.len(), 4, "without the status bar");
+        assert_eq!(frame(&a), (423.0, 283.0, 288.0, 192.0), "in whole points");
+        // anything else SpringBoard draws stays as it comes
+        over[1].label = "Mensaje nuevo".into();
+        assert!(alert(&over).is_none());
+    }
+
+    #[test]
     fn multiple_remote_hosts_for_same_pid_inherit_their_own_subtree_offsets() {
         let mut host1 = el(10, 2, Some(0), "", 1, (20.0, 80.0, 180.0, 200.0));
         host1.traits = trait_bit::REMOTE_HOST;
@@ -948,6 +1005,48 @@ mod tests {
         for (i, (app, overlays, web, front)) in reads().iter().enumerate() {
             let t = to_node(app, overlays, 430.0, 932.0, web, *front);
             assert_eq!(Source::from_xml(&t.to_xml()), t, "read {i}");
+        }
+    }
+
+    /// P-4b: `node::text` no-control-character fast path and slow path match the original char-filter+trim definition
+    /// across empty strings, clean ASCII/CJK/emoji, every C0 control byte, DEL/C1 controls, and Unicode whitespace.
+    #[test]
+    fn node_text_fast_path_matches_reference_across_controls_and_unicode() {
+        fn text_ref(s: &str) -> String {
+            s.chars().filter(|c| *c == '\n' || u32::from(*c) >= 0x20).collect::<String>().trim().to_owned()
+        }
+
+        let mut samples: Vec<String> = vec![
+            "".into(),
+            " ".into(),
+            "   \n\n  ".into(),
+            "\t\r\n".into(),
+            "\u{00A0}\u{3000}".into(),
+            "Wi-Fi".into(),
+            "设置".into(),
+            "  设置  ".into(),
+            "😀 hello\nworld 🚀".into(),
+            "\n  line1\nline2  \n".into(),
+            "a\tb".into(),
+            "a\r\nb".into(),
+            "\x01  trimmed after strip  \x02".into(),
+            "  \x01inner\x02  ".into(),
+            "\x00only-controls\x1f".into(),
+            "\x7fDEL\x7f".into(),
+            "\u{0080}\u{0085}nel\u{0085}\u{009F}".into(),
+            "\u{00A0}nbsp\u{3000}fullwidth\u{200B}".into(),
+            "\x0b\u{3000}控制加全角空格\u{00A0}\x0c".into(),
+        ];
+        // Cover every single C0 control byte `0x00..=0x1F` at start, middle, and end.
+        for b in 0x00u8..=0x1fu8 {
+            let ch = char::from(b);
+            samples.push(format!("{ch}"));
+            samples.push(format!("{ch}  abc  {ch}"));
+            samples.push(format!("x{ch}y"));
+        }
+
+        for s in &samples {
+            assert_eq!(text(s), text_ref(s), "mismatch for {s:?}");
         }
     }
 }

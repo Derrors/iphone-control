@@ -164,7 +164,7 @@
 
 ## D18：守护进程总在后台启动 WDA，去掉 `ICTL_WDA_DETACHED`（2026-11-15）
 
-- **背景**：`ICTL_WDA_DETACHED` 从 0.2.1 起是实验开关（[WDA 依赖调研 8.3](dev/wda-dependency-research.md)）：WDA 在后台启动，守护进程不持有 XCTest 会话。长测：iPhone 15 Pro Max（iOS 27.0.1）上 10 小时、4 小时、2 小时全部成功，重启守护进程接上原来的 WDA，2～4 秒就绪；iPad mini 5（iPadOS 26.7.3）2 小时 58/60 轮，重启 3 次都接上了，但 WDA 卡死 2 次（#103，约 30 秒内发现并重启）。停服务后 WDA 留在手机上、切换设备丢记录这两处在 #124 修好。
+- **背景**：`ICTL_WDA_DETACHED` 从 0.2.1 起是实验开关（[WDA 依赖调研 8.3](dev/archive/wda-dependency-research.md)）：WDA 在后台启动，守护进程不持有 XCTest 会话。长测：iPhone 15 Pro Max（iOS 27.0.1）上 10 小时、4 小时、2 小时全部成功，重启守护进程接上原来的 WDA，2～4 秒就绪；iPad mini 5（iPadOS 26.7.3）2 小时 58/60 轮，重启 3 次都接上了，但 WDA 卡死 2 次（#103，约 30 秒内发现并重启）。停服务后 WDA 留在手机上、切换设备丢记录这两处在 #124 修好。
 - **决定**：去掉开关，守护进程总在后台启动 WDA，不再用 XCTest 会话启动它。`WdaRunner::start` 只留给 `debug wda`、`debug e2e`。出了问题再修。
 - **理由**：
   - 守护进程重启、升级、切换设备时 WDA 不中断（重新启动要 10～60 秒），手机锁着也能启动。
@@ -239,7 +239,7 @@
 
 ## D24：新建纯值类型叶 crate `ictl-types`，从 `ictl-daemon` 拆出 `ictl-tasks` 与 `ictl-imaging`（取代 D22，2026-12-09）
 
-- **背景**：D22 当时以「仅 `ictl-device` 一方受益、维护面与收益不匹配」为由暂不拆 `ictl-types`。2026-12-09 第二轮全量评审发现两个新事实：（1）`ScreenSize` 在 `ictl-ui/src/lib.rs:83` 与 `ictl-protocol/src/snapshot.rs:32` 各定义了一份完全相同的结构，由于 `ictl-ui` 只依赖 `ictl-l10n`，没有公共叶 crate 就无法合并，因此 `ictl-types` 实际服务 `ictl-device`、`ictl-ui`、`ictl-protocol` 三个消费方；（2）`ictl-daemon` 已膨胀至约 35.4k LOC，其中 `tasks/` + `procs.rs`（约 4.6k LOC，零设备依赖的安全核心状态机）与 `imaging.rs`（约 0.9k LOC，引入重编译依赖 `image`/`png`）与设备状态机完全正交。用户明确要求本轮架构优化彻底清债、不留技术债（见 [review-and-refactor-plan-2026-12-v2.md](dev/review-and-refactor-plan-2026-12-v2.md)）。
+- **背景**：D22 当时以「仅 `ictl-device` 一方受益、维护面与收益不匹配」为由暂不拆 `ictl-types`。2026-12-09 第二轮全量评审发现两个新事实：（1）`ScreenSize` 在 `ictl-ui/src/lib.rs:83` 与 `ictl-protocol/src/snapshot.rs:32` 各定义了一份完全相同的结构，由于 `ictl-ui` 只依赖 `ictl-l10n`，没有公共叶 crate 就无法合并，因此 `ictl-types` 实际服务 `ictl-device`、`ictl-ui`、`ictl-protocol` 三个消费方；（2）`ictl-daemon` 已膨胀至约 35.4k LOC，其中 `tasks/` + `procs.rs`（约 4.6k LOC，零设备依赖的安全核心状态机）与 `imaging.rs`（约 0.9k LOC，引入重编译依赖 `image`/`png`）与设备状态机完全正交。用户明确要求本轮架构优化彻底清债、不留技术债（见 [review-and-refactor-plan-2026-12-v2.md](dev/archive/review-and-refactor-plan-2026-12-v2.md)）。
 - **决定**（用户 2026-12-09 批准）：
   - 新建纯值类型叶 crate `ictl-types` 取代 D22。准入铁律：仅依赖 `serde`、零 I/O、至少被 2 个 crate 使用（承载 `Link`、`DeviceInfo`、`models`、唯一一份 `ScreenSize`、`DisplayGeometry`、`ImageRegion`/`ImageGeometry` 等），去掉 `ictl-device` 对 `ictl-protocol` 的不必要依赖。
   - 从 `ictl-daemon` 拆出正交的 `ictl-imaging`（编译隔离 `image`/`png`）与 `ictl-tasks`（独立错误类型，以公开 API 作为任务治理安全边界）。
@@ -331,3 +331,30 @@
   - 安装：`install.ps1` 不能像 `install.sh` 那样校验 Ed25519（系统没有），改为每个版本各发一个，里面写死已签名压缩包的 SHA-256。安装目录、配置目录和安装记录要属于本用户、别人不能写，安装脚本和更新器都查（`win_acl::only_mine_to_write`）。
 - **代价**：多一个要编译、要测的平台（CI 多一个 `windows` 任务）；新代码用到 `std::os::unix` 时要走上面两层。只对 Unix 有意义的测试（权限位、符号链接、systemd/launchd、socket 缓冲区）标了 `#[cfg(unix)]`。
 - **重新评估**：iPad 和 iOS 26 及更早版本也验证过、用的人多了，去掉「实验性」；没人维护、又拖累别的平台时，去掉它。
+
+## D31：AI 任务内 `WebEval` 强制人工确认门禁与编译期 Witness 收口（2026-12-26）
+
+- **背景**：`Request::WebEval` 可在 Safari 标签页或可检查 WebView 中执行任意 JavaScript（读取非 `HttpOnly` Cookie、`localStorage`、提交表单、以已登录身份发请求）。此前 `scope_check(Request::WebEval)` 返回 `Check::Page` 且仅在限定 `--app` 范围的任务（`task.scoped()`）且目标页宿主越界时才弹窗，导致未限定 `--app` 的任务或命中白名单内页面的任务可以直接静默执行任意脚本，也不经过坐标敏感按钮门禁；同时任务内多套确认/范围逻辑此前依赖调用方自觉调用，缺少类型层面的门禁约束。
+- **决定**（用户 2026-12-25 拍板 Q4-A，分两个独立 PR 落地）：
+  - **PR-1C（已落地）**：在任务内（`Admission::Actor`），**无论任务是否设置 `--app` 范围**，调用 `Request::WebEval` 一律强制经人工确认：
+    1. **先选页再弹窗（零盲弹窗、单次弹窗）**：先经 `web_pages` + `pick` 定位唯一目标页面并解析宿主 `host_bundle`（目标不存在或歧义直接以 `Delivery::NotSent` + `FailureStage::Preflight` 报错，不白弹窗）；随后释放 `self.web` 锁、`self.inner` 锁与准入 `Pass`，以 `Target::Always` 发起**单次**确认，提示清晰展示目标页面所属 App、页面标题/URL/ID 与表达式摘要；若任务设了 `--app` 且该页面所属 App 越界（含不明宿主），在同一确认中一并说明越界与任务范围，绝不弹两次窗，且批准仅放行本次执行、**绝不**将越界 App 加入任务白名单；
+    2. **拒绝语义与防 TOCTOU 复核**：人工拒绝、调用方取消或等待期间任务收到 `say` / 终止时绝不调用 `WebInspector::evaluate`，返回 `Delivery::NotSent` + `FailureStage::Preflight`；人工批准后重拿锁、复跑 `preflight_task_check`、重新 `web_pages` + `pick` 并核对 `PageIdentity { app_id, id, host_bundle, url }` 未漂移后再执行（绑定 `url` 以拦截同 `WKWebView`/同标签页的跨 URL 与 hash 路由导航，同时排除易闪烁的 `title` 以防未读角标误拒），任一字段变化或页面消失即直接拒绝不重问；
+    3. 非任务调用（`Admission::Free`）与人工接管（`Admission::Supervisor`）继续直接执行，不额外拦截。
+  - **PR-2F（已落地）**：在 `ictl-tasks` 建立三条编译期 Witness 链路并移除可伪造的公开 `Admission` 枚举，从类型系统上杜绝未来新增请求或新车道绕过任一门禁：
+    1. **常规车道 Witness**：`Tasks::admit` 返回 `#[must_use]` 的 `PendingAdmission`，必须经 `PendingAdmission::next_gate() -> GateStep` 在 `ictl-tasks` 内完成 `ScopeGate`（`Always`、`AlwaysWhenScoped`、`Url`、`Launch`、`Foreground`）确认后才签发私有构造的 `TaskPermit`（同时将 `Task::check_scope` 收紧为 `pub(crate)` 并内置 `unknown_foreground_approved`）；所有常规执行入口强制要求 `&TaskPermit`，排队复检改走由 `TaskPermit` / `PendingPageEvalGate` 借出的 `TaskQueueCheck`；
+    2. **`WebEval` 防 TOCTOU Witness**：AI 任务的 `Check::Page` 请求停留在 `PendingPageEvalGate`（绝不铸造 `TaskPermit`，无法误入任何常规车道），非任务/人工接管通过 `TaskPermit::direct_page_eval()` 获取 `PageEvalPermit`（对 `Actor` 恒返回 `None`），任务执行者必须经 `PendingPageEvalGate::confirm<Id>()` 拿到 `ApprovedPageEval<Id>` 并在第二轮重选页后经 `ApprovedPageEval::verify(&current)` 校验身份一致才签发单次消费的 `PageEvalPermit`，供 `Daemon::web_eval` / `evaluate_on_conn` 按值消费；
+    3. **高危按钮 Witness**：新增穷尽式 `sensitive_check`（无 `_` 通配）与 `TaskPermit::sensitive_gate` -> `PendingSensitive` / `ApprovedSensitive<Id>::verify` -> 单次消费 `SensitivePermit`，`Daemon::dispatch`、`Daemon::{tap, tap_sequence, long_press, swipe, touch}` 与 `Daemon::tap_at_with_rotation` 均按值消费 `SensitivePermit`（内部查找滚动收口为 `pub(in crate::tools) fn swipe_internal`）。
+- **理由**：`iphone_web_eval` 的破坏面等价于在已登录浏览器中直接执行任意脚本，不能仅依赖 `--app` 范围或提示词约束；先选页再单次弹窗兼顾安全与体验；将运行时门禁收口（`PR-1C`）与编译期 Witness 类型加固（`PR-2F`）分 PR 落地，确保安全修复先独立合入、变更面最小可审。
+- **代价**：AI 任务中合法使用 `iphone_web_eval` 读取 DOM 时每次需人点一次确认；`ictl-tasks` 门禁凭证类型增加了少量编译期状态流转样板代码，但把三道门禁与防 TOCTOU 复核全部交由 Rust 编译器静态守护。
+- **重新评估**：若未来引入只读/沙箱化网页查询原语，可为其单独评估免确认白名单，通用任意脚本执行保持无条件人工确认。
+
+## D32：控制台局域网 HTTPS 采用本机持久根 CA + 动态叶子 SAN，并清退旧版降级双写文件（2026-12-26）
+
+- **背景**：此前 `ictl-viewer` 在 `viewer-tls/` 生成单张自签叶子证书并导出 `cert.pem`、`key.pem`、`names.json`（其中后两者系为 0.3.x 降级保留的双写文件）。当主机运行期间 DHCP 分配了新局域网 IPv4 时，虽然 `lan::Access` 会动态放行新 IP 的 `Host` 头，但 TLS 握手仍出示启动时的旧叶子证书导致主机名校验失败；同时单张叶子证书一旦因新增 SAN 重签，远端 `--ca cert.pem` 与浏览器就需要重新信任。
+- **决定**（用户 2026-12-25 拍板 Q3-A + D26 收尾）：
+  1. **本机持久根 CA（`viewer-tls/ca.pem`，`0600`）**：在 `viewer-tls.lock` 排他锁下首次生成本机自签根 CA（`CN = "iphone-control viewer Root CA"`、`BasicConstraints CA:TRUE, pathlen:0`、`KeyCertSign`/`CrlSign`、无 EKU、10 年有效期、128-bit 密码学随机正整数序列号），并将根 CA 公钥证书导出至 `viewer-tls/cert.pem`（`0644`）供远端 `--ca` / `NODE_EXTRA_CA_CERTS` 与浏览器长期信任；根 CA 一经生成持久复用，指纹不随 SAN 变化。
+  2. **动态叶子证书链与热重签（`viewer-tls/bundle.pem`，`0600`）**：服务器叶子证书使用独立私钥、`BasicConstraints CA:FALSE`（`IsCa::ExplicitNoCa`）、`DigitalSignature` + `ServerAuth` EKU、128-bit 密码学随机正整数序列号（杜绝同秒重签触发 Firefox/NSS `sec_error_reused_issuer_and_serial`）、800 天有效期并记录 `ca_fingerprint`，通过 `rcgen::Issuer::from_params` 由本机根 CA 签发并以 `[leaf_cert, ca_cert]` 链形式持久化；`Tls` 持有 `lan::Access` 引用，在收到新 TLS 握手时若 `lan::Access` 刷新发现尚未覆盖的新本机 IPv4（含新接口地址首连立即触发的限流刷新），直接在 `spawn_blocking` + 进程内单飞锁与 `viewer-tls.lock` 下热重签 `bundle.pem` 扩展 SAN，无需重启 `viewer`，`cert.pem` 字节保持不变。
+  3. **单向升级迁移与 D26 清理**：首次从旧版三文件（`cert.pem` + `key.pem` + `names.json`）或旧版无 `ca_fingerprint` 的单叶子 `bundle.pem` 目录升级时，保留既有 SAN 名称集合并生成新的本机根 CA + 叶子 `bundle.pem`，随后停止写入并在 `ca.pem`/`bundle.pem`/`cert.pem` 原子落盘后主动删除磁盘上残留的 `key.pem` 与 `names.json`（不再在磁盘保留冗余明文私钥副本，后续即使 `bundle.pem` 损坏也只由现有根 CA 重签新叶子而绝不静默回退到旧单张叶子证书）。
+- **理由**：彻底解耦“客户端长期信任锚（根 CA）”与“随网络动态变化的服务器 SAN（叶子证书）”，解决运行期 DHCP 变 IP 后 HTTPS 不可用与重复换证的问题，同时按 D26 清理遗留明文私钥副本，且完全复用现有 `rcgen 0.14` 能力不引入新依赖。
+- **代价**：首次从旧版单张叶子证书升级时，此前信任过旧叶子 `cert.pem` 的浏览器或远端 `--ca` 客户端需重新信任一次新根 CA（已在中英 `CHANGELOG` 升级注意事项写明）。
+- **重新评估**：若未来支持外部 ACME/Tailscale 自动签发或系统证书库集成，本机根 CA 仍作为零配置局域网默认方案保留。

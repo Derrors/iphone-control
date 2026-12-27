@@ -73,23 +73,6 @@ pub fn no_signed_in() -> SignedInCheck {
     Arc::new(|_| Box::pin(async { false }))
 }
 
-/// Fetches a typed daemon snapshot over the control socket with a caller-specified timeout.
-pub(crate) async fn daemon_snapshot_timeout(
-    socket: &Path,
-    timeout: Duration,
-) -> anyhow::Result<ictl_protocol::DaemonSnapshot> {
-    match ictl_protocol::snapshot(socket, Some(timeout)).await {
-        Ok(Ok(s)) => Ok(s),
-        Ok(Err(msg)) => anyhow::bail!("{msg}"),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// Fetches a typed daemon snapshot over the control socket (3-minute bound).
-pub(crate) async fn daemon_snapshot(socket: &Path) -> anyhow::Result<ictl_protocol::DaemonSnapshot> {
-    daemon_snapshot_timeout(socket, Duration::from_secs(180)).await
-}
-
 /// The control page, put together from `web/` by build.rs
 const PAGE: &str = include_str!(concat!(env!("OUT_DIR"), "/viewer.html"));
 const MAX_BODY: usize = 16 * 1024;
@@ -211,14 +194,26 @@ impl Ctx {
     }
 
     /// Associates an active HTTP MCP session with a task ID and/or hashed task token so it is closed on task end.
-    fn bind_task_mcp_session(&self, session_id: &str, task_id: Option<&str>, task_token: Option<&str>) {
-        let Some(sessions) = &self.mcp_sessions else { return };
+    ///
+    /// Atomically verifies none of the task keys were already closed (preventing an orphan binding if the task ended
+    /// while `/mcp` was handling a request); if already closed, tears down `session_id` immediately and returns `false`.
+    async fn bind_task_mcp_session(&self, session_id: &str, task_id: Option<&str>, task_token: Option<&str>) -> bool {
+        let Some(sessions) = &self.mcp_sessions else { return true };
+        let mut keys = Vec::with_capacity(2);
         if let Some(id) = task_id.filter(|s| !s.is_empty()) {
-            sessions.bind_task(session_id, &format!("id:{id}"));
+            keys.push(format!("id:{id}"));
         }
         if let Some(tok) = task_token.filter(|s| !s.is_empty()) {
-            sessions.bind_task(session_id, &auth::task_token_key(tok));
+            keys.push(auth::task_token_key(tok));
         }
+        if keys.is_empty() {
+            return true;
+        }
+        if !sessions.bind_task_keys(session_id, &keys) {
+            sessions.close_session(session_id).await;
+            return false;
+        }
+        true
     }
 
     /// Closes all HTTP MCP sessions bound to a finished, stopped, or rejected task.
@@ -354,7 +349,7 @@ pub async fn run(
     // fine: the daemon may still be starting (started together with this at login), and with several devices
     // connected it is the one that picks. Ask the daemon's snapshot only, never falling back to enumerating USB
     // directly from the viewer
-    let udid = match daemon_snapshot(socket).await {
+    let udid = match ictl_protocol::daemon_snapshot(socket).await {
         Ok(s) => s.device.map(|d| d.udid).or(s.pinned).unwrap_or_default(),
         Err(e) => {
             eprintln!(
@@ -378,11 +373,12 @@ pub async fn run(
         true => {
             let tls_cfg = tls.clone();
             let shared_tls = shared.clone();
-            let names = access.names();
-            let loaded =
-                tokio::task::spawn_blocking(move || ictl_l10n::with_lang(lang, || tls_cfg.load(&shared_tls, &names)))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("TLS load task failed: {e}"))??;
+            let access_tls = access.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                ictl_l10n::with_lang(lang, || tls_cfg.load_for_access(&shared_tls, access_tls))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("TLS load task failed: {e}"))??;
             Some(Arc::new(loaded))
         }
         false => None,
@@ -438,13 +434,19 @@ pub async fn run(
     );
     if let Some(t) = &tls {
         if t.made {
+            let ca_note = t
+                .ca_fingerprint()
+                .map(|fp| ictl_l10n::trf!("（根 CA 指纹 {fp}）", " (root CA fingerprint {fp})"))
+                .unwrap_or_default();
             println!(
                 "{}",
                 ictl_l10n::trf!(
-                    "HTTPS:证书是本机生成的({}),SHA-256 指纹 {}。浏览器第一次打开会提示证书不受信任:核对指纹一致后继续访问。想免掉这一步,用 --tls-cert/--tls-key 换成自己的证书",
-                    "HTTPS: a certificate made on this machine ({}), SHA-256 fingerprint {}. The first time, the browser warns that it isn't trusted: check that the fingerprint matches, then go on. To skip that, use a certificate of your own (--tls-cert/--tls-key)",
+                    "HTTPS:证书由本机根 CA 签发（根 CA：{}{}），当前服务器证书 SHA-256 指纹 {}。远端可用 --ca {} 长期信任；浏览器首次访问核对指纹一致后继续即可。想免掉这一步,用 --tls-cert/--tls-key 换成自己的证书",
+                    "HTTPS: leaf certificate issued by the local root CA ({}{}), server certificate SHA-256 fingerprint {}. Remote clients can trust {} with --ca; in a browser, check the fingerprint matches the first time and continue. To skip that, use a certificate of your own (--tls-cert/--tls-key)",
                     t.cert.display(),
-                    t.fingerprint()
+                    ca_note,
+                    t.fingerprint(),
+                    t.cert.display()
                 )
             );
         } else {

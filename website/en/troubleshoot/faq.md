@@ -24,7 +24,7 @@ Messages follow your system locale (English by default, or Simplified Chinese fo
 | Preparing the phone (mounting the developer disk image, connecting to the accessibility service) | Native control (iOS 27 and later) getting ready | Wait, usually a few seconds to half a minute; keep the phone unlocked |
 | Preparing the phone failed, retrying later: … | Native control isn't ready | Read the error after the colon and run `doctor`; see [Native control doesn't get ready](#native-control) |
 | WDA not signed and installed yet | WDA not installed | Run `sign` or `setup` |
-| Starting WDA | Starting WDA (up to about 2 minutes) | Wait. On iOS 27 and later, taps, swipes and screenshots already work through the HID fallback, but a landscape touch needs an orientation from WDA in the last 30 seconds or it is refused, and an unknown screen size returns an error; see [Tools](../guide/tools#when-wda-is-down-the-hid-fallback). On older iOS, wait for WDA |
+| Starting WDA | Starting WDA (up to about 2 minutes) | Wait. On iOS 27 and later, taps, swipes and screenshots already work through the HID fallback, querying Lockdown `SpringBoardServices` first for the four-way orientation (falling back to screenshot verification against an orientation from the last 30 seconds only if SpringBoard does not answer), and an unknown screen size returns an error; see [Tools](../guide/tools#when-wda-is-down-the-hid-fallback). On older iOS, wait for WDA |
 | WDA is stuck at the “Enable UI Automation” passcode prompt | The phone asks for the passcode for "XCTest" | Enter the passcode on the phone. This happens after a reboot, and sometimes after the daemon is restarted several times in a row. The daemon retries every 5 seconds, each launch waiting about 25 seconds for the prompt, and notifies you once |
 | WDA failed to start, retrying later: … | Other failure | Read the error after the colon and run `doctor`. Retries back off up to 5 minutes |
 | Ready | Everything works | — |
@@ -120,7 +120,7 @@ The HID fallback, taps, swipes and buttons under native control on iOS 27 and la
 
 ## Received an unexpected daemon restart alert (`daemon`)
 
-The daemon records a running marker in `run-state.json` and clears it on a normal exit, `service restart`, or upgrade. If the process crashes, is killed with `SIGKILL`, or exits via the watchdog after a device call hangs for 10 minutes, the next instance restarted by launchd or systemd records the incident and sends a `daemon` alert (with a 30-minute cooldown to prevent floods in a crash loop). Inspect `iphone-control status`, `~/.local/share/iphone-control/logs/daemon.log`, and the service log (`journalctl --user -u iphone-control` on Linux, `~/Library/Logs/iphone-control/daemon.log` on macOS).
+The daemon records a running marker in `run-state.json` and clears it on a normal exit, `service restart`, or upgrade. If the process crashes, is killed with `SIGKILL`, or exits via the watchdog after a device call hangs for 10 minutes, the next instance restarted by launchd, systemd, or Windows Task Scheduler records the incident and sends a `daemon` alert (with a 30-minute cooldown to prevent floods in a crash loop). Inspect `iphone-control status`, `~/.local/share/iphone-control/logs/daemon.log`, and the service log (`journalctl --user -u iphone-control` on Linux, `~/Library/Logs/iphone-control/daemon.log` on macOS, `%USERPROFILE%\.config\iphone-control\service\iphone-control.log` on Windows).
 
 ## `doctor` warns about removed settings
 
@@ -128,4 +128,4 @@ If `~/.config/iphone-control/env` or the environment still has a non-empty value
 
 ## Reporting a problem
 
-[Open an issue](https://github.com/Derrors/iphone-control/issues/new/choose) with the phone model, iOS version, how you installed it (one command, Homebrew, .deb or source), and the `doctor` output — with UDID, Apple ID and notification keys removed.
+[Open an issue](https://github.com/Derrors/iphone-control/issues/new/choose) with the phone model, iOS version, how you installed it (one command / `install.ps1`, Homebrew, `.deb` or source), and the `iphone-control doctor` output. `doctor` redacts device IDs and network addresses by default (pass `--raw` locally when full output is needed); still remove any other private data (Apple ID, notification keys) before pasting.

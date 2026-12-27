@@ -24,7 +24,13 @@ struct DynamicAddrs {
     ips: Vec<Ipv4Addr>,
     strings: Vec<String>,
     refreshed: Instant,
+    /// Last miss-triggered refresh timestamp; kept independent of [`Self::refreshed`] so startup initialization and
+    /// periodic `REFRESH_TTL` probes never consume the first miss-refresh budget (a fresh DHCP IP arriving within
+    /// `MISS_REFRESH_MIN` of startup or a periodic refresh still probes immediately on first contact).
+    last_miss_refresh: Option<Instant>,
     probe: Arc<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>,
+    refresh_ttl: Duration,
+    miss_refresh_min: Duration,
 }
 
 impl std::fmt::Debug for DynamicAddrs {
@@ -34,10 +40,14 @@ impl std::fmt::Debug for DynamicAddrs {
 }
 
 impl DynamicAddrs {
-    fn new(probe: Arc<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>) -> Self {
+    fn new(
+        probe: Arc<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>,
+        refresh_ttl: Duration,
+        miss_refresh_min: Duration,
+    ) -> Self {
         let ips: Vec<Ipv4Addr> = probe().into_iter().filter(|a| !a.is_loopback()).collect();
         let strings = ips.iter().map(Ipv4Addr::to_string).collect();
-        Self { ips, strings, refreshed: Instant::now(), probe }
+        Self { ips, strings, refreshed: Instant::now(), last_miss_refresh: None, probe, refresh_ttl, miss_refresh_min }
     }
 
     fn refresh_now(&mut self) {
@@ -46,10 +56,21 @@ impl DynamicAddrs {
         self.refreshed = Instant::now();
     }
 
-    fn refresh_if_stale(&mut self, max_age: Duration) {
-        if self.refreshed.elapsed() >= max_age {
+    fn refresh_if_stale(&mut self) {
+        if self.refreshed.elapsed() >= self.refresh_ttl {
             self.refresh_now();
         }
+    }
+
+    /// Probes interfaces immediately on an unrecognized local IP / `Host`, rate-limited only by `miss_refresh_min`
+    /// since the previous miss-triggered probe (not by startup or periodic `REFRESH_TTL` refreshes).
+    fn refresh_on_miss(&mut self) -> bool {
+        if self.last_miss_refresh.is_some_and(|at| at.elapsed() < self.miss_refresh_min) {
+            return false;
+        }
+        self.last_miss_refresh = Some(Instant::now());
+        self.refresh_now();
+        true
     }
 }
 
@@ -71,10 +92,20 @@ impl Access {
 
     /// Every IPv4 interface: this machine's names and live interface addresses, plus `extra` (`--lan-host`)
     pub fn lan(extra: &[String]) -> Self {
-        Self::lan_with_probe(extra, Arc::new(interface_ipv4s))
+        Self::lan_with_probe_and_ttls(extra, Arc::new(interface_ipv4s), REFRESH_TTL, MISS_REFRESH_MIN)
     }
 
-    fn lan_with_probe(extra: &[String], probe: Arc<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn lan_with_probe(extra: &[String], probe: Arc<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>) -> Self {
+        Self::lan_with_probe_and_ttls(extra, probe, REFRESH_TTL, MISS_REFRESH_MIN)
+    }
+
+    fn lan_with_probe_and_ttls(
+        extra: &[String],
+        probe: Arc<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>,
+        refresh_ttl: Duration,
+        miss_refresh_min: Duration,
+    ) -> Self {
         let mut names: Vec<String> = Vec::new();
         if let Some(h) = hostname() {
             if !h.contains('.') {
@@ -84,7 +115,7 @@ impl Access {
         }
         names.extend(extra.iter().cloned());
         let mut a = Self::with_hosts(names);
-        a.dynamic = Some(Arc::new(Mutex::new(DynamicAddrs::new(probe))));
+        a.dynamic = Some(Arc::new(Mutex::new(DynamicAddrs::new(probe, refresh_ttl, miss_refresh_min))));
         a
     }
 
@@ -113,7 +144,7 @@ impl Access {
     pub fn addresses(&self) -> Vec<Ipv4Addr> {
         let Some(dyn_addrs) = &self.dynamic else { return Vec::new() };
         let mut d = dyn_addrs.lock().unwrap_or_else(|p| p.into_inner());
-        d.refresh_if_stale(REFRESH_TTL);
+        d.refresh_if_stale();
         d.ips.clone()
     }
 
@@ -129,13 +160,13 @@ impl Access {
         }
         let Some(dyn_addrs) = &self.dynamic else { return false };
         let mut d = dyn_addrs.lock().unwrap_or_else(|p| p.into_inner());
-        d.refresh_if_stale(REFRESH_TTL);
+        d.refresh_if_stale();
         if d.strings.iter().any(|h| h == name) {
             return true;
         }
-        // On a miss, refresh immediately (rate-limited) so a fresh DHCP lease works on the very first request.
-        if d.refreshed.elapsed() >= MISS_REFRESH_MIN {
-            d.refresh_now();
+        // On a miss, refresh immediately (rate-limited independently of startup/periodic TTL) so a fresh DHCP lease
+        // works on the very first request even within `MISS_REFRESH_MIN` of startup or a periodic refresh.
+        if d.refresh_on_miss() {
             return d.strings.iter().any(|h| h == name);
         }
         false
@@ -143,6 +174,13 @@ impl Access {
 
     /// The names the page answers to, for its certificate: the loopback ones too, IPv6 without brackets
     pub fn names(&self) -> Vec<String> {
+        self.names_for_tls(None)
+    }
+
+    /// Like [`Self::names`], also triggering a rate-limited immediate interface probe when an incoming TLS connection
+    /// lands on a non-loopback local IPv4 address not yet in the cached interface list (so a fresh DHCP IP triggers a
+    /// hot leaf SAN re-sign on the very first TLS handshake without waiting for `REFRESH_TTL`).
+    pub(crate) fn names_for_tls(&self, local_ip: Option<IpAddr>) -> Vec<String> {
         let mut v: Vec<String> = vec!["localhost".into(), "127.0.0.1".into(), "::1".into()];
         for h in &self.hosts {
             let clean = h.trim_start_matches('[').trim_end_matches(']').to_owned();
@@ -152,7 +190,13 @@ impl Access {
         }
         if let Some(dyn_addrs) = &self.dynamic {
             let mut d = dyn_addrs.lock().unwrap_or_else(|p| p.into_inner());
-            d.refresh_if_stale(REFRESH_TTL);
+            d.refresh_if_stale();
+            if let Some(IpAddr::V4(v4)) = local_ip.map(|ip| ip.to_canonical())
+                && !v4.is_loopback()
+                && !d.ips.contains(&v4)
+            {
+                d.refresh_on_miss();
+            }
             for s in &d.strings {
                 if !v.contains(s) {
                     v.push(s.clone());
@@ -371,18 +415,50 @@ mod tests {
 
     #[test]
     fn lan_access_refreshes_interface_ips_after_dhcp_change() {
-        let current = Arc::new(Mutex::new(vec![Ipv4Addr::new(192, 168, 1, 10)]));
-        let probe_ref = current.clone();
-        let a = Access::lan_with_probe(&[], Arc::new(move || probe_ref.lock().unwrap().clone()));
-        assert!(a.host_allowed(&head("192.168.1.10:8202")));
-        assert!(!a.host_allowed(&head("192.168.1.99:8202")));
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        // Simulate DHCP lease renewal to a new IP and backdate refresh timestamp past MISS_REFRESH_MIN.
+        let current = Arc::new(Mutex::new(vec![Ipv4Addr::new(192, 168, 1, 10)]));
+        let probes = Arc::new(AtomicUsize::new(0));
+        let probe_ref = current.clone();
+        let probe_cnt = probes.clone();
+        let a = Access::lan_with_probe(
+            &[],
+            Arc::new(move || {
+                probe_cnt.fetch_add(1, Ordering::AcqRel);
+                probe_ref.lock().unwrap().clone()
+            }),
+        );
+        assert_eq!(probes.load(Ordering::Acquire), 1, "startup probes interfaces once");
+        assert!(a.host_allowed(&head("192.168.1.10:8202")));
+
+        // Boot-before-DHCP: a new IP arriving < 2 s after startup MUST be discovered immediately on first miss
+        // because startup does not consume `last_miss_refresh`.
         *current.lock().unwrap() = vec![Ipv4Addr::new(192, 168, 1, 99)];
-        a.dynamic.as_ref().unwrap().lock().unwrap().refreshed =
-            Instant::now() - MISS_REFRESH_MIN - Duration::from_millis(10);
-        assert!(a.host_allowed(&head("192.168.1.99:8202")), "new DHCP IP must be accepted without restart");
+        assert!(
+            a.host_allowed(&head("192.168.1.99:8202")),
+            "new DHCP IP arriving right after startup must be accepted on first request"
+        );
+        assert_eq!(probes.load(Ordering::Acquire), 2);
         assert!(!a.host_allowed(&head("192.168.1.10:8202")), "old released IP must be dropped after refresh");
         assert_eq!(a.addresses(), vec![Ipv4Addr::new(192, 168, 1, 99)]);
+
+        // Repeated unknown-host misses within `MISS_REFRESH_MIN` (2 s) are strictly throttled (zero extra probes).
+        for _ in 0..5 {
+            assert!(!a.host_allowed(&head("192.168.1.250:8202")));
+        }
+        assert_eq!(probes.load(Ordering::Acquire), 2, "misses within MISS_REFRESH_MIN must not re-probe");
+
+        // Even right after a fresh periodic refresh (`refreshed = Instant::now()`), once `last_miss_refresh` is past
+        // `MISS_REFRESH_MIN`, `names_for_tls` probes immediately for a new local IPv4 (including IPv4-mapped IPv6).
+        current.lock().unwrap().push(Ipv4Addr::new(192, 168, 50, 88));
+        {
+            let mut d = a.dynamic.as_ref().unwrap().lock().unwrap();
+            d.refreshed = Instant::now();
+            d.last_miss_refresh = Some(Instant::now() - MISS_REFRESH_MIN - Duration::from_millis(10));
+        }
+        let mapped: IpAddr = "::ffff:192.168.50.88".parse().unwrap();
+        let tls_names = a.names_for_tls(Some(mapped));
+        assert_eq!(probes.load(Ordering::Acquire), 3);
+        assert!(tls_names.contains(&"192.168.50.88".to_owned()), "names_for_tls must discover new IP: {tls_names:?}");
     }
 }

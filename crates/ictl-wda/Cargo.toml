@@ -10,6 +10,7 @@ homepage.workspace = true
 description = "WDA：启动 XCTest runner、HTTP 客户端"
 
 [features]
+debug-cmds = ["idevice/xctest"]
 test-hooks = []
 
 [dependencies]

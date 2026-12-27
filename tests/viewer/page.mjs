@@ -1,13 +1,168 @@
 // The control page as the program embeds it: crates/ictl-viewer/web/index.html with each `@include <path>` line
-// replaced by that file, as build.rs does. The page tests read it from here.
-import { readFileSync } from 'node:fs';
+// replaced by that file, as build.rs does. The page tests read it from here, and `smoke.mjs` shares the
+// cross-platform control-socket / Windows named-pipe listen helper from this module.
+import { createHash } from 'node:crypto';
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { runInNewContext } from 'node:vm';
 
 const web = new URL('../../crates/ictl-viewer/web/', import.meta.url);
 
+export function expandViewerIncludes(indexText, loadPart) {
+  return indexText.replace(/^@include (\S+)\r?\n/gm, (_, rel) => loadPart(rel));
+}
+
 export function viewerPage() {
-  return readFileSync(new URL('index.html', web), 'utf8')
-    .replace(/^@include (\S+)\n/gm, (_, rel) => readFileSync(new URL(rel, web), 'utf8'));
+  return expandViewerIncludes(
+    readFileSync(new URL('index.html', web), 'utf8'),
+    rel => readFileSync(new URL(rel, web), 'utf8'),
+  );
+}
+
+/**
+ * Strips Windows `\\?\` verbatim prefixes (`\\?\UNC\server\share\...` -> `\\server\share\...`,
+ * `\\?\C:\...` -> `C:\...`), leaving raw volume/device paths (`\\?\Volume{...}\`, `\\?\C:`, `\\.\...`)
+ * and non-verbatim paths untouched. Mirrors `ictl_fs::strip_windows_verbatim`.
+ */
+export function stripWindowsVerbatim(raw) {
+  if (!raw.startsWith('\\\\?\\')) return raw;
+  const rest = raw.slice(4);
+  if (/^UNC[\\/]/i.test(rest)) return `\\\\${rest.slice(4)}`;
+  if (/^[A-Za-z]:[\\/]/.test(rest)) return rest;
+  return raw;
+}
+
+function trimWindowsTrailingSep(s) {
+  const unified = s.includes('/') ? s.replaceAll('/', '\\') : s;
+  const trimmed = unified.replace(/\\+$/, '');
+  // Preserve the root backslash on a drive root (`C:\` rather than drive-relative `C:`).
+  if (/^[A-Za-z]:$/.test(trimmed) && unified.length >= 3) {
+    return `${trimmed}\\`;
+  }
+  return trimmed.length === 0 ? unified : trimmed;
+}
+
+function parseWindowsAbsolute(s) {
+  if (/^[A-Za-z]:[\\/]/.test(s)) {
+    return { prefix: { kind: 'drive', drive: s[0] }, rest: s.slice(3) };
+  }
+  if ((s.startsWith('\\\\') || s.startsWith('//')) && !s.startsWith('\\\\?\\') && !s.startsWith('\\\\.\\')) {
+    const rest = s.slice(2);
+    const parts = rest.split(/[\\/]/);
+    const server = parts[0];
+    const share = parts[1];
+    if (!server || !share) return null;
+    const consumed = server.length + 1 + share.length;
+    const tail = consumed < rest.length ? rest.slice(consumed + 1) : '';
+    return { prefix: { kind: 'unc', server, share }, rest: tail };
+  }
+  return null;
+}
+
+function formatWinPrefixWith(prefix, segments) {
+  if (prefix.kind === 'drive') {
+    return segments.length === 0 ? `${prefix.drive}:\\` : `${prefix.drive}:\\${segments.join('\\')}`;
+  }
+  return segments.length === 0
+    ? `\\\\${prefix.server}\\${prefix.share}`
+    : `\\\\${prefix.server}\\${prefix.share}\\${segments.join('\\')}`;
+}
+
+function defaultWindowsCanonicalize(candidate) {
+  try {
+    return realpathSync.native(candidate);
+  } catch {
+    if (candidate.length >= 248 && !candidate.startsWith('\\\\?\\') && !candidate.startsWith('\\\\.\\')) {
+      const extended = candidate.startsWith('\\\\')
+        ? `\\\\?\\UNC\\${candidate.slice(2)}`
+        : `\\\\?\\${candidate}`;
+      try {
+        return realpathSync.native(extended);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+/**
+ * Normalizes a Windows path identically to `ictl_fs::path::normalize_windows_str_with`: resolves the
+ * longest existing ancestor (expanding 8.3 short paths such as `RUNNER~1` and symlinks/junctions),
+ * strips `\\?\` / `\\?\UNC\`, and re-appends uncreated child segments with unified backslashes.
+ */
+export function normalizeWindowsPath(raw, canonicalize = null) {
+  if (!raw) return '';
+  const stripped = stripWindowsVerbatim(raw);
+  const parsed = parseWindowsAbsolute(stripped);
+  if (!parsed) {
+    if (stripped.startsWith('\\\\?\\') || stripped.startsWith('\\\\.\\')) return stripped;
+    return trimWindowsTrailingSep(stripped);
+  }
+
+  const segments = [];
+  for (const seg of parsed.rest.split(/[\\/]/)) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') {
+      segments.pop();
+    } else {
+      segments.push(seg);
+    }
+  }
+
+  if (canonicalize) {
+    for (let i = segments.length; i >= 0; i--) {
+      const candidate = formatWinPrefixWith(parsed.prefix, segments.slice(0, i));
+      const canon = canonicalize(candidate);
+      if (canon != null) {
+        const base = trimWindowsTrailingSep(stripWindowsVerbatim(canon));
+        const tail = segments.slice(i);
+        if (tail.length === 0) return base;
+        return base.endsWith('\\') ? `${base}${tail.join('\\')}` : `${base}\\${tail.join('\\')}`;
+      }
+    }
+  }
+
+  return formatWinPrefixWith(parsed.prefix, segments);
+}
+
+/** Canonical lowercased Windows comparison/hash key matching `ictl_fs::path_key`. */
+export function windowsPathKey(raw, canonicalize = null) {
+  return normalizeWindowsPath(raw, canonicalize).toLowerCase();
+}
+
+/**
+ * Computes the Windows named pipe name `\\.\pipe\ictl-<sha256>` for `socketPath`, matching
+ * `ictl_protocol::ipc::pipe_name` byte-for-byte both before and after the socket file exists.
+ */
+export function windowsPipeName(socketPath, opts = {}) {
+  const stripped = stripWindowsVerbatim(String(socketPath));
+  let abs = stripped;
+  if (stripped) {
+    if (typeof opts.resolve === 'function') {
+      abs = opts.resolve(stripped);
+    } else if (process.platform === 'win32' && !stripped.startsWith('\\\\?\\') && !stripped.startsWith('\\\\.\\')) {
+      abs = path.win32.resolve(stripped);
+    }
+  }
+  const canonicalize = opts.canonicalize !== undefined
+    ? opts.canonicalize
+    : (process.platform === 'win32' ? defaultWindowsCanonicalize : null);
+  const key = windowsPathKey(abs, canonicalize);
+  return `\\\\.\\pipe\\ictl-${createHash('sha256').update(key, 'utf8').digest('hex')}`;
+}
+
+/**
+ * Where a daemon with `socketPath` listens: the Unix socket path on POSIX, or on Windows a named pipe
+ * matching `ictl_protocol::ipc::pipe_name` (also creating the empty marker file unless `createMarker: false`).
+ */
+export function listenPath(socketPath, opts = {}) {
+  const platform = opts.platform ?? process.platform;
+  if (platform !== 'win32') return socketPath;
+  if (opts.createMarker !== false) {
+    writeFileSync(socketPath, '');
+  }
+  return windowsPipeName(socketPath, opts);
 }
 
 function camelToKebab(prop) {

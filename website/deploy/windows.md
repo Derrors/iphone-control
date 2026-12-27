@@ -16,6 +16,7 @@ iphone-control 可以在 Windows 11 上运行，后台服务、升级和命令�
 - x86_64 的 Windows 11
 - 苹果的设备服务：Microsoft Store 里的「[Apple 设备](https://apps.microsoft.com/detail/9np83lwlpz9k)」应用（`winget install --id 9NP83LWLPZ9K --source msstore`）。商店版只在应用打开时连接手机，后台服务启动时会打开它
 - 一部 iPhone 或 iPad，一根能**传数据**的线。建议 iOS 27 及以上
+- **可选：`ffmpeg`**（`winget install Gyan.FFmpeg`）：控制台需要 H.264 编码/转码时（浏览器不支持 HEVC 或 WDA 画面）自动优先探测 **NVENC**（NVIDIA）与 **QSV**（Intel）硬件编码，无对应显卡时自动回退 **x264** 软件编码，并用于 iOS 27+ 画面判稳；详见[控制台的画面](../guide/cli#viewer-picture)
 
 ## 安装
 

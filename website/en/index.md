@@ -4,7 +4,7 @@ layout: home
 hero:
   name: iphone-control
   text: Let AI agents use a real iPhone
-  tagline: USB or Wi-Fi control for real iPhones and iPads on Linux & macOS. Single Rust binary — no Xcode, no jailbreak, no Apple ID on iOS 27+.
+  tagline: USB or Wi-Fi control for real iPhones and iPads on Linux, macOS & Windows 11 (experimental). Single Rust binary — no Xcode, no jailbreak, no Apple ID on iOS 27+.
   image:
     src: /iphone-control.png
     alt: iphone-control
@@ -43,7 +43,7 @@ features:
     details: Watch native live video, tap or run AI tasks in the browser, and expose HTTPS / HTTP MCP with login tokens.
   - icon: 📦
     title: Single Rust binary
-    details: Prebuilt for Linux and macOS via signed script, Homebrew or .deb, with guided setup and Agent Skill.
+    details: Prebuilt for Linux, macOS, and Windows 11 (experimental) via signed script, Homebrew, .deb or install.ps1, with guided setup and Agent Skill.
 ---
 
 <p align="center">

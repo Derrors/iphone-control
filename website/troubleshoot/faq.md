@@ -24,7 +24,7 @@ iphone-control doctor    # 逐层检查，每项失败都给出修复办法
 | 正在准备手机（挂载开发者镜像、连接无障碍服务） | 原生控制（iOS 27 及以上）正在准备 | 等一下，通常几秒到半分钟；保持手机解锁 |
 | 准备手机失败，稍后重试：… | 原生控制没准备好 | 看冒号后的错误，运行 `doctor`，见[原生控制准备不好](#native-control) |
 | WDA 还没签名安装 | — | 运行 `sign` 或 `setup` |
-| 正在启动 WDA | 最长约 2 分钟 | 等一下。iOS 27 起期间点击、滑动、截图走 HID 后备，仍可用，但横屏时要 30 秒内从 WDA 拿到过方向，否则拒绝触摸；屏幕尺寸未知时报错，见[工具一览](../guide/tools#wda-不可用时-hid-后备)。更早的 iOS 要等 WDA 起来 |
+| 正在启动 WDA | 最长约 2 分钟 | 等一下。iOS 27 起期间点击、滑动、截图走 HID 后备，仍可用，每次触摸前优先经 Lockdown `SpringBoardServices` 实时查询四向方向（仅在 SpringBoard 未返回时才回退截图核对并需 30 秒内拿到过一致方向，否则拒绝触摸）；屏幕尺寸未知时报错，见[工具一览](../guide/tools#wda-不可用时-hid-后备)。更早的 iOS 要等 WDA 起来 |
 | WDA 卡在手机上的「Enable UI Automation」密码框 | 手机在等「为 XCTest 输入 iPhone 密码」 | 在手机上输入锁屏密码。手机重启后会出现，连续重启守护进程几次后有时也会。守护进程每 5 秒重试一次，每次启动等约 25 秒，只通知一次 |
 | WDA 启动失败，稍后重试：… | 其他原因 | 看冒号后的错误，运行 `doctor`。重试会退避，最长间隔 5 分钟 |
 | 就绪 | 一切正常 | — |
@@ -120,7 +120,7 @@ HID 后备路线使用时，iOS 27 及以上原生控制下的点击、滑动和
 
 ## 收到「守护进程异常重启」告警（`daemon`）
 
-守护进程在 `run-state.json` 中记录运行标记，正常退出、`service restart` 或升级时会自动清除。若进程崩溃、被 `SIGKILL` 杀死或因设备调用卡死 10 分钟触发看门狗退出，被 launchd / systemd 重新拉起后新进程会记录事件并发送 `daemon` 告警（崩溃循环时 30 分钟冷却防刷屏）。请查看 `iphone-control status`、`~/.local/share/iphone-control/logs/daemon.log` 以及系统服务日志（Linux 用 `journalctl --user -u iphone-control`，macOS 看 `~/Library/Logs/iphone-control/daemon.log`）。
+守护进程在 `run-state.json` 中记录运行标记，正常退出、`service restart` 或升级时会自动清除。若进程崩溃、被 `SIGKILL` 杀死或因设备调用卡死 10 分钟触发看门狗退出，被 launchd / systemd / Windows 任务计划程序重新拉起后新进程会记录事件并发送 `daemon` 告警（崩溃循环时 30 分钟冷却防刷屏）。请查看 `iphone-control status`、`~/.local/share/iphone-control/logs/daemon.log` 以及系统服务日志（Linux 用 `journalctl --user -u iphone-control`，macOS 看 `~/Library/Logs/iphone-control/daemon.log`，Windows 看 `%USERPROFILE%\.config\iphone-control\service\iphone-control.log`）。
 
 ## `doctor` 提示「已移除的配置项」
 
@@ -128,4 +128,4 @@ HID 后备路线使用时，iOS 27 及以上原生控制下的点击、滑动和
 
 ## 报告问题
 
-[提 issue](https://github.com/Derrors/iphone-control/issues/new/choose) 时请附上机型、iOS 版本、安装方式（一行命令、Homebrew、deb 或源码）和 `doctor` 的输出，先去掉 UDID、Apple ID、通知密钥等隐私信息。
+[提 issue](https://github.com/Derrors/iphone-control/issues/new/choose) 时请附上机型、iOS 版本、安装方式（一行命令 / `install.ps1`、Homebrew、deb 或源码）和 `iphone-control doctor` 的输出。`doctor` 默认已隐去设备 ID 和网络地址（本机排查需要看原文时加 `--raw`）；粘贴其他日志前仍请先去掉 Apple ID、通知密钥等隐私信息。

@@ -33,7 +33,7 @@ pub(super) async fn picture(ctx: Arc<Ctx>, head: &Head, feed: Option<FeedGuard>)
         return match ictl_video::device::open(&ctx.socket, &udid, low).await {
             Err(e) => {
                 // 404 disables this codec on the page. Only a known older OS on this same phone is permanent.
-                let snapshot = crate::daemon_snapshot_timeout(&ctx.socket, Duration::from_secs(2)).await;
+                let snapshot = ictl_protocol::daemon_snapshot_timeout(&ctx.socket, Duration::from_secs(2)).await;
                 let unsupported = matches!(snapshot, Ok(s) if s.device.as_ref().is_some_and(|d|
                     d.udid.eq_ignore_ascii_case(&udid) && (1..27).contains(&d.major_version())));
                 reply(if unsupported { 404 } else { 503 }, "text/plain; charset=utf-8", e)
@@ -42,7 +42,7 @@ pub(super) async fn picture(ctx: Arc<Ctx>, head: &Head, feed: Option<FeedGuard>)
                 let acks = ctx.acks.clone();
                 octet_stream(lang, move |pipe| async move {
                     let _feed = feed;
-                    ictl_video::device::serve(src, w, acks, pipe).await;
+                    ictl_video::device::serve(src, w, acks, pipe.into_bytes_sink()).await;
                 })
             }
         };
@@ -77,7 +77,7 @@ pub(super) async fn picture(ctx: Arc<Ctx>, head: &Head, feed: Option<FeedGuard>)
         _ if ctx.device_video_allowed && video.is_some() => {
             let Some(enc) = video else { unreachable!("checked") };
             // the screen in points, to cut the video's padding off by
-            let points = crate::daemon_snapshot_timeout(&ctx.socket, Duration::from_secs(2))
+            let points = ictl_protocol::daemon_snapshot_timeout(&ctx.socket, Duration::from_secs(2))
                 .await
                 .ok()
                 .and_then(|s| s.display)
@@ -111,7 +111,7 @@ pub(super) async fn picture(ctx: Arc<Ctx>, head: &Head, feed: Option<FeedGuard>)
             let acks = ctx.acks.clone();
             return octet_stream(lang, move |pipe| async move {
                 let _feed = feed;
-                ictl_video::transcode::serve_subscriber(sub, acks, pipe).await;
+                ictl_video::transcode::serve_subscriber(sub, acks, pipe.into_bytes_sink()).await;
             });
         }
         _ => return reply(502, "text/plain", "device feed unavailable"),
@@ -122,7 +122,7 @@ pub(super) async fn picture(ctx: Arc<Ctx>, head: &Head, feed: Option<FeedGuard>)
             let qp = if low { enc.qp().max(ictl_video::LOW_BANDWIDTH_QP) } else { enc.qp() };
             octet_stream(lang, move |pipe| async move {
                 let _feed = feed;
-                ictl_video::serve(enc, qp, acks, remote, pipe).await;
+                ictl_video::serve(enc, qp, acks, remote, pipe.into_bytes_sink()).await;
             })
         }
         None => stream(

@@ -1200,7 +1200,11 @@ pub(super) fn recorded_rotation(recorded: Option<(Duration, Rotation)>, landscap
 
 /// Rotates SpringBoard overlay elements (in panel portrait coordinates on a turned iPad) into screen coordinates
 /// while leaving the frontmost app's own elements untouched.
-fn turn_overlay_elements(overlays: &[ictl_ax::Element], rot: Rotation, screen: ScreenSize) -> Vec<ictl_ax::Element> {
+pub(super) fn turn_overlay_elements(
+    overlays: &[ictl_ax::Element],
+    rot: Rotation,
+    screen: ScreenSize,
+) -> Vec<ictl_ax::Element> {
     overlays
         .iter()
         .map(|e| {

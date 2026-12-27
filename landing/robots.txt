@@ -1,4 +1,0 @@
-User-agent: *
-Allow: /
-
-Sitemap: https://derrors.github.io/iphone-control/sitemap.xml

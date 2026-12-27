@@ -108,7 +108,7 @@ pub(super) async fn post(
         .await;
         // the page follows the device it picked (including an offline pre-selected UDID)
         if v["ok"] == true
-            && let Ok(s) = crate::daemon_snapshot(&ctx.socket).await
+            && let Ok(s) = ictl_protocol::daemon_snapshot(&ctx.socket).await
         {
             let next = s.device.map(|d| d.udid).or(s.pinned).unwrap_or_default();
             if !next.is_empty() {
@@ -125,9 +125,9 @@ pub(super) async fn post(
         return (200, run_action(&ctx.socket, &Request::Resign { force: true }, udid, SHORT).await);
     }
     let Some(req) = action(name, b) else { return (400, json!({"ok": false, "message": "bad action"})) };
-    if matches!(req, Request::TapElement { .. }) {
-        // The daemon resolves the name in a fresh accessibility tree on this device.
-        let Some(target) = device.filter(|id| !id.is_empty()) else {
+    if matches!(req, Request::TapElement { .. } | Request::Keys { .. }) {
+        // The daemon resolves named elements and live keystrokes strictly on the device the page is viewing.
+        let Some(target) = device.map(str::trim).filter(|id| !id.is_empty()) else {
             return conflict(ictl_l10n::tr!("请先选择设备", "Select a device first.").into());
         };
         return (200, run_action(&ctx.socket, &req, Some(target), SHORT).await);
@@ -167,6 +167,20 @@ pub(super) fn action(name: &str, b: &Value) -> Option<Request> {
         "type" => {
             Request::TypeText { text: text("text")?, submit: b.get("submit").and_then(Value::as_bool).unwrap_or(false) }
         }
+        "keys" => {
+            let arr = b.get("keys")?.as_array()?;
+            if !(1..=protocol::MAX_KEYS).contains(&arr.len()) {
+                return None;
+            }
+            let keys: Vec<protocol::KeyChord> = arr
+                .iter()
+                .map(|item| serde_json::from_value::<protocol::KeyChord>(item.clone()).ok())
+                .collect::<Option<Vec<_>>>()?;
+            if !keys.iter().all(protocol::KeyChord::is_valid) {
+                return None;
+            }
+            Request::Keys { keys }
+        }
         "button" => Request::PressButton { button: text("button")? },
         "touch" => Request::Touch {
             phase: match b.get("phase")?.as_str()? {
@@ -179,8 +193,6 @@ pub(super) fn action(name: &str, b: &Value) -> Option<Request> {
             x: num("x").unwrap_or(0.0),
             y: num("y").unwrap_or(0.0),
         },
-        // the daemon checks how many there are and that the usages name keys
-        "keys" => Request::Keys { keys: serde_json::from_value(b.get("keys")?.clone()).ok()? },
         "launch_app" => Request::LaunchApp { app: text("app")?.trim().to_owned() },
         "terminate_app" => Request::TerminateApp { app: text("app")?.trim().to_owned() },
         "open_url" => Request::OpenUrl { url: text("url")?.trim().to_owned() },

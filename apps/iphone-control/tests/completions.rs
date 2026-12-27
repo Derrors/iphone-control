@@ -178,8 +178,8 @@ fn cli_help_follows_system_locale_unless_explicitly_configured() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
     };
-    let en = "Control an iPhone from Linux or macOS";
-    let zh = "在 Linux 或 macOS 上控制 iPhone";
+    let en = "Control an iPhone from Linux, macOS or Windows";
+    let zh = "在 Linux、macOS 或 Windows 上控制 iPhone";
 
     assert!(help(&[]).contains(en));
     assert!(help(&[("LANG", "en_US.UTF-8")]).contains(en));

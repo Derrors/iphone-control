@@ -2,7 +2,7 @@
 
 > **现状（2026-12-09 已完结）**：本轮全部批次均已合并并随 `v0.4.0` / `v0.4.1` 发布。新一轮全面改造方案见 [review-and-refactor-plan-2026-12-v2.md](review-and-refactor-plan-2026-12-v2.md)。
 >
-> 架构以 [architecture.md](../architecture.md) 为准，具体问题和修法以 [regression-cases.md](regression-cases.md) 为准。上一轮记录已归档至 [archive/review-and-refactor-plan-2026-11.md](archive/review-and-refactor-plan-2026-11.md)。
+> 架构以 [architecture.md](../../architecture.md) 为准，具体问题和修法以 [regression-cases.md](../regression-cases.md) 为准。上一轮记录已归档至 [review-and-refactor-plan-2026-11.md](review-and-refactor-plan-2026-11.md)。
 
 ## 一、起因
 
@@ -64,7 +64,7 @@ review 会话在独立 worktree 里工作，不碰开发会话的工作树和两
 | **E2** | Codex 任务隔离：只留手机工具、不读用户的 Codex 配置、版本太旧就拒绝（D23） | #321 | 用户 2026-12-08 定了范围，已实现 |
 | — | CI 稳定性：smoke teardown 不再在 PASS 之后崩、ax wedge 去时序依赖 | #295 | 已合 |
 
-E1 排在最后，是因为它改 crate 边界和协议快照，横跨 6 个以上的 crate，放在前面会和 A–D 批大面积冲突。原计划里还有 E1-c：从 `ictl-protocol` 拆出一个只放值类型的 crate。2026-12-07 评审后决定不做，理由见 [decisions.md](../decisions.md) 的 D22。
+E1 排在最后，是因为它改 crate 边界和协议快照，横跨 6 个以上的 crate，放在前面会和 A–D 批大面积冲突。原计划里还有 E1-c：从 `ictl-protocol` 拆出一个只放值类型的 crate。2026-12-07 评审后决定不做，理由见 [decisions.md](../../decisions.md) 的 D22。
 
 另外两个自维护仓库这一轮各合了两个 PR 并打了 tag：jktcp `v0.1.8-2`、idevice `v0.1.68-5`；之后 idevice 又合了 #10（打了 `v0.1.68-6`）和 #11（只动文档示例和 CI，没打 tag）。两个仓库都补了 CI，并且用「故意制造 fmt / clippy / 测试各一处违例，确认新 CI 真的会红」的方式验收过——一个永远绿的 workflow 等于没加。
 

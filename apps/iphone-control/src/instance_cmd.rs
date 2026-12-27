@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
-use ictl_daemon::instance::{self, Managed, Pending, Registered};
-use ictl_daemon::protocol::{FileLock, Request, Response};
+use ictl_protocol::instance::{self, Managed, Pending, Registered};
+use ictl_protocol::{FileLock, Request, Response};
 
 use crate::client::{ask, snapshot};
 
@@ -68,7 +68,7 @@ pub async fn run(default_socket: &Path, named: Option<&str>, action: InstanceAct
     }
     // run as a named instance (`--instance n status --all`), the socket given is that one's
     let default_socket = match named {
-        Some(_) => ictl_daemon::protocol::default_socket(),
+        Some(_) => ictl_protocol::default_socket(),
         None => default_socket.to_owned(),
     };
     let default_socket = default_socket.as_path();
@@ -158,8 +158,7 @@ async fn default_state(socket: &Path) -> anyhow::Result<DefaultState> {
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    canon(a) == canon(b)
+    ictl_fs::same_path(a, b)
 }
 
 /// With named instances every process must find the same registry and data root (docs/dev/multi-instance-plan.md
@@ -177,8 +176,8 @@ fn check_root(reported: &Path) -> anyhow::Result<PathBuf> {
             config.display()
         )
     );
-    let mine = ictl_daemon::protocol::default_data_dir();
-    let host = ictl_daemon::maintenance::host_dir()?;
+    let mine = ictl_protocol::default_data_dir();
+    let host = ictl_protocol::maintenance::host_dir()?;
     for (what, dir) in [
         (ictl_l10n::tr!("维护锁的目录", "the maintenance lock's directory"), &host),
         (
@@ -230,7 +229,7 @@ fn port_free(port: u16) -> bool {
 
 /// The default instance's control page port, as its settings say
 fn default_port() -> u16 {
-    std::env::var(ictl_daemon::protocol::env::VIEWER_PORT).ok().and_then(|p| p.parse().ok()).unwrap_or(8200)
+    std::env::var(ictl_protocol::env::VIEWER_PORT).ok().and_then(|p| p.parse().ok()).unwrap_or(8200)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -307,7 +306,7 @@ async fn add(
     }
     // 2. the locks, and the same again
     let _registry_lock = lock_registry(&registry)?;
-    let _maintenance = ictl_daemon::maintenance::shared()
+    let _maintenance = ictl_protocol::maintenance::shared()
         .context(ictl_l10n::tr!("正在升级，稍后再添加", "An update is under way; add it later"))?;
     let now = default_state(socket).await?;
     ensure!(
@@ -572,7 +571,7 @@ async fn remove(name: &str, purge: bool) -> anyhow::Result<()> {
     );
     let registry = instance::registry_dir()?;
     let _registry_lock = lock_registry(&registry)?;
-    let _maintenance = ictl_daemon::maintenance::shared()
+    let _maintenance = ictl_protocol::maintenance::shared()
         .context(ictl_l10n::tr!("正在升级，稍后再移除", "An update is under way; remove it later"))?;
     let reg = instance::read(&registry, name)?;
     let pending = registry.join(format!("{name}.pending"));
@@ -593,7 +592,7 @@ async fn remove(name: &str, purge: bool) -> anyhow::Result<()> {
     }
     // stopped for sure: its daemon's lifecycle lock held here (a daemon started by hand, or stuck answering
     // nothing, still holds it), and kept until the registration and its directory are gone
-    let root_dir = ictl_daemon::Config::from_env(&ictl_daemon::protocol::default_data_dir()).root;
+    let root_dir = ictl_daemon::Config::from_env(&ictl_protocol::default_data_dir()).root;
     let _stopped = held_lifecycle(&root_dir, name, &reg.managed.socket).await?.with_context(|| {
         ictl_l10n::trf!(
             "{name} 的守护进程还在运行（不是服务启动的，或者卡住了），登记留着",

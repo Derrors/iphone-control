@@ -1,7 +1,5 @@
 //! App 列表解析和按名字查 Bundle ID。纯函数，不访问设备。
 
-use std::collections::HashMap;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppInfo {
     pub name: String,
@@ -19,14 +17,8 @@ pub struct AppInfo {
     pub hidden: bool,
 }
 
-fn parse_app_dict(fallback_bid: Option<&str>, d: &plist::Dictionary) -> Option<AppInfo> {
-    let bundle_id = d
-        .get("CFBundleIdentifier")
-        .and_then(|v| v.as_string())
-        .filter(|s| !s.is_empty())
-        .or(fallback_bid)
-        .filter(|s| !s.is_empty())?
-        .to_owned();
+fn parse_app_dict(d: &plist::Dictionary) -> Option<AppInfo> {
+    let bundle_id = d.get("CFBundleIdentifier").and_then(|v| v.as_string()).filter(|s| !s.is_empty())?.to_owned();
     let hidden = d
         .get("SBAppTags")
         .and_then(|t| t.as_array())
@@ -50,19 +42,10 @@ fn parse_app_dict(fallback_bid: Option<&str>, d: &plist::Dictionary) -> Option<A
     Some(AppInfo { name, bundle_id, executable, path, schemes, hidden })
 }
 
-/// 解析 installation_proxy `Lookup` 的结果，按名字排序；保留带 `hidden` 标签的系统服务供 [`bundle_of_process`] 反查，
-/// 展示与名称解析须使用 [`visible_apps`] / [`resolve`]。
-pub fn parse_apps(lookup: HashMap<String, plist::Value>) -> Vec<AppInfo> {
-    let mut out: Vec<AppInfo> =
-        lookup.into_iter().filter_map(|(bid, info)| parse_app_dict(Some(&bid), info.as_dictionary()?)).collect();
-    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.bundle_id.cmp(&b.bundle_id)));
-    out
-}
-
 /// 解析 installation_proxy `Browse`（配合 `ReturnAttributes`）返回的应用字典列表，按名字排序；缺失字段一律安全默认。
+/// 保留带 `hidden` 标签的系统服务供 [`bundle_of_process`] 反查，展示与名称解析须使用 [`visible_apps`] / [`resolve`]。
 pub fn parse_apps_list(entries: Vec<plist::Value>) -> Vec<AppInfo> {
-    let mut out: Vec<AppInfo> =
-        entries.into_iter().filter_map(|info| parse_app_dict(None, info.as_dictionary()?)).collect();
+    let mut out: Vec<AppInfo> = entries.into_iter().filter_map(|info| parse_app_dict(info.as_dictionary()?)).collect();
     out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.bundle_id.cmp(&b.bundle_id)));
     out
 }
@@ -184,31 +167,31 @@ mod tests {
     use super::*;
     use plist::{Dictionary, Value};
 
-    fn app(name_key: &str, name: &str, bid: &str, hidden: bool) -> (String, Value) {
+    fn app(name_key: &str, name: &str, bid: &str, hidden: bool) -> Value {
         let mut d = Dictionary::new();
         d.insert(name_key.into(), Value::String(name.into()));
         d.insert("CFBundleIdentifier".into(), Value::String(bid.into()));
         if hidden {
             d.insert("SBAppTags".into(), Value::Array(vec![Value::String("hidden".into())]));
         }
-        (bid.to_owned(), Value::Dictionary(d))
+        Value::Dictionary(d)
     }
 
     fn system() -> Vec<AppInfo> {
-        parse_apps(HashMap::from([
+        parse_apps_list(vec![
             app("CFBundleDisplayName", "设置", "com.apple.NewDeviceSetupUIService", true),
             app("CFBundleDisplayName", "设置", "com.apple.Preferences", false),
             app("CFBundleDisplayName", "设置", "com.apple.CarPlaySettings", true),
             app("CFBundleName", "时钟", "com.apple.mobiletimer", false),
             app("CFBundleDisplayName", "Safari浏览器", "com.apple.mobilesafari", false),
-        ]))
+        ])
     }
 
     fn user() -> Vec<AppInfo> {
-        parse_apps(HashMap::from([
+        parse_apps_list(vec![
             app("CFBundleDisplayName", "开心消消乐", "com.example.game", false),
             app("CFBundleDisplayName", "设置助手", "com.example.settingshelper", false),
-        ]))
+        ])
     }
 
     #[test]
@@ -220,13 +203,13 @@ mod tests {
         pdui.insert("Path".into(), Value::String("/Applications/PDUIApp.app".into()));
         pdui.insert("SBAppTags".into(), Value::Array(vec![Value::String("hidden".into())]));
 
-        let mut raw = HashMap::from([
+        let raw = vec![
             app("CFBundleDisplayName", "设置", "com.apple.NewDeviceSetupUIService", true),
             app("CFBundleDisplayName", "设置", "com.apple.Preferences", false),
             app("CFBundleDisplayName", "设置", "com.apple.CarPlaySettings", true),
-        ]);
-        raw.insert("com.apple.PDUIApp".into(), Value::Dictionary(pdui));
-        let s = parse_apps(raw);
+            Value::Dictionary(pdui),
+        ];
+        let s = parse_apps_list(raw);
 
         // Display filtering (`visible_apps`) and `resolve` exclude all `hidden: true` entries.
         let vis: Vec<&AppInfo> = visible_apps(&s).collect();
@@ -287,7 +270,7 @@ mod tests {
 
     #[test]
     fn empty_lookup() {
-        assert!(parse_apps(HashMap::new()).is_empty());
+        assert!(parse_apps_list(Vec::new()).is_empty());
     }
 
     #[test]
@@ -371,17 +354,17 @@ mod tests {
 
     #[test]
     fn system_app_aliases_fallback_across_languages() {
-        let zh_system = parse_apps(HashMap::from([
+        let zh_system = parse_apps_list(vec![
             app("CFBundleDisplayName", "照片", "com.apple.mobileslideshow", false),
             app("CFBundleDisplayName", "设置", "com.apple.Preferences", false),
             app("CFBundleDisplayName", "相机", "com.apple.camera", false),
             app("CFBundleDisplayName", "备忘录", "com.apple.mobilenotes", true),
-        ]));
-        let en_system = parse_apps(HashMap::from([
+        ]);
+        let en_system = parse_apps_list(vec![
             app("CFBundleDisplayName", "Photos", "com.apple.mobileslideshow", false),
             app("CFBundleDisplayName", "Settings", "com.apple.Preferences", false),
-        ]));
-        let u = parse_apps(HashMap::from([app("CFBundleDisplayName", "Photos", "com.example.myphotos", false)]));
+        ]);
+        let u = parse_apps_list(vec![app("CFBundleDisplayName", "Photos", "com.example.myphotos", false)]);
 
         // Chinese-locale system apps resolved via English names and Chinese synonyms.
         assert_eq!(resolve("Photos", [&zh_system[..]]).as_deref(), Some("com.apple.mobileslideshow"));
@@ -405,7 +388,7 @@ mod tests {
 
         // Exact system alias beats third-party fuzzy substring match, while exact user name still wins.
         let third_party =
-            parse_apps(HashMap::from([app("CFBundleDisplayName", "Google Photos", "com.google.photos", false)]));
+            parse_apps_list(vec![app("CFBundleDisplayName", "Google Photos", "com.google.photos", false)]);
         assert_eq!(resolve("Photos", [&third_party[..], &zh_system[..]]).as_deref(), Some("com.apple.mobileslideshow"));
         assert_eq!(resolve("Google Photos", [&third_party[..], &zh_system[..]]).as_deref(), Some("com.google.photos"));
     }

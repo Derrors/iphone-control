@@ -54,11 +54,30 @@ fn a_stuck_tunnel_is_dropped_not_the_accessibility_daemon() {
     assert!(!tunnel_needs_rebuild::<()>(&Err(DeviceError::Timeout("connect".into())), false));
     assert!(tunnel_needs_rebuild::<()>(&Err(DeviceError::TunnelClosed("adapter closed".into())), false));
     assert!(tunnel_needs_rebuild::<()>(
-        &Err(DeviceError::Io(std::io::Error::new(std::io::ErrorKind::NetworkUnreachable, "adapter closed"))),
+        &Err(DeviceError::Io(std::io::Error::new(
+            std::io::ErrorKind::NetworkUnreachable,
+            ictl_device::AdapterClosedError::new("adapter closed"),
+        ))),
         true
     ));
     assert!(tunnel_needs_rebuild::<()>(
+        &Err(DeviceError::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            ictl_device::AdapterClosedError::new("transport closed"),
+        ))),
+        true
+    ));
+    // Bare-string BrokenPipe / NetworkUnreachable without AdapterClosedError must NOT trigger tunnel rebuild.
+    assert!(!tunnel_needs_rebuild::<()>(
+        &Err(DeviceError::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "adapter closed"))),
+        true
+    ));
+    assert!(!tunnel_needs_rebuild::<()>(
         &Err(DeviceError::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "channel closed"))),
+        true
+    ));
+    assert!(!tunnel_needs_rebuild::<()>(
+        &Err(DeviceError::Io(std::io::Error::new(std::io::ErrorKind::NetworkUnreachable, "adapter closed"))),
         true
     ));
     assert!(!tunnel_needs_rebuild::<()>(
@@ -264,6 +283,40 @@ fn overlay_only_system_alert_screen_reports_springboard_alert_without_app_elemen
     let src = ictl_ax::node::to_node(&[], &overlay_alert, 430.0, 932.0, &std::collections::HashSet::new(), false);
     let tree = Tree::of(&src, ScreenSize { width: 430.0, height: 932.0 });
     assert_eq!(tree.alert().map(|a| a.label.as_str()), Some("电量不足"));
+}
+
+/// Frames as an iPad mini 6 gave them (iPadOS 27.3, in Spanish), turned sideways: in the panel's portrait points
+#[test]
+fn an_ipads_paste_prompt_without_an_alert_is_answered_sideways() {
+    let part = |id, label: &str, xc_type, frame| ictl_ax::Element {
+        object: Some(ictl_ax::ObjectRef { pid: 36, id, is_app: false }),
+        label: label.into(),
+        xc_type,
+        frame: Some(frame),
+        enabled: true,
+        visible: true,
+        ..Default::default()
+    };
+    let over = [
+        part(1, "Spotlight quiere pegar desde dtpasteboardd", 48, (419.0, 436.5, 42.5, 260.0)),
+        part(2, "¿Quieres permitirlo?", 48, (394.0, 436.5, 18.0, 260.0)),
+        part(3, "No permitir pegar", 9, (269.5, 422.5, 48.0, 288.0)),
+        part(4, "Permitir pegar", 9, (325.5, 422.5, 48.0, 288.0)),
+    ];
+    let screen = ScreenSize { width: 1133.0, height: 744.0 };
+    let app = ictl_ax::Element {
+        object: Some(ictl_ax::ObjectRef { pid: 10, id: 1, is_app: true }),
+        frame: Some((0.0, 0.0, 1133.0, 744.0)),
+        ..Default::default()
+    };
+    let answers = [Rotation::TopToLeft, Rotation::TopToRight].map(|rot| {
+        let turned = super::ax::turn_overlay_elements(&over, rot, screen);
+        let src =
+            ictl_ax::node::to_node(std::slice::from_ref(&app), &turned, 1133.0, 744.0, &Default::default(), false);
+        paste_allow(&Tree::of(&src, screen))
+    });
+    // the way the title is above the buttons, "Permitir pegar" is the upper one
+    assert!(answers.iter().flatten().any(|(x, y)| (x - 566.5).abs() <= 1.0 && (y - 394.5).abs() <= 1.0), "{answers:?}");
 }
 
 fn info(version: &str) -> DeviceInfo {
@@ -1818,9 +1871,9 @@ async fn native_type_errors_without_return_when_field_and_overlays_are_unreadabl
     assert_eq!(ops.return_pressed, 0);
 }
 
-/// B1-15: `run_ax_retry` drops and rebuilds a dead userspace tunnel (`DeviceError::TunnelClosed`, `NetworkUnreachable`,
-/// `BrokenPipe("channel closed")`) at most once without restarting `axauditd`, while leaving single-stream peer resets
-/// untouched (no tunnel teardown, no `axauditd` restart).
+/// B1-15 / PR-3C: `run_ax_retry` drops and rebuilds a dead userspace tunnel (`DeviceError::TunnelClosed` or an I/O
+/// error carrying `jktcp::AdapterClosedError`) at most once without restarting `axauditd`, while leaving single-stream
+/// peer resets untouched (no tunnel teardown, no `axauditd` restart).
 #[tokio::test]
 async fn run_ax_retry_rebuilds_tunnel_once_on_tunnel_closed_and_ignores_single_stream_reset() {
     use std::collections::VecDeque;
@@ -1854,10 +1907,10 @@ async fn run_ax_retry_rebuilds_tunnel_once_on_tunnel_closed_and_ignores_single_s
         }
     }
 
-    // 1. Dead userspace adapter (`NetworkUnreachable` from `jktcp` via `AxError::Io`) rebuilds tunnel once and succeeds.
+    // 1. Dead userspace adapter (`AdapterClosedError` from `jktcp` via `AxError::Io`) rebuilds tunnel once and succeeds.
     let dead_ax = ictl_device::DeviceError::from(ictl_ax::AxError::Io(std::io::Error::new(
         std::io::ErrorKind::NetworkUnreachable,
-        "adapter closed",
+        ictl_device::AdapterClosedError::new("adapter closed"),
     )));
     assert!(dead_ax.is_tunnel_closed(), "{dead_ax:?}");
     let mut ops = FakeAxOps {
@@ -1955,7 +2008,7 @@ async fn run_tunnel_retry_rebuilds_once_on_tunnel_closed_and_gates_timeout_retry
         outcomes: VecDeque::from([
             Ok(Err(ictl_device::DeviceError::Io(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
-                "channel closed",
+                ictl_device::AdapterClosedError::new("transport closed"),
             )))),
             Ok(Ok(456u64)),
         ]),

@@ -521,6 +521,9 @@ pub(crate) struct SessionState {
     pub tunnel: Option<Tunnel>,
     pub runner: Option<WdaRunner>,
     pub wda: Option<WdaClient<DeviceTransport>>,
+    /// Timestamp when `WdaRunner::attach` / `attach_for_pid` just confirmed `/status` ready; consumed once by
+    /// `Daemon::online` within 1 s to skip a duplicate same-second `GET /status`.
+    pub wda_attached_at: Option<Instant>,
     /// 后台启动 WDA 的任务（含挂开发者镜像），巡检里收结果
     pub starting: Option<JoinHandle<StartOutcome>>,
     /// 原生控制：后台挂开发者镜像（结果：挂上的版本，已挂载为 None；失败时带上「是不是挂载这一步」）
@@ -1069,6 +1072,7 @@ impl Daemon {
                 tunnel: None,
                 runner: None,
                 wda: None,
+                wda_attached_at: None,
                 starting: None,
                 preparing: None,
                 wda_misses: Misses::default(),
@@ -1410,6 +1414,7 @@ impl Daemon {
             r.stop();
         }
         g.session.wda = None;
+        g.session.wda_attached_at = None;
         g.dev.display = None;
         g.dev.display_verified_at = None;
         g.cache.reset();

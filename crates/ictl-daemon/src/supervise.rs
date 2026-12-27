@@ -468,9 +468,11 @@ impl Daemon {
             None => return self.set_state(g, DeviceState::NeedsSigning),
         };
 
-        // WDA 健康：本进程的 runner 还活着，且 /status ready
+        // WDA 健康：本进程的 runner 还活着，且 /status ready；刚由 poll_start 就绪（1 秒内）直接复用，省一次同秒重复 /status
         let runner_alive = g.session.runner.as_ref().is_some_and(|r| r.alive());
+        let just_attached = take_fresh_wda_ready(&mut g.session.wda_attached_at, Instant::now());
         let ready = match (&g.session.wda, runner_alive) {
+            (Some(_), true) if just_attached => true,
             (Some(w), true) => w.ready().await.unwrap_or(false),
             _ => false,
         };
@@ -1055,6 +1057,74 @@ mod connection_tests {
             .expect("tick must return immediately when select_latch is held");
         assert!(!ran);
     }
+
+    #[tokio::test]
+    async fn fresh_wda_ready_skips_one_same_second_status_check_and_clears_on_drop() {
+        let t0 = Instant::now();
+        let mut slot = Some(t0);
+        // Within < 1 s: consumes once (true), second call is false.
+        assert!(take_fresh_wda_ready(&mut slot, t0 + Duration::from_millis(999)));
+        assert!(slot.is_none());
+        assert!(!take_fresh_wda_ready(&mut slot, t0 + Duration::from_millis(999)));
+
+        // At >= 1 s: expired (false) and cleared.
+        let mut stale = Some(t0);
+        assert!(!take_fresh_wda_ready(&mut stale, t0 + WDA_FRESH_READY));
+        assert!(stale.is_none());
+
+        // poll_start populates wda_attached_at from StartOutcome::Ready, and clear_wda_session clears it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"value":{"ready":true}}"#;
+                let resp =
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let (runner, client, _) = ictl_wda::WdaRunner::attach(
+            ictl_wda::http::DeviceTransport::for_test_tcp(addr),
+            Duration::from_secs(2),
+            None,
+        )
+        .await
+        .unwrap();
+        srv.await.unwrap();
+
+        let d = test_daemon("wda-fresh-ready-clear");
+        let mut g = d.inner.lock().await;
+        let ready_at = Instant::now();
+        g.session.starting = Some(tokio::spawn(async move {
+            wda::StartOutcome::Ready {
+                runner,
+                client: Box::new(client),
+                mounted: None,
+                detached: wda::Detached::Adopted(42),
+                proof: Box::default(),
+                tunnel: None,
+                ready_at,
+            }
+        }));
+        while !g.session.starting.as_ref().unwrap().is_finished() {
+            tokio::task::yield_now().await;
+        }
+        d.poll_start(&mut g).await;
+        assert_eq!(g.session.wda_attached_at, Some(ready_at), "poll_start must propagate ready_at");
+        d.clear_wda_session(&mut g);
+        assert!(g.session.wda_attached_at.is_none());
+    }
+}
+
+/// Window during which a `/status` check just confirmed by `WdaRunner::attach` / `attach_for_pid` is reused once by
+/// `Daemon::online` without sending a duplicate same-second `GET /status`.
+const WDA_FRESH_READY: Duration = Duration::from_secs(1);
+
+fn take_fresh_wda_ready(attached_at: &mut Option<Instant>, now: Instant) -> bool {
+    attached_at.take().is_some_and(|at| now.saturating_duration_since(at) < WDA_FRESH_READY)
 }
 
 #[cfg(test)]

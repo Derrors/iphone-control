@@ -53,6 +53,8 @@ pub(crate) enum StartOutcome {
         proof: Box<Proof>,
         /// Over Wi-Fi, the tunnel WDA is reached through: kept for as long as it is (`g.tunnel`)
         tunnel: Option<Box<Tunnel>>,
+        /// Monotonic timestamp when `WdaRunner::attach` / `attach_for_pid` confirmed `/status` ready
+        ready_at: Instant,
     },
     NeedsUnlock,
     /// 开发者镜像没准备好。`mount_failed`：是挂载这一步失败（才可能是缓存坏了）；
@@ -262,6 +264,7 @@ impl Daemon {
                     detached: Detached::Adopted(pid),
                     proof: Box::new(proof),
                     tunnel: None,
+                    ready_at: Instant::now(),
                 };
             }
             // 手机重启后开发者镜像可能掉了；已挂载时只是一次查询。错误带上「是不是挂载这一步」。
@@ -283,8 +286,14 @@ impl Daemon {
                 Err((DeviceError::PasswordProtected, _)) => return StartOutcome::NeedsUnlock,
                 Err((e, mount_failed)) => return StartOutcome::Ddi { error: e, mount_failed },
             };
-            let log = open_log(&device).await;
-            let (prepared, proof) = match prepare_detached(&mut tunnel, known, transport.bind_address(), &bundle).await
+            let (prepared, proof, log) = match prepare_detached(
+                &device,
+                &mut tunnel,
+                known,
+                transport.bind_address(),
+                &bundle,
+            )
+            .await
             {
                 Ok(p) => p,
                 Err(e @ DeviceError::LaunchRefused(_)) => {
@@ -322,6 +331,7 @@ impl Daemon {
                     detached: prepared,
                     proof: Box::new(proof),
                     tunnel,
+                    ready_at: Instant::now(),
                 },
                 Err(e) => {
                     if let Some(t) = tunnel {
@@ -349,7 +359,7 @@ impl Daemon {
         });
         // 后台启动被拒绝和 XCTest 会话启动被拒绝（unexpected response）走同一条路：记失败，查证书
         match outcome {
-            StartOutcome::Ready { runner, mut client, mounted, detached, proof, tunnel } => {
+            StartOutcome::Ready { runner, mut client, mounted, detached, proof, tunnel, ready_at } => {
                 if let Some(v) = mounted {
                     self.log.log(&ictl_l10n::log_trf!("开发者镜像已挂载 {v}", "Developer disk image mounted {v}"));
                 }
@@ -399,7 +409,8 @@ impl Daemon {
                 // the live viewer's picture at 60 fps, so it follows the pointer (see `WdaClient::fast_stream`)
                 client.fast_stream();
                 g.session.wda = Some(*client);
-                // 状态在下面 online() 的健康检查里变成 Ready
+                g.session.wda_attached_at = Some(ready_at);
+                // 状态在下面 online() 的健康检查里变成 Ready（1 秒内复用刚通过的 /status）
             }
             StartOutcome::NeedsUnlock => {
                 // 不退避的话，紧接着的 online() 会立刻重新启动，状态被改回「正在启动」，用户看不到要解锁
@@ -457,32 +468,88 @@ pub(crate) struct Proof {
     pub started: Option<String>,
 }
 
-/// `pid`'s proof as the phone gives it now
-async fn proof_of(t: &mut Tunnel, procs: &[(u64, String)], pid: u64) -> Proof {
-    let started = t.process_starts().await.ok().and_then(|s| s.get(&pid).cloned());
-    Proof { executable: detached::executable_of(procs, pid), started }
+/// I/O operations used by [`prepare_detached_with`], factored out so the adopt/launch ordering invariants (especially
+/// skipping `open_log` on adopt and completing `open_log` strictly before launching) are verified by unit tests.
+trait PrepareOps {
+    type Log;
+    async fn processes(&mut self) -> Result<Vec<(u64, String)>, DeviceError>;
+    async fn process_start(&mut self, pid: u64) -> Option<String>;
+    async fn open_log(&mut self) -> Option<Self::Log>;
+    async fn launch_with_start(
+        &mut self,
+        bundle: &str,
+        env: &[(&str, &str)],
+    ) -> Result<(u64, Option<String>), DeviceError>;
+}
+
+struct RealPrepareOps<'a> {
+    device: &'a Device,
+    tunnel: &'a mut Tunnel,
+}
+
+impl PrepareOps for RealPrepareOps<'_> {
+    type Log = LogStream;
+
+    async fn processes(&mut self) -> Result<Vec<(u64, String)>, DeviceError> {
+        self.tunnel.processes().await
+    }
+
+    async fn process_start(&mut self, pid: u64) -> Option<String> {
+        self.tunnel.process_starts().await.ok().and_then(|s| s.get(&pid).cloned())
+    }
+
+    async fn open_log(&mut self) -> Option<Self::Log> {
+        open_log(self.device).await
+    }
+
+    async fn launch_with_start(
+        &mut self,
+        bundle: &str,
+        env: &[(&str, &str)],
+    ) -> Result<(u64, Option<String>), DeviceError> {
+        self.tunnel.launch_in_background_with_start(bundle, env).await
+    }
+}
+
+async fn prepare_detached_with<O: PrepareOps>(
+    ops: &mut O,
+    known: Option<crate::adopt::Record>,
+    address: std::net::IpAddr,
+    bundle: &str,
+) -> Result<(Detached, Proof, Option<O::Log>), DeviceError> {
+    if let Some(r) = known.filter(|r| listens_on(r, address)) {
+        let procs = ops.processes().await?;
+        let executable = detached::executable_of(&procs, r.pid);
+        if executable.is_some() && executable == r.executable {
+            let started = ops.process_start(r.pid).await;
+            if r.proves(r.pid, executable.as_deref(), started.as_deref()) {
+                return Ok((Detached::Adopted(r.pid), Proof { executable, started }, None));
+            }
+        }
+    }
+    // Fresh launch: MUST finish opening syslog BEFORE launching WDA (never concurrently) so early `testmanagerd`
+    // "Enable UI Automation" passcode prompt logs are never missed.
+    let log = ops.open_log().await;
+    let addr = address.to_string();
+    let (pid, started) = ops.launch_with_start(bundle, &ictl_wda::runner::launch_env(&addr)).await?;
+    let procs = ops.processes().await.unwrap_or_default();
+    let executable = detached::executable_of(&procs, pid);
+    Ok((Detached::Launched(pid), Proof { executable, started }, log))
 }
 
 /// 在挂镜像的隧道上准备 WDA：`known`（这台设备上的接管记录）那个进程还是它（进程号、可执行文件和启动时间都对上），
-/// 而且听的正是这次要连的地址（`address`：经 USB 是回环，经 Wi-Fi 是这条隧道里手机一侧的地址），就直接接上；
-/// 否则在后台启动一个（会先结束已在运行的 WDA，包括旧版本用 XCTest 会话启动的、换线前启动的）。连同这个进程的创建身份一起返回，
-/// 记进接管记录作证明（[`crate::adopt`]）
+/// 而且听的正是这次要连的地址（`address`：经 USB 是回环，经 Wi-Fi 是这条隧道里手机一侧的地址），就直接接上（跳过
+/// `open_log`）；否则先打开系统日志流，再在单条 DVT 连接上后台启动并取启动时间（先结束已在运行的 WDA，包括旧版本
+/// 用 XCTest 会话启动的、换线前启动的）。连同这个进程的创建身份一起返回，记进接管记录作证明（[`crate::adopt`]）
 async fn prepare_detached(
+    device: &Device,
     t: &mut Tunnel,
     known: Option<crate::adopt::Record>,
     address: std::net::IpAddr,
     bundle: &str,
-) -> Result<(Detached, Proof), DeviceError> {
-    let procs = t.processes().await?;
-    if let Some(r) = known.filter(|r| listens_on(r, address)) {
-        let proof = proof_of(t, &procs, r.pid).await;
-        if r.proves(r.pid, proof.executable.as_deref(), proof.started.as_deref()) {
-            return Ok((Detached::Adopted(r.pid), proof));
-        }
-    }
-    let pid = t.launch_in_background(bundle, &ictl_wda::runner::launch_env(&address.to_string())).await?;
-    let procs = t.processes().await.unwrap_or_default();
-    Ok((Detached::Launched(pid), proof_of(t, &procs, pid).await))
+) -> Result<(Detached, Proof, Option<LogStream>), DeviceError> {
+    let mut ops = RealPrepareOps { device, tunnel: t };
+    prepare_detached_with(&mut ops, known, address, bundle).await
 }
 
 /// Whether the recorded WDA can be reached where it is to be now: one launched over USB listens on the phone's
@@ -594,5 +661,151 @@ mod tests {
         }
         assert!(!daemon.cfg.state_file().exists(), "record_adopt must never write state.json");
         drop(inner);
+    }
+
+    struct MockPrepareOps {
+        events: Vec<&'static str>,
+        procs_queue: std::collections::VecDeque<Result<Vec<(u64, String)>, DeviceError>>,
+        start_time: Option<String>,
+        launch_result: Option<Result<(u64, Option<String>), DeviceError>>,
+        launched_use_ip: Option<String>,
+    }
+
+    impl PrepareOps for MockPrepareOps {
+        type Log = &'static str;
+
+        async fn processes(&mut self) -> Result<Vec<(u64, String)>, DeviceError> {
+            self.events.push("processes");
+            self.procs_queue.pop_front().unwrap_or(Ok(Vec::new()))
+        }
+
+        async fn process_start(&mut self, _pid: u64) -> Option<String> {
+            self.events.push("process_start");
+            self.start_time.clone()
+        }
+
+        async fn open_log(&mut self) -> Option<Self::Log> {
+            self.events.push("open_log");
+            Some("log-stream")
+        }
+
+        async fn launch_with_start(
+            &mut self,
+            _bundle: &str,
+            env: &[(&str, &str)],
+        ) -> Result<(u64, Option<String>), DeviceError> {
+            self.events.push("launch_with_start");
+            self.launched_use_ip = env.iter().find(|(k, _)| *k == "USE_IP").map(|(_, v)| (*v).to_owned());
+            self.launch_result.take().unwrap_or(Ok((99, Some("900.0".into()))))
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_detached_defers_open_log_and_skips_redundant_rpcs() {
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let wifi: std::net::IpAddr = "fd35:a1::1".parse().unwrap();
+        let exe = "/app/WebDriverAgentRunner-Runner".to_owned();
+
+        // 1. Adopt hit: skips `open_log` and `launch_with_start` completely.
+        {
+            let mut ops = MockPrepareOps {
+                events: Vec::new(),
+                procs_queue: [Ok(vec![(42, exe.clone())])].into(),
+                start_time: Some("786000000.5".into()),
+                launch_result: None,
+                launched_use_ip: None,
+            };
+            let (det, proof, log) =
+                prepare_detached_with(&mut ops, Some(record(true, None)), lo, "example.wda").await.unwrap();
+            assert_eq!(det, Detached::Adopted(42));
+            assert_eq!(proof, Proof { executable: Some(exe.clone()), started: Some("786000000.5".into()) });
+            assert!(log.is_none(), "adopted WDA must not open syslog");
+            assert_eq!(ops.events, vec!["processes", "process_start"]);
+        }
+
+        // 2. `known == None`: skips pre-launch `processes`/`process_start`, opens syslog STRICTLY before launch,
+        //    then reads `processes` once for the launched PID's executable.
+        {
+            let mut ops = MockPrepareOps {
+                events: Vec::new(),
+                procs_queue: [Ok(vec![(99, exe.clone())])].into(),
+                start_time: None,
+                launch_result: Some(Ok((99, Some("900.25".into())))),
+                launched_use_ip: None,
+            };
+            let (det, proof, log) = prepare_detached_with(&mut ops, None, lo, "example.wda").await.unwrap();
+            assert_eq!(det, Detached::Launched(99));
+            assert_eq!(proof, Proof { executable: Some(exe.clone()), started: Some("900.25".into()) });
+            assert_eq!(log, Some("log-stream"));
+            assert_eq!(ops.launched_use_ip.as_deref(), Some("127.0.0.1"));
+            assert_eq!(ops.events, vec!["open_log", "launch_with_start", "processes"]);
+        }
+
+        // 3. Address mismatch (USB record over Wi-Fi): skips pre-launch `processes`/`process_start`, opens syslog before launch.
+        {
+            let mut ops = MockPrepareOps {
+                events: Vec::new(),
+                procs_queue: [Ok(vec![(100, exe.clone())])].into(),
+                start_time: Some("786000000.5".into()),
+                launch_result: Some(Ok((100, Some("901.0".into())))),
+                launched_use_ip: None,
+            };
+            let (det, proof, log) =
+                prepare_detached_with(&mut ops, Some(record(true, None)), wifi, "example.wda").await.unwrap();
+            assert_eq!(det, Detached::Launched(100));
+            assert_eq!(proof.started.as_deref(), Some("901.0"));
+            assert_eq!(log, Some("log-stream"));
+            assert_eq!(ops.launched_use_ip.as_deref(), Some("fd35:a1::1"));
+            assert_eq!(ops.events, vec!["open_log", "launch_with_start", "processes"]);
+        }
+
+        // 4. Stale PID (not in `processes`): skips unnecessary pre-launch `process_start`, opens syslog BEFORE launch.
+        {
+            let mut ops = MockPrepareOps {
+                events: Vec::new(),
+                procs_queue: [Ok(vec![(7, "/other".into())]), Ok(vec![(101, exe.clone())])].into(),
+                start_time: Some("786000000.5".into()),
+                launch_result: Some(Ok((101, Some("902.0".into())))),
+                launched_use_ip: None,
+            };
+            let (det, proof, log) =
+                prepare_detached_with(&mut ops, Some(record(true, None)), lo, "example.wda").await.unwrap();
+            assert_eq!(det, Detached::Launched(101));
+            assert_eq!(proof, Proof { executable: Some(exe.clone()), started: Some("902.0".into()) });
+            assert_eq!(log, Some("log-stream"));
+            assert_eq!(ops.events, vec!["processes", "open_log", "launch_with_start", "processes"]);
+        }
+
+        // 5. Same PID & executable, different `started` (reused PID): rejects adopt, opens syslog BEFORE launch.
+        {
+            let mut ops = MockPrepareOps {
+                events: Vec::new(),
+                procs_queue: [Ok(vec![(42, exe.clone())]), Ok(vec![(102, exe.clone())])].into(),
+                start_time: Some("999999999.0".into()),
+                launch_result: Some(Ok((102, None))),
+                launched_use_ip: None,
+            };
+            let (det, proof, log) =
+                prepare_detached_with(&mut ops, Some(record(true, None)), lo, "example.wda").await.unwrap();
+            assert_eq!(det, Detached::Launched(102));
+            // Best-effort DVT deviceinfo returning `None` still preserves the succeeded launch and executable.
+            assert_eq!(proof, Proof { executable: Some(exe.clone()), started: None });
+            assert_eq!(log, Some("log-stream"));
+            assert_eq!(ops.events, vec!["processes", "process_start", "open_log", "launch_with_start", "processes"]);
+        }
+
+        // 6. Launch refused: propagates error immediately after `open_log` + `launch_with_start` without post-launch `processes`.
+        {
+            let mut ops = MockPrepareOps {
+                events: Vec::new(),
+                procs_queue: Default::default(),
+                start_time: None,
+                launch_result: Some(Err(DeviceError::LaunchRefused("untrusted".into()))),
+                launched_use_ip: None,
+            };
+            let err = prepare_detached_with(&mut ops, None, lo, "example.wda").await.unwrap_err();
+            assert!(matches!(err, DeviceError::LaunchRefused(_)));
+            assert_eq!(ops.events, vec!["open_log", "launch_with_start"]);
+        }
     }
 }

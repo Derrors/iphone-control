@@ -26,11 +26,19 @@ fn tap() -> Request {
     Request::Tap { x: 1.0, y: 2.0, count: 1 }
 }
 
-async fn admit(ts: &Tasks, req: &Request, token: Option<&str>) -> Result<(Admission, bool), Response> {
+async fn admit(ts: &Tasks, req: &Request, token: Option<&str>) -> Result<(PendingAdmission, bool), Response> {
     ts.admit(req, token, &mut None, &mut None).await
 }
 
-fn message(r: Result<(Admission, bool), Response>) -> String {
+fn admit_permit(pending: PendingAdmission) -> TaskPermit {
+    match pending.next_gate() {
+        GateStep::Admitted(permit) => permit,
+        GateStep::Confirm(_) => panic!("expected GateStep::Admitted, got Confirm"),
+        GateStep::DeferPageEval(_) => panic!("expected GateStep::Admitted, got DeferPageEval"),
+    }
+}
+
+fn message(r: Result<(PendingAdmission, bool), Response>) -> String {
     match r {
         Err(Response::Error { message, .. }) => message,
         Err(other) => panic!("{other:?}"),
@@ -41,9 +49,11 @@ fn message(r: Result<(Admission, bool), Response>) -> String {
 #[tokio::test]
 async fn without_a_task_everything_goes_as_before() {
     let ts = tasks();
-    assert!(matches!(admit(&ts, &tap(), None).await, Ok((Admission::Free, false))));
+    let (p, waited) = admit(&ts, &tap(), None).await.unwrap();
+    assert!(matches!(p.kind(), AdmissionKind::Free) && !waited);
     let select = Request::SelectDevice { device: "auto".into(), source: None };
-    assert!(matches!(admit(&ts, &select, None).await, Ok((Admission::Free, _))));
+    let (p, _) = admit(&ts, &select, None).await.unwrap();
+    assert!(matches!(p.kind(), AdmissionKind::Free));
 }
 
 #[tokio::test]
@@ -68,16 +78,19 @@ async fn others_may_look_but_not_act_until_the_user_takes_over() {
     assert!(message(admit(&ts, &tap(), None).await).contains(&t.id));
     assert!(admit(&ts, &Request::Resign { force: true }, None).await.is_err());
     let shot = Request::Screenshot { region: None, max_age_ms: 0 };
-    assert!(matches!(admit(&ts, &shot, None).await, Ok((Admission::Free, _))));
+    assert!(matches!(admit(&ts, &shot, None).await.unwrap().0.kind(), AdmissionKind::Free));
     let up = Request::Touch { phase: TouchPhase::Up, x: 0.0, y: 0.0 };
     assert!(admit(&ts, &up, None).await.is_ok(), "a finger that was down can always be lifted");
     let prepare = Request::Touch { phase: TouchPhase::Prepare, x: 0.0, y: 0.0 };
-    assert!(matches!(admit(&ts, &prepare, None).await, Ok((Admission::Free, _))), "getting ready touches nothing");
+    assert!(
+        matches!(admit(&ts, &prepare, None).await.unwrap().0.kind(), AdmissionKind::Free),
+        "getting ready touches nothing"
+    );
     let select = Request::SelectDevice { device: "auto".into(), source: None };
     assert!(admit(&ts, &select, None).await.is_err());
 
     t.control("takeover", None, false, None, None).unwrap();
-    assert!(matches!(admit(&ts, &tap(), None).await, Ok((Admission::Supervisor(_), _))));
+    assert!(matches!(admit(&ts, &tap(), None).await.unwrap().0.kind(), AdmissionKind::Supervisor));
     assert!(admit(&ts, &select, None).await.is_err(), "not even while taken over");
 }
 
@@ -86,8 +99,8 @@ async fn the_task_goes_to_its_own_device() {
     let ts = tasks();
     let t = open(&ts);
     let mut udid = Some("someone-else".to_owned());
-    let r = ts.admit(&tap(), Some(&t.token), &mut udid, &mut None).await;
-    assert!(matches!(r, Ok((Admission::Actor(_), false))));
+    let (p, waited) = ts.admit(&tap(), Some(&t.token), &mut udid, &mut None).await.unwrap();
+    assert!(matches!(p.kind(), AdmissionKind::Actor(_)) && !waited);
     assert_eq!(udid.as_deref(), Some(PHONE));
     let select = Request::SelectDevice { device: "auto".into(), source: None };
     assert!(admit(&ts, &select, Some(&t.token)).await.is_err());
@@ -99,12 +112,12 @@ async fn the_task_goes_to_its_own_device() {
 async fn a_task_cannot_send_live_keys() {
     let ts = tasks();
     let keys = Request::Keys { keys: vec![ictl_protocol::KeyChord { key: 0x0B, modifiers: vec![0xE3] }] };
-    assert!(matches!(admit(&ts, &keys, None).await, Ok((Admission::Free, _))));
+    assert!(matches!(admit(&ts, &keys, None).await.unwrap().0.kind(), AdmissionKind::Free));
     let t = open(&ts);
     assert!(admit(&ts, &keys, Some(&t.token)).await.is_err());
     assert!(message(admit(&ts, &keys, None).await).contains(&t.id), "nor anyone else while it runs");
     t.control("takeover", None, false, None, None).unwrap();
-    assert!(matches!(admit(&ts, &keys, None).await, Ok((Admission::Supervisor(_), _))), "the user took over");
+    assert!(matches!(admit(&ts, &keys, None).await.unwrap().0.kind(), AdmissionKind::Supervisor), "the user took over");
 }
 
 #[tokio::test]
@@ -116,7 +129,7 @@ async fn only_the_user_can_revoke_wifi_while_a_task_runs() {
         assert!(admit(&ts, &wifi(on), Some(&task.token)).await.is_err());
     }
     assert!(admit(&ts, &wifi(true), None).await.is_err());
-    assert!(matches!(admit(&ts, &wifi(false), None).await, Ok((Admission::Free, _))));
+    assert!(matches!(admit(&ts, &wifi(false), None).await.unwrap().0.kind(), AdmissionKind::Free));
 }
 
 #[tokio::test]
@@ -144,15 +157,15 @@ async fn a_held_request_whose_caller_left_is_dropped() {
 }
 
 /// The page getting ready for a touch isn't an action: let through while the task runs, and while the user has
-/// taken over it doesn't count as the user acting (a [`Admission::Supervisor`])
+/// taken over it doesn't count as the user acting (a [`TaskPermit::is_supervisor`])
 #[tokio::test]
 async fn getting_ready_for_a_touch_is_not_acting() {
     let ts = tasks();
     let t = open(&ts);
     let prepare = Request::Touch { phase: TouchPhase::Prepare, x: 0.0, y: 0.0 };
     t.control("takeover", None, false, None, None).unwrap();
-    assert!(matches!(admit(&ts, &prepare, None).await, Ok((Admission::Free, _))));
-    assert!(matches!(admit(&ts, &tap(), None).await, Ok((Admission::Supervisor(_), _))), "a tap is acting");
+    assert!(matches!(admit(&ts, &prepare, None).await.unwrap().0.kind(), AdmissionKind::Free));
+    assert!(matches!(admit(&ts, &tap(), None).await.unwrap().0.kind(), AdmissionKind::Supervisor), "a tap is acting");
     assert!(!prepare.is_device_action());
     assert!(Request::Touch { phase: TouchPhase::Down, x: 0.0, y: 0.0 }.is_device_action());
 }
@@ -182,21 +195,23 @@ async fn an_admitted_request_is_checked_again_once_it_has_its_lock() {
     let ts = tasks();
     let t = open(&ts);
     let (agent, _) = admit(&ts, &tap(), Some(&t.token)).await.unwrap();
-    assert!(matches!(ts.still(&agent, &tap()), Still::Admitted));
+    let agent = admit_permit(agent);
+    assert!(matches!(ts.still(agent.queue_check(), &tap()), Still::Admitted));
     t.control("pause", None, false, None, None).unwrap();
-    assert!(matches!(ts.still(&agent, &tap()), Still::Wait(_)), "waits for the task to run again");
+    assert!(matches!(ts.still(agent.queue_check(), &tap()), Still::Wait(_)), "waits for the task to run again");
     t.control("takeover", None, false, None, None).unwrap();
-    assert!(matches!(ts.still(&agent, &tap()), Still::Wait(_)));
+    assert!(matches!(ts.still(agent.queue_check(), &tap()), Still::Wait(_)));
     let (user, _) = admit(&ts, &tap(), None).await.unwrap();
-    assert!(matches!(user, Admission::Supervisor(_)));
+    let user = admit_permit(user);
+    assert!(user.is_supervisor());
     t.control("handback", None, false, None, None).unwrap();
-    assert!(matches!(ts.still(&user, &tap()), Still::Refused(_)), "the user's tap after handing back");
-    assert!(matches!(ts.still(&agent, &tap()), Still::Refused(_)), "the agent looks first");
+    assert!(matches!(ts.still(user.queue_check(), &tap()), Still::Refused(_)), "the user's tap after handing back");
+    assert!(matches!(ts.still(agent.queue_check(), &tap()), Still::Refused(_)), "the agent looks first");
     let shot = Request::Screenshot { region: None, max_age_ms: 0 };
-    assert!(matches!(ts.still(&agent, &shot), Still::Admitted));
+    assert!(matches!(ts.still(agent.queue_check(), &shot), Still::Admitted));
     t.end(End::Cancelled, "");
-    assert!(matches!(ts.still(&agent, &shot), Still::Refused(_)));
-    assert!(matches!(ts.still(&user, &tap()), Still::Admitted), "no task any more");
+    assert!(matches!(ts.still(agent.queue_check(), &shot), Still::Refused(_)));
+    assert!(matches!(ts.still(user.queue_check(), &tap()), Still::Admitted), "no task any more");
 }
 
 /// The agent may not answer its own questions or resume itself; it may give up
@@ -289,7 +304,7 @@ async fn an_ended_or_unknown_token_is_refused_for_everything() {
             .await
             .is_some_and(|r| matches!(r, Response::Error { .. }))
     );
-    assert!(matches!(admit(&ts, &tap(), None).await, Ok((Admission::Free, _))), "the phone is free again");
+    assert!(matches!(admit(&ts, &tap(), None).await.unwrap().0.kind(), AdmissionKind::Free), "the phone is free again");
 }
 
 #[tokio::test]
@@ -456,7 +471,7 @@ async fn the_user_can_take_over_while_a_step_waits_for_them() {
     assert_eq!(t.info().state, "waiting");
     t.control("takeover", None, false, None, None).unwrap();
     assert_eq!(t.info().state, "takeover");
-    assert!(matches!(admit(&ts, &tap(), None).await, Ok((Admission::Supervisor(_), _))));
+    assert!(matches!(admit(&ts, &tap(), None).await.unwrap().0.kind(), AdmissionKind::Supervisor));
     t.control("confirm", None, true, None, None).unwrap();
     assert!(matches!(asked.await.unwrap(), Response::Text { .. }));
     assert_eq!(t.info().state, "takeover", "answered, but still the user's until handed back");
@@ -544,9 +559,10 @@ async fn the_same_phone_on_a_new_connection_needs_a_fresh_observation() {
     let ts = tasks();
     let t = open(&ts);
     let (prior, _) = admit(&ts, &tap(), Some(&t.token)).await.unwrap();
+    let prior = admit_permit(prior);
     ts.connection_changed(PHONE);
     assert!(t.is_active());
-    assert!(matches!(ts.still(&prior, &tap()), Still::Refused(_)));
+    assert!(matches!(ts.still(prior.queue_check(), &tap()), Still::Refused(_)));
     assert!(admit(&ts, &tap(), Some(&t.token)).await.is_err());
     t.observed();
     assert!(admit(&ts, &tap(), Some(&t.token)).await.is_ok());
@@ -1083,22 +1099,23 @@ async fn a_message_goes_with_a_look_and_refuses_an_action() {
     say(&t, "先回主屏幕").unwrap();
     assert!(message(admit(&ts, &tap(), Some(&t.token)).await).contains("先回主屏幕"));
     let (agent, _) = admit(&ts, &tap(), Some(&t.token)).await.unwrap();
+    let agent = admit_permit(agent);
     say(&t, "等一下").unwrap();
     assert!(
-        matches!(ts.still(&agent, &Request::Screenshot { region: None, max_age_ms: 0 }), Still::Admitted),
+        matches!(ts.still(agent.queue_check(), &Request::Screenshot { region: None, max_age_ms: 0 }), Still::Admitted),
         "a look isn't held"
     );
     // asking whether to go on (a tap searching, a scroll: `may_continue`) stops the action and takes nothing
     for _ in 0..2 {
-        assert!(matches!(ts.still(&agent, &tap()), Still::Said(_)));
+        assert!(matches!(ts.still(agent.queue_check(), &tap()), Still::Said(_)));
     }
     assert!(!notes(&log_of(&t).await.0).iter().any(|d| d["id"] == 5 && d["status"] != "pending"), "not delivered");
     // the caller answering its client takes them
-    let Still::Said(held) = ts.still(&agent, &tap()) else { panic!() };
+    let Still::Said(held) = ts.still(agent.queue_check(), &tap()) else { panic!() };
     let r = held.said_refusal(&mut None).unwrap();
     assert!(matches!(&r, Response::Error { message, .. } if message.contains("等一下")), "{r:?}");
     assert!(held.said_refusal(&mut None).is_none(), "taken once");
-    assert!(matches!(ts.still(&agent, &tap()), Still::Admitted));
+    assert!(matches!(ts.still(agent.queue_check(), &tap()), Still::Admitted));
 
     let n = notes(&log_of(&t).await.0);
     assert_eq!(n[0], json!({"id": 1, "text": "不用这个账号，用第二个", "status": "pending", "by": "viewer:owner"}));
@@ -1884,4 +1901,164 @@ fn task_error_messages_are_localized_in_zh_and_en() {
         assert_eq!(no_dev.to_string(), "No device is being controlled, so a task can't be opened");
         assert_eq!(busy.to_string(), en_expected_busy);
     });
+}
+
+/// A6-a: verifies the full compile-time witness state machine across `PendingAdmission -> GateStep -> TaskPermit`,
+/// `PageEvalGate -> PendingPageEval -> ApprovedPageEval<Id> -> PageEvalPermit`, and
+/// `SensitiveGate -> PendingSensitive -> ApprovedSensitive<Id> -> SensitivePermit`.
+#[tokio::test]
+async fn witness_gate_state_machine_enforces_task_page_eval_and_sensitive_permits() {
+    let ts = Arc::new(tasks());
+    let uninstall = Request::UninstallApp { app: "com.example.target".into() };
+    let install = Request::InstallApp { path: "/tmp/app.ipa".into() };
+    let web_eval = Request::WebEval { target: "1".into(), expression: "document.title".into(), timeout_ms: 1000 };
+    let tap_el = Request::TapElement {
+        text: "支付".into(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: None,
+        selector: Default::default(),
+    };
+    let status = Request::Status;
+
+    // 1. Non-task (`Free`): immediately admitted as `TaskPermit`, direct `PageEvalPermit`, exempt `SensitivePermit`.
+    let free = admit_permit(admit(&ts, &uninstall, None).await.unwrap().0);
+    assert!(free.is_free() && !free.is_actor() && !free.is_supervisor() && !free.unknown_foreground_approved());
+    assert!(free.direct_page_eval().is_some());
+    assert!(matches!(free.sensitive_gate(&tap(), true), SensitiveGate::Exempt(_)));
+    assert!(matches!(free.sensitive_gate(&tap_el, true), SensitiveGate::Exempt(_)));
+
+    // 2. Unscoped task:
+    //    - `InstallApp` & `Tap` are admitted directly as `TaskPermit` (which NEVER grants `direct_page_eval`);
+    //    - `UninstallApp` MUST go through `ScopeGate::Always` (reject -> no permit, approve -> permit + asked=true);
+    //    - `WebEval` MUST stay in `GateStep::DeferPageEval(PendingPageEvalGate)` (never mints `TaskPermit`),
+    //      supporting `queue_check()` for lock re-checks and `confirm` -> `ApprovedPageEval<Id>::verify` -> `PageEvalPermit`.
+    let unscoped = open(&ts);
+    let u_tap = admit_permit(admit(&ts, &tap(), Some(&unscoped.token)).await.unwrap().0);
+    assert!(u_tap.is_actor());
+    assert!(u_tap.direct_page_eval().is_none(), "AI actor TaskPermit must NEVER mint direct PageEvalPermit");
+    let _u_install = admit_permit(admit(&ts, &install, Some(&unscoped.token)).await.unwrap().0);
+
+    // Unscoped `UninstallApp`: rejection yields Err without minting TaskPermit; approval mints TaskPermit.
+    let (pending_un, _) = admit(&ts, &uninstall, Some(&unscoped.token)).await.unwrap();
+    let GateStep::Confirm(ScopeGate::Always(always)) = pending_un.next_gate() else {
+        panic!("UninstallApp in unscoped task must yield ScopeGate::Always");
+    };
+    answer_soon(&unscoped, false).await;
+    assert!(always.confirm(Some(1), &mut None).await.is_err(), "rejected UninstallApp must not mint TaskPermit");
+
+    let (pending_un2, _) = admit(&ts, &uninstall, Some(&unscoped.token)).await.unwrap();
+    let GateStep::Confirm(ScopeGate::Always(always2)) = pending_un2.next_gate() else {
+        panic!("UninstallApp must yield ScopeGate::Always");
+    };
+    answer_soon(&unscoped, true).await;
+    let (un_permit, asked) = always2.confirm(Some(2), &mut None).await.expect("approved UninstallApp mints TaskPermit");
+    assert!(un_permit.is_actor() && asked && !un_permit.unknown_foreground_approved());
+
+    // Unscoped `WebEval`: stays in PendingPageEvalGate (never mints TaskPermit); supports queue_check + confirm + verify.
+    let (pending_web, _) = admit(&ts, &web_eval, Some(&unscoped.token)).await.unwrap();
+    let GateStep::DeferPageEval(page_gate) = pending_web.next_gate() else {
+        panic!("WebEval in task must yield GateStep::DeferPageEval");
+    };
+    assert!(matches!(ts.still(page_gate.queue_check(), &web_eval), Still::Admitted));
+    assert_eq!(page_gate.actor().id, unscoped.id);
+    answer_soon(&unscoped, false).await;
+    assert!(
+        page_gate.confirm("page-1", "eval".into(), "detail".into(), Some(3), &mut None).await.is_err(),
+        "rejected WebEval must not mint ApprovedPageEval"
+    );
+
+    answer_soon(&unscoped, true).await;
+    let approved_drift = page_gate.confirm("page-1", "eval".into(), "detail".into(), Some(4), &mut None).await.unwrap();
+    assert_eq!(approved_drift.verify(&"page-2").err(), Some("page-1"), "drifted identity must not mint PageEvalPermit");
+
+    answer_soon(&unscoped, true).await;
+    let approved_ok = page_gate.confirm("page-1", "eval".into(), "detail".into(), Some(5), &mut None).await.unwrap();
+    let _page_eval_permit: PageEvalPermit = approved_ok.verify(&"page-1").expect("matching identity mints permit");
+
+    // SensitiveGate classification & witness verification for Actor:
+    assert!(matches!(u_tap.sensitive_gate(&tap(), false), SensitiveGate::Exempt(_)));
+    assert!(matches!(u_tap.sensitive_gate(&status, true), SensitiveGate::Exempt(_)));
+    assert!(matches!(
+        u_tap.sensitive_gate(&Request::Touch { phase: TouchPhase::Up, x: 0.0, y: 0.0 }, true),
+        SensitiveGate::Exempt(_)
+    ));
+    for coord_req in [
+        tap(),
+        Request::LongPress { x: 1.0, y: 2.0, seconds: 1.0 },
+        Request::Touch { phase: TouchPhase::Down, x: 1.0, y: 2.0 },
+        Request::Swipe { from: (0.0, 0.0), to: (10.0, 10.0), seconds: 0.2, hold: 0.0 },
+        Request::TapSequence { points: vec![(1.0, 2.0)] },
+    ] {
+        let SensitiveGate::CheckCoordinates(pending) = u_tap.sensitive_gate(&coord_req, true) else {
+            panic!("expected CheckCoordinates for {coord_req:?}");
+        };
+        let _clean_permit: SensitivePermit = pending.allow_clean();
+    }
+    let SensitiveGate::CheckNamedElement(pending_el) = u_tap.sensitive_gate(&tap_el, true) else {
+        panic!("TapElement must yield CheckNamedElement");
+    };
+    answer_soon(&unscoped, false).await;
+    assert!(
+        pending_el.confirm("fp-pay", "tap pay".into(), "detail".into(), Some(6), &mut None).await.is_err(),
+        "rejected sensitive button must not mint ApprovedSensitive"
+    );
+    let SensitiveGate::CheckNamedElement(pending_el2) = u_tap.sensitive_gate(&tap_el, true) else { panic!() };
+    answer_soon(&unscoped, true).await;
+    let approved_sens =
+        pending_el2.confirm("fp-pay", "tap pay".into(), "detail".into(), Some(7), &mut None).await.unwrap();
+    let approved_sens = approved_sens.verify(&"fp-other").expect_err("mismatched fingerprint must not mint permit");
+    let _sens_permit: SensitivePermit = approved_sens.verify(&"fp-pay").expect("matching fingerprint mints permit");
+
+    // Takeover supervisor gets direct PageEvalPermit and exempt SensitivePermit.
+    unscoped.control("takeover", None, false, None, None).unwrap();
+    let sup = admit_permit(admit(&ts, &tap(), None).await.unwrap().0);
+    assert!(sup.is_supervisor());
+    assert!(sup.direct_page_eval().is_some());
+    assert!(matches!(sup.sensitive_gate(&tap(), true), SensitiveGate::Exempt(_)));
+    unscoped.end(End::Completed, "");
+
+    // 3. Scoped task: InstallApp -> AlwaysWhenScoped, OpenUrl -> Url, LaunchApp -> Launch, Tap -> Foreground (including
+    //    `unknown_foreground_approved` stamped inside sealed `TaskPermit`).
+    let scoped = ts.open("限定设置", "test", Some(PHONE), vec!["com.apple.Preferences".into()], None).unwrap().0;
+
+    let (p_inst, _) = admit(&ts, &install, Some(&scoped.token)).await.unwrap();
+    let GateStep::Confirm(ScopeGate::AlwaysWhenScoped(inst_gate)) = p_inst.next_gate() else {
+        panic!("InstallApp in scoped task must yield AlwaysWhenScoped");
+    };
+    answer_soon(&scoped, true).await;
+    let (inst_permit, asked) = inst_gate.confirm(None, &mut None).await.unwrap();
+    assert!(inst_permit.is_actor() && asked);
+
+    let (p_url, _) =
+        admit(&ts, &Request::OpenUrl { url: "https://example.com".into() }, Some(&scoped.token)).await.unwrap();
+    let GateStep::Confirm(ScopeGate::Url(url_gate)) = p_url.next_gate() else {
+        panic!("OpenUrl in scoped task must yield ScopeGate::Url");
+    };
+    answer_soon(&scoped, true).await;
+    let (url_permit, asked) = url_gate.confirm(None, &mut None).await.unwrap();
+    assert!(url_permit.is_actor() && asked);
+
+    let (p_launch, _) = admit(&ts, &Request::LaunchApp { app: "Settings".into() }, Some(&scoped.token)).await.unwrap();
+    let GateStep::Confirm(ScopeGate::Launch(launch_gate)) = p_launch.next_gate() else {
+        panic!("LaunchApp in scoped task must yield ScopeGate::Launch");
+    };
+    assert_eq!(launch_gate.app(), "Settings");
+    let (launch_permit, asked) = launch_gate.confirm("com.apple.Preferences".into(), None, &mut None).await.unwrap();
+    assert!(launch_permit.is_actor() && !asked, "in-scope launch mints permit without asking");
+
+    // Unknown foreground (`""`) stamps `unknown_foreground_approved() == true` inside the sealed `TaskPermit`.
+    let (p_fg, _) = admit(&ts, &tap(), Some(&scoped.token)).await.unwrap();
+    let GateStep::Confirm(ScopeGate::Foreground(fg_gate)) = p_fg.next_gate() else {
+        panic!("Tap in scoped task must yield ScopeGate::Foreground");
+    };
+    answer_soon(&scoped, true).await;
+    let (fg_unknown_permit, asked) = fg_gate.confirm(String::new(), None, &mut None).await.unwrap();
+    assert!(asked && fg_unknown_permit.unknown_foreground_approved());
+
+    // Normal in-scope foreground stamps `unknown_foreground_approved() == false`.
+    let (p_fg2, _) = admit(&ts, &tap(), Some(&scoped.token)).await.unwrap();
+    let GateStep::Confirm(ScopeGate::Foreground(fg_gate2)) = p_fg2.next_gate() else { panic!() };
+    let (fg_known_permit, asked) = fg_gate2.confirm("com.apple.Preferences".into(), None, &mut None).await.unwrap();
+    assert!(!asked && !fg_known_permit.unknown_foreground_approved());
 }

@@ -42,7 +42,16 @@ function applyInfo(v) {
   S.link = link; S.links = v.links || []; S.handoff = handoff; S.connectionIssue = v.connection_issue || '';
   if (changed) { renderManual(); syncSend(); }
   S.family = v.family || 'unknown'; frame.dataset.kind = S.family; S.deviceName = v.device || '';
-  S.liveTouch = !handoff && T.fails < 2 && !!v.live_touch;
+  S.hidCapable = !!v.live_touch;
+  S.liveTouch = !handoff && T.fails < 2 && S.hidCapable;
+  const keyUnavailable = !S.hidCapable || S.readOnly || !!handoff || !udid || (!link && !!v.connection_issue);
+  if (changed || routeChanged || keyUnavailable) {
+    if (typeof clearKeyQueue === 'function') clearKeyQueue();
+    if ((changed || keyUnavailable) && typeof setKeyCapture === 'function') {
+      setKeyCapture(false);
+    }
+  }
+  if (typeof renderKeyCapture === 'function') renderKeyCapture();
   if (reconnect) {
     connect();
     loadDeviceState();

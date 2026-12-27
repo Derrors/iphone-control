@@ -9,7 +9,8 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use ictl_protocol::CappedLineReader;
+use tokio::io::{AsyncRead, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 /// Maximum bytes captured per stderr line from `ffmpeg`; longer lines are drained without growing memory.
@@ -51,38 +52,18 @@ pub async fn drain_stderr<R: AsyncRead + Unpin>(
     errors: Arc<Mutex<VecDeque<String>>>,
     keep: usize,
 ) {
-    let mut reader = BufReader::new(stderr);
-    let mut line = Vec::new();
-    let mut truncated = false;
+    let mut reader = CappedLineReader::new(BufReader::new(stderr), MAX_STDERR_LINE);
     loop {
-        let buf = match reader.fill_buf().await {
-            Ok([]) | Err(_) => break,
-            Ok(b) => b,
-        };
-        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-            if !truncated {
-                let take = MAX_STDERR_LINE.saturating_sub(line.len()).min(nl);
-                line.extend_from_slice(&buf[..take]);
-            }
-            reader.consume(nl + 1);
-            push_stderr_line(&mut line, prefix, &errors, keep);
-            truncated = false;
-        } else {
-            let n = buf.len();
-            if !truncated {
-                let rem = MAX_STDERR_LINE.saturating_sub(line.len());
-                if n <= rem {
-                    line.extend_from_slice(buf);
-                } else {
-                    line.extend_from_slice(&buf[..rem]);
-                    truncated = true;
+        match reader.next_line().await {
+            Ok(Some(mut line)) => push_stderr_line(&mut line, prefix, &errors, keep),
+            Ok(None) => break,
+            Err(_) => {
+                if let Some(mut partial) = reader.take_partial() {
+                    push_stderr_line(&mut partial, prefix, &errors, keep);
                 }
+                break;
             }
-            reader.consume(n);
         }
-    }
-    if !line.is_empty() {
-        push_stderr_line(&mut line, prefix, &errors, keep);
     }
 }
 

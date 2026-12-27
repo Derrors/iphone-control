@@ -6,14 +6,14 @@
   <h3>Give your AI agent a real iPhone.</h3>
 
   <p>
-    One Rust binary for Linux and macOS. Controls iPhones and iPads over USB or Wi-Fi.<br>
+    One Rust binary for Linux, macOS, and Windows 11 (experimental). Controls iPhones and iPads over USB or Wi-Fi.<br>
     No Xcode, no paid developer account, no jailbreak. From iOS 27 on, no Apple ID either.
   </p>
 
   <p>
     <a href="https://github.com/Derrors/iphone-control/releases/latest"><img src="https://img.shields.io/github/v/release/Derrors/iphone-control?style=flat&labelColor=17150F&color=F04A1E" alt="Release"></a>
     <img src="https://img.shields.io/badge/iOS-27%2B%20recommended%20%C2%B7%2017%2B%20supported-2A251B?style=flat&labelColor=17150F&logo=apple&logoColor=FCF7EC" alt="iOS: 27+ recommended, 17+ supported">
-    <img src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS-5C564A?style=flat&labelColor=17150F" alt="Platform: Linux and macOS">
+    <img src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows%2011%20(exp.)-5C564A?style=flat&labelColor=17150F" alt="Platform: Linux, macOS, and Windows 11 (experimental)">
     <a href="LICENSE"><img src="https://img.shields.io/github/license/Derrors/iphone-control?style=flat&labelColor=17150F&color=F6C445" alt="License"></a>
     <br>
     <a href="https://glama.ai/mcp/servers/Derrors/iphone-control"><img src="https://glama.ai/mcp/servers/Derrors/iphone-control/badges/score.svg" alt="Derrors/iphone-control MCP server"></a>
@@ -164,6 +164,7 @@ All commands are in the [CLI reference](https://derrors.github.io/iphone-control
 [Auto-unlock](https://derrors.github.io/iphone-control/en/guide/auto-unlock) ·
 [Notifications](https://derrors.github.io/iphone-control/en/guide/notifications) ·
 [macOS](https://derrors.github.io/iphone-control/en/deploy/macos) ·
+[Windows](https://derrors.github.io/iphone-control/en/deploy/windows) ·
 [Build from source](https://derrors.github.io/iphone-control/en/deploy/source) ·
 [FAQ](https://derrors.github.io/iphone-control/en/troubleshoot/faq) ·
 [Limitations](https://derrors.github.io/iphone-control/en/guide/what-is-iphone-control#limitations)

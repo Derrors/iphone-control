@@ -54,11 +54,30 @@ fn a_stuck_tunnel_is_dropped_not_the_accessibility_daemon() {
     assert!(!tunnel_needs_rebuild::<()>(&Err(DeviceError::Timeout("connect".into())), false));
     assert!(tunnel_needs_rebuild::<()>(&Err(DeviceError::TunnelClosed("adapter closed".into())), false));
     assert!(tunnel_needs_rebuild::<()>(
-        &Err(DeviceError::Io(std::io::Error::new(std::io::ErrorKind::NetworkUnreachable, "adapter closed"))),
+        &Err(DeviceError::Io(std::io::Error::new(
+            std::io::ErrorKind::NetworkUnreachable,
+            ictl_device::AdapterClosedError::new("adapter closed"),
+        ))),
         true
     ));
     assert!(tunnel_needs_rebuild::<()>(
+        &Err(DeviceError::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            ictl_device::AdapterClosedError::new("transport closed"),
+        ))),
+        true
+    ));
+    // Bare-string BrokenPipe / NetworkUnreachable without AdapterClosedError must NOT trigger tunnel rebuild.
+    assert!(!tunnel_needs_rebuild::<()>(
+        &Err(DeviceError::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "adapter closed"))),
+        true
+    ));
+    assert!(!tunnel_needs_rebuild::<()>(
         &Err(DeviceError::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "channel closed"))),
+        true
+    ));
+    assert!(!tunnel_needs_rebuild::<()>(
+        &Err(DeviceError::Io(std::io::Error::new(std::io::ErrorKind::NetworkUnreachable, "adapter closed"))),
         true
     ));
     assert!(!tunnel_needs_rebuild::<()>(
@@ -1818,9 +1837,9 @@ async fn native_type_errors_without_return_when_field_and_overlays_are_unreadabl
     assert_eq!(ops.return_pressed, 0);
 }
 
-/// B1-15: `run_ax_retry` drops and rebuilds a dead userspace tunnel (`DeviceError::TunnelClosed`, `NetworkUnreachable`,
-/// `BrokenPipe("channel closed")`) at most once without restarting `axauditd`, while leaving single-stream peer resets
-/// untouched (no tunnel teardown, no `axauditd` restart).
+/// B1-15 / PR-3C: `run_ax_retry` drops and rebuilds a dead userspace tunnel (`DeviceError::TunnelClosed` or an I/O
+/// error carrying `jktcp::AdapterClosedError`) at most once without restarting `axauditd`, while leaving single-stream
+/// peer resets untouched (no tunnel teardown, no `axauditd` restart).
 #[tokio::test]
 async fn run_ax_retry_rebuilds_tunnel_once_on_tunnel_closed_and_ignores_single_stream_reset() {
     use std::collections::VecDeque;
@@ -1854,10 +1873,10 @@ async fn run_ax_retry_rebuilds_tunnel_once_on_tunnel_closed_and_ignores_single_s
         }
     }
 
-    // 1. Dead userspace adapter (`NetworkUnreachable` from `jktcp` via `AxError::Io`) rebuilds tunnel once and succeeds.
+    // 1. Dead userspace adapter (`AdapterClosedError` from `jktcp` via `AxError::Io`) rebuilds tunnel once and succeeds.
     let dead_ax = ictl_device::DeviceError::from(ictl_ax::AxError::Io(std::io::Error::new(
         std::io::ErrorKind::NetworkUnreachable,
-        "adapter closed",
+        ictl_device::AdapterClosedError::new("adapter closed"),
     )));
     assert!(dead_ax.is_tunnel_closed(), "{dead_ax:?}");
     let mut ops = FakeAxOps {
@@ -1955,7 +1974,7 @@ async fn run_tunnel_retry_rebuilds_once_on_tunnel_closed_and_gates_timeout_retry
         outcomes: VecDeque::from([
             Ok(Err(ictl_device::DeviceError::Io(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
-                "channel closed",
+                ictl_device::AdapterClosedError::new("transport closed"),
             )))),
             Ok(Ok(456u64)),
         ]),

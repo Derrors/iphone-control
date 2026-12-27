@@ -4,9 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>iphone-control · Give your AI agent a real iPhone</title>
-<meta name="description" content="iphone-control is a single Rust binary that controls real iPhones and iPads over USB or Wi-Fi on Linux and macOS, letting AI agents like Claude Code and Codex drive real devices through MCP. No Xcode, no paid developer account, no jailbreak — and from iOS 27 on, no Apple ID either.">
+<meta name="description" content="iphone-control is a single Rust binary that controls real iPhones and iPads over USB or Wi-Fi on Linux, macOS, and Windows 11 (experimental), letting AI agents like Claude Code and Codex drive real devices through MCP. No Xcode, no paid developer account, no jailbreak — and from iOS 27 on, no Apple ID either.">
 <meta name="keywords" content="iphone-control,iPhone automation,iOS automation,MCP,AI agent,Claude Code,Codex,WebDriverAgent,CoreDevice,HID,USB,Wi-Fi,Rust">
 <meta name="author" content="Derrors">
+<meta name="google-site-verification" content="osmFcLITb1PweI3KahdAMaFgUk7PKR2EXa55JZtN9Co">
 <meta name="theme-color" content="#F04A1E">
 <meta name="color-scheme" content="light">
 <link rel="canonical" href="https://derrors.github.io/iphone-control/en/">
@@ -14,10 +15,10 @@
 <link rel="alternate" hreflang="en" href="https://derrors.github.io/iphone-control/en/">
 <link rel="alternate" hreflang="x-default" href="https://derrors.github.io/iphone-control/en/">
 <!-- When deploying to a custom domain or subpath, update the absolute og/canonical URLs below too -->
-<link rel="icon" type="image/svg+xml" href="../assets/crab.svg">
-<link rel="icon" type="image/png" sizes="192x192" href="../assets/icon-192.png">
-<link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
-<link rel="manifest" href="../site.webmanifest">
+<link rel="icon" type="image/svg+xml" href="../assets/crab.svg?v=crab1">
+<link rel="icon" type="image/png" sizes="192x192" href="../assets/icon-192.png?v=crab1">
+<link rel="apple-touch-icon" href="../assets/apple-touch-icon.png?v=crab1">
+<link rel="manifest" href="site.webmanifest">
 <!-- Open Graph -->
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="iphone-control">
@@ -47,7 +48,7 @@
   "license": "https://github.com/Derrors/iphone-control/blob/main/LICENSE",
   "version": "0.5.5",
   "applicationCategory": "DeveloperApplication",
-  "operatingSystem": ["Linux", "macOS"],
+  "operatingSystem": ["Linux", "macOS", "Windows 11"],
   "inLanguage": "en",
   "description": "A Rust binary that controls real iPhones and iPads over USB or Wi-Fi and lets AI agents operate them through MCP. No Xcode, no paid account, no jailbreak; no Apple ID needed on iOS 27+.",
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
@@ -590,7 +591,7 @@ table.versus{width:100%;border-collapse:collapse;min-width:830px;font-size:15px;
 .step h3{margin:2px 0 0;font-size:clamp(22px,2.6vw,29px);font-weight:900;line-height:1.25;}
 .step p.lead{margin:0 0 20px;font-size:15.5px;color:var(--steel-text);}
 .install-grid{display:grid;grid-template-columns:1fr 1fr;gap:20px;}
-.install-grid .codeblock:first-child{grid-column:1/-1;}
+.install-grid .codeblock:first-child,.install-grid .codeblock:last-child{grid-column:1/-1;}
 .install-note{font-size:14px;color:var(--steel-text);margin:14px 2px 0;}
 .install-note strong{color:var(--ink);}
 .agent-say{
@@ -892,7 +893,7 @@ html.js .reveal.in{opacity:1;animation:pop-in .72s cubic-bezier(.18,1.35,.32,1) 
       Give your AI agent<br>a <span class="marker">real iPhone</span>.
     </h1>
     <p class="hero-sub reveal" style="--d:.12s">
-      One Rust binary that runs on Linux and macOS and controls real iPhones and iPads over USB or Wi-Fi. No Xcode, no paid developer account, no jailbreak — and from iOS 27 on, not even an Apple ID.
+      One Rust binary that runs on Linux, macOS, and Windows 11 (experimental) and controls real iPhones and iPads over USB or Wi-Fi. No Xcode, no paid developer account, no jailbreak — and from iOS 27 on, not even an Apple ID.
     </p>
     <div class="hero-cta reveal" style="--d:.18s">
       <a class="btn btn-ink" href="#start">Quick start
@@ -950,7 +951,7 @@ html.js .reveal.in{opacity:1;animation:pop-in .72s cubic-bezier(.18,1.35,.32,1) 
     <div class="trust-grid">
       <div class="trust-badge reveal"><span class="trust-label">VERSION</span><span class="trust-value">v0.5.5 latest</span></div>
       <div class="trust-badge reveal" style="--d:.05s"><span class="trust-label">LICENSE</span><span class="trust-value">MIT open source</span></div>
-      <div class="trust-badge reveal" style="--d:.1s"><span class="trust-label">PLATFORM</span><span class="trust-value">Linux · macOS</span></div>
+      <div class="trust-badge reveal" style="--d:.1s"><span class="trust-label">PLATFORM</span><span class="trust-value">Linux · macOS · Win 11</span></div>
       <div class="trust-badge reveal" style="--d:.15s"><span class="trust-label">DEVICE</span><span class="trust-value">iPhone · iPad</span></div>
       <div class="trust-badge reveal" style="--d:.2s"><span class="trust-label">SYSTEM</span><span class="trust-value">iOS 17+ / 27+ native</span></div>
       <div class="trust-badge reveal" style="--d:.25s"><span class="trust-label">PROTOCOL</span><span class="trust-value">MCP · stdio / HTTP</span></div>
@@ -1149,7 +1150,7 @@ html.js .reveal.in{opacity:1;animation:pop-in .72s cubic-bezier(.18,1.35,.32,1) 
           <span class="bp-dots" aria-hidden="true"><i></i><i></i><i></i></span>
           <span class="bp-title">FIG.01 — SYSTEM ARCHITECTURE</span>
         </div>
-        <img src="../../assets/arch-en-light.svg" width="1200" height="660" loading="lazy" alt="iphone-control architecture diagram: AI clients call iphone-control mcp over stdio; the optional console serves browsers and remote agents over HTTPS; both hand off to the daemon over a Unix socket; the daemon drives iPhone and iPad over USB or Wi-Fi using native control on iOS 27+ and WebDriverAgent on iOS 17-26">
+        <img src="../assets/arch-en-light.svg" width="1200" height="660" loading="lazy" alt="iphone-control architecture diagram: AI clients call iphone-control mcp over stdio; the optional console serves browsers and remote agents over HTTPS; both hand off to the daemon over a Unix socket; the daemon drives iPhone and iPad over USB or Wi-Fi using native control on iOS 27+ and WebDriverAgent on iOS 17-26">
         <p class="blueprint-caption">Blueprint card: the console is an optional entry point — close it and the daemon keeps running.</p>
       </div>
       <div class="layer-list">
@@ -1275,7 +1276,7 @@ iphone-control update</code></pre>
 
     <div class="env-plate reveal">
       <svg class="env-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 21h8M12 17v4"/></svg>
-      <p style="margin:0;"><strong>Requirements:</strong> an iPhone or iPad on iOS 17+, a cable that carries data, and a Mac (macOS 11+) or Linux (x86_64 / arm64). iOS 26 and earlier require a free Apple ID.</p>
+      <p style="margin:0;"><strong>Requirements:</strong> an iPhone or iPad on iOS 17+, a cable that carries data, and Linux (x86_64 / arm64), a Mac (macOS 11+), or Windows 11 (x86_64, experimental). iOS 26 and earlier require a free Apple ID.</p>
     </div>
 
     <!-- STEP 1 -->
@@ -1287,7 +1288,7 @@ iphone-control update</code></pre>
           <h3>Install iphone-control</h3>
         </div>
       </div>
-      <p class="lead">The signed installer is recommended (it verifies the Ed25519 manifest and SHA-256); on macOS you can also use Homebrew, and on Debian / Ubuntu install the .deb directly.</p>
+      <p class="lead">The signed installer is recommended (it verifies the Ed25519 manifest and SHA-256); on macOS and Linux you can also use Homebrew, on Debian / Ubuntu install the .deb directly, and on Windows 11 (experimental) use the PowerShell script.</p>
       <div class="install-grid">
         <div class="codeblock">
           <div class="codebar">
@@ -1302,7 +1303,7 @@ iphone-control update</code></pre>
         <div class="codeblock">
           <div class="codebar">
             <span class="code-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-            <span class="code-title">Homebrew · macOS</span>
+            <span class="code-title">Homebrew · macOS / Linux</span>
             <button class="copy-btn" type="button">Copy</button>
           </div>
           <pre><code>brew install derrors/tap/iphone-control \
@@ -1317,8 +1318,16 @@ iphone-control update</code></pre>
           <pre><code>sudo apt install ./iphone-control_&lt;version&gt;_amd64.deb \
   &amp;&amp; systemctl --user enable --now iphone-control</code></pre>
         </div>
+        <div class="codeblock">
+          <div class="codebar">
+            <span class="code-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="code-title">PowerShell · Windows 11 (experimental)</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>irm https://github.com/Derrors/iphone-control/releases/latest/download/install.ps1 | iex</code></pre>
+        </div>
       </div>
-      <p class="install-note">The .deb is available from the <a href="https://github.com/Derrors/iphone-control/releases/latest" target="_blank" rel="noopener noreferrer" style="font-weight:700;">Releases page</a> and installs usbmuxd along with it; replace <code style="font-family:var(--font-mono);font-size:.92em;">&lt;version&gt;</code> with the actual version number.</p>
+      <p class="install-note">The .deb is available from the <a href="https://github.com/Derrors/iphone-control/releases/latest" target="_blank" rel="noopener noreferrer" style="font-weight:700;">Releases page</a> and installs usbmuxd along with it; replace <code style="font-family:var(--font-mono);font-size:.92em;">&lt;version&gt;</code> with the actual version number. Windows 11 requires the Apple Devices app from the Microsoft Store — see the <a href="https://derrors.github.io/iphone-control/en/deploy/windows" target="_blank" rel="noopener noreferrer" style="font-weight:700;">Windows guide</a>.</p>
     </article>
 
     <!-- STEP 2 -->
@@ -1419,7 +1428,7 @@ iphone-control viewer   <span class="cm"># Browser console at http://127.0.0.1:8
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
         </a>
       </div>
-      <p class="cta-meta">v0.5.5 · MIT LICENSE · LINUX / MACOS · iOS 17+</p>
+      <p class="cta-meta">v0.5.5 · MIT LICENSE · LINUX / MACOS / WINDOWS 11 · iOS 17+</p>
     </div>
     <div class="cta-visual reveal" style="--d:.12s">
       <div class="cta-crab">
@@ -1454,7 +1463,7 @@ iphone-control viewer   <span class="cm"># Browser console at http://127.0.0.1:8
           </svg>
           <span class="brand-name">iphone-control</span>
         </a>
-        <p>Give your AI agent a real iPhone. A Rust binary for Linux and macOS that controls real iPhones and iPads over USB or Wi-Fi.</p>
+        <p>Give your AI agent a real iPhone. A Rust binary for Linux, macOS, and Windows 11 (experimental) that controls real iPhones and iPads over USB or Wi-Fi.</p>
         <div class="footer-badges" style="margin-top:18px;">
           <span class="fbadge">v0.5.5</span>
           <span class="fbadge">MIT</span>

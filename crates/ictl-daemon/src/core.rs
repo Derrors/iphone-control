@@ -158,6 +158,9 @@ pub(crate) struct PerDevice {
     /// 原生控制：未知前台进程触发 App 列表全量刷新的冷却状态，防止不在 `installation_proxy` 清单里的系统界面进程
     /// （如 `CoreAuthUI`）反复清空并重拉 App 列表
     apps_refresh_cooldown: AppsRefreshCooldown,
+    /// `resolve_app` 按归一化查询名的短负缓存（B8）：首次未知名称仍立即重拉，重拉后仍不存在则在短冷却期内直接报未找到，
+    /// 避免重复打爆 `list_apps(true)`；安装/卸载/重连调用 [`PerDevice::invalidate_apps`] 时清空
+    resolve_misses: AppResolveMissCache,
     /// 原生控制：进程号 → 是不是网页内容进程（WebKit WebContent，网页的元素来自它）
     pub web_pids: PidCache<bool>,
     /// 原生控制（`IPHONE_CONTROL_TYPE_KEYS`）：本设备按键输入读回不符的累计次数；到 3 次改回全部粘贴，切设备或重连时清零
@@ -204,11 +207,35 @@ impl PerDevice {
         Ok(self.apps.get(&include_system).map(Vec::as_slice).unwrap_or(&[]))
     }
 
-    /// Clears both the cached installed-app lists and the miss-refresh cooldown
-    /// (called after install, uninstall, or an explicit app-resolution miss so newly installed apps resolve immediately).
+    /// Clears cached installed-app lists, the miss-refresh cooldown, and negative name-resolution entries
+    /// (called after install, uninstall, or reconnect so newly installed apps resolve immediately).
     pub(crate) fn invalidate_apps(&mut self) {
         self.apps.clear();
         self.apps_refresh_cooldown.clear();
+        self.resolve_misses.clear();
+    }
+
+    /// Clears only the cached installed-app lists before a single `resolve_app` miss refresh, preserving negative
+    /// resolution entries for other names and `apps_refresh_cooldown`.
+    pub(crate) fn clear_cached_apps_only(&mut self) {
+        self.apps.clear();
+    }
+
+    pub(crate) fn is_resolve_miss_cached(&self, app: &str, now: Instant) -> bool {
+        self.resolve_misses.is_fresh(app, now)
+    }
+
+    pub(crate) fn record_resolve_miss(&mut self, app: &str, now: Instant) {
+        self.resolve_misses.record(app, now);
+    }
+
+    pub(crate) fn clear_resolve_miss(&mut self, app: &str) {
+        self.resolve_misses.remove(app);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolve_miss_count(&self) -> usize {
+        self.resolve_misses.len()
     }
 
     /// Clears cached app lists for a single miss-triggered refresh if [`AppsRefreshCooldown::REFRESH_COOLDOWN`] has
@@ -220,6 +247,56 @@ impl PerDevice {
         } else {
             false
         }
+    }
+}
+
+/// Short bounded negative cache for confirmed `resolve_app` misses (B8).
+///
+/// Keyed by `app.to_lowercase()` (matching `apps::resolve`'s case-insensitive substring comparison without collapsing
+/// leading/trailing spaces that `apps::resolve` distinguishes), bounded to [`Self::MAX_ENTRIES`] entries, and cleared
+/// whenever [`PerDevice::invalidate_apps`] runs. Only confirmed `Ok(None)` misses are recorded — transport errors are
+/// never cached.
+#[derive(Debug, Default)]
+pub(crate) struct AppResolveMissCache {
+    entries: HashMap<String, Instant>,
+}
+
+impl AppResolveMissCache {
+    pub(crate) const TTL: Duration = Duration::from_secs(10);
+    pub(crate) const MAX_ENTRIES: usize = 64;
+
+    fn normalize(app: &str) -> String {
+        app.to_lowercase()
+    }
+
+    pub(crate) fn is_fresh(&self, app: &str, now: Instant) -> bool {
+        let key = Self::normalize(app);
+        self.entries.get(&key).is_some_and(|&ts| now.saturating_duration_since(ts) < Self::TTL)
+    }
+
+    pub(crate) fn record(&mut self, app: &str, now: Instant) {
+        let key = Self::normalize(app);
+        self.entries.retain(|_, &mut ts| now.saturating_duration_since(ts) < Self::TTL);
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= Self::MAX_ENTRIES
+            && let Some(oldest) = self.entries.iter().min_by_key(|(_, ts)| **ts).map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, now);
+    }
+
+    pub(crate) fn remove(&mut self, app: &str) {
+        self.entries.remove(&Self::normalize(app));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
     }
 }
 
@@ -596,10 +673,11 @@ pub struct Daemon {
     /// Test-only mock device sink capturing `install:<path>` / `uninstall:<bid>` calls right at device submission.
     #[cfg(test)]
     pub(crate) test_device_ops: std::sync::Mutex<Option<Arc<std::sync::Mutex<Vec<String>>>>>,
-    /// Test-only interceptor for `Daemon::web_eval` so unit tests can exercise `Lane::Web` through `Daemon::handle`
+    /// Test-only Web Inspector backend (`list_pages` + `evaluate`) so unit tests exercise the full production
+    /// `Lane::Web` + `Daemon::web_eval` (`pick`, task confirmation gate, anti-TOCTOU check, and result formatting)
     /// without a real Web Inspector device.
     #[cfg(test)]
-    pub(crate) test_web_eval: std::sync::Mutex<Option<TestWebEvalHook>>,
+    pub(crate) test_web_eval: std::sync::Mutex<Option<TestWebBackend>>,
     /// Test-only interceptor for `Daemon::check_own_certificate` so cert-heal cooldown tests run without network calls.
     #[cfg(test)]
     pub(crate) test_check_own_cert: std::sync::Mutex<Option<TestCheckOwnCertHook>>,
@@ -612,11 +690,51 @@ pub struct Daemon {
     /// Test-only log of device UDIDs evaluated by [`Daemon::maybe_block_identity`].
     #[cfg(test)]
     pub(crate) test_identity_checks: std::sync::Mutex<Vec<String>>,
+    /// Generation counter coalescing debounced full-bitrate HID upgrades when low-bandwidth viewers exit (A6-b).
+    pub(crate) low_bw_upgrade_gen: std::sync::atomic::AtomicU64,
+    /// Test-only I/O backend for `doctor` (`list_endpoints` + `Device::wifi_connections`) so unit tests exercise the
+    /// full production `Lane::Doctor` lock segmentation, lease handling, and generation verification without real USB
+    /// or Wi-Fi devices.
+    #[cfg(test)]
+    pub(crate) test_doctor: std::sync::Mutex<Option<TestDoctorBackend>>,
+    /// Test-only simulation flag for a lower-bitrate open HID session in `screen.rs` debounce tests (A6-b).
+    #[cfg(test)]
+    pub(crate) test_hid_bitrate_below_full: std::sync::atomic::AtomicBool,
+    /// Test-only counter of full-bitrate upgrade `close_hid` triggers executed by `Viewer::drop` (A6-b).
+    #[cfg(test)]
+    pub(crate) test_low_bw_upgrade_closes: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
-pub(crate) type TestWebEvalHook =
-    Arc<dyn Fn(&str, &str, Option<&str>) -> Result<String, crate::web::EvalError> + Send + Sync>;
+pub(crate) type TestDoctorEndpointsFn = dyn Fn() -> Result<Vec<Endpoint>, String> + Send + Sync;
+
+#[cfg(test)]
+pub(crate) type TestDoctorWifiProbeFn = dyn Fn(Device) -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<bool>> + Send>>
+    + Send
+    + Sync;
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestDoctorBackend {
+    pub(crate) endpoints: Arc<TestDoctorEndpointsFn>,
+    pub(crate) wifi_connections: Arc<TestDoctorWifiProbeFn>,
+}
+
+#[cfg(test)]
+pub(crate) type TestWebListPagesFn =
+    dyn Fn() -> crate::error::Result<(Vec<ictl_webinspector::App>, Vec<ictl_webinspector::Page>)> + Send + Sync;
+
+#[cfg(test)]
+pub(crate) type TestWebEvalFn = dyn Fn(&ictl_webinspector::Page, &str, Duration) -> Result<ictl_webinspector::Eval, ictl_webinspector::Error>
+    + Send
+    + Sync;
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestWebBackend {
+    pub(crate) list_pages: Arc<TestWebListPagesFn>,
+    pub(crate) evaluate: Arc<TestWebEvalFn>,
+}
 
 #[cfg(test)]
 pub(crate) type TestCheckOwnCertHook = Arc<dyn Fn() -> Option<bool> + Send + Sync>;
@@ -1009,6 +1127,7 @@ impl Daemon {
             discovery: std::sync::Mutex::new(None),
             registry: crate::registry::Registry::default(),
             bg: crate::bg::BackgroundTasks::default(),
+            low_bw_upgrade_gen: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             test_paired_udids: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -1025,6 +1144,12 @@ impl Daemon {
             test_interface_rotation: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_identity_checks: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            test_doctor: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_hid_bitrate_below_full: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            test_low_bw_upgrade_closes: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 

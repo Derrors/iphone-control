@@ -1,6 +1,6 @@
 # Wi-Fi 控制（设计）
 
-macOS 上用系统 usbmuxd 列出的网络设备，Linux 上由守护进程自己发现手机、自己保活（8.4），两者都支持 USB/Wi-Fi 换线。iOS 27 及以上默认用原生控制；iOS 17～26 和设了 `ICTL_IOS_BACKEND=wda` 的设备经 Wi-Fi 时，WDA 只监听隧道里手机一侧的地址，守护进程经这条隧道连它（5.5、D20）。参见[架构](../architecture.md)、[关键决策](../decisions.md)（D3、D5、D10、D11、D17、D18、D20）、[iOS 27 原生控制](ios27-native.md)和 [WDA 依赖调研](wda-dependency-research.md)。
+macOS 上用系统 usbmuxd 列出的网络设备，Linux 上由守护进程自己发现手机、自己保活（8.4），两者都支持 USB/Wi-Fi 换线。iOS 27 及以上默认用原生控制；iOS 17～26 和设了 `ICTL_IOS_BACKEND=wda` 的设备经 Wi-Fi 时，WDA 只监听隧道里手机一侧的地址，守护进程经这条隧道连它（5.5、D20）。参见[架构](../architecture.md)、[关键决策](../decisions.md)（D3、D5、D10、D11、D17、D18、D20）、[iOS 27 原生控制](ios27-native.md)和 [WDA 依赖调研](archive/wda-dependency-research.md)。
 
 先用 USB 完成配对、打开开发者模式，运行 `iphone-control wifi on`。拔线后用 `iphone-control status` 查看当前线路。再次插线优先使用 USB。手机离线时也可用 `iphone-control wifi off <UDID>` 撤销授权。
 
@@ -238,7 +238,7 @@ pub async fn watch_endpoints(on_connected: impl FnOnce(), on_event: impl FnMut(M
 
 ### 8.1 安全前提（可以先发，和 Wi-Fi 无关）
 
-- [ ] idevice TLS 校验补丁 + 测试；USB 全部回归通过。
+- [x] idevice TLS 校验补丁 + 测试；USB 全部回归通过（已在自维护 fork `Derrors/idevice` 落地，现状见 [THIRD_PARTY.md](../../THIRD_PARTY.md)）。
 - [x] 后台启动 WDA 带 `USE_IP=127.0.0.1`（已在 #180 完成，手机连 Wi-Fi 时局域网访问 8100/9100 被拒）。
 
 ### 8.2 第一版：macOS、iOS 27

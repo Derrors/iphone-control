@@ -8,7 +8,7 @@ mod native;
 mod observe;
 mod scroll;
 
-pub(crate) use input::{Stroke, TapResult, TapTarget};
+pub(crate) use input::{Stroke, TapResult, TapSensitive, TapTarget};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,10 +61,11 @@ const HOME_SETTLE: Duration = Duration::from_secs(2);
 /// 按电源键后最多等这么久，等 WDA 报锁屏（iPhone 12 mini 实测约 1 秒）
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 
-/// Fingerprint binding a user's one-time confirmation to the exact sensitive action and target resolved before
-/// releasing the device lock (prevents TOCTOU drift between approval and execution).
+/// Unconfirmed fingerprint identifying the exact sensitive action and target resolved before releasing the device lock
+/// (prevents TOCTOU drift between approval and execution). Bound into [`ictl_tasks::ApprovedSensitive`] after human
+/// approval and verified via `ApprovedSensitive::verify` before [`ictl_tasks::SensitivePermit`] is minted (`A6-a`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SensitiveApproval {
+pub(crate) struct SensitiveFingerprint {
     pub fingerprint: String,
 }
 
@@ -73,7 +74,7 @@ pub(crate) struct SensitiveApproval {
 pub(crate) struct SensitiveAsk {
     pub action: String,
     pub detail: String,
-    pub approval: SensitiveApproval,
+    pub fingerprint: SensitiveFingerprint,
 }
 
 /// Maximum age for a cached element tree (`g.cache.elements`) to be trusted by the sensitive-action guard.
@@ -106,7 +107,7 @@ pub(crate) fn build_sensitive_ask(
     fingerprint: String,
 ) -> SensitiveAsk {
     let (action, detail) = matched.prompt(gesture_desc);
-    SensitiveAsk { action, detail, approval: SensitiveApproval { fingerprint } }
+    SensitiveAsk { action, detail, fingerprint: SensitiveFingerprint { fingerprint } }
 }
 
 pub(crate) fn unverified_sensitive_ask(gesture_desc: &str, reason: &str) -> SensitiveAsk {
@@ -115,7 +116,11 @@ pub(crate) fn unverified_sensitive_ask(gesture_desc: &str, reason: &str) -> Sens
         "未能读取当前界面以确认是否命中高风险按钮（{reason}）；需要你确认后再执行",
         "Could not read the current screen to check for high-risk buttons ({reason}); confirm before continuing"
     );
-    SensitiveAsk { action, detail, approval: SensitiveApproval { fingerprint: format!("unverified:{gesture_desc}") } }
+    SensitiveAsk {
+        action,
+        detail,
+        fingerprint: SensitiveFingerprint { fingerprint: format!("unverified:{gesture_desc}") },
+    }
 }
 
 pub(crate) fn tap_element_sensitive_ask(
@@ -322,12 +327,14 @@ impl Daemon {
     }
 
     /// A tap at a point: through WDA, or natively through HID (reusing an already-measured `rotation` when present).
+    /// Requires a sealed [`ictl_tasks::SensitivePermit`] proving sensitive-button checks cleared (`A6-a`).
     async fn tap_at_with_rotation(
         &self,
         g: &mut Inner,
         x: f64,
         y: f64,
         rotation: Option<Rotation>,
+        _permit: ictl_tasks::SensitivePermit,
     ) -> crate::error::Result<()> {
         match self.route(g) {
             Route::Wda { client: w, .. } => w.tap(x, y).await.map_err(Error::wda_input),
@@ -1147,16 +1154,23 @@ mod tests {
         g.conn.info = Some(ictl_device::DeviceInfo { product_version: "26.7.3".into(), ..Default::default() });
         g.conn.state = crate::machine::DeviceState::WdaStarting { last_error: None };
         let down = |e: &str| e.contains("没有 HID 后备路线") || e.contains("no HID fallback");
-        let tap = d.tap(&mut g, 20., 50., 1, None).await.unwrap_err().to_string();
+        let tap =
+            d.tap(&mut g, 20., 50., 1, None, ictl_tasks::SensitivePermit::test_permit()).await.unwrap_err().to_string();
         assert!(down(&tap), "{tap}");
         let swipe = d
-            .swipe(&mut g, Stroke { from: (20., 50.), to: (20., 300.), seconds: 0.3, hold: 0.0 }, None, false)
+            .swipe(
+                &mut g,
+                Stroke { from: (20., 50.), to: (20., 300.), seconds: 0.3, hold: 0.0 },
+                None,
+                false,
+                ictl_tasks::SensitivePermit::test_permit(),
+            )
             .await
             .unwrap_err()
             .to_string();
         assert!(down(&swipe), "{swipe}");
         // a finger: the same, and the page may still send the whole gesture once WDA is back
-        match d.touch(&mut g, TouchPhase::Down, 20., 50., None).await {
+        match d.touch(&mut g, TouchPhase::Down, 20., 50., None, ictl_tasks::SensitivePermit::test_permit()).await {
             Err(Response::Error { message, retry_as_gesture: true, .. }) => assert!(down(&message), "{message}"),
             other => panic!("{other:?}"),
         }

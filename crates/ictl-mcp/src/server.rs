@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,67 +19,9 @@ pub const SESSION_GUARD_HEADER: &str = "x-iphone-control-session-guard";
 /// Maximum per-principal device entries retained in memory and persisted to disk.
 const MAX_PRINCIPAL_DEVICES: usize = 256;
 
-/// Whether an MCP tool acts on the currently controlled device and requires session-device pinning
-/// (so blindly replaying it on a freshly rebuilt HTTP session without server-side principal memory could land
-/// on a different phone after an external device switch).
-pub fn requires_session_device(name: &str) -> bool {
-    matches!(
-        name,
-        "iphone_batch"
-            | "iphone_scroll_collect"
-            | "iphone_install_app"
-            | "iphone_uninstall_app"
-            | "iphone_web_eval"
-            | "iphone_tap"
-            | "iphone_tap_element"
-            | "iphone_long_press"
-            | "iphone_swipe"
-            | "iphone_type_text"
-            | "iphone_press_button"
-            | "iphone_launch_app"
-            | "iphone_terminate_app"
-            | "iphone_open_url"
-    )
-}
-
-/// Whether an MCP tool observes the currently controlled device and therefore rebinds session-device state
-/// (matches `observes_controlled_device`). Used by `iphone-control mcp --url` against older pre-guard viewers to
-/// know which successful tool calls clear the post-rebuild re-observation requirement.
-pub fn observes_device_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "iphone_status"
-            | "iphone_list_devices"
-            | "iphone_screenshot"
-            | "iphone_list_elements"
-            | "iphone_wait_for"
-            | "iphone_list_apps"
-            | "iphone_app_logs"
-            | "iphone_crash_reports"
-            | "iphone_web_targets"
-    )
-}
-
 struct Target {
     udid: String,
     endpoint: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SessionDevice {
-    udid: String,
-    label: String,
-    /// True when inherited as a snapshot from [`PrincipalDevices`] when a new HTTP session starts (before this
-    /// session has observed or acted on a device itself). Never persisted to disk.
-    inherited: bool,
-}
-
-impl SessionDevice {
-    fn from_response(dev: &protocol::ResponseDevice) -> Self {
-        let name = dev.name.trim();
-        let label = if name.is_empty() { dev.udid.clone() } else { format!("{name} ({})", dev.udid) };
-        Self { udid: dev.udid.clone(), label, inherited: false }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,16 +90,12 @@ impl PrincipalDevices {
         }
     }
 
-    fn get(&self, principal: &str) -> Option<SessionDevice> {
+    fn get(&self, principal: &str) -> Option<BoundDevice> {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        guard.entries.get(principal).map(|d| SessionDevice {
-            udid: d.udid.clone(),
-            label: d.label.clone(),
-            inherited: true,
-        })
+        guard.entries.get(principal).map(|d| BoundDevice { udid: d.udid.clone(), label: d.label.clone() })
     }
 
-    fn set(&self, principal: &str, dev: &SessionDevice) {
+    fn set(&self, principal: &str, dev: &BoundDevice) {
         let changed = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if guard.entries.get(principal).is_some_and(|cur| cur.udid == dev.udid && cur.label == dev.label) {
@@ -247,7 +185,7 @@ pub struct McpServer {
     pub lease: Option<Lease>,
     /// The last device this MCP session observed or acted on; cleared by an explicit `iphone_select_device`.
     /// Prevents blind taps/swipes/inputs from landing on a different phone after an external device switch.
-    session_device: Arc<Mutex<Option<SessionDevice>>>,
+    session_device: Arc<Mutex<DeviceBinding>>,
     /// Shared per-principal device store for HTTP `/mcp` sessions; `None` over stdio.
     principal_devices: Option<Arc<PrincipalDevices>>,
     /// Authenticated principal captured for this HTTP session (non-task calls only).
@@ -260,7 +198,7 @@ impl McpServer {
             socket,
             task,
             lease,
-            session_device: Arc::new(Mutex::new(None)),
+            session_device: Arc::new(Mutex::new(DeviceBinding::default())),
             principal_devices: None,
             principal: Arc::new(Mutex::new(None)),
         }
@@ -271,7 +209,7 @@ impl McpServer {
             socket,
             task: false,
             lease: None,
-            session_device: Arc::new(Mutex::new(None)),
+            session_device: Arc::new(Mutex::new(DeviceBinding::default())),
             principal_devices: Some(principal_devices),
             principal: Arc::new(Mutex::new(None)),
         }
@@ -324,12 +262,19 @@ pub(crate) const HTTP_SSE_KEEP_ALIVE: std::time::Duration = std::time::Duration:
 /// Maximum concurrent Streamable HTTP `/mcp` sessions retained in memory before evicting the least-recently-used one.
 pub const MAX_HTTP_SESSIONS: usize = 64;
 
+/// Maximum number of recently closed task keys remembered to reject late post-end bindings (S4).
+const MAX_CLOSED_TASKS: usize = 256;
+
 #[derive(Debug, Default)]
 struct SessionMeta {
     clock: u64,
     last_used: HashMap<rmcp::transport::streamable_http_server::session::SessionId, u64>,
     by_task: HashMap<String, HashSet<rmcp::transport::streamable_http_server::session::SessionId>>,
     task_of: HashMap<rmcp::transport::streamable_http_server::session::SessionId, Vec<String>>,
+    /// Bounded tombstone set of task keys already closed via `close_task_sessions`, preventing a concurrent `/mcp`
+    /// request that raced with task end from creating an orphan eviction-protected task binding.
+    closed_tasks: HashSet<String>,
+    closed_order: VecDeque<String>,
 }
 
 impl SessionMeta {
@@ -345,26 +290,55 @@ impl SessionMeta {
         self.last_used.insert(id, self.clock);
     }
 
-    fn bind_task(&mut self, session_id: &str, task_key: &str) {
+    fn mark_task_closed(&mut self, task_key: &str) {
+        if self.closed_tasks.insert(task_key.to_owned()) {
+            self.closed_order.push_back(task_key.to_owned());
+            if self.closed_order.len() > MAX_CLOSED_TASKS
+                && let Some(oldest) = self.closed_order.pop_front()
+            {
+                self.closed_tasks.remove(&oldest);
+            }
+        }
+    }
+
+    fn bind_task_keys(&mut self, session_id: &str, task_keys: &[String]) -> bool {
+        if task_keys.iter().any(|k| !k.is_empty() && self.closed_tasks.contains(k.as_str())) {
+            return false;
+        }
         let Some(id) = self.last_used.keys().find(|k| k.as_ref() == session_id).cloned() else {
-            return;
+            return true;
         };
         let keys = self.task_of.entry(id.clone()).or_default();
-        if !keys.iter().any(|k| k == task_key) {
-            keys.push(task_key.to_owned());
+        for task_key in task_keys {
+            if task_key.is_empty() {
+                continue;
+            }
+            if !keys.iter().any(|k| k == task_key) {
+                keys.push(task_key.clone());
+            }
+            self.by_task.entry(task_key.clone()).or_default().insert(id.clone());
         }
-        self.by_task.entry(task_key.to_owned()).or_default().insert(id);
+        if keys.is_empty() {
+            self.task_of.remove(&id);
+        }
+        true
     }
 
     fn take_task_sessions(
         &mut self,
         task_key: &str,
     ) -> Vec<rmcp::transport::streamable_http_server::session::SessionId> {
+        self.mark_task_closed(task_key);
         let Some(ids) = self.by_task.remove(task_key) else {
             return Vec::new();
         };
         let list: Vec<_> = ids.into_iter().collect();
         for id in &list {
+            if let Some(sibling_keys) = self.task_of.get(id).cloned() {
+                for key in sibling_keys {
+                    self.mark_task_closed(&key);
+                }
+            }
             self.remove(id);
         }
         list
@@ -432,7 +406,16 @@ impl BoundedSessionManager {
                 for id in stale {
                     meta.remove(&id);
                 }
-                active_ids.iter().min_by_key(|id| meta.last_used.get(*id).copied().unwrap_or(0)).cloned()
+                // S4: prefer evicting the least-recently-used session that is NOT bound to an active task so quiet
+                // task sessions waiting on human confirmation survive ordinary session churn; fall back to global LRU
+                // only when every live session is bound to a task.
+                active_ids
+                    .iter()
+                    .min_by_key(|id| {
+                        let bound = meta.task_of.get(*id).is_some_and(|keys| !keys.is_empty());
+                        (bound, meta.last_used.get(*id).copied().unwrap_or(0))
+                    })
+                    .cloned()
             };
             let Some(evict) = evict else { return };
             self.meta.lock().unwrap_or_else(|p| p.into_inner()).remove(&evict);
@@ -443,11 +426,37 @@ impl BoundedSessionManager {
     }
 
     /// Associates an active HTTP MCP session with an opaque `task_key` so [`Self::close_task_sessions`] can close it
-    /// immediately when the task ends.
-    pub fn bind_task(&self, session_id: &str, task_key: &str) {
-        if !session_id.is_empty() && !task_key.is_empty() {
-            self.meta.lock().unwrap_or_else(|p| p.into_inner()).bind_task(session_id, task_key);
+    /// immediately when the task ends. Returns `false` without binding if `task_key` was already closed.
+    pub fn bind_task(&self, session_id: &str, task_key: &str) -> bool {
+        if session_id.is_empty() || task_key.is_empty() {
+            return true;
         }
+        self.bind_task_keys(session_id, &[task_key.to_owned()])
+    }
+
+    /// Atomically binds `session_id` to all `task_keys` unless any key has already been closed via
+    /// [`Self::close_task_sessions`], in which case no bindings are recorded and `false` is returned.
+    pub fn bind_task_keys(&self, session_id: &str, task_keys: &[String]) -> bool {
+        if session_id.is_empty() || task_keys.is_empty() {
+            return true;
+        }
+        self.meta.lock().unwrap_or_else(|p| p.into_inner()).bind_task_keys(session_id, task_keys)
+    }
+
+    /// Closes a specific active HTTP MCP session by its string ID, returning `true` if a live session was closed.
+    pub async fn close_session_by_id(&self, session_id: &str) -> bool {
+        if session_id.is_empty() {
+            return false;
+        }
+        let target: rmcp::transport::streamable_http_server::session::SessionId = Arc::from(session_id);
+        let existed = self.inner.sessions.read().await.contains_key(&target);
+        self.meta.lock().unwrap_or_else(|p| p.into_inner()).remove(&target);
+        if existed {
+            let _ =
+                rmcp::transport::streamable_http_server::session::SessionManager::close_session(&self.inner, &target)
+                    .await;
+        }
+        existed
     }
 
     /// Closes all active HTTP MCP sessions bound to `task_key`, returning the number of sessions closed.
@@ -588,8 +597,20 @@ pub struct HttpSessions(Arc<BoundedSessionManager>);
 
 impl HttpSessions {
     /// Associates an active HTTP MCP session ID with an opaque task key (e.g. task ID or hashed task token).
-    pub fn bind_task(&self, session_id: &str, task_key: &str) {
-        self.0.bind_task(session_id, task_key);
+    /// Returns `false` without binding if `task_key` has already been closed.
+    pub fn bind_task(&self, session_id: &str, task_key: &str) -> bool {
+        self.0.bind_task(session_id, task_key)
+    }
+
+    /// Atomically binds `session_id` to all `task_keys` unless any key has already been closed, returning `false`
+    /// without recording partial bindings if closed.
+    pub fn bind_task_keys(&self, session_id: &str, task_keys: &[String]) -> bool {
+        self.0.bind_task_keys(session_id, task_keys)
+    }
+
+    /// Closes a specific active HTTP MCP session by its string ID, returning `true` if it was open.
+    pub async fn close_session(&self, session_id: &str) -> bool {
+        self.0.close_session_by_id(session_id).await
     }
 
     /// Closes all active HTTP MCP sessions bound to `task_key`, returning how many were closed.
@@ -857,7 +878,7 @@ impl McpServer {
             self.clear_session_device();
         } else if observes_controlled_device(&req) && !matches!(resp, Response::Error { .. }) {
             let cur = match resp.device() {
-                Some(d) => Some(SessionDevice::from_response(d)),
+                Some(d) => Some(BoundDevice::from_response(d)),
                 None => self.snapshot_device().await,
             };
             if let Some(cur) = cur
@@ -1049,7 +1070,7 @@ impl McpServer {
         match self.call(&Request::Daemon).await {
             Response::Text { text, .. } => {
                 if let Ok(snapshot) = serde_json::from_str::<ictl_protocol::DaemonSnapshot>(&text)
-                    && let Some(cur) = snapshot_session_device(&snapshot)
+                    && let Some(cur) = BoundDevice::from_snapshot(&snapshot)
                 {
                     self.check_session_device(&cur)?;
                     let endpoint = match snapshot.attachment_endpoint() {
@@ -1085,10 +1106,10 @@ impl McpServer {
         ))
     }
 
-    async fn snapshot_device(&self) -> Option<SessionDevice> {
+    async fn snapshot_device(&self) -> Option<BoundDevice> {
         let Response::Text { text, .. } = self.call(&Request::Daemon).await else { return None };
         let snapshot = serde_json::from_str::<ictl_protocol::DaemonSnapshot>(&text).ok()?;
-        snapshot_session_device(&snapshot)
+        BoundDevice::from_snapshot(&snapshot)
     }
 
     fn verify_or_seed_principal(&self, context: &RequestContext<RoleServer>) -> Result<(), String> {
@@ -1111,10 +1132,7 @@ impl McpServer {
         *p_guard = Some(p.clone());
         drop(p_guard);
         if let Some(inherited) = store.get(&p) {
-            let mut s_guard = self.session_device.lock().unwrap_or_else(|e| e.into_inner());
-            if s_guard.is_none() {
-                *s_guard = Some(inherited);
-            }
+            self.session_device.lock().unwrap_or_else(|e| e.into_inner()).seed_inherited(inherited);
         }
         Ok(())
     }
@@ -1126,45 +1144,33 @@ impl McpServer {
         self.principal.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    fn check_session_device(&self, current: &SessionDevice) -> Result<(), (String, FailureStage)> {
-        let guard = self.session_device.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(prev) = guard.as_ref()
-            && !prev.udid.eq_ignore_ascii_case(&current.udid)
-        {
-            let msg = if prev.inherited {
-                inherited_device_switched_error(&prev.label, &current.label)
-            } else {
-                device_switched_error(&prev.label, &current.label)
-            };
-            return Err((msg, FailureStage::Preflight));
-        }
-        Ok(())
+    fn check_session_device(&self, current: &BoundDevice) -> Result<(), (String, FailureStage)> {
+        self.session_device
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .check_known(current)
+            .map_err(|msg| (msg, FailureStage::Preflight))
     }
 
-    fn bind_session_device(&self, mut current: SessionDevice) {
-        current.inherited = false;
+    fn bind_session_device(&self, current: BoundDevice) {
         if let (Some(store), Some(p)) = (&self.principal_devices, self.current_principal()) {
             store.set(&p, &current);
         }
-        *self.session_device.lock().unwrap_or_else(|p| p.into_inner()) = Some(current);
+        self.session_device.lock().unwrap_or_else(|p| p.into_inner()).bind_known(current);
     }
 
-    fn observe_session_device(&self, mut current: SessionDevice) -> Option<SessionDevice> {
-        current.inherited = false;
+    fn observe_session_device(&self, current: BoundDevice) -> Option<BoundDevice> {
         if let (Some(store), Some(p)) = (&self.principal_devices, self.current_principal()) {
             store.set(&p, &current);
         }
-        let mut guard = self.session_device.lock().unwrap_or_else(|p| p.into_inner());
-        let prev = guard.as_ref().filter(|p| !p.udid.eq_ignore_ascii_case(&current.udid)).cloned();
-        *guard = Some(current);
-        prev
+        self.session_device.lock().unwrap_or_else(|p| p.into_inner()).observe_known(current)
     }
 
     fn clear_session_device(&self) {
         if let (Some(store), Some(p)) = (&self.principal_devices, self.current_principal()) {
             store.clear(&p);
         }
-        *self.session_device.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.session_device.lock().unwrap_or_else(|p| p.into_inner()).clear();
     }
 
     /// 按顺序执行；某一步出错就停，说明是第几步、后面几步没执行。出错时也按 then 附上当前界面，方便看停在哪
@@ -1249,16 +1255,6 @@ pub async fn serve_stdio(socket: PathBuf, lease: Option<Lease>, task_token: Opti
     Ok(())
 }
 
-fn snapshot_session_device(snapshot: &ictl_protocol::DaemonSnapshot) -> Option<SessionDevice> {
-    let dev = snapshot.device.as_ref()?;
-    if dev.udid.is_empty() {
-        return None;
-    }
-    let name = dev.name.trim();
-    let label = if name.is_empty() { dev.udid.clone() } else { format!("{name} ({})", dev.udid) };
-    Some(SessionDevice { udid: dev.udid.clone(), label, inherited: false })
-}
-
 fn observes_controlled_device(req: &Request) -> bool {
     matches!(
         req,
@@ -1275,29 +1271,8 @@ fn observes_controlled_device(req: &Request) -> bool {
     )
 }
 
-fn device_switched_error(previous: &str, current: &str) -> String {
-    ictl_l10n::trf!(
-        "当前控制的设备已从 {previous} 变为 {current}，操作未执行。请先用 iphone_status、iphone_screenshot 或 iphone_list_elements 查看新设备，或用 iphone_select_device 切回原设备",
-        "The controlled device changed from {previous} to {current}; action not sent. Inspect the new device with iphone_status, iphone_screenshot or iphone_list_elements first, or switch back with iphone_select_device"
-    )
-}
-
-fn inherited_device_switched_error(previous: &str, current: &str) -> String {
-    ictl_l10n::trf!(
-        "该令牌上次操作的设备是 {previous}，当前控制的设备已变为 {current}，操作未执行。请先用 iphone_status、iphone_screenshot 或 iphone_list_elements 查看当前设备以确认并更新绑定，或用 iphone_select_device 切回原设备",
-        "This token last acted on {previous}, but the controlled device is now {current}; action not sent. Inspect the current device with iphone_status, iphone_screenshot or iphone_list_elements to confirm and rebind, or switch back with iphone_select_device"
-    )
-}
-
-fn device_switched_notice(previous: &str, current: &str) -> String {
-    ictl_l10n::trf!(
-        "注意：当前控制的设备已从 {previous} 变为 {current}。",
-        "Note: the controlled device changed from {previous} to {current}."
-    )
-}
-
 fn prepend_switch_notice(resp: &mut Response, previous: &str, current: &str) {
-    let notice = device_switched_notice(previous, current);
+    let notice = binding::device_switched_notice(previous, current);
     match resp {
         Response::Text { text, .. } => {
             if text.is_empty() {
@@ -1327,21 +1302,23 @@ mod principal_tests {
         let state_path = tmp.path().join("mcp-devices.json");
         let devices = PrincipalDevices::load(Some(state_path.clone()));
         for i in 0..300usize {
-            devices.set(
-                &format!("fp-{i:03}"),
-                &SessionDevice { udid: format!("UDID-{i}"), label: format!("Dev {i}"), inherited: false },
-            );
+            devices.set(&format!("fp-{i:03}"), &BoundDevice { udid: format!("UDID-{i}"), label: format!("Dev {i}") });
         }
         assert_eq!(devices.state.lock().unwrap().entries.len(), MAX_PRINCIPAL_DEVICES);
         assert_eq!(devices.persist_count.load(Ordering::SeqCst), 300);
         assert!(devices.get("fp-000").is_none(), "oldest entries must be evicted");
         let kept = devices.get("fp-299").expect("newest entries must be retained");
-        assert!(kept.inherited, "values loaded from PrincipalDevices are marked inherited");
+        let mut binding = DeviceBinding::default();
+        binding.seed_inherited(kept);
+        assert!(
+            matches!(binding, DeviceBinding::Known { inherited: true, .. }),
+            "values loaded from PrincipalDevices are marked inherited when seeded"
+        );
         // Setting the exact same device again must not trigger another disk write.
-        devices.set("fp-299", &SessionDevice { udid: "UDID-299".into(), label: "Dev 299".into(), inherited: false });
+        devices.set("fp-299", &BoundDevice { udid: "UDID-299".into(), label: "Dev 299".into() });
         assert_eq!(devices.persist_count.load(Ordering::SeqCst), 300, "unchanged set must skip persisting to disk");
         // Changing the device (or label) must persist.
-        devices.set("fp-299", &SessionDevice { udid: "UDID-299B".into(), label: "Dev 299B".into(), inherited: false });
+        devices.set("fp-299", &BoundDevice { udid: "UDID-299B".into(), label: "Dev 299B".into() });
         assert_eq!(devices.persist_count.load(Ordering::SeqCst), 301);
 
         let reloaded = PrincipalDevices::load(Some(state_path.clone()));

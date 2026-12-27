@@ -4,12 +4,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::bail;
-use ictl_daemon::protocol::Request;
+use ictl_protocol::Request;
 
 use crate::Cli;
 use crate::account::login;
 use crate::client::{account_dir, ask, devices_dir, print_text, snapshot, target_device};
-use ictl_daemon::protocol::{Response, SetupStepKind};
+use ictl_protocol::{Response, SetupStepKind};
 
 /// 每隔 `every` 检查一次，直到 `check` 返回 true 或超时
 pub(crate) async fn wait_until<F, Fut>(timeout: Duration, every: Duration, mut check: F) -> bool
@@ -117,7 +117,7 @@ pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<String> {
 
     // iOS 27 起默认原生控制：不用 WDA，也就不用 Apple ID 和签名（ICTL_IOS_BACKEND=wda 时照旧）
     let backend =
-        ictl_daemon::config::IosBackend::parse(std::env::var(ictl_daemon::protocol::env::IOS_BACKEND).ok().as_deref());
+        ictl_daemon::config::IosBackend::parse(std::env::var(ictl_protocol::env::IOS_BACKEND).ok().as_deref());
     if backend.drives_natively(Some(&target)) {
         native_setup(socket, &device.udid).await?;
         return Ok(device.udid);
@@ -206,12 +206,12 @@ pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<String> {
 }
 
 /// Returns whether snapshot `s` belongs to `udid` (matched case-insensitively, or with no device UDID populated yet).
-fn snapshot_device_is(s: &ictl_daemon::Snapshot, udid: &str) -> bool {
+fn snapshot_device_is(s: &ictl_protocol::DaemonSnapshot, udid: &str) -> bool {
     s.device.as_ref().is_none_or(|d| d.udid.eq_ignore_ascii_case(udid))
 }
 
 /// Returns whether snapshot `s` reports `Ready` for `udid`.
-fn snapshot_ready_for(s: &ictl_daemon::Snapshot, udid: &str) -> bool {
+fn snapshot_ready_for(s: &ictl_protocol::DaemonSnapshot, udid: &str) -> bool {
     s.state == ictl_daemon::machine::DeviceState::Ready && snapshot_device_is(s, udid)
 }
 
@@ -293,8 +293,9 @@ async fn native_setup(socket: &Path, udid: &str) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    fn snapshot_with(state: ictl_daemon::machine::DeviceState, udid: Option<&str>) -> ictl_daemon::Snapshot {
-        let mut s: ictl_daemon::Snapshot = serde_json::from_value(serde_json::json!({ "state": state })).unwrap();
+    fn snapshot_with(state: ictl_daemon::machine::DeviceState, udid: Option<&str>) -> ictl_protocol::DaemonSnapshot {
+        let mut s: ictl_protocol::DaemonSnapshot =
+            serde_json::from_value(serde_json::json!({ "state": state })).unwrap();
         s.device = udid.map(|u| ictl_device::DeviceInfo { udid: u.to_owned(), ..Default::default() });
         s
     }

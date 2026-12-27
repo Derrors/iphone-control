@@ -142,6 +142,10 @@ impl AccountDir {
     /// `login --reprovision-anisette`: the anisette state is discarded and provisioned again with the configured
     /// address, under the account lock
     pub async fn reprovision_anisette(&self) -> Result<()> {
+        if let Some(ca) = &self.anisette_ca {
+            omnisette::remote_anisette_v3::validate_ca_pem(ca)
+                .map_err(|e| SignError::from(plume_core::Error::Anisette(e)))?;
+        }
         crate::restrict_dir(&self.dir)?;
         let _lock = self.lock().await?;
         omnisette::state_file::discard(&self.dir).await.map_err(|e| SignError::Transient(e.to_string()))?;
@@ -237,6 +241,7 @@ mod tests {
             AccountDir {
                 dir: dir.path().to_path_buf(),
                 anisette_url: Some("https://ani.example.com".into()),
+                anisette_ca: None,
                 require_known_origin,
             },
             dir,

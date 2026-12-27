@@ -43,4 +43,5 @@ ictl-fs = { workspace = true, features = ["test-hooks"] }
 ictl-imaging = { workspace = true, features = ["test-hooks"] }
 ictl-tasks = { workspace = true, features = ["test-hooks"] }
 ictl-wda = { workspace = true, features = ["test-hooks"] }
+rustls.workspace = true
 tempfile.workspace = true

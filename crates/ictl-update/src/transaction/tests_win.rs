@@ -70,7 +70,7 @@ impl Services for Fake {
         assert!(same_file(&process_path(pid)?, &self.binary));
         let end = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
-            if let Ok(s) = crate::daemon_snapshot(&self.socket).await {
+            if let Ok(s) = ictl_protocol::daemon_snapshot(&self.socket).await {
                 ensure!(s.version.as_deref() == Some(version) && s.pid == Some(pid), "another version answers");
                 return Ok(());
             }
@@ -133,7 +133,7 @@ async fn a_program_that_runs_is_replaced_and_put_back() {
         replace(&store, &host, old, new.clone(), &next, false).await.unwrap();
         fs::remove_file(&next).unwrap();
         assert_eq!(digest(&bin).unwrap(), new.sha256);
-        assert_eq!(crate::daemon_snapshot(&host.socket).await.unwrap().version.as_deref(), Some(version));
+        assert_eq!(ictl_protocol::daemon_snapshot(&host.socket).await.unwrap().version.as_deref(), Some(version));
         assert!(!store.journal().exists());
         old = new;
     }
@@ -144,7 +144,7 @@ async fn a_program_that_runs_is_replaced_and_put_back() {
     let broken = receipt(&bin, "0.2.3", &next);
     assert!(replace(&store, &host, old.clone(), broken, &next, false).await.is_err());
     assert_eq!(digest(&bin).unwrap(), old.sha256);
-    assert_eq!(crate::daemon_snapshot(&host.socket).await.unwrap().version.as_deref(), Some("0.2.2"));
+    assert_eq!(ictl_protocol::daemon_snapshot(&host.socket).await.unwrap().version.as_deref(), Some("0.2.2"));
     assert_eq!(outcome(&bin).unwrap().unwrap().status, "restored");
     drop(store);
 
@@ -178,7 +178,7 @@ async fn an_update_killed_between_its_renames_is_recovered() {
     let host = Fake { socket: base.join("daemon.sock"), binary: bin.clone(), child: RefCell::default() };
     let tx = read_json(&store.journal()).unwrap().unwrap();
     resume(&store, &host, &tx).await.unwrap();
-    assert_eq!(crate::daemon_snapshot(&host.socket).await.unwrap().version.as_deref(), Some("0.2.0"));
+    assert_eq!(ictl_protocol::daemon_snapshot(&host.socket).await.unwrap().version.as_deref(), Some("0.2.0"));
     assert!(!store.journal().exists());
 }
 
@@ -215,4 +215,67 @@ fn a_command_is_known_after_paths_with_spaces() {
     assert!(!idles_without_lease(r#""D:\My Apps\iphone-control.exe" viewer"#));
     assert_eq!(words(r#""D:\My Apps\iphone-control.exe" --instance two service run daemon"#), ["service", "run"]);
     assert_eq!(words(r#"D:\iphone-control.exe task run "do service run x""#), ["task", "run"]);
+}
+
+/// Even under an install folder whose inherited ACL allows Everyone to read (`RX`), the updater state and staging
+/// directories are created with protected private DACLs; a pre-existing tampered writable state directory is refused.
+#[test]
+fn store_open_and_stage_close_permissive_parent_acl() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = crate::canonical(dir.path()).unwrap();
+    assert!(
+        Command::new("icacls").arg(&base).args(["/grant", "*S-1-1-0:(OI)(CI)RX"]).output().unwrap().status.success()
+    );
+    let bin = base.join(crate::PROGRAM);
+    fs::write(&bin, "").unwrap();
+    let assert_private = |p: &Path| {
+        let f = ictl_fs::unixfs::open_no_follow(fs::OpenOptions::new().read(true), ictl_fs::unixfs::O_DIRECTORY, p)
+            .unwrap();
+        assert!(ictl_fs::win_acl::only_mine_to_write(&f).unwrap(), "{}", p.display());
+        drop(f);
+        assert!(!ictl_fs::win_acl::make_private(p).unwrap(), "{}", p.display());
+    };
+
+    let store = Store::open(&bin, base.join("receipt.json")).unwrap();
+    let state = store.dir.clone();
+    let stage = store.stage().unwrap();
+    assert_private(&state);
+    assert_private(&stage);
+    drop(store);
+
+    assert!(Command::new("icacls").arg(&state).args(["/grant", "*S-1-1-0:M"]).output().unwrap().status.success());
+    assert!(Store::open(&bin, base.join("receipt.json")).is_err(), "tampered writable state dir must be refused");
+}
+
+/// On Windows, `check_windows_clients` verifies both the participating supervisor PID record and `same_file` via
+/// `process_path(pid)`, refusing unrecorded `service run` processes and supervisors running another installation.
+#[test]
+fn windows_check_clients_verifies_same_file_and_supervisor_pid() {
+    fn owns(binary: &Path) -> impl Fn(u32) -> bool + '_ {
+        move |pid: u32| process_path(pid).is_ok_and(|p| same_file(&p, binary))
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let my_pid = std::process::id();
+    let my_exe = std::env::current_exe().unwrap();
+    let other_exe = dir.path().join("other-install.exe");
+    fs::write(&other_exe, b"other").unwrap();
+
+    let svc_clients = vec![(my_pid, format!("\"{}\" service run daemon", my_exe.display()))];
+
+    // Participating supervisor running the target binary: allowed.
+    assert!(check_windows_clients(&svc_clients, 0, None, &[], &[my_pid], owns(&my_exe)).is_ok());
+
+    // Unrecorded `service run` (even from the exact same binary): refused.
+    let err = check_windows_clients(&svc_clients, 0, None, &[], &[], owns(&my_exe)).unwrap_err();
+    assert!(err.to_string().contains(&my_pid.to_string()), "{err}");
+
+    // Supervisor running a different executable (`same_file` false): refused.
+    let err = check_windows_clients(&svc_clients, 0, None, &[], &[my_pid], owns(&other_exe)).unwrap_err();
+    assert!(err.to_string().contains(&my_pid.to_string()), "{err}");
+
+    // Non-`service run` command on the same binary and PID: refused.
+    let viewer_clients = vec![(my_pid, format!("\"{}\" viewer", my_exe.display()))];
+    let err = check_windows_clients(&viewer_clients, 0, None, &[], &[my_pid], owns(&my_exe)).unwrap_err();
+    assert!(err.to_string().contains(&my_pid.to_string()), "{err}");
 }

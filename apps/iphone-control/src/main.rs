@@ -12,8 +12,8 @@ use bridge::wda_bridge;
 use clap::{Parser, Subcommand};
 use client::print_text;
 use ictl_daemon::config::env as env_nonempty;
-use ictl_daemon::protocol::{self, Request};
 use ictl_fs::procgroup;
+use ictl_protocol::{self as protocol, Request};
 use ictl_update::{self as update, envfile, report_daemon, schedule, service, shell_quote};
 use ictl_viewer::{self as viewer, agent};
 use service_cmd::service_cmd;
@@ -38,13 +38,13 @@ mod task;
 mod viewer_cmd;
 
 #[derive(Parser)]
-#[command(name = "iphone-control", version, about = ictl_l10n::tr!("在 Linux 或 macOS 上控制 iPhone，并提供 MCP 工具", "Control an iPhone from Linux or macOS, with MCP tools"))]
+#[command(name = "iphone-control", version, about = ictl_l10n::tr!("在 Linux、macOS 或 Windows 上控制 iPhone，并提供 MCP 工具", "Control an iPhone from Linux, macOS or Windows, with MCP tools"))]
 struct Cli {
-    #[arg(help = ictl_l10n::tr!("数据根目录（账号、描述文件、日志等）。默认：root 是 /var/lib/iphone-control，普通用户是 ~/.local/share/iphone-control", "Data directory (account, provisioning profiles, logs, ...). Default: /var/lib/iphone-control for root, ~/.local/share/iphone-control for a regular user"))]
-    #[arg(long, env = ictl_daemon::protocol::env::DATA_DIR, default_value_os_t = protocol::default_data_dir())]
+    #[arg(help = ictl_l10n::tr!("数据根目录（账号、描述文件、日志等）。默认：普通用户是 ~/.local/share/iphone-control（Windows 为 %USERPROFILE%\\.local\\share\\iphone-control），root 是 /var/lib/iphone-control", "Data directory (account, provisioning profiles, logs, ...). Default: ~/.local/share/iphone-control (%USERPROFILE%\\.local\\share\\iphone-control on Windows) for a regular user, /var/lib/iphone-control for root"))]
+    #[arg(long, env = ictl_protocol::env::DATA_DIR, default_value_os_t = protocol::default_data_dir())]
     data_dir: PathBuf,
-    #[arg(help = ictl_l10n::tr!("守护进程控制接口。默认：root 是 /run/iphone-control/ctl.sock，普通用户是 $XDG_RUNTIME_DIR/iphone-control/ctl.sock", "Daemon control socket. Default: /run/iphone-control/ctl.sock for root, $XDG_RUNTIME_DIR/iphone-control/ctl.sock for a regular user"))]
-    #[arg(long, env = ictl_daemon::protocol::env::SOCKET, default_value_os_t = protocol::default_socket())]
+    #[arg(help = ictl_l10n::tr!("守护进程控制接口（Windows 上为命名管道）。默认：普通用户是 $XDG_RUNTIME_DIR/iphone-control/ctl.sock（无该变量及 Windows 在数据目录下），root 是 /run/iphone-control/ctl.sock", "Daemon control socket (named pipe on Windows). Default: $XDG_RUNTIME_DIR/iphone-control/ctl.sock (in the data directory when unset or on Windows) for a regular user, /run/iphone-control/ctl.sock for root"))]
+    #[arg(long, env = ictl_protocol::env::SOCKET, default_value_os_t = protocol::default_socket())]
     socket: PathBuf,
     /// Read off the raw arguments before the settings are, with IPHONE_CONTROL_INSTANCE ([`invocation`]); here so
     /// clap takes it and lists it
@@ -71,13 +71,13 @@ enum Command {
         #[command(subcommand)]
         action: Option<UpdateAction>,
     },
-    #[command(about = ictl_l10n::tr!("常驻守护进程（安装时装成用户服务：macOS 是 launchd，Linux 是 systemd；也可以手动启动）", "The long-running daemon (installed as a user service: launchd on macOS, systemd on Linux; can also be started by hand)"))]
+    #[command(about = ictl_l10n::tr!("常驻守护进程（安装时装成用户服务：macOS 是 launchd，Linux 是 systemd，Windows 是任务计划程序；也可以手动启动）", "The long-running daemon (installed as a user service: launchd on macOS, systemd on Linux, Task Scheduler on Windows; can also be started by hand)"))]
     Daemon,
     #[command(about = ictl_l10n::tr!("MCP stdio 服务（由 agent 拉起）。--url（或 IPHONE_CONTROL_URL）时转接另一台机器的控制台 /mcp：给只能填命令的 MCP 客户端用", "MCP stdio server (started by the agent). With --url (or IPHONE_CONTROL_URL), a bridge to another machine's viewer /mcp, for MCP clients that only start a command"))]
     Mcp {
-        #[arg(long, value_name = "URL", env = ictl_daemon::protocol::env::URL, help = ictl_l10n::tr!("手机接在另一台机器上：那台机器的控制台地址。有任务口令（IPHONE_CONTROL_TASK_TOKEN）就只带它，否则用 IPHONE_CONTROL_VIEWER_TOKEN 登录；task run --url 启动的命令会自动设好", "The phone is on another machine: that machine's viewer. With a task's token (IPHONE_CONTROL_TASK_TOKEN) only that is sent, otherwise the login from IPHONE_CONTROL_VIEWER_TOKEN; a command under task run --url has it set already"))]
+        #[arg(long, value_name = "URL", env = ictl_protocol::env::URL, help = ictl_l10n::tr!("手机接在另一台机器上：那台机器的控制台地址。有任务口令（IPHONE_CONTROL_TASK_TOKEN）就只带它，否则用 IPHONE_CONTROL_VIEWER_TOKEN 登录；task run --url 启动的命令会自动设好", "The phone is on another machine: that machine's viewer. With a task's token (IPHONE_CONTROL_TASK_TOKEN) only that is sent, otherwise the login from IPHONE_CONTROL_VIEWER_TOKEN; a command under task run --url has it set already"))]
         url: Option<String>,
-        #[arg(long, value_name = "PEM", env = ictl_daemon::protocol::env::CA, help = ictl_l10n::tr!("--url 是本机生成的自签证书时，信任这张证书", "With --url and a self-signed certificate: trust it"))]
+        #[arg(long, value_name = "PEM", env = ictl_protocol::env::CA, help = ictl_l10n::tr!("--url 是本机生成的自签证书时，信任这张证书", "With --url and a self-signed certificate: trust it"))]
         ca: Option<PathBuf>,
         /// The task's token, from this file instead of IPHONE_CONTROL_TASK_TOKEN: the control page starts its agent's
         /// MCP server this way, so the token isn't on a command line every user can read
@@ -111,7 +111,7 @@ enum Command {
         #[arg(long)]
         reconfigure: bool,
     },
-    #[command(about = ictl_l10n::tr!("后台服务（macOS 是 launchd，Linux 是 systemd 用户服务）：install / uninstall / start / stop / restart / status", "The background service (launchd on macOS, a systemd user service on Linux): install / uninstall / start / stop / restart / status"))]
+    #[command(about = ictl_l10n::tr!("后台服务（macOS 是 launchd，Linux 是 systemd 用户服务，Windows 是任务计划程序）：install / uninstall / start / stop / restart / status", "The background service (launchd on macOS, a systemd user service on Linux, Task Scheduler on Windows): install / uninstall / start / stop / restart / status"))]
     Service {
         #[command(subcommand)]
         action: ServiceAction,
@@ -162,29 +162,29 @@ enum Command {
     },
     #[command(about = ictl_l10n::tr!("浏览器里的控制台：实时画面上直接操作手机、看设备状态，把任务交给本机的 Claude Code 或 Codex 执行。默认只开在 127.0.0.1（--lan 也对局域网开放，走 HTTPS），要用令牌登录（iphone-control viewer token），操作都经守护进程（不开控制台时不监听任何端口）", "Control page in a browser: act on the live screen, see the device's state, and hand tasks to a local Claude Code or Codex. Serves 127.0.0.1 by default (--lan opens it to the local network too, over HTTPS), behind a login token (iphone-control viewer token); every action goes through the daemon (without the viewer no port is opened)"))]
     Viewer {
-        #[arg(long, env = ictl_daemon::protocol::env::VIEWER_PORT, default_value_t = 8200)]
+        #[arg(long, env = ictl_protocol::env::VIEWER_PORT, default_value_t = 8200)]
         port: u16,
         // from the settings file as 1/0, yes/no, on/off or true/false (a plain flag's parser only takes true/false)
-        #[arg(long, env = ictl_daemon::protocol::env::VIEWER_LAN, value_parser = clap::builder::BoolishValueParser::new(), help = ictl_l10n::tr!("也对局域网开放（同一个端口，局域网里用 HTTPS，要令牌登录：iphone-control viewer token），只接受局域网地址来的连接", "Also open to the local network (same port, HTTPS there, login with the token: iphone-control viewer token); only connections from local-network addresses"))]
+        #[arg(long, env = ictl_protocol::env::VIEWER_LAN, value_parser = clap::builder::BoolishValueParser::new(), help = ictl_l10n::tr!("也对局域网开放（同一个端口，局域网里用 HTTPS，要令牌登录：iphone-control viewer token），只接受局域网地址来的连接", "Also open to the local network (same port, HTTPS there, login with the token: iphone-control viewer token); only connections from local-network addresses"))]
         lan: bool,
-        #[arg(long = "lan-host", value_name = "HOST", env = ictl_daemon::protocol::env::VIEWER_LAN_HOSTS, value_delimiter = ',', help = ictl_l10n::tr!("--lan 时还认可的主机名（可写多次）；本机主机名、<主机名>.local 和各网卡 IP 已自动认可", "With --lan, another host name the page answers to (repeatable); this machine's name, <name>.local and its addresses are already accepted"))]
+        #[arg(long = "lan-host", value_name = "HOST", env = ictl_protocol::env::VIEWER_LAN_HOSTS, value_delimiter = ',', help = ictl_l10n::tr!("--lan 时还认可的主机名（可写多次）；本机主机名、<主机名>.local 和各网卡 IP 已自动认可", "With --lan, another host name the page answers to (repeatable); this machine's name, <name>.local and its addresses are already accepted"))]
         lan_hosts: Vec<String>,
-        #[arg(long, value_enum, env = ictl_daemon::protocol::env::VIEWER_TLS, default_value = "auto", help = ictl_l10n::tr!("HTTPS（同一个端口，本机仍可用 http://127.0.0.1）：auto 在 --lan 或给了证书时开启；on、off", "HTTPS (same port; http://127.0.0.1 still works on this machine): auto turns it on with --lan or a certificate; on, off"))]
+        #[arg(long, value_enum, env = ictl_protocol::env::VIEWER_TLS, default_value = "auto", help = ictl_l10n::tr!("HTTPS（同一个端口，本机仍可用 http://127.0.0.1）：auto 在 --lan 或给了证书时开启；on、off", "HTTPS (same port; http://127.0.0.1 still works on this machine): auto turns it on with --lan or a certificate; on, off"))]
         tls: viewer::tls::Mode,
-        #[arg(long = "tls-cert", value_name = "PEM", env = ictl_daemon::protocol::env::VIEWER_TLS_CERT, requires = "tls_key", help = ictl_l10n::tr!("自己的证书（PEM，可带证书链），比如 mkcert 或 tailscale cert 生成的；不给就用本机生成的自签证书", "Your own certificate (PEM, chain allowed), such as one from mkcert or tailscale cert; without it a self-signed one made on this machine"))]
+        #[arg(long = "tls-cert", value_name = "PEM", env = ictl_protocol::env::VIEWER_TLS_CERT, requires = "tls_key", help = ictl_l10n::tr!("自己的证书（PEM，可带证书链），比如 mkcert 或 tailscale cert 生成的；不给就用本机生成的自签证书", "Your own certificate (PEM, chain allowed), such as one from mkcert or tailscale cert; without it a self-signed one made on this machine"))]
         tls_cert: Option<PathBuf>,
-        #[arg(long = "tls-key", value_name = "PEM", env = ictl_daemon::protocol::env::VIEWER_TLS_KEY, requires = "tls_cert", help = ictl_l10n::tr!("--tls-cert 的私钥（PEM）", "The private key of --tls-cert (PEM)"))]
+        #[arg(long = "tls-key", value_name = "PEM", env = ictl_protocol::env::VIEWER_TLS_KEY, requires = "tls_cert", help = ictl_l10n::tr!("--tls-cert 的私钥（PEM）", "The private key of --tls-cert (PEM)"))]
         tls_key: Option<PathBuf>,
-        #[arg(long, env = ictl_daemon::protocol::env::VIEWER_MCP, value_name = "on|off", default_value = "on", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), help = ictl_l10n::tr!("同一个端口上的 MCP（HTTP）：/mcp，本机和（--lan 时）局域网的客户端用 URL 接入；off 关掉", "MCP over HTTP on the same port: /mcp, for clients on this machine and (with --lan) the local network that connect by URL; off turns it off"))]
+        #[arg(long, env = ictl_protocol::env::VIEWER_MCP, value_name = "on|off", default_value = "on", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), help = ictl_l10n::tr!("同一个端口上的 MCP（HTTP）：/mcp，本机和（--lan 时）局域网的客户端用 URL 接入；off 关掉", "MCP over HTTP on the same port: /mcp, for clients on this machine and (with --lan) the local network that connect by URL; off turns it off"))]
         mcp: bool,
         #[command(subcommand)]
         action: Option<ViewerAction>,
     },
     #[command(about = ictl_l10n::tr!("AI 任务：在任务里运行外部 agent（task run），查看、暂停、接管、停止、确认任务", "AI tasks: run an external agent in a task (task run); list, pause, take over, stop and confirm tasks"))]
     Task {
-        #[arg(long, global = true, value_name = "URL", env = ictl_daemon::protocol::env::URL, help = ictl_l10n::tr!("手机接在另一台机器上：那台机器的控制台地址，比如 https://192.168.1.5:8200；登录令牌放在 IPHONE_CONTROL_VIEWER_TOKEN 里（task finish 用任务口令）", "The phone is on another machine: that machine's viewer, such as https://192.168.1.5:8200; the login token goes in IPHONE_CONTROL_VIEWER_TOKEN (task finish uses the task's token)"))]
+        #[arg(long, global = true, value_name = "URL", env = ictl_protocol::env::URL, help = ictl_l10n::tr!("手机接在另一台机器上：那台机器的控制台地址，比如 https://192.168.1.5:8200；登录令牌放在 IPHONE_CONTROL_VIEWER_TOKEN 里（task finish 用任务口令）", "The phone is on another machine: that machine's viewer, such as https://192.168.1.5:8200; the login token goes in IPHONE_CONTROL_VIEWER_TOKEN (task finish uses the task's token)"))]
         url: Option<String>,
-        #[arg(long, global = true, value_name = "PEM", env = ictl_daemon::protocol::env::CA, help = ictl_l10n::tr!("--url 是本机生成的自签证书时，信任这张证书（那台机器上的 viewer-tls/cert.pem）", "With --url and a self-signed certificate made there: trust it (viewer-tls/cert.pem on that machine)"))]
+        #[arg(long, global = true, value_name = "PEM", env = ictl_protocol::env::CA, help = ictl_l10n::tr!("--url 是本机生成的自签证书时，信任这张证书（那台机器上的 viewer-tls/cert.pem）", "With --url and a self-signed certificate made there: trust it (viewer-tls/cert.pem on that machine)"))]
         ca: Option<PathBuf>,
         #[command(subcommand)]
         action: task::TaskAction,
@@ -384,15 +384,18 @@ fn build_runtime(command: Option<&Command>) -> std::io::Result<tokio::runtime::R
 /// once the settings are loaded): the root options `--instance`, `--socket`, `--data-dir` (either form), and `mcp
 /// --local` or `--task-token-file` (or `=FILE`). Not taken for an argument of another command that happens to read the
 /// same (a prompt of `task run`), and arguments that aren't UTF-8 are read too
-fn invocation(args: impl IntoIterator<Item = std::ffi::OsString>) -> ictl_daemon::instance::Invocation {
-    let mut inv = ictl_daemon::instance::Invocation::default();
+fn invocation(args: impl IntoIterator<Item = std::ffi::OsString>) -> ictl_protocol::instance::Invocation {
+    let mut inv = ictl_protocol::instance::Invocation::default();
     let mut args = args.into_iter();
     let mut command = None;
     while let Some(arg) = args.next() {
         let b = arg.as_encoded_bytes();
         let (name, value) = match b.iter().position(|c| *c == b'=') {
             Some(i) if b.starts_with(b"--") => {
-                (&b[..i], Some(std::ffi::OsString::from(String::from_utf8_lossy(&b[i + 1..]).into_owned())))
+                // SAFETY: `b` comes from `OsStr::as_encoded_bytes()` and `b[i] == b'='` is an ASCII byte boundary,
+                // so the suffix `&b[i + 1..]` is guaranteed to be a valid encoded `OsStr` on every platform.
+                let val = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&b[i + 1..]) }.to_os_string();
+                (&b[..i], Some(val))
             }
             _ => (b, None),
         };
@@ -508,7 +511,7 @@ fn read_task_token(f: &std::path::Path) -> anyhow::Result<String> {
 async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
     let quiet = matches!(cli.command, Some(Command::Mcp { .. }));
     // ICTL_LOG 留空（配置文件里常见的 `ICTL_LOG=`）当作没设；原来空值会生成一个什么都不放行的过滤器
-    let filter = env_nonempty(ictl_daemon::protocol::env::LOG)
+    let filter = env_nonempty(ictl_protocol::env::LOG)
         .and_then(|v| tracing_subscriber::EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| {
             tracing_subscriber::EnvFilter::new(if quiet { "warn" } else { "info,idevice=warn,apple_codesign=warn" })
@@ -525,7 +528,7 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
     // `instance add/remove` must acquire `registry.lock` before `maintenance::shared()` (same order as `fleet`
     // takes `registry.lock` -> `maintenance::exclusive()`), so `Command::Instance` handles maintenance locking itself.
     let _client = if takes_startup_maintenance_lock(cli.command.as_ref()) {
-        Some(ictl_daemon::maintenance::shared()?)
+        Some(ictl_protocol::maintenance::shared()?)
     } else {
         None
     };
@@ -554,7 +557,7 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         Command::Mcp { url: Some(url), ca, .. } => mcp_bridge::run(&url, ca.as_deref()).await,
         Command::Mcp { url: None, task_token_file, .. } => {
             let token = task_token_file.as_deref().map(read_task_token).transpose()?;
-            ictl_mcp::serve_stdio(cli.socket, Some(ictl_daemon::maintenance::shared), token).await
+            ictl_mcp::serve_stdio(cli.socket, Some(ictl_protocol::maintenance::shared), token).await
         }
         Command::McpConfig => {
             println!("{}", mcp_config(&cli.socket, named.as_deref())?);
@@ -567,7 +570,7 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         Command::Instance { action } => instance_cmd::run(&cli.socket, named.as_deref(), action).await,
         Command::Doctor { raw: true } => print_text(&cli.socket, Request::Doctor).await,
         Command::Doctor { raw: false } => match client::ask(&cli.socket, Request::Doctor).await {
-            Ok(ictl_daemon::protocol::Response::Text { text, .. }) => {
+            Ok(ictl_protocol::Response::Text { text, .. }) => {
                 let (redacted, changed) = ictl_daemon::doctor::redact_report(&text);
                 println!("{redacted}");
                 if changed {
@@ -581,11 +584,11 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
                 }
                 Ok(())
             }
-            Ok(ictl_daemon::protocol::Response::Error { message, .. }) => {
+            Ok(ictl_protocol::Response::Error { message, .. }) => {
                 let (redacted, _) = ictl_daemon::doctor::redact_report(&message);
                 bail!("{redacted}");
             }
-            Ok(ictl_daemon::protocol::Response::Image { caption, .. }) => {
+            Ok(ictl_protocol::Response::Image { caption, .. }) => {
                 let (redacted, _) = ictl_daemon::doctor::redact_report(&caption);
                 println!("{redacted}");
                 Ok(())
@@ -642,7 +645,7 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         Command::Task { url, ca, action } => task::run(&cli.socket, url, ca, action).await,
         #[cfg(feature = "debug-cmds")]
         Command::Debug(args) => {
-            debug::run(&cli.data_dir, env_nonempty(ictl_daemon::protocol::env::UDID).as_deref(), args).await
+            debug::run(&cli.data_dir, env_nonempty(ictl_protocol::env::UDID).as_deref(), args).await
         }
         Command::NotifyTest { event } => notify_test(&cli.socket, &cli.data_dir, event.as_deref()).await,
     }
@@ -741,13 +744,13 @@ mod tests {
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.args(["--exact", test_name, "--test-threads=1"])
             .env("ICTL_TEST_CLI_ENV_CASE", "1")
-            .env_remove(ictl_daemon::protocol::env::URL)
-            .env_remove(ictl_daemon::protocol::env::DATA_DIR)
-            .env_remove(ictl_daemon::protocol::env::INSTANCE)
-            .env_remove(ictl_daemon::protocol::env::INSTANCE_ID)
-            .env_remove(ictl_daemon::protocol::env::VIEWER_LAN)
-            .env_remove(ictl_daemon::protocol::env::VIEWER_PORT)
-            .env_remove(ictl_daemon::protocol::env::VIEWER_LAN_HOSTS)
+            .env_remove(ictl_protocol::env::URL)
+            .env_remove(ictl_protocol::env::DATA_DIR)
+            .env_remove(ictl_protocol::env::INSTANCE)
+            .env_remove(ictl_protocol::env::INSTANCE_ID)
+            .env_remove(ictl_protocol::env::VIEWER_LAN)
+            .env_remove(ictl_protocol::env::VIEWER_PORT)
+            .env_remove(ictl_protocol::env::VIEWER_LAN_HOSTS)
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_CONFIG_HOME");
         for &(k, v) in envs {
@@ -778,11 +781,11 @@ mod tests {
             run_isolated_cli_env_case("tests::the_remote_viewer_from_a_flag_or_the_environment", &[]);
             run_isolated_cli_env_case(
                 "tests::the_remote_viewer_from_a_flag_or_the_environment",
-                &[(ictl_daemon::protocol::env::URL, "https://b:2")],
+                &[(ictl_protocol::env::URL, "https://b:2")],
             );
             return;
         }
-        if std::env::var_os(ictl_daemon::protocol::env::URL).is_none() {
+        if std::env::var_os(ictl_protocol::env::URL).is_none() {
             assert_eq!(task(&["i", "task", "pause", "abc"]), None);
             assert_eq!(mcp(&["i", "mcp"]), None, "the local stdio server, as before");
             assert_eq!(task(&["i", "task", "--url", "https://a:1", "pause", "abc"]).as_deref(), Some("https://a:1"));
@@ -806,20 +809,18 @@ mod tests {
     fn viewer_settings_from_the_environment() {
         use clap::Parser;
         if std::env::var_os("ICTL_TEST_CLI_ENV_CASE").is_none() {
-            let base = [
-                (ictl_daemon::protocol::env::VIEWER_PORT, "8202"),
-                (ictl_daemon::protocol::env::VIEWER_LAN_HOSTS, "nas.example,nas2"),
-            ];
+            let base =
+                [(ictl_protocol::env::VIEWER_PORT, "8202"), (ictl_protocol::env::VIEWER_LAN_HOSTS, "nas.example,nas2")];
             for v in ["1", "yes", "on", "true", "0", "no", "off", "false"] {
                 run_isolated_cli_env_case(
                     "tests::viewer_settings_from_the_environment",
-                    &[base[0], base[1], (ictl_daemon::protocol::env::VIEWER_LAN, v)],
+                    &[base[0], base[1], (ictl_protocol::env::VIEWER_LAN, v)],
                 );
             }
             run_isolated_cli_env_case("tests::viewer_settings_from_the_environment", &base);
             return;
         }
-        let lan_env = std::env::var(ictl_daemon::protocol::env::VIEWER_LAN).ok();
+        let lan_env = std::env::var(ictl_protocol::env::VIEWER_LAN).ok();
         let want_lan = matches!(lan_env.as_deref(), Some("1" | "yes" | "on" | "true"));
         match super::Cli::try_parse_from(["iphone-control", "viewer"]).map(|c| c.command) {
             Ok(Some(super::Command::Viewer { port, lan, lan_hosts, action: None, .. })) => {
@@ -965,6 +966,29 @@ mod tests {
         assert!(super::invocation(odd).local);
     }
 
+    /// `--socket=` and `--data-dir=` preserve non-UTF-8 Unix path bytes losslessly (no `from_utf8_lossy` U+FFFD).
+    #[cfg(unix)]
+    #[test]
+    fn socket_and_data_dir_equals_preserve_non_utf8_bytes_losslessly() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let raw_sock = b"/tmp/ictl-\xff-dir/ctl.sock";
+        let raw_data = b"/tmp/ictl-\xfe-data";
+        let mut sock_arg = b"--socket=".to_vec();
+        sock_arg.extend_from_slice(raw_sock);
+        let mut data_arg = b"--data-dir=".to_vec();
+        data_arg.extend_from_slice(raw_data);
+
+        let inv = super::invocation(vec![
+            OsString::from_vec(sock_arg),
+            OsString::from_vec(data_arg),
+            OsString::from("status"),
+        ]);
+        assert_eq!(inv.socket.as_deref().unwrap().as_os_str().as_bytes(), raw_sock);
+        assert_eq!(inv.data_dir.as_deref().unwrap().as_os_str().as_bytes(), raw_data);
+    }
+
     /// The root options that decide which settings are read, in either form; none after the command
     #[test]
     fn the_instance_and_socket_are_read_before_the_command() {
@@ -1038,19 +1062,19 @@ mod tests {
             // 2) Named instance without anchor: lease dir resolves to shared host root (<root>/devices)
             run_isolated_cli_env_case(
                 "tests::client_devices_dir_follows_explicit_data_dir_and_named_instance",
-                &[(HOME, home), (ictl_daemon::protocol::env::INSTANCE, "ipad")],
+                &[(HOME, home), (ictl_protocol::env::INSTANCE, "ipad")],
             );
             // 3) Named instance with host anchor: lease dir follows anchored root
-            if !ictl_daemon::protocol::running_as_root() {
+            if !ictl_protocol::running_as_root() {
                 run_isolated_cli_env_case(
                     "tests::client_devices_dir_follows_explicit_data_dir_and_named_instance",
-                    &[(HOME, home), (ictl_daemon::protocol::env::INSTANCE, "ipad"), ("ICTL_TEST_WRITE_ANCHOR", "1")],
+                    &[(HOME, home), (ictl_protocol::env::INSTANCE, "ipad"), ("ICTL_TEST_WRITE_ANCHOR", "1")],
                 );
             }
             return;
         }
 
-        if std::env::var_os(ictl_daemon::protocol::env::INSTANCE).is_none() {
+        if std::env::var_os(ictl_protocol::env::INSTANCE).is_none() {
             let cli_a = super::Cli::try_parse_from(["iphone-control", "--data-dir", "/custom/a", "status"]).unwrap();
             let cli_b = super::Cli::try_parse_from(["iphone-control", "--data-dir", "/custom/b", "status"]).unwrap();
             assert_eq!(crate::client::devices_dir(&cli_a.data_dir), PathBuf::from("/custom/a/devices"));
@@ -1061,11 +1085,11 @@ mod tests {
                     .unwrap();
             assert_eq!(crate::client::devices_dir(&cli.data_dir), PathBuf::from("/shared/root/devices"));
         } else {
-            let anchor = ictl_daemon::protocol::instance::Anchor {
+            let anchor = ictl_protocol::instance::Anchor {
                 root: PathBuf::from("/anchored/root"),
                 registry: PathBuf::from("/anchored/config/instances"),
             };
-            ictl_daemon::protocol::instance::write_anchor(&anchor).unwrap();
+            ictl_protocol::instance::write_anchor(&anchor).unwrap();
             let cli = super::Cli::try_parse_from(["iphone-control", "--data-dir", "/other/instances/ipad", "status"])
                 .unwrap();
             assert_eq!(crate::client::devices_dir(&cli.data_dir), PathBuf::from("/anchored/root/devices"));

@@ -27,9 +27,9 @@ MCP 服务提供 18 个工具，开启[开发者工具](#开发者工具-显式�
 | `iphone_tap_element` | 按文字点击，支持 `kind`（元素类型）、`id`（精确 accessibility identifier）与 `match`（`auto` / `exact` / `contains`；传入 `kind` 或 `id` 时 `text` 可为空字符串）；中心被悬浮栏、键盘挡住时改点露出来的部分，整个被挡住就不点。带 `scroll`（`down` / `up`）时，屏幕上没有就慢慢边滑边找，找到就点，滑到底或滑满 `max_scrolls`（默认 8）次为止 |
 | `iphone_long_press` | 长按；`seconds` 默认 1，最多 10 |
 | `iphone_swipe` | 滑动；列表停稳后才返回。`seconds` 默认 0.3，最多 10。`hold` 先在起点按住几秒再移动，用来拖动要先长按才拿得起来的东西（主屏幕图标、可排序的列表项），0.6 左右即可；`seconds + hold` 总计不超过 10 秒 |
-| `iphone_type_text` | 在当前输入框输入文字（支持中文），输完读回核对，丢字会补上；`submit` 时按回车。`replace: true` 替换当前普通输入框的全文（`text` 为空时清空），核对全文后才会按回车；原生控制下先选中原文再粘贴覆盖，失败时原文还在（开启 `IPHONE_CONTROL_TYPE_KEYS` 后若按键已发出才失败，原文可能已被改写）；经 WDA 时先清空输入框，清空后失败原文就没了 |
+| `iphone_type_text` | 在当前输入框输入文字（支持中文），输完读回核对，丢字会补上；`submit` 时按回车。输入密码、验证码等敏感内容时传 `secret: true`：手机端照常输入，但在 AI 任务日志和控制台里只显示 `••••••`。`replace: true` 替换当前普通输入框的全文（`text` 为空时清空），核对全文后才会按回车；原生控制下先选中原文再粘贴覆盖，失败时原文还在（开启 `IPHONE_CONTROL_TYPE_KEYS` 后若按键已发出才失败，原文可能已被改写）；经 WDA 时先清空输入框，清空后失败原文就没了 |
 | `iphone_press_button` | `home`、`volume_up`、`volume_down`、`lock` |
-| `iphone_launch_app` / `iphone_terminate_app` | 启动 / 结束 App，可以用名字（如「设置」）或 Bundle ID |
+| `iphone_launch_app` / `iphone_terminate_app` | 启动 / 结束 App，可以用名字（如「设置」）或 Bundle ID。按名字查找时先精确匹配显示名，再匹配内置的 32 个常见系统 App 英/简/繁别名（如 `Settings`/`设置`/`設定`、`Photos`/`相册`、`Messages`/`信息`），最后不区分大小写子串匹配（自动忽略隐藏系统服务）。启动时若目标 App 已在前台（SpringBoard 除外），核查无阻塞弹窗后直接返回，不触发冗余重启 |
 | `iphone_open_url` | 打开链接或 URL Scheme |
 | `iphone_batch` | 一次执行最多 20 步，出错就停。步骤全是坐标点击时，`one_gesture` 把它们放进一个手势里依次点完，适合在同一个键盘上连按。MCP 客户端取消调用时，剩下的步骤不再执行；没选定设备时，执行中控制的设备变了也会停下报错 |
 
@@ -95,7 +95,7 @@ iOS 27 及以上默认原生控制，工具和返回格式保持一致，agent �
 只对用 WDA 的设备。连不上 WDA 时，截图、点击、滑动、按键改走 CoreDevice HID。有这些限制：
 
 - 要 iOS 27 及以上（也就是设了 `ICTL_IOS_BACKEND=wda` 的设备）。更早的 iOS 没有这条路线，WDA 重启期间操作会失败。
-- **横屏**：每次触摸前都重新截图核对方向，还要 30 秒内从 WDA 拿到过方向并且和当前一致，否则拒绝触摸，不会猜（守护进程刚重启后就是这样）。截图和按键不受影响。WDA 掉线期间不要把设备翻到另一侧，等它恢复再翻。
+- **横屏**：每次触摸前优先经 Lockdown `SpringBoardServices` 热连接查询实时四向屏幕方向（约 7 ms，无需截图，横屏与转屏均可精准换算）；仅当 SpringBoard 未返回方向时，才回退截图核对横竖并要求 30 秒内拿到过一致方向，否则拒绝触摸、不会盲点。截图和按键不受影响。
 - **屏幕尺寸**：WDA 不可用、又没有这台设备的尺寸记录时，点击和滑动报错。等 WDA 起来一次，或设 [`SCREEN_W`/`SCREEN_H`](./configuration#高级)。
 - **不会重做**：请求已经发给 WDA、连接才断开或响应不完整时，不退到 HID，因为动作可能已经做了，重做会点两次、输两遍。工具会报错，agent 要先截图确认再决定。
 

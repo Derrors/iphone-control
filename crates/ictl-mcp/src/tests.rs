@@ -1058,6 +1058,61 @@ async fn bounded_session_manager_evicts_lru_at_cap_and_closes_task_sessions() {
     assert_eq!(mgr.close_task_sessions("id:task-1").await, 0, "idempotent second close");
 }
 
+/// S4: a quiet task-bound `/mcp` session (e.g. waiting on `iphone_confirm`) survives 64 ordinary sessions churning
+/// past `MAX_HTTP_SESSIONS`; when all slots are task-bound, eviction falls back to global LRU; and closing a task
+/// tombstones its key so a late `bind_task` / `bind_task_keys` returns `false` without creating an orphan entry.
+#[tokio::test]
+async fn bounded_session_manager_protects_task_sessions_from_ordinary_eviction_and_rejects_closed_task_bind() {
+    use rmcp::transport::streamable_http_server::session::SessionManager;
+
+    let mgr = BoundedSessionManager::new(MAX_HTTP_SESSIONS);
+    let (task_sid, _t_task) = mgr.create_session().await.unwrap();
+    assert!(mgr.bind_task(task_sid.as_ref(), "id:active-task"));
+
+    // Create 64 ordinary unbound sessions while `task_sid` stays completely silent (oldest `last_used`).
+    let mut ordinary = Vec::new();
+    for _ in 0..MAX_HTTP_SESSIONS {
+        let (sid, _t) = mgr.create_session().await.unwrap();
+        ordinary.push(sid);
+    }
+    assert_eq!(mgr.active_sessions().await, MAX_HTTP_SESSIONS);
+    assert!(
+        mgr.has_session(&task_sid).await.unwrap(),
+        "quiet task-bound session must survive 64 ordinary sessions churning past MAX_HTTP_SESSIONS"
+    );
+    assert!(
+        !mgr.has_session(&ordinary[0]).await.unwrap(),
+        "oldest ordinary session must be evicted instead of the task-bound session"
+    );
+    assert!(mgr.has_session(ordinary.last().unwrap()).await.unwrap());
+
+    // When EVERY session is bound to an active task, eviction falls back to global LRU across task sessions.
+    let small = BoundedSessionManager::new(2);
+    let (tb1, _t1) = small.create_session().await.unwrap();
+    assert!(small.bind_task(tb1.as_ref(), "id:t1"));
+    let (tb2, _t2) = small.create_session().await.unwrap();
+    assert!(small.bind_task(tb2.as_ref(), "id:t2"));
+    let (tb3, _t3) = small.create_session().await.unwrap();
+    assert_eq!(small.active_sessions().await, 2);
+    assert!(!small.has_session(&tb1).await.unwrap(), "all-task cap fallback must evict globally oldest task session");
+    assert!(small.has_session(&tb2).await.unwrap());
+    assert!(small.has_session(&tb3).await.unwrap());
+
+    // Tombstone check: closing a task BEFORE a racing bind_task_keys rejects the late bind atomically (no partial key),
+    // and closing by one key (`id:t2`) also tombstones sibling keys (`tok:t2`) bound on the closed session.
+    assert!(small.bind_task_keys(tb2.as_ref(), &["id:t2".into(), "tok:t2".into()]));
+    assert_eq!(small.close_task_sessions("id:t2").await, 1);
+    assert!(!small.bind_task(tb3.as_ref(), "tok:t2"), "sibling task key must also be tombstoned on close");
+
+    assert_eq!(small.close_task_sessions("id:t-ended").await, 0);
+    assert!(
+        !small.bind_task_keys(tb3.as_ref(), &["id:t-ended".into(), "tok:hash-ended".into()]),
+        "binding to an already-closed task key must be refused"
+    );
+    assert!(small.close_session_by_id(tb3.as_ref()).await);
+    assert!(!small.has_session(&tb3).await.unwrap());
+}
+
 #[tokio::test]
 async fn call_tool_in_task_cancellation_emits_step_done_and_preserves_said() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

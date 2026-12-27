@@ -45,13 +45,16 @@ pub fn set_policy(socket: &Path, policy: update::Policy) -> Result<()> {
     Ok(())
 }
 
+fn lock_schedule_in(config: &Path) -> Result<ictl_fs::FileLock> {
+    ictl_fs::ensure_private_dir(config)?;
+    ictl_fs::FileLock::lock_exclusive(&config.join("update-schedule.lock"))
+        .context(ictl_l10n::tr!("锁不住自动更新的设置", "could not lock the update schedule"))
+}
+
 // Keep concurrent policy writes and service-manager changes in the same order. The shared
 // maintenance lease also prevents launchctl bootout from terminating an active replacement.
 fn configuration_locks() -> Result<(ictl_fs::FileLock, ictl_fs::FileLock)> {
-    let config = envfile::config_dir();
-    fs::create_dir_all(&config)?;
-    let lock = ictl_fs::FileLock::lock_exclusive(&config.join("update-schedule.lock"))
-        .context(ictl_l10n::tr!("锁不住自动更新的设置", "could not lock the update schedule"))?;
+    let lock = lock_schedule_in(&envfile::config_dir())?;
     Ok((lock, ictl_protocol::maintenance::shared()?))
 }
 
@@ -473,5 +476,52 @@ esac
         fs::remove_file(exe).unwrap();
         set_program(&state.join("recovery"));
         assert!(invoke().contains("\nupdate\nrecover\n--scheduled\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn schedule_lock_dir_is_private_and_refuses_symlinks() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg/iphone-control");
+        let _lock = lock_schedule_in(&cfg).unwrap();
+        assert_eq!(fs::symlink_metadata(&cfg).unwrap().mode() & 0o777, 0o700);
+        drop(_lock);
+
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o775)).unwrap();
+        let _lock = lock_schedule_in(&cfg).unwrap();
+        assert_eq!(fs::symlink_metadata(&cfg).unwrap().mode() & 0o777, 0o700);
+
+        let target = tmp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o775)).unwrap();
+        let link = tmp.path().join("cfg-link");
+        symlink(&target, &link).unwrap();
+        assert!(lock_schedule_in(&link).is_err());
+        assert_eq!(fs::symlink_metadata(&target).unwrap().mode() & 0o777, 0o775);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn schedule_lock_dir_closes_permissive_parent_acl() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("icacls")
+                .arg(tmp.path())
+                .args(["/grant", "*S-1-1-0:(OI)(CI)M"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let cfg = tmp.path().join("cfg/iphone-control");
+        let _lock = lock_schedule_in(&cfg).unwrap();
+        let f =
+            ictl_fs::unixfs::open_no_follow(std::fs::OpenOptions::new().read(true), ictl_fs::unixfs::O_DIRECTORY, &cfg)
+                .unwrap();
+        assert!(ictl_fs::win_acl::only_mine_to_write(&f).unwrap());
+        drop(f);
+        assert!(!ictl_fs::win_acl::make_private(&cfg).unwrap());
     }
 }

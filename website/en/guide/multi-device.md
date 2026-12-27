@@ -1,5 +1,5 @@
 ---
-description: "Connect multiple USB and Wi-Fi iPhones or iPads to one Linux or macOS host and switch the active device via CLI or MCP tools."
+description: "Connect multiple USB and Wi-Fi iPhones or iPads to one Linux, macOS, or Windows 11 (experimental) host and switch the active device via CLI or MCP tools."
 ---
 
 # Several Devices

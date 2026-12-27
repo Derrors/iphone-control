@@ -18,10 +18,12 @@ pub mod session;
 pub mod tree;
 
 pub use archive::{Obj, ObjectRef};
-pub use session::{
-    KeyboardKey, KeyboardKeys, PushedAt, Response, Session, TimeoutDetail, TimeoutOp, TimeoutPhase, WalkCutoff,
-};
-pub use tree::{Element, Pushed};
+#[cfg(feature = "debug-cmds")]
+pub use session::PushedAt;
+pub use session::{KeyboardKey, KeyboardKeys, Response, Session, TimeoutDetail, TimeoutOp, TimeoutPhase, WalkCutoff};
+pub use tree::Element;
+#[cfg(feature = "debug-cmds")]
+pub use tree::Pushed;
 
 /// The service's name in the phone's RSD list
 pub const SERVICE: &str = "com.apple.accessibility.axAuditDaemon.remoteAXService";

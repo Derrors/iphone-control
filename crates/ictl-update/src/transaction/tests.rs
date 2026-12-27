@@ -133,7 +133,7 @@ impl Services for TestService {
         for _ in 0..2 {
             let snap = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    if let Ok(s) = crate::daemon_snapshot(&self.socket).await {
+                    if let Ok(s) = ictl_protocol::daemon_snapshot(&self.socket).await {
                         break s;
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -221,7 +221,7 @@ async fn busy_then_replace_while_daemon_is_running() {
     f.host.busy.set(false);
     f.apply().await.unwrap();
     f.assert_installed(&f.new);
-    assert_eq!(crate::daemon_snapshot(&f.host.socket).await.unwrap().version.unwrap(), f.new.version);
+    assert_eq!(ictl_protocol::daemon_snapshot(&f.host.socket).await.unwrap().version.unwrap(), f.new.version);
     assert_eq!(outcome(&f.store.binary).unwrap().unwrap().status, "installed");
     assert_eq!(fs::read_to_string(&state).unwrap(), "untouched device state");
 }
@@ -235,7 +235,7 @@ async fn unhealthy_daemon_restores_last_verified_executable_and_service() {
     f.host.start_healthy(&f.old.version).await.unwrap();
     assert!(f.apply().await.is_err());
     f.assert_installed(&f.old);
-    assert_eq!(crate::daemon_snapshot(&f.host.socket).await.unwrap().version.unwrap(), f.old.version);
+    assert_eq!(ictl_protocol::daemon_snapshot(&f.host.socket).await.unwrap().version.unwrap(), f.old.version);
     let result = outcome(&f.store.binary).unwrap().unwrap();
     assert_eq!(result.status, "restored");
     assert_eq!(result.suppressed_version.unwrap(), f.new.version);
@@ -253,7 +253,7 @@ async fn a_named_daemon_that_does_not_come_up_puts_the_old_program_back() {
     f.host.members_fail_on.replace(Some(f.new.version.clone()));
     assert!(f.apply().await.is_err());
     f.assert_installed(&f.old);
-    assert_eq!(crate::daemon_snapshot(&f.host.socket).await.unwrap().version.unwrap(), f.old.version);
+    assert_eq!(ictl_protocol::daemon_snapshot(&f.host.socket).await.unwrap().version.unwrap(), f.old.version);
     assert_eq!(
         *f.host.members.borrow(),
         // stopped once the exclusive lease is held, started on the new program, stopped again, back on the old one
@@ -375,14 +375,14 @@ async fn recovers_after_process_death_using_only_durable_records() {
             write_json(&store.journal(), &tx).unwrap();
         }
         if phase == "starting" || phase == "members" {
-            assert_eq!(crate::daemon_snapshot(&f.host.socket).await.unwrap().version.unwrap(), f.new.version);
+            assert_eq!(ictl_protocol::daemon_snapshot(&f.host.socket).await.unwrap().version.unwrap(), f.new.version);
         }
         resume(&store, &f.host, &tx).await.unwrap();
         // the named daemons (some may run the new program) were stopped and started again on the old one
         assert_eq!(*f.host.members.borrow(), ["stop".to_string(), format!("start {}", f.old.version)], "{phase}");
         assert_eq!(digest(&store.binary).unwrap(), f.old.sha256);
         assert!(!store.journal().exists());
-        assert_eq!(crate::daemon_snapshot(&f.host.socket).await.unwrap().version.unwrap(), f.old.version);
+        assert_eq!(ictl_protocol::daemon_snapshot(&f.host.socket).await.unwrap().version.unwrap(), f.old.version);
     }
 }
 
@@ -468,4 +468,75 @@ fn only_mcp_servers_idle_without_the_lease() {
     ] {
         assert!(!idles_without_lease(args), "{args}");
     }
+}
+
+#[test]
+fn store_open_and_stage_create_private_dirs_and_refuse_tampered_or_symlink() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+    let bin = base.join("iphone-control");
+    binary(&bin, "0.2.0", "0.2.0");
+
+    let store = Store::open(&bin, base.join("receipt.json")).unwrap();
+    let state = state_dir(&bin).unwrap();
+    let stage = store.stage().unwrap();
+    assert_eq!(fs::symlink_metadata(&state).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(fs::symlink_metadata(&stage).unwrap().mode() & 0o777, 0o700);
+    drop(store);
+
+    // Pre-existing permissive `.iphone-control-update` must be refused without silently tightening and trusting it.
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(Store::open(&bin, base.join("receipt.json")).is_err());
+    assert_eq!(fs::symlink_metadata(&state).unwrap().mode() & 0o777, 0o775);
+
+    // Pre-existing symlink at `.iphone-control-update` must be refused without altering its target.
+    fs::remove_dir_all(&state).unwrap();
+    let target = base.join("elsewhere");
+    fs::create_dir(&target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o775)).unwrap();
+    symlink(&target, &state).unwrap();
+    assert!(Store::open(&bin, base.join("receipt.json")).is_err());
+    assert_eq!(fs::symlink_metadata(&target).unwrap().mode() & 0o777, 0o775);
+}
+
+#[test]
+fn windows_check_clients_exempts_only_participating_same_file_supervisors() {
+    let base_clients = vec![
+        (100, r#""C:\Program Files\iphone-control\iphone-control.exe" daemon"#.into()),
+        (101, r#""C:\Program Files\iphone-control\iphone-control.exe" service run daemon"#.into()),
+        (200, r#""C:\Program Files\iphone-control\iphone-control.exe" --instance ipad daemon"#.into()),
+        (201, r#""C:\Program Files\iphone-control\iphone-control.exe" --instance ipad service run daemon"#.into()),
+        (300, r#""C:\Program Files\iphone-control\iphone-control.exe" mcp --local"#.into()),
+        (400, r#""C:\Program Files\iphone-control\iphone-control.exe" update apply"#.into()),
+    ];
+
+    // Participating default + member supervisors whose executable matches `same_file` are exempted.
+    assert!(
+        check_windows_clients(&base_clients, 400, Some(100), &[200], &[101, 201], |pid| matches!(pid, 101 | 201))
+            .is_ok()
+    );
+
+    // Another installation's `service run` (different binary -> owns_pid == false) must be blocked even if PID listed.
+    let err = check_windows_clients(&base_clients, 400, Some(100), &[200], &[101, 201], |pid| pid == 101).unwrap_err();
+    assert!(err.to_string().contains("201"), "{err}");
+
+    // Same installation's `service run` for an unrecorded/non-participating service (PID not in supervisors) must fail.
+    let mut with_rogue = base_clients.clone();
+    with_rogue.push((
+        501,
+        r#""C:\Program Files\iphone-control\iphone-control.exe" --instance rogue service run daemon"#.into(),
+    ));
+    let err = check_windows_clients(&with_rogue, 400, Some(100), &[200], &[101, 201], |_| true).unwrap_err();
+    assert!(err.to_string().contains("501"), "{err}");
+
+    // Recorded supervisor PID running a non-`service run` command (e.g. PID reuse by `viewer`) must still be blocked.
+    let reused = vec![(101, r#""C:\Program Files\iphone-control\iphone-control.exe" viewer"#.into())];
+    let err = check_windows_clients(&reused, 400, Some(100), &[], &[101], |_| true).unwrap_err();
+    assert!(err.to_string().contains("101"), "{err}");
 }

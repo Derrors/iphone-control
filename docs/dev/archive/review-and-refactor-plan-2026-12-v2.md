@@ -1,6 +1,6 @@
 # 项目整体 Review 与新一轮彻底优化改造方案（2026-12 第二轮，基线 v0.4.1）
 
-> **现状（2026-12-12 已完结归档）**：本轮阶段 0 → 阶段 6 已全部实施完成并合入主线；下文保留 2026-12-09 批准启动时的原始方案记录。
+> **现状（2026-12-12 已完结归档）**：本轮阶段 0 → 阶段 6 已全部实施完成并合入主线；下文保留 2026-12-09 批准启动时的原始方案记录。后续轮次全面审查与优化改造记录见 [review-and-refactor-plan-2026-12-25.md](review-and-refactor-plan-2026-12-25.md)。
 >
 > - **代码基线**：`iphone-control` `main @ 11c1904`（`v0.4.1` + #325 umask 0002 service 权限修复）；自维护依赖 `Derrors/idevice @ v0.1.68-6`（`554e959`，master 仅领先 1 个 doctest/CI 提交 `d331063`）、`Derrors/jktcp @ v0.1.8-2`（`61c6b99`）。
 > - **承接关系**：上一轮改造记录见 [review-and-refactor-plan-2026-12.md](review-and-refactor-plan-2026-12.md)（已随 `v0.4.0` / `v0.4.1` 发布）；架构基线以 [architecture.md](../../architecture.md) 与 [decisions.md](../../decisions.md)（尤其是 D6 / D21 / D23 / D24 / D25 / D26）为准，回归用例登记见 [regression-cases.md](../regression-cases.md)。

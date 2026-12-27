@@ -241,6 +241,8 @@ struct MockScreen {
     field_queue: VecDeque<ScreenResult<Option<(u32, u32)>>>,
     /// Queue of explicit `check_lock` responses before falling back to live state
     check_lock_queue: VecDeque<ScreenResult<LockCheck>>,
+    /// When set, `check_lock` returns this error indefinitely once `check_lock_queue` is empty
+    check_lock_fallback_err: Option<&'static str>,
     /// Queue of explicit `press_home` errors (one per call; `Ok(())` when empty)
     home_results: VecDeque<ScreenResult<()>>,
     /// Queue of explicit `swipe` errors (one per call; `Ok(())` when empty)
@@ -308,6 +310,7 @@ impl MockScreen {
             hide_delete_on_round: Vec::new(),
             field_queue: VecDeque::new(),
             check_lock_queue: VecDeque::new(),
+            check_lock_fallback_err: None,
             home_results: VecDeque::new(),
             swipe_results: VecDeque::new(),
             restore_waits_err: false,
@@ -380,6 +383,9 @@ impl Screen for MockScreen {
         self.check_lock_calls.push((reported, strict));
         if let Some(res) = self.check_lock_queue.pop_front() {
             return res;
+        }
+        if let Some(msg) = self.check_lock_fallback_err {
+            return Err(other_err(msg));
         }
         Ok(LockCheck { locked: reported.unwrap_or(self.locked), uncertain: false, tree: None, view: None })
     }
@@ -1320,9 +1326,8 @@ async fn confirm_lock_check_errors_are_treated_as_still_locked() {
         let env = TempCfg::new(Some("1234"));
         let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
         screen.check_lock_queue.push_back(Ok(LockCheck { locked: true, uncertain: false, tree: None, view: None }));
-        for _ in 0..100 {
-            screen.check_lock_queue.push_back(Err(other_err("lock check failed")));
-        }
+        // Return errors indefinitely rather than queueing a fixed count (150 ms / 1 ms poll on Windows can exceed 100).
+        screen.check_lock_fallback_err = Some("lock check failed");
 
         let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
         assert!(matches!(err, UnlockError::WrongPasscode), "{err:?}");

@@ -216,18 +216,26 @@ impl<T: Transport> WdaClient<T> {
         // `Content-Length` on iPad WDA). Read it as a zero-copy `ResponseBody` slice and offload borrowed JSON
         // extraction + Base64 decoding onto `spawn_blocking` so the single-threaded runtime does not stall and no
         // intermediate 12 MiB `serde_json::Value` / `String` copies are allocated.
-        self.tracked("/screenshot", DEFAULT_TIMEOUT, None, || async {
-            let (status, raw) = self.transport_send_body("GET", "/screenshot", None, DEFAULT_TIMEOUT).await?;
-            tokio::task::spawn_blocking(move || decode_screenshot_response(status, raw.as_bytes())).await.map_err(
-                |e| {
-                    WdaError::Unavailable(ictl_l10n::textf!(
+        self.gate()?;
+        let r: Result<Result<Vec<u8>>> = match self
+            .transport
+            .send_body("GET", "/screenshot", None, DEFAULT_TIMEOUT)
+            .await
+            .map_err(|e| Self::transport_error("GET", "/screenshot", e))
+        {
+            Ok((status, raw)) => {
+                match tokio::task::spawn_blocking(move || decode_screenshot_response(status, raw.as_bytes())).await {
+                    Ok(decoded) => decoded,
+                    Err(e) => Err(WdaError::Unavailable(ictl_l10n::textf!(
                         "截图解码任务异常：{e}",
                         "screenshot decode task failed: {e}"
-                    ))
-                },
-            )?
-        })
-        .await?
+                    ))),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        self.settle(&r, DEFAULT_TIMEOUT, None).await;
+        r?
     }
 
     /// 元素树 XML，排除可见性等慢属性（完整树 7～8 秒，排除后约 0.3 秒）。读得慢就收紧快照上限（[`SnapshotLimits`]）

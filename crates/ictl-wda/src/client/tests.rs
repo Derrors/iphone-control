@@ -1001,6 +1001,14 @@ fn screenshot_envelope_borrows_unescaped_base64_and_handles_json_escapes() {
         screen::ScreenshotValue::String(s) => assert_eq!(s.as_ref(), "////\r\n"),
         _ => panic!("expected decoded string for escaped JSON"),
     }
+
+    // Duplicate `value` keys follow `serde_json::Value` (last wins).
+    let dup = br#"{"value":"ignored","value":"AAAA"}"#;
+    let env_dup: screen::ScreenshotEnvelope<'_> = serde_json::from_slice(dup).unwrap();
+    match env_dup.value {
+        screen::ScreenshotValue::String(s) => assert_eq!(s.as_ref(), "AAAA"),
+        _ => panic!("expected last value to win for duplicate keys"),
+    }
 }
 
 #[tokio::test]
@@ -1057,9 +1065,12 @@ async fn screenshot_png_preserves_protocol_error_and_unanswered_contracts() {
         assert_eq!(c.unanswered(), 0, "Remote error proves WDA answered");
     }
 
-    // 3. HTTP status >= 400 without a string `value.error` (JSON 404 without value, non-string error, string value,
-    //    or non-JSON 502) maps to `WdaError::Remote { kind: "http", message: status }` and resets `unanswered`.
+    // 3. HTTP status >= 400 (including exact 400 boundary) without a string `value.error` (JSON 400/404 without value,
+    //    non-string error, string value, or non-JSON 400/502) maps to `WdaError::Remote { kind: "http", message: status }`
+    //    and resets `unanswered`.
     for (status, body) in [
+        (400, r#"{"value":"AAAA"}"#),
+        (400, "Bad Request"),
         (404, r#"{"message":"unknown route"}"#),
         (404, r#"{"value":{"error":123,"message":"ignored"}}"#),
         (404, r#"{"value":"AAAA"}"#),

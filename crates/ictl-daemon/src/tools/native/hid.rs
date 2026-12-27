@@ -373,7 +373,7 @@ const PASTE_AFTER_ANSWER: Duration = Duration::from_millis(2500);
 /// The paste prompt takes taps only about a second after it can be read (Safari, iOS 27.2.1: read 0.27 s after Cmd-V,
 /// taps at 0.27 and 0.76 s did nothing, the one at 1.23 s answered it): tapped once it was seen this long ago. One that
 /// is still there after a tap is tapped again
-const PROMPT_SHOWN: Duration = Duration::from_millis(800);
+pub(super) const PROMPT_SHOWN: Duration = Duration::from_millis(800);
 
 /// Backoff between failed AX reads while waiting for a paste prompt or field update (avoids 100% CPU spin)
 const PASTE_POLL: Duration = Duration::from_millis(150);
@@ -383,7 +383,7 @@ const PASTE_POLL: Duration = Duration::from_millis(150);
 /// still frontmost lets `axauditd` start a fresh `treeDump` right as the app suspends (deadlocking `axauditd`).
 pub(super) const HOME_ANIMATION: Duration = Duration::from_millis(600);
 
-enum PasteTarget<'a> {
+pub(super) enum PasteTarget<'a> {
     Append(Option<(ictl_ax::ObjectRef, &'a str)>),
     Replace(ictl_ax::ObjectRef),
 }
@@ -1169,7 +1169,22 @@ pub(super) async fn run_paste_prompt<Ops: PastePromptOps>(
             let Some(overlays) = ops.fetch_overlays(before.app_pid).await else {
                 return Ok(PastePromptCheck { allow: None, checked: false, overlays_complete: false });
             };
-            let mut s = before.clone();
+            // When SpringBoard itself is frontmost the paste dialog lives inside `before.app`; for any other app,
+            // `before.app` predates Cmd-V and cannot hold the new paste prompt, so keep only its root element for
+            // screen-size framing instead of cloning and re-rendering the entire app tree on every overlay poll.
+            let is_sb = overlays.springboard_pid == Some(before.app_pid);
+            let app = if is_sb { before.app.clone() } else { before.app.first().cloned().into_iter().collect() };
+            let mut s = ictl_device::ax::AxScreen {
+                app,
+                app_complete: before.app_complete,
+                app_cutoff: before.app_cutoff,
+                overlays: Vec::new(),
+                overlays_complete: true,
+                overlays_cutoff: None,
+                app_pid: before.app_pid,
+                springboard_front: before.springboard_front,
+                at: before.at,
+            };
             s.apply_overlays(overlays);
             s
         }
@@ -1348,7 +1363,7 @@ impl NativeTypeOps for DaemonNativeTypeOps<'_> {
     }
 }
 
-async fn run_native_paste<Ops: NativePasteOps>(
+pub(super) async fn run_native_paste<Ops: NativePasteOps>(
     text: &str,
     before: &ictl_device::ax::AxScreen,
     target: PasteTarget<'_>,
@@ -1420,8 +1435,11 @@ async fn run_native_paste<Ops: NativePasteOps>(
                 if let Some(left) = PROMPT_SHOWN.checked_sub(ops.now().saturating_duration_since(first_seen))
                     && !left.is_zero()
                 {
-                    ops.sleep(Duration::from_millis(150).min(left)).await;
-                    continue;
+                    let wait = left.min(deadline.saturating_duration_since(ops.now()));
+                    if !wait.is_zero() {
+                        ops.sleep(wait).await;
+                        continue;
+                    }
                 }
             }
             if let Some((x, y)) = prompt {

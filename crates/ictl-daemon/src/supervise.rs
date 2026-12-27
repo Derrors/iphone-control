@@ -247,25 +247,47 @@ impl Daemon {
 
     /// Returns the rotation actually observed in this sample and whether the published view changed.
     pub(crate) async fn sample_display(&self, g: &mut Inner, gesture_start: bool) -> (Option<Rotation>, bool) {
+        let (_, rotation, changed) = self.sample_display_with(g, gesture_start, !gesture_start).await;
+        (rotation, changed)
+    }
+
+    /// Measures display geometry and updates `g.dev.display`.
+    /// - `gesture_start`: strict mode for starting a viewer touch gesture — bypasses `DISPLAY_SAMPLE_GRACE` and
+    ///   disables stale `/wda/screen` re-measurement.
+    /// - `allow_size_refresh`: whether WDA may run a stale `/wda/screen` refresh (0.95 s on iPad mini 5) when idle.
+    ///   Foreground WDA screenshots pass `gesture_start = false, allow_size_refresh = false` so they keep passive
+    ///   30 s `DISPLAY_SAMPLE_GRACE` protection while never paying a foreground 950 ms `/wda/screen` refresh.
+    ///
+    /// Returns `(portrait_size, rotation, display_changed)`.
+    pub(crate) async fn sample_display_with(
+        &self,
+        g: &mut Inner,
+        gesture_start: bool,
+        allow_size_refresh: bool,
+    ) -> (Option<ictl_device::ScreenSize>, Option<Rotation>, bool) {
         let previous = g.dev.display.as_ref().map(|v| v.rotation);
         let device = g.conn.device().cloned();
         // an old size is measured again only while nobody acts: on an iPad mini 5 that takes WDA 0.95 s
-        let refresh = !gesture_start && !self.acting_now(ACTION_QUIET);
+        let refresh = allow_size_refresh && !gesture_start && !self.acting_now(ACTION_QUIET);
         let wda = match self.route(g) {
             Route::Wda { client: w, .. } => w,
             // 原生控制：方向问 SpringBoard（lockdown 服务），尺寸是读界面时记下的（竖放）
             Route::Native => {
                 let rotation = self.native_rotation(g).await;
-                return self.record_native_display(g, rotation, gesture_start).await;
+                let udid = g.conn.device().map(|d| d.udid.as_str());
+                let size = g.persisted.screen_for(udid);
+                let changed =
+                    self.record_display_sample(g, size, rotation, gesture_start, RotationSource::SpringBoard).await;
+                return (size, rotation, changed);
             }
-            Route::Hid | Route::Unavailable => return (None, self.update_display(g, None).await),
+            Route::Hid | Route::Unavailable => return (None, None, self.update_display(g, None).await),
         };
         let (size, rotation) = Box::pin(
             wda.display_sample(previous, refresh, async { device?.interface_rotation().await.ok().flatten() }),
         )
         .await;
         let changed = self.record_display_sample(g, size, rotation, gesture_start, RotationSource::Wda).await;
-        (rotation, changed)
+        (size, rotation, changed)
     }
 
     pub(crate) async fn offline(&self, g: &mut Inner) {

@@ -24,6 +24,14 @@ impl<T: Transport> WdaClient<T> {
         }
     }
 
+    /// Seeds a cached screen measurement older than `SCREEN_RECHECK` so downstream daemon tests can verify that
+    /// foreground WDA screenshots do not trigger a stale `/wda/screen` refresh.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn seed_stale_screen_for_test(&mut self, size: ScreenSize) {
+        self.screen = Some(size);
+        self.screen_at = Instant::now().checked_sub(SCREEN_RECHECK + Duration::from_secs(1));
+    }
+
     /// 当前方向下的屏幕点尺寸（转屏后宽高跟着变）
     pub async fn screen_size(&mut self) -> Result<ScreenSize> {
         Ok(self.view().await?.screen)

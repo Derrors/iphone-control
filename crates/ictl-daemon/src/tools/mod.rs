@@ -638,6 +638,17 @@ impl Daemon {
         }
     }
 
+    /// Samples WDA display geometry on the screenshot path without triggering a foreground stale `/wda/screen`
+    /// refresh (`allow_size_refresh = false`), while preserving `DISPLAY_SAMPLE_GRACE` (`gesture_start = false`).
+    /// Reuses the sampled `(size, rotation)` directly and falls back to [`Self::screen`] only when either is missing.
+    async fn wda_screenshot_screen(&self, g: &mut Inner) -> crate::error::Result<ScreenSize> {
+        let (size, rotation, _) = self.sample_display_with(g, false, false).await;
+        match size.zip(rotation) {
+            Some((s, r)) => Ok(r.orient(s)),
+            None => self.screen(g).await,
+        }
+    }
+
     pub(crate) async fn screenshot(
         &self,
         g: &mut Inner,
@@ -647,10 +658,14 @@ impl Daemon {
         self.ensure_unlocked(g).await?;
         if let Some((shot, age)) = reusable_shot(&g.cache.screenshot, max_age, g.dev.unlocked.is_some()) {
             let (img, thumb, png_len, via) = (Arc::clone(&shot.img), shot.thumb.clone(), shot.png_len, shot.via);
-            if via == "WDA" {
-                self.sample_display(g, false).await;
-            }
-            let screen = self.screen(g).await?;
+            let screen = if via == "WDA" {
+                match cached_wda_display_screen(g.dev.display.as_ref(), img.dimensions()) {
+                    Some(s) => s,
+                    None => self.wda_screenshot_screen(g).await?,
+                }
+            } else {
+                self.screen(g).await?
+            };
             let lang = ictl_l10n::lang();
             let processed = Instant::now();
             let (jpeg, caption, geometry) = tokio::task::spawn_blocking(move || {
@@ -680,23 +695,26 @@ impl Daemon {
             Route::Hid => Err(After::Hid),
             Route::Unavailable => Err(After::None),
         };
-        let (png, via) = match wda_or_after {
+        let (png, via, screen) = match wda_or_after {
             Ok(p) => {
                 // 给短暂 WDA 掉线时的 HID 留一份近期方向；不把方向永久缓存到磁盘。
-                self.sample_display(g, false).await;
-                (p, "WDA")
+                // 前台截图禁刷新过期 /wda/screen（allow_size_refresh = false），同时保持 gesture_start = false 留住
+                // 30 秒 DISPLAY_SAMPLE_GRACE 宽限，并直接复用采样得到的尺寸与方向，省去冗余的 /orientation。
+                let screen = self.wda_screenshot_screen(g).await?;
+                (p, "WDA", screen)
             }
             Err(After::None) => return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into()),
             // the picture comes from CoreDevice's screencaptureservice either way; driven natively that is the
             // normal path, without it WDA is down and «HID» tells the agent so (taps say «via HID» too)
-            Err(after @ (After::Native | After::Hid)) => (
-                self.hid_screenshot(g)
+            Err(after @ (After::Native | After::Hid)) => {
+                let png = self
+                    .hid_screenshot(g)
                     .await
-                    .map_err(|e| ictl_l10n::trf!("HID 命令失败: {e}", "HID command failed: {e}"))?,
-                if after == After::Native { "CoreDevice" } else { "HID" },
-            ),
+                    .map_err(|e| ictl_l10n::trf!("HID 命令失败: {e}", "HID command failed: {e}"))?;
+                let screen = self.screen(g).await?;
+                (png, if after == After::Native { "CoreDevice" } else { "HID" }, screen)
+            }
         };
-        let screen = self.screen(g).await?;
         // 解码、缩放、JPEG 编码是 CPU 活（1290×2796），放到阻塞线程，不卡住主循环
         // 说明文字在阻塞线程里生成：带上这个请求的语言
         let lang = ictl_l10n::lang();
@@ -715,6 +733,21 @@ impl Daemon {
         g.cache.seen.saw_thumb(thumb);
         Ok(Response::image(base64::engine::general_purpose::STANDARD.encode(jpeg), caption, Some(geometry)))
     }
+}
+
+/// Reuses the cached display geometry on a cached WDA screenshot hit when a verified `(width, height, rotation)` is
+/// present and its orientation matches the cached image's aspect ratio (preventing stale portrait points on a
+/// landscape frame captured during settle).
+fn cached_wda_display_screen(
+    display: Option<&crate::protocol::DisplayGeometry>,
+    (w, h): (u32, u32),
+) -> Option<ScreenSize> {
+    let view = display?;
+    let rotation = Rotation::from_degrees(f64::from(view.rotation))?;
+    if w != h && (w > h) != rotation.is_landscape() {
+        return None;
+    }
+    Some(rotation.orient(ScreenSize { width: view.width, height: view.height }))
 }
 
 /// Returns the cached decoded screenshot when the caller accepts cached frames (`!max_age.is_zero()`), this request
@@ -1908,5 +1941,227 @@ mod tests {
         assert_eq!(g.persisted.screen_for(Some(&ep.udid)), Some(cover_size));
         assert!(g.dev.display.is_none(), "record_display_size must invalidate stale DisplayView");
         assert!(!d.record_display_size(&mut g).await, "unchanged display size is a no-op");
+    }
+
+    #[tokio::test]
+    async fn wda_screenshot_reuses_sampled_and_cached_display_without_redundant_orientation_or_stale_screen() {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let portrait_png = ictl_imaging::solid_png_for_test(40, 80, [10, 80, 160, 255]);
+        let landscape_png = ictl_imaging::solid_png_for_test(80, 40, [20, 140, 90, 255]);
+        let png_b64 = Arc::new(Mutex::new(base64::engine::general_purpose::STANDARD.encode(&portrait_png)));
+        let rotation_reply = Arc::new(Mutex::new((200u16, r#"{"value":{"z":0.0}}"#.to_owned())));
+        let screen_reply = Arc::new(Mutex::new(r#"{"value":{"screenSize":{"width":768,"height":1024}}}"#.to_owned()));
+        let orientation_reply = Arc::new(Mutex::new(r#"{"value":"LANDSCAPE"}"#.to_owned()));
+        let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = {
+            let png_b64 = png_b64.clone();
+            let rotation_reply = rotation_reply.clone();
+            let screen_reply = screen_reply.clone();
+            let orientation_reply = orientation_reply.clone();
+            let seen_paths = seen_paths.clone();
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let png_b64 = png_b64.clone();
+                    let rotation_reply = rotation_reply.clone();
+                    let screen_reply = screen_reply.clone();
+                    let orientation_reply = orientation_reply.clone();
+                    let seen_paths = seen_paths.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 2048];
+                        loop {
+                            let header_end = loop {
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break pos + 4;
+                                }
+                                match s.read(&mut tmp).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                }
+                            };
+                            let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                            let mut lines = head.lines();
+                            let req_line = lines.next().unwrap_or("");
+                            let mut parts = req_line.split_whitespace();
+                            let _method = parts.next().unwrap_or("GET");
+                            let path = parts.next().unwrap_or("/").to_owned();
+                            let content_len: usize = lines
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
+                                })
+                                .unwrap_or(0);
+                            while buf.len() < header_end + content_len {
+                                match s.read(&mut tmp).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                }
+                            }
+                            buf.drain(..header_end + content_len);
+                            seen_paths.lock().unwrap().push(path.clone());
+
+                            let (status, body) = if path == "/status" {
+                                (200, r#"{"value":{"ready":true},"sessionId":"s1"}"#.to_owned())
+                            } else if path == "/session" {
+                                (200, r#"{"value":{"sessionId":"s1"}}"#.to_owned())
+                            } else if path == "/screenshot" {
+                                let b64 = png_b64.lock().unwrap().clone();
+                                (200, format!(r#"{{"value":"{b64}"}}"#))
+                            } else if path.ends_with("/rotation") {
+                                rotation_reply.lock().unwrap().clone()
+                            } else if path == "/wda/screen" {
+                                (200, screen_reply.lock().unwrap().clone())
+                            } else if path.ends_with("/orientation") {
+                                (200, orientation_reply.lock().unwrap().clone())
+                            } else {
+                                panic!("unexpected mock WDA path: {path}");
+                            };
+                            let reason = if status == 200 { "OK" } else { "Not Found" };
+                            let http = format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            if s.write_all(http.as_bytes()).await.is_err() || s.flush().await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            })
+        };
+
+        let d = crate::core::tests::test_daemon("wda-screenshot-sample");
+        let mut g = d.inner.lock().await;
+        let ep = ictl_device::Endpoint {
+            udid: "00008020-00BB00BB00BB00BB".into(),
+            device_id: 7,
+            link: ictl_device::Link::Usb,
+            network_address: None,
+        };
+        g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+        g.conn.state = crate::protocol::DeviceState::Ready;
+        g.cache.unlocked_at = Some(Instant::now());
+        let (runner, mut wda, _) =
+            ictl_wda::WdaRunner::attach(DeviceTransport::for_test_tcp(addr), Duration::from_secs(2), None)
+                .await
+                .unwrap();
+        wda.seed_stale_screen_for_test(ScreenSize { width: 768.0, height: 1024.0 });
+        g.session.runner = Some(runner);
+        g.session.wda = Some(wda);
+        assert!(
+            d.update_display(&mut g, Some((ScreenSize { width: 768.0, height: 1024.0 }, Rotation::Portrait))).await
+        );
+
+        // 1. Fresh WDA screenshot after idle (>60s stale screen, acting_now == false):
+        //    must NOT call `/wda/screen` (allow_size_refresh = false) and must NOT call `/orientation`.
+        seen_paths.lock().unwrap().clear();
+        let resp = d.screenshot(&mut g, None, Duration::ZERO).await.unwrap();
+        let Response::Image { geometry: Some(geo), .. } = resp else { panic!("expected image response") };
+        assert_eq!((geo.point_width, geo.point_height), (768.0, 1024.0));
+        {
+            let paths = seen_paths.lock().unwrap();
+            assert!(paths.iter().any(|p| p == "/screenshot"), "{paths:?}");
+            assert!(paths.iter().any(|p| p.ends_with("/rotation")), "{paths:?}");
+            assert!(
+                !paths.iter().any(|p| p == "/wda/screen"),
+                "foreground screenshot must skip stale /wda/screen: {paths:?}"
+            );
+            assert!(
+                !paths.iter().any(|p| p.ends_with("/orientation")),
+                "must reuse sampled rotation instead of /orientation: {paths:?}"
+            );
+        }
+
+        // 2. Fresh WDA screenshot when screen actually rotated Portrait -> LandscapeLeft (90°):
+        //    measures `/wda/screen`, updates `g.dev.display`, and returns landscape points without `/orientation`.
+        g.cache.unlocked_at = Some(Instant::now());
+        *png_b64.lock().unwrap() = base64::engine::general_purpose::STANDARD.encode(&landscape_png);
+        *rotation_reply.lock().unwrap() = (200, r#"{"value":{"z":90.0}}"#.to_owned());
+        *screen_reply.lock().unwrap() = r#"{"value":{"screenSize":{"width":1024,"height":768}}}"#.to_owned();
+        seen_paths.lock().unwrap().clear();
+        let resp = d.screenshot(&mut g, None, Duration::ZERO).await.unwrap();
+        let Response::Image { geometry: Some(geo), .. } = resp else { panic!("expected image response") };
+        assert_eq!((geo.point_width, geo.point_height), (1024.0, 768.0));
+        assert_eq!(g.dev.display.as_ref().map(|v| v.rotation), Some(90));
+        {
+            let paths = seen_paths.lock().unwrap();
+            assert!(paths.iter().any(|p| p == "/wda/screen"), "actual rotation must measure /wda/screen: {paths:?}");
+            assert!(!paths.iter().any(|p| p.ends_with("/orientation")), "must not call /orientation: {paths:?}");
+        }
+
+        // 3. Cached WDA screenshot hit with matching landscape aspect ratio: 0 WDA HTTP requests!
+        g.cache.unlocked_at = Some(Instant::now());
+        let (land_decoded, land_thumb) = imaging::decode_with_thumb(&landscape_png).unwrap();
+        g.cache.screenshot = Some(crate::core::CachedShot {
+            at: Instant::now(),
+            img: Arc::new(land_decoded),
+            thumb: land_thumb,
+            png_len: landscape_png.len(),
+            via: "WDA",
+        });
+        seen_paths.lock().unwrap().clear();
+        let resp = d.screenshot(&mut g, None, Duration::from_secs(2)).await.unwrap();
+        let Response::Image { geometry: Some(geo), .. } = resp else { panic!("expected cached image response") };
+        assert_eq!((geo.point_width, geo.point_height), (1024.0, 768.0));
+        assert!(
+            seen_paths.lock().unwrap().is_empty(),
+            "cached WDA hit matching display aspect ratio must make 0 WDA HTTP calls: {:?}",
+            seen_paths.lock().unwrap()
+        );
+
+        // 4. Cached WDA screenshot hit whose image rotated back to portrait (aspect ratio mismatch vs landscape display):
+        //    resamples via `sample_display_with(false, false)` (updates display, 0 `/orientation`).
+        g.cache.unlocked_at = Some(Instant::now());
+        let (port_decoded, port_thumb) = imaging::decode_with_thumb(&portrait_png).unwrap();
+        g.cache.screenshot = Some(crate::core::CachedShot {
+            at: Instant::now(),
+            img: Arc::new(port_decoded),
+            thumb: port_thumb,
+            png_len: portrait_png.len(),
+            via: "WDA",
+        });
+        *rotation_reply.lock().unwrap() = (200, r#"{"value":{"z":0.0}}"#.to_owned());
+        *screen_reply.lock().unwrap() = r#"{"value":{"screenSize":{"width":768,"height":1024}}}"#.to_owned();
+        seen_paths.lock().unwrap().clear();
+        let resp = d.screenshot(&mut g, None, Duration::from_secs(2)).await.unwrap();
+        let Response::Image { geometry: Some(geo), .. } = resp else { panic!("expected cached image response") };
+        assert_eq!((geo.point_width, geo.point_height), (768.0, 1024.0));
+        assert_eq!(g.dev.display.as_ref().map(|v| v.rotation), Some(0));
+        {
+            let paths = seen_paths.lock().unwrap();
+            assert!(paths.iter().any(|p| p.ends_with("/rotation")), "{paths:?}");
+            assert!(!paths.iter().any(|p| p.ends_with("/orientation")), "{paths:?}");
+        }
+
+        // 5. Fresh WDA screenshot when `/rotation` fails (404 unknown command):
+        //    `gesture_start = false` keeps `g.dev.display` alive within `DISPLAY_SAMPLE_GRACE` (never clears it!),
+        //    and missing rotation falls back to `self.screen(g)` (`/orientation`).
+        g.cache.unlocked_at = Some(Instant::now());
+        g.cache.screenshot = None;
+        *png_b64.lock().unwrap() = base64::engine::general_purpose::STANDARD.encode(&landscape_png);
+        *rotation_reply.lock().unwrap() =
+            (404, r#"{"value":{"error":"unknown command","message":"no /rotation"}}"#.to_owned());
+        *orientation_reply.lock().unwrap() = r#"{"value":"LANDSCAPE"}"#.to_owned();
+        let view_before = g.dev.display.clone().expect("display present before fallback");
+        seen_paths.lock().unwrap().clear();
+        let resp = d.screenshot(&mut g, None, Duration::ZERO).await.unwrap();
+        let Response::Image { geometry: Some(geo), .. } = resp else { panic!("expected fallback image response") };
+        assert_eq!((geo.point_width, geo.point_height), (1024.0, 768.0));
+        assert_eq!(
+            g.dev.display.as_ref().map(|v| &v.id),
+            Some(&view_before.id),
+            "passive screenshot sample must preserve g.dev.display during DISPLAY_SAMPLE_GRACE"
+        );
+        {
+            let paths = seen_paths.lock().unwrap();
+            assert!(paths.iter().any(|p| p.ends_with("/orientation")), "must fall back to /orientation: {paths:?}");
+        }
+
+        server.abort();
     }
 }

@@ -984,13 +984,19 @@ impl Daemon {
     pub(crate) async fn native_alert_report(&self, g: &mut Inner) -> crate::error::Result<AlertCheckResult> {
         let screen = self.ax_alert_snapshot(g, self.ax_wait()).await?;
         let tree = self.snapshot_tree(g, &screen).await?;
-        let complete = screen.overlays_complete && !tree.incomplete;
-        let (text, alert) = match tree.alert().map(|a| a.label.clone()).filter(|l| !l.is_empty()) {
-            Some(text) => (alert_msg(&text), Some(text)),
-            None => (String::new(), None),
-        };
-        Ok(AlertCheckResult { text, alert, complete })
+        Ok(alert_check_result(&screen, &tree))
     }
+}
+
+/// Builds an [`AlertCheckResult`] from a raw alert snapshot and its rendered [`Tree`], marking `complete = true` only
+/// when both `screen.overlays_complete` and `!tree.incomplete` hold.
+pub(super) fn alert_check_result(screen: &ictl_device::ax::AxScreen, tree: &Tree) -> AlertCheckResult {
+    let complete = screen.overlays_complete && !tree.incomplete;
+    let (text, alert) = match tree.alert().map(|a| a.label.clone()).filter(|l| !l.is_empty()) {
+        Some(text) => (alert_msg(&text), Some(text)),
+        None => (String::new(), None),
+    };
+    AlertCheckResult { text, alert, complete }
 }
 
 /// Native system-alert check result carrying completeness so callers only skip follow-up MCP `AlertCheck` calls when

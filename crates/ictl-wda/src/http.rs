@@ -60,6 +60,8 @@ enum Route {
     },
     #[cfg(any(test, feature = "test-hooks"))]
     TestTunnel(IpAddr),
+    #[cfg(any(test, feature = "test-hooks"))]
+    TestTcp(std::net::SocketAddr),
 }
 
 impl DeviceTransport {
@@ -73,6 +75,13 @@ impl DeviceTransport {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn for_test_tunnel(address: IpAddr, port: u16) -> Self {
         Self { route: Route::TestTunnel(address), port, idle: Default::default() }
+    }
+
+    /// Test-only loopback TCP transport so downstream daemon tests can exercise real [`crate::WdaClient`] HTTP
+    /// traffic against a local mock server.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn for_test_tcp(addr: std::net::SocketAddr) -> Self {
+        Self { route: Route::TestTcp(addr), port: addr.port(), idle: Default::default() }
     }
 
     /// On USB, through usbmuxd, checking the mux device ID and UDID pair on each dial; on Wi-Fi, through `tunnel`
@@ -97,6 +106,8 @@ impl DeviceTransport {
             Route::Tunnel { address, .. } => *address,
             #[cfg(any(test, feature = "test-hooks"))]
             Route::TestTunnel(address) => *address,
+            #[cfg(any(test, feature = "test-hooks"))]
+            Route::TestTcp(addr) => addr.ip(),
         }
     }
 
@@ -106,6 +117,8 @@ impl DeviceTransport {
             Route::Tunnel { .. } => true,
             #[cfg(any(test, feature = "test-hooks"))]
             Route::TestTunnel(_) => true,
+            #[cfg(any(test, feature = "test-hooks"))]
+            Route::TestTcp(_) => false,
             Route::Provider(_) | Route::Usb(_) => false,
         }
     }
@@ -123,6 +136,11 @@ impl DeviceTransport {
             Route::Tunnel { connector, .. } => connector.connect(port).await.map_err(|e| unavailable(e.to_string())),
             #[cfg(any(test, feature = "test-hooks"))]
             Route::TestTunnel(_) => Err(unavailable("test tunnel".into())),
+            #[cfg(any(test, feature = "test-hooks"))]
+            Route::TestTcp(addr) => {
+                let sock = tokio::net::TcpStream::connect(*addr).await?;
+                Ok(Box::new(sock))
+            }
         }
     }
 }

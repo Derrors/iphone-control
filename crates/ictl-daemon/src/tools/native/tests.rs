@@ -1394,6 +1394,31 @@ async fn native_launch_closes_ax_and_waits_launch_quiet_before_polling() {
     };
     let r = run_native_launch("com.apple.mobiletimer", &mut ops).await.unwrap();
     assert_eq!(r, LaunchOutcome { launch: ictl_wda::Launch::Blocked("Open in App?".into()), alert_checked: false });
+
+    // 10. `#468` gap (d): `launched_pid == 0` with `front_pid == 0` must NOT hit the `launched_pid` fast path;
+    //     it must fall through to `bundle_of_pid(0)` and never cache PID 0 under `bundle_id`.
+    let mut ops = FakeLaunchOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        launch_dur: Duration::from_millis(40),
+        launched_pid: 0,
+        front_pids: VecDeque::from([0, 777]),
+        bundles: vec![(777, "com.apple.mobiletimer".into())],
+        alert: Ok(AlertProbe { alert: None, complete: true }),
+        events: Vec::new(),
+    };
+    let r = run_native_launch("com.apple.mobiletimer", &mut ops).await.unwrap();
+    assert_eq!(r, LaunchOutcome { launch: ictl_wda::Launch::Foreground, alert_checked: true });
+    assert!(
+        ops.events.iter().any(|e| matches!(e, Ev::BundleOfPid(0))),
+        "launched_pid=0 && front_pid=0 must fall through to bundle_of_pid(0): {:?}",
+        ops.events
+    );
+    assert!(
+        !ops.events.iter().any(|e| matches!(e, Ev::RecordBundlePid(0, _))),
+        "PID 0 must never be recorded as bundle_id: {:?}",
+        ops.events
+    );
 }
 
 /// Case #329 regression: `with_overlays_or` (`native_settle` and `scroll_collect`'s overlay exit path) and
@@ -3068,4 +3093,327 @@ async fn foldable_inner_floating_window_with_overlay_reads_live_rotation_and_ski
     assert_eq!(final_size, ScreenSize { width: 951.0, height: 669.0 });
     let phone = src.nodes().find(|n| n.label == "Phone").expect("Phone icon present");
     assert_eq!((phone.frame.x + phone.frame.w / 2.0, phone.frame.y + phone.frame.h / 2.0), (903.0, 284.0));
+}
+
+/// `#468` gap (a): `alert_check_result` (`native_alert_report`'s completeness predicate) sets `complete = true`
+/// ONLY when both `screen.overlays_complete` and `!tree.incomplete` hold.
+#[test]
+fn alert_check_result_requires_complete_overlays_and_complete_tree() {
+    let make_screen = |overlays_complete: bool| ictl_device::ax::AxScreen {
+        app: Vec::new(),
+        app_complete: true,
+        app_cutoff: None,
+        overlays: Vec::new(),
+        overlays_complete,
+        overlays_cutoff: (!overlays_complete).then_some(ictl_ax::WalkCutoff::Unreadable),
+        app_pid: 99,
+        springboard_front: false,
+        at: Instant::now(),
+    };
+    let make_tree = |incomplete: bool, alert_label: Option<&str>| {
+        let xml = match alert_label {
+            Some(lbl) => format!(
+                r#"<XCUIElementTypeApplication x="0" y="0" width="430" height="932"><XCUIElementTypeAlert label="{lbl}" x="40" y="300" width="350" height="200"/></XCUIElementTypeApplication>"#
+            ),
+            None => r#"<XCUIElementTypeApplication x="0" y="0" width="430" height="932"/>"#.to_owned(),
+        };
+        let src = elements::Source::from_xml(&xml);
+        let mut tree = Tree::of(&src, ScreenSize { width: 430.0, height: 932.0 });
+        tree.incomplete = incomplete;
+        tree
+    };
+
+    for (overlays_complete, tree_incomplete, expect_complete) in
+        [(true, false, true), (false, false, false), (true, true, false), (false, true, false)]
+    {
+        let res = alert_check_result(&make_screen(overlays_complete), &make_tree(tree_incomplete, None));
+        assert_eq!(
+            res.complete, expect_complete,
+            "overlays_complete={overlays_complete}, tree.incomplete={tree_incomplete} -> {res:?}"
+        );
+        assert_eq!(res.alert, None);
+        assert!(res.text.is_empty());
+    }
+
+    // Non-empty alert label populates `alert` and `text`; empty alert label is treated as no alert.
+    let with_alert = alert_check_result(&make_screen(true), &make_tree(false, Some("Allow Tracking?")));
+    assert!(with_alert.complete);
+    assert_eq!(with_alert.alert.as_deref(), Some("Allow Tracking?"));
+    assert!(with_alert.text.contains("Allow Tracking?"), "{:?}", with_alert.text);
+
+    let empty_alert = alert_check_result(&make_screen(true), &make_tree(false, Some("")));
+    assert!(empty_alert.complete);
+    assert_eq!(empty_alert.alert, None);
+    assert!(empty_alert.text.is_empty());
+}
+
+/// P1-3 #5: `run_paste_prompt` on the same non-SpringBoard app skips cloning/rendering the full `before.app` tree,
+/// keeping only the root element for screen framing while still detecting the "Allow Paste" overlay button.
+#[tokio::test]
+async fn paste_prompt_skips_cloning_non_springboard_app_children() {
+    use ictl_device::ax::AxOverlays;
+    use std::collections::HashSet;
+
+    let mut before_app = vec![ictl_ax::Element {
+        object: Some(ictl_ax::ObjectRef { pid: 99, id: 1, is_app: true }),
+        label: "Notes".into(),
+        xc_type: 2, // Application
+        frame: Some((0.0, 0.0, 430.0, 932.0)),
+        enabled: true,
+        visible: true,
+        ..Default::default()
+    }];
+    for i in 0..200u64 {
+        before_app.push(ictl_ax::Element {
+            object: Some(ictl_ax::ObjectRef { pid: 99, id: i + 10, is_app: false }),
+            parent: Some(0),
+            label: format!("Row {i}"),
+            xc_type: 48, // StaticText
+            frame: Some((0.0, (i as f64) * 20.0, 430.0, 20.0)),
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        });
+    }
+    let before = ictl_device::ax::AxScreen {
+        app: before_app,
+        app_complete: true,
+        app_cutoff: None,
+        overlays: Vec::new(),
+        overlays_complete: true,
+        overlays_cutoff: None,
+        app_pid: 99,
+        springboard_front: false,
+        at: Instant::now(),
+    };
+
+    let overlay_prompt = vec![
+        ictl_ax::Element {
+            object: Some(ictl_ax::ObjectRef { pid: 20, id: 10, is_app: false }),
+            label: "“Notes” would like to paste from “dtpasteboardd”".into(),
+            xc_type: 48, // StaticText
+            frame: Some((60.0, 380.0, 310.0, 40.0)),
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        },
+        ictl_ax::Element {
+            object: Some(ictl_ax::ObjectRef { pid: 20, id: 11, is_app: false }),
+            label: "Allow Paste".into(),
+            xc_type: 9, // Button
+            frame: Some((60.0, 450.0, 140.0, 44.0)),
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        },
+        ictl_ax::Element {
+            object: Some(ictl_ax::ObjectRef { pid: 20, id: 12, is_app: false }),
+            label: "Don't Allow Paste".into(),
+            xc_type: 9, // Button
+            frame: Some((230.0, 450.0, 140.0, 44.0)),
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        },
+    ];
+
+    struct RecordingPromptOps {
+        overlays: Option<AxOverlays>,
+        rendered_app_len: Option<usize>,
+        rendered_root_frame: Option<(f64, f64, f64, f64)>,
+    }
+
+    impl PastePromptOps for &mut RecordingPromptOps {
+        async fn frontmost_pid(&mut self) -> std::result::Result<i64, AxRetryErr> {
+            Ok(99)
+        }
+
+        async fn snapshot_app_with_overlays(&mut self) -> std::result::Result<ictl_device::ax::AxScreen, AxRetryErr> {
+            unreachable!("same PID takes overlay path")
+        }
+
+        async fn fetch_overlays(&mut self, _app_pid: i64) -> Option<AxOverlays> {
+            self.overlays.take()
+        }
+
+        async fn snapshot_tree(&mut self, s: &ictl_device::ax::AxScreen) -> Option<Tree> {
+            self.rendered_app_len = Some(s.app.len());
+            self.rendered_root_frame = s.app.first().and_then(|e| e.frame);
+            let src = ictl_ax::node::to_node(&s.app, &s.overlays, 430.0, 932.0, &HashSet::new(), s.springboard_front);
+            Some(Tree::of(&src, ScreenSize { width: 430.0, height: 932.0 }))
+        }
+    }
+
+    let mut ops = RecordingPromptOps {
+        overlays: Some(AxOverlays { elements: overlay_prompt, cutoff: None, springboard_pid: Some(20) }),
+        rendered_app_len: None,
+        rendered_root_frame: None,
+    };
+    let check = run_paste_prompt(&before, &mut ops).await.unwrap();
+    assert_eq!(ops.rendered_app_len, Some(1), "must keep only the root element instead of cloning 200+ app children");
+    assert_eq!(ops.rendered_root_frame, Some((0.0, 0.0, 430.0, 932.0)), "must preserve root frame for screen sizing");
+    assert_eq!(check.allow, Some((130.0, 472.0)));
+    assert!(check.checked && check.overlays_complete);
+}
+
+/// P1-3 #5: `run_native_paste` sleeps the full remaining `PROMPT_SHOWN` (800 ms) in one wait instead of 5-6 redundant
+/// 150 ms polls, re-reads the prompt after waking before tapping (picking up moved coordinates or skipping a dismissed
+/// prompt), and clamps the wait to `deadline` when the prompt appears late.
+#[tokio::test]
+async fn native_paste_sleeps_prompt_shown_once_and_rereads_before_tapping() {
+    let field_obj = ictl_ax::ObjectRef { pid: 99, id: 7, is_app: false };
+    let make_field_screen = move |value: &str| ictl_device::ax::AxScreen {
+        app: vec![ictl_ax::Element {
+            object: Some(field_obj),
+            xc_type: 45, // SearchField
+            value: value.into(),
+            focused: true,
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        }],
+        app_complete: true,
+        app_cutoff: None,
+        overlays: Vec::new(),
+        overlays_complete: true,
+        overlays_cutoff: None,
+        app_pid: 99,
+        springboard_front: false,
+        at: Instant::now(),
+    };
+
+    struct FakePasteOps {
+        base: Instant,
+        elapsed: Duration,
+        sleeps: Vec<Duration>,
+        prompt_calls: usize,
+        taps: Vec<(f64, f64)>,
+        prompt_fn: Box<dyn FnMut(Duration, usize) -> PastePromptCheck>,
+        snap_fn: Box<dyn FnMut(Duration, usize) -> (ictl_device::ax::AxScreen, Tree)>,
+    }
+
+    impl NativePasteOps for FakePasteOps {
+        async fn restore_pasteboard(&mut self) {}
+        async fn send_paste(&mut self, _text: &str) -> crate::error::Result<()> {
+            Ok(())
+        }
+        async fn paste_prompt(
+            &mut self,
+            _before: &ictl_device::ax::AxScreen,
+        ) -> std::result::Result<PastePromptCheck, AxRetryErr> {
+            self.prompt_calls += 1;
+            Ok((self.prompt_fn)(self.elapsed, self.taps.len()))
+        }
+        async fn snapshot_screen(
+            &mut self,
+            _overlays: bool,
+        ) -> crate::error::Result<std::result::Result<(ictl_device::ax::AxScreen, Tree), AxRetryErr>> {
+            Ok(Ok((self.snap_fn)(self.elapsed, self.taps.len())))
+        }
+        async fn unstick_ax(&mut self, _renewed: &mut bool, _err: &AxRetryErr) -> bool {
+            false
+        }
+        async fn tap_prompt(&mut self, x: f64, y: f64) -> crate::error::Result<()> {
+            self.taps.push((x, y));
+            Ok(())
+        }
+        fn now(&self) -> Instant {
+            self.base + self.elapsed
+        }
+        async fn sleep(&mut self, dur: Duration) {
+            self.sleeps.push(dur);
+            self.elapsed += dur;
+        }
+    }
+
+    let before = make_field_screen("");
+
+    // 1. Prompt appears immediately at (100, 400), shifts to (140, 460) after 800 ms:
+    //    must sleep PROMPT_SHOWN in ONE sleep, re-read once, and tap the refreshed (140, 460) coordinates.
+    let mut ops = FakePasteOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        sleeps: Vec::new(),
+        prompt_calls: 0,
+        taps: Vec::new(),
+        prompt_fn: Box::new(|t, taps| {
+            if taps > 0 {
+                PastePromptCheck { allow: None, checked: true, overlays_complete: true }
+            } else if t < PROMPT_SHOWN {
+                PastePromptCheck { allow: Some((100.0, 400.0)), checked: true, overlays_complete: true }
+            } else {
+                PastePromptCheck { allow: Some((140.0, 460.0)), checked: true, overlays_complete: true }
+            }
+        }),
+        snap_fn: Box::new(move |_, taps| {
+            let val = if taps > 0 { "hello" } else { "" };
+            (make_field_screen(val), Tree::default())
+        }),
+    };
+    let (pasted, answered) =
+        run_native_paste("hello", &before, PasteTarget::Append(Some((field_obj, ""))), &mut ops).await.unwrap();
+    assert_eq!(pasted, Pasted::Typed);
+    assert!(answered);
+    assert_eq!(
+        ops.sleeps.first().copied(),
+        Some(PROMPT_SHOWN),
+        "must sleep full PROMPT_SHOWN in one shot: {:?}",
+        ops.sleeps
+    );
+    assert_eq!(ops.taps, vec![(140.0, 460.0)], "must re-read prompt after sleeping and tap updated coordinates");
+    assert_eq!(ops.prompt_calls, 3, "1 initial read + 1 post-sleep re-read + 1 post-tap read (not 6-7 polls)");
+
+    // 2. Prompt disappears while sleeping PROMPT_SHOWN (e.g. dismissed by user): re-read sees None, 0 taps!
+    let mut ops = FakePasteOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        sleeps: Vec::new(),
+        prompt_calls: 0,
+        taps: Vec::new(),
+        prompt_fn: Box::new(|t, _| {
+            if t < PROMPT_SHOWN {
+                PastePromptCheck { allow: Some((100.0, 400.0)), checked: true, overlays_complete: true }
+            } else {
+                PastePromptCheck { allow: None, checked: true, overlays_complete: true }
+            }
+        }),
+        snap_fn: Box::new(move |_, _| (make_field_screen("hello"), Tree::default())),
+    };
+    let (pasted, answered) =
+        run_native_paste("hello", &before, PasteTarget::Append(Some((field_obj, ""))), &mut ops).await.unwrap();
+    assert_eq!(pasted, Pasted::Typed);
+    assert!(!answered);
+    assert!(ops.taps.is_empty(), "disappeared prompt after PROMPT_SHOWN sleep must not be tapped");
+    assert_eq!(ops.sleeps.first().copied(), Some(PROMPT_SHOWN));
+
+    // 3. Prompt first appears 300 ms before PASTE_WAIT deadline (at t = 4700 ms):
+    //    wait must clamp to remaining deadline (300 ms), NOT sleep 800 ms past deadline.
+    let mut ops = FakePasteOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        sleeps: Vec::new(),
+        prompt_calls: 0,
+        taps: Vec::new(),
+        prompt_fn: Box::new(|t, taps| {
+            if taps == 0 && t >= Duration::from_millis(4700) {
+                PastePromptCheck { allow: Some((120.0, 450.0)), checked: true, overlays_complete: true }
+            } else {
+                PastePromptCheck { allow: None, checked: true, overlays_complete: true }
+            }
+        }),
+        snap_fn: Box::new(move |_, taps| {
+            let val = if taps > 0 { "hello" } else { "" };
+            (make_field_screen(val), Tree::default())
+        }),
+    };
+    let (pasted, answered) =
+        run_native_paste("hello", &before, PasteTarget::Append(Some((field_obj, ""))), &mut ops).await.unwrap();
+    assert_eq!(pasted, Pasted::Typed);
+    assert!(answered);
+    assert_eq!(ops.taps, vec![(120.0, 450.0)]);
+    assert!(
+        ops.sleeps.iter().all(|&d| d < PROMPT_SHOWN),
+        "late prompt sleep must be clamped to remaining deadline, not full 800ms: {:?}",
+        ops.sleeps
+    );
 }

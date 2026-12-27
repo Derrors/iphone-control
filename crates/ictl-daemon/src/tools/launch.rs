@@ -926,4 +926,231 @@ mod tests {
         assert_eq!(sys_pids, vec![200]);
         assert_eq!((sim_sys_term.counts.user_fetches, sim_sys_term.counts.system_fetches), (1, 1));
     }
+
+    /// Covers `#468` mutation gaps (b) & (c) end-to-end through `Daemon::handle` -> `Daemon::dispatch`:
+    /// - `WdaLaunchOps::launch` (not already foreground) leaves `outcome.alert_checked == false`
+    /// - `WdaLaunchOps` already-foreground short-circuit propagates `alert_checked == true` (clean) and
+    ///   `alert_reported == true, alert_checked == false` (blocked) into `Response::Text { outcome }`
+    /// - WDA `open_url` leaves `outcome.alert_checked == false` on `Foreground` and sets `alert_reported == true`
+    ///   on `Blocked`, both propagated through `Daemon::dispatch`
+    #[tokio::test]
+    async fn dispatch_and_wda_launch_or_open_url_propagate_alert_checked_and_reported_flags() {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let active_app = Arc::new(Mutex::new("com.example.demo".to_owned()));
+        let alert_text = Arc::new(Mutex::new(Option::<String>::None));
+        let launch_target = Arc::new(Mutex::new(Option::<String>::None));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = {
+            let active_app = active_app.clone();
+            let alert_text = alert_text.clone();
+            let launch_target = launch_target.clone();
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let active_app = active_app.clone();
+                    let alert_text = alert_text.clone();
+                    let launch_target = launch_target.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 2048];
+                        loop {
+                            let header_end = loop {
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break pos + 4;
+                                }
+                                match s.read(&mut tmp).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                }
+                            };
+                            let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                            let mut lines = head.lines();
+                            let req_line = lines.next().unwrap_or("");
+                            let mut parts = req_line.split_whitespace();
+                            let method = parts.next().unwrap_or("GET").to_owned();
+                            let path = parts.next().unwrap_or("/").to_owned();
+                            let content_len: usize = lines
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
+                                })
+                                .unwrap_or(0);
+                            while buf.len() < header_end + content_len {
+                                match s.read(&mut tmp).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                }
+                            }
+                            let body_bytes = buf[header_end..header_end + content_len].to_vec();
+                            buf.drain(..header_end + content_len);
+
+                            let (status, resp_body) = if path == "/status" {
+                                (200, r#"{"value":{"ready":true},"sessionId":"s1"}"#.to_owned())
+                            } else if path == "/session" {
+                                (200, r#"{"value":{"sessionId":"s1"}}"#.to_owned())
+                            } else if path == "/wda/activeAppInfo" {
+                                let app = active_app.lock().unwrap().clone();
+                                (200, format!(r#"{{"value":{{"bundleId":{}}}}}"#, serde_json::to_string(&app).unwrap()))
+                            } else if path == "/wda/apps/launchUnattached" {
+                                let v: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                                if let Some(bid) = v["bundleId"].as_str() {
+                                    *active_app.lock().unwrap() = bid.to_owned();
+                                }
+                                (200, r#"{"value":{}}"#.to_owned())
+                            } else if path.ends_with("/url") && method == "POST" {
+                                if let Some(next) = launch_target.lock().unwrap().clone() {
+                                    *active_app.lock().unwrap() = next;
+                                }
+                                (200, r#"{"value":{}}"#.to_owned())
+                            } else if path.ends_with("/alert/text") {
+                                match alert_text.lock().unwrap().clone() {
+                                    Some(txt) => {
+                                        (200, format!(r#"{{"value":{}}}"#, serde_json::to_string(&txt).unwrap()))
+                                    }
+                                    None => {
+                                        (404, r#"{"value":{"error":"no such alert","message":"no alert"}}"#.to_owned())
+                                    }
+                                }
+                            } else if path.starts_with("/source") {
+                                (200, r#"{"value":"<XCUIElementTypeApplication/>"}"#.to_owned())
+                            } else {
+                                panic!("unexpected mock WDA request: {method} {path}");
+                            };
+                            let reason = if status == 200 { "OK" } else { "Not Found" };
+                            let http = format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{resp_body}",
+                                resp_body.len()
+                            );
+                            if s.write_all(http.as_bytes()).await.is_err() || s.flush().await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            })
+        };
+
+        let d = crate::core::tests::test_daemon("dispatch-launch-flags");
+        {
+            let mut g = d.inner.lock().await;
+            let ep = ictl_device::Endpoint {
+                udid: "00008020-00BB00BB00BB00BB".into(),
+                device_id: 9,
+                link: ictl_device::Link::Usb,
+                network_address: None,
+            };
+            g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+            g.conn.state = crate::protocol::DeviceState::Ready;
+            g.cache.unlocked_at = Some(Instant::now());
+            let (runner, wda, _) =
+                ictl_wda::WdaRunner::attach(DeviceTransport::for_test_tcp(addr), Duration::from_secs(2), None)
+                    .await
+                    .unwrap();
+            g.session.runner = Some(runner);
+            g.session.wda = Some(wda);
+        }
+        let refresh_unlock = || async {
+            d.inner.lock().await.cache.unlocked_at = Some(Instant::now());
+        };
+
+        // 1. Request::LaunchApp — already foreground, no alert -> dispatch sets outcome.alert_checked = true.
+        *active_app.lock().unwrap() = "com.example.demo".into();
+        *alert_text.lock().unwrap() = None;
+        let r = d
+            .handle(
+                crate::protocol::Request::LaunchApp { app: "com.example.demo".into() },
+                Instant::now(),
+                crate::core::CallCtx::default(),
+            )
+            .await;
+        match r {
+            Response::Text { outcome: Some(o), .. } => {
+                assert!(o.alert_checked, "already-foreground clean LaunchApp must set alert_checked=true: {o:?}");
+                assert!(!o.alert_reported, "{o:?}");
+            }
+            other => panic!("expected Response::Text with outcome, got {other:?}"),
+        }
+
+        // 2. Request::LaunchApp — already foreground, blocking alert -> alert_reported = true, alert_checked = false.
+        refresh_unlock().await;
+        *alert_text.lock().unwrap() = Some("Allow Notifications?".into());
+        let r = d
+            .handle(
+                crate::protocol::Request::LaunchApp { app: "com.example.demo".into() },
+                Instant::now(),
+                crate::core::CallCtx::default(),
+            )
+            .await;
+        match r {
+            Response::Text { outcome: Some(o), .. } => {
+                assert!(o.alert_reported, "blocked LaunchApp must set alert_reported=true: {o:?}");
+                assert!(!o.alert_checked, "blocked LaunchApp must keep alert_checked=false: {o:?}");
+            }
+            other => panic!("expected Response::Text with outcome, got {other:?}"),
+        }
+
+        // 3. Request::LaunchApp — fresh WDA launch (another app in front) -> WdaLaunchOps::launch MUST leave alert_checked=false.
+        refresh_unlock().await;
+        *active_app.lock().unwrap() = "com.apple.Preferences".into();
+        *alert_text.lock().unwrap() = None;
+        let r = d
+            .handle(
+                crate::protocol::Request::LaunchApp { app: "com.example.demo".into() },
+                Instant::now(),
+                crate::core::CallCtx::default(),
+            )
+            .await;
+        match r {
+            Response::Text { outcome: Some(o), .. } => {
+                assert!(!o.alert_checked, "WDA launch_app does not check alerts post-launch: {o:?}");
+                assert!(!o.alert_reported, "{o:?}");
+            }
+            other => panic!("expected Response::Text with outcome, got {other:?}"),
+        }
+
+        // 4. Request::OpenUrl — WDA foreground open -> MUST leave alert_checked=false, alert_reported=false.
+        refresh_unlock().await;
+        *active_app.lock().unwrap() = "com.example.demo".into();
+        *launch_target.lock().unwrap() = Some("com.apple.mobilesafari".into());
+        *alert_text.lock().unwrap() = None;
+        let r = d
+            .handle(
+                crate::protocol::Request::OpenUrl { url: "https://example.com".into() },
+                Instant::now(),
+                crate::core::CallCtx::default(),
+            )
+            .await;
+        match r {
+            Response::Text { outcome: Some(o), .. } => {
+                assert!(!o.alert_checked, "WDA open_url does not check alerts post-launch: {o:?}");
+                assert!(!o.alert_reported, "{o:?}");
+            }
+            other => panic!("expected Response::Text with outcome, got {other:?}"),
+        }
+
+        // 5. Request::OpenUrl — WDA blocked by system alert -> alert_reported=true, alert_checked=false.
+        refresh_unlock().await;
+        *active_app.lock().unwrap() = SPRINGBOARD.into();
+        *launch_target.lock().unwrap() = None;
+        *alert_text.lock().unwrap() = Some("Open in App?".into());
+        let r = d
+            .handle(
+                crate::protocol::Request::OpenUrl { url: "demo://item".into() },
+                Instant::now(),
+                crate::core::CallCtx::default(),
+            )
+            .await;
+        match r {
+            Response::Text { outcome: Some(o), .. } => {
+                assert!(o.alert_reported, "blocked OpenUrl must set alert_reported=true: {o:?}");
+                assert!(!o.alert_checked, "blocked OpenUrl must keep alert_checked=false: {o:?}");
+            }
+            other => panic!("expected Response::Text with outcome, got {other:?}"),
+        }
+
+        server.abort();
+    }
 }

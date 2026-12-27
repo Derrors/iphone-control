@@ -1150,17 +1150,19 @@ impl Daemon {
                 data = Some(crate::protocol::Data::Apps { apps });
                 visible.iter().map(|a| format!("{}\t{}", a.name, a.bundle_id)).collect::<Vec<_>>().join("\n")
             }),
-            Request::LaunchApp { app } => self.launch_app(g, &app).await.map(|(t, flags)| {
-                outcome.alert_reported = flags.alert_reported;
-                outcome.alert_checked = flags.alert_checked;
-                t
-            }),
+            Request::LaunchApp { .. } | Request::OpenUrl { .. } => {
+                let res = match req {
+                    Request::LaunchApp { app } => self.launch_app(g, &app).await,
+                    Request::OpenUrl { url } => self.open_url(g, &url).await,
+                    _ => unreachable!(),
+                };
+                res.map(|(t, flags)| {
+                    outcome.alert_reported = flags.alert_reported;
+                    outcome.alert_checked = flags.alert_checked;
+                    t
+                })
+            }
             Request::TerminateApp { app } => self.terminate_app(g, &app).await,
-            Request::OpenUrl { url } => self.open_url(g, &url).await.map(|(t, flags)| {
-                outcome.alert_reported = flags.alert_reported;
-                outcome.alert_checked = flags.alert_checked;
-                t
-            }),
             Request::Settle { max_ms } => self.settle(g, Duration::from_millis(max_ms)).await,
             Request::AlertCheck => self.alert_check(g).await.map(|(text, alert)| {
                 data = Some(crate::protocol::Data::Alert { text: alert });

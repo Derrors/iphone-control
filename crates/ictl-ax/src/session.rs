@@ -3580,4 +3580,60 @@ mod tests {
         let Obj::Array(moved_arr) = arr_resp.result else { panic!("expected Obj::Array") };
         assert_eq!(moved_arr.as_ptr(), arr_ptr, "Obj::Array buffer must be moved, not cloned");
     }
+
+    #[tokio::test]
+    async fn request_within_with_attributes_param_preserves_custom_request_type_on_wire() {
+        const CUSTOM_REQUEST_TYPE: i64 = 99;
+        let target = ObjectRef { pid: 42, id: 777, is_app: false };
+        let attrs = vec![attr::CHILDREN as i64, attr::FRAME as i64];
+
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let (wire_tx, wire_rx) = tokio::sync::oneshot::channel::<(u32, Vec<u8>)>();
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut wire_tx = Some(wire_tx);
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        let aux0 = f.aux.first().cloned().unwrap_or_default();
+                        if let Some(tx) = wire_tx.take() {
+                            let _ = tx.send((f.identifier, aux0));
+                        }
+                        let resp_body = encode_object_reply(Value::Integer(CUSTOM_REQUEST_TYPE.into()), target, None);
+                        let msg = dtx::invocation(
+                            200,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&resp_body)],
+                            false,
+                        );
+                        let _ = send(&mut w, &msg).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let session = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let params = [("attributes", Param::Ints(attrs.clone()))];
+        let resp =
+            session.request_within(CUSTOM_REQUEST_TYPE, Some(target), &params, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(resp.request_type, CUSTOM_REQUEST_TYPE);
+
+        let (sent_id, sent_aux) = wire_rx.await.unwrap();
+        let expected_aux =
+            archive::encode_data(&archive::encode_request(CUSTOM_REQUEST_TYPE, 0, Some(target), &params, CLIENT_TYPE));
+        assert_eq!(
+            sent_aux, expected_aux,
+            "request_matching_within must preserve caller request_type in combined outer template (msg id={sent_id})"
+        );
+        let Obj::Data(inner) = archive::decode(&sent_aux).unwrap() else {
+            panic!("aux[0] must decode to Obj::Data");
+        };
+        let decoded = archive::decode(&inner).unwrap();
+        assert_eq!(decoded.field("requestType"), Some(&Obj::Int(i128::from(CUSTOM_REQUEST_TYPE))));
+        server.abort();
+    }
 }

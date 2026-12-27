@@ -9,6 +9,13 @@ use image::{DynamicImage, codecs::jpeg::JpegEncoder, imageops::FilterType};
 /// keeping `image::DynamicImage` private to `ictl-imaging`.
 pub struct DecodedImage(DynamicImage);
 
+impl DecodedImage {
+    /// Pixel dimensions `(width, height)` of the decoded image.
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.0.width(), self.0.height())
+    }
+}
+
 /// Builds a solid-color RGBA8 decoded image for downstream unit tests without exposing `image`.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn solid_decoded_for_test(w: u32, h: u32, rgba: [u8; 4]) -> DecodedImage {

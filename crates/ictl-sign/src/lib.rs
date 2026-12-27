@@ -37,6 +37,16 @@ pub const SESSION_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(2), Duratio
 /// Per-attempt timeout when fetching Anisette headers or establishing a developer session, bounded so up to 3 attempts
 /// plus backoff still finish within the daemon's 3-minute session-check timeout.
 pub const SESSION_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(45);
+/// Apple GrandSlam SRP error code returned when Apple refuses an Anisette machine/environment before checking the
+/// password ("This action could not be completed due to possible environment mismatch.").
+const ENV_MISMATCH_EC: i64 = -29004;
+/// Maximum number of fresh in-memory Anisette candidates provisioned and tried after the initial sign-in attempt gets
+/// `-29004`. Disk `state.plist` is kept untouched until Apple accepts a candidate, and retries are bounded so bursts
+/// do not trip Apple's IP-level provisioning throttling.
+const MAX_ENV_MISMATCH_RETRIES: usize = 5;
+/// Short pause between candidate provisions after `-29004` (skipped before the first retry so stale states recover
+/// immediately).
+const ENV_MISMATCH_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// 证书（DER）里的公钥（SubjectPublicKeyInfo 的位串，RSA 时是 PKCS#1）。和 plume 认自己证书的比法一样
 pub fn certificate_public_key(der: &[u8]) -> Option<Vec<u8>> {
@@ -206,6 +216,77 @@ impl From<plume_core::AppleCodesignError> for SignError {
 
 pub type Result<T> = std::result::Result<T, SignError>;
 
+/// Runs `attempt_login` with `initial`. If Apple refuses the Anisette environment with SRP `-29004`
+/// (before checking the password or starting 2FA), provisions up to `max_retries` fresh in-memory candidates
+/// and retries without touching `state.plist` on disk; returns the first Apple-accepted candidate state so
+/// the caller can commit it atomically before entering interactive 2FA.
+async fn start_login_with_env_mismatch_retry<T, P, PFut, A, AFut, S, SFut>(
+    initial: T,
+    max_retries: usize,
+    retry_delay: Duration,
+    mut provision_candidate: P,
+    mut attempt_login: A,
+    mut sleep: S,
+) -> Result<(T, plume_core::auth::LoginState, Option<omnisette::remote_anisette_v3::AnisetteState>)>
+where
+    P: FnMut(usize) -> PFut,
+    PFut: std::future::Future<Output = Result<(omnisette::remote_anisette_v3::AnisetteState, T)>>,
+    A: FnMut(T) -> AFut,
+    AFut: std::future::Future<Output = std::result::Result<(T, plume_core::auth::LoginState), plume_core::Error>>,
+    S: FnMut(Duration) -> SFut,
+    SFut: std::future::Future<Output = ()>,
+{
+    let initial_msg = match attempt_login(initial).await {
+        Ok((acct, state)) => return Ok((acct, state, None)),
+        Err(plume_core::Error::AuthSrpWithMessage(ENV_MISMATCH_EC, msg)) => msg,
+        Err(e) => return Err(SignError::from(e)),
+    };
+
+    let mut last_env_msg = initial_msg;
+    let mut last_transient: Option<SignError> = None;
+    for attempt in 1..=max_retries {
+        tracing::warn!(
+            "{}",
+            ictl_l10n::log_trf!(
+                "苹果拒绝了当前 Anisette 身份（SRP {ENV_MISMATCH_EC}），正在重新生成候选身份并重试（第 {attempt}/{max_retries} 次）",
+                "Apple refused the Anisette identity (SRP {ENV_MISMATCH_EC}); provisioning a fresh candidate to retry (attempt {attempt}/{max_retries})"
+            )
+        );
+        if attempt > 1 && !retry_delay.is_zero() {
+            sleep(retry_delay).await;
+        }
+        let (cand_state, cand_account) = match provision_candidate(attempt).await {
+            Ok(pair) => pair,
+            Err(e) if e.is_configuration() => return Err(e),
+            Err(e) => {
+                tracing::warn!(
+                    "{}",
+                    ictl_l10n::log_trf!(
+                        "重新生成 Anisette 候选身份失败（第 {attempt}/{max_retries} 次）：{e}",
+                        "Provisioning candidate Anisette identity failed (attempt {attempt}/{max_retries}): {e}"
+                    )
+                );
+                last_transient = Some(e);
+                continue;
+            }
+        };
+        match attempt_login(cand_account).await {
+            Ok((acct, state)) => return Ok((acct, state, Some(cand_state))),
+            Err(plume_core::Error::AuthSrpWithMessage(ENV_MISMATCH_EC, msg)) => {
+                last_env_msg = msg;
+                last_transient = None;
+            }
+            Err(e) => return Err(SignError::from(e)),
+        }
+    }
+
+    if let Some(transient) = last_transient {
+        Err(transient)
+    } else {
+        Err(SignError::from(plume_core::Error::AuthSrpWithMessage(ENV_MISMATCH_EC, last_env_msg)))
+    }
+}
+
 /// 账号目录及 anisette 设置
 #[derive(Debug, Clone)]
 pub struct AccountDir {
@@ -282,15 +363,74 @@ impl AccountDir {
         // the anisette state is provisioned, if it has to be, under its own lock (omnisette's state_file); with it,
         // the state this request used: its content, not only where it came from (provisioned again with the same
         // address is another state)
-        let (anisette, origin) = self
+        let (anisette, mut origin) = self
             .with_state_used(|| {
                 self.fetch_anisette_with(&SESSION_RETRY_DELAYS, SESSION_ATTEMPT_TIMEOUT, tokio::time::sleep)
             })
             .await?;
-        let (e, p) = (email.to_owned(), password.to_owned());
-        // not under the account lock: this waits for the user to type a verification code
-        let account =
-            PlumeAccount::login_with_anisette(move || Ok((e.clone(), p.clone())), two_factor, anisette).await?;
+        let initial_account = PlumeAccount::new_with_anisette(anisette)?;
+        let cfg = self.anisette();
+        let url = cfg.anisette_url_v3().clone();
+        let ca = self.anisette_ca.clone();
+        let serial = cfg.macos_serial().to_owned();
+        let client_cell: std::sync::Arc<tokio::sync::OnceCell<omnisette::remote_anisette_v3::AnisetteClient>> =
+            std::sync::Arc::new(tokio::sync::OnceCell::new());
+        // not under the account lock: 2FA waits for the user to type a verification code
+        let (mut account, initial_state, accepted_candidate) = start_login_with_env_mismatch_retry(
+            initial_account,
+            MAX_ENV_MISMATCH_RETRIES,
+            ENV_MISMATCH_RETRY_DELAY,
+            |_attempt| {
+                let url = url.clone();
+                let ca = ca.clone();
+                let serial = serial.clone();
+                let cfg = cfg.clone();
+                let client_cell = std::sync::Arc::clone(&client_cell);
+                async move {
+                    let fut = async {
+                        let client = client_cell
+                            .get_or_try_init(|| async {
+                                omnisette::remote_anisette_v3::AnisetteClient::new_with_ca(
+                                    url,
+                                    ca.as_deref(),
+                                    omnisette::remote_anisette_v3::REQUEST_CONNECT_TIMEOUT,
+                                )
+                                .await
+                                .map(|c| c.with_serial(serial))
+                                .map_err(|e| SignError::from(plume_core::Error::Anisette(e)))
+                            })
+                            .await?;
+                        let (state, headers, user_agent) = client
+                            .provision_candidate()
+                            .await
+                            .map_err(|e| SignError::from(plume_core::Error::Anisette(e)))?;
+                        let data =
+                            plume_core::auth::anisette_data::AnisetteData::from_parts(headers, Some(user_agent), cfg);
+                        let cand_account = PlumeAccount::new_with_anisette(data)?;
+                        Ok::<_, SignError>((state, cand_account))
+                    };
+                    match tokio::time::timeout(SESSION_ATTEMPT_TIMEOUT, fut).await {
+                        Ok(res) => res,
+                        Err(_) => Err(SignError::Transient(format!(
+                            "Anisette candidate provisioning timed out after {} s",
+                            SESSION_ATTEMPT_TIMEOUT.as_secs()
+                        ))),
+                    }
+                }
+            },
+            |mut acct| async move {
+                let state = acct.login_email_pass(email, password).await?;
+                Ok((acct, state))
+            },
+            tokio::time::sleep,
+        )
+        .await?;
+        if let Some(cand_state) = accepted_candidate {
+            // Persist the Apple-accepted candidate atomically before interactive 2FA so mid-2FA
+            // `AnisetteData::refresh()` (>60 s) and subsequent `DeveloperSession` reuse the same machine.
+            origin = self.commit_candidate_state(&cand_state).await?;
+        }
+        account.finish_login_from_state(email, password, initial_state, two_factor).await?;
         let gsa = plume_store::account_from_session(email.to_owned(), account).await?;
         self.commit_login(gsa, &before, &origin).await?;
         Ok(email.to_owned())
@@ -651,6 +791,7 @@ mod tests {
                 ),
                 ("X-Apple-Locale".to_owned(), "en_US".to_owned()),
             ]),
+            user_agent: None,
             generated_at: SystemTime::now(),
             config: AnisetteConfiguration::default(),
         };
@@ -1146,6 +1287,7 @@ mod tests {
             .set_anisette_url_v3(format!("http://{closed_addr}"));
         let stale = plume_core::auth::anisette_data::AnisetteData {
             base_headers: HashMap::new(),
+            user_agent: None,
             generated_at: SystemTime::now() - Duration::from_secs(120),
             config: cfg,
         };
@@ -1182,6 +1324,7 @@ mod tests {
 
         let rolled_back = plume_core::auth::anisette_data::AnisetteData {
             base_headers: HashMap::new(),
+            user_agent: None,
             generated_at: SystemTime::now() + Duration::from_secs(300),
             config: AnisetteConfiguration::default(),
         };
@@ -1199,6 +1342,7 @@ mod tests {
         malformed_headers.insert("X-Mme-Client-Info".into(), "plain-without-angle-brackets".into());
         let fresh_malformed = plume_core::auth::anisette_data::AnisetteData {
             base_headers: malformed_headers,
+            user_agent: None,
             generated_at: SystemTime::now(),
             config: AnisetteConfiguration::default(),
         };
@@ -1223,6 +1367,7 @@ mod tests {
         bad_headers.insert("X-Bad\r\nHeader".into(), "value".into());
         let fresh_bad = plume_core::auth::anisette_data::AnisetteData {
             base_headers: bad_headers,
+            user_agent: None,
             generated_at: SystemTime::now(),
             config: AnisetteConfiguration::default(),
         };
@@ -1309,6 +1454,7 @@ mod tests {
         // 3. `get_pet`, `get_name`, and `get_app_token` handle missing/incomplete `spd` without panicking.
         let fresh = plume_core::auth::anisette_data::AnisetteData {
             base_headers: HashMap::new(),
+            user_agent: None,
             generated_at: SystemTime::now(),
             config: AnisetteConfiguration::default(),
         };
@@ -1593,6 +1739,16 @@ mod tests {
             for _ in 0..3 {
                 let Ok((mut tcp, _)) = apple_listener.accept().await else { break };
                 let (head, _body) = read_http_head_and_body(&mut tcp).await;
+                let head_lower = head.to_ascii_lowercase();
+                assert!(
+                    head_lower.contains("x-apple-client-app-name: xcode\r\n")
+                        && head_lower.contains("x-apple-i-client-bundle-id: com.apple.dt.xcode\r\n")
+                        && head_lower.contains("x-apple-app-info: com.apple.gs.xcode.auth\r\n")
+                        && head_lower.contains("x-xcode-version: 27.0 (27a5218g)\r\n")
+                        && head_lower.contains("x-apple-i-srl-no: c02000000000\r\n")
+                        && head_lower.contains("accept: text/x-xml-plist\r\n"),
+                    "provisioning request must carry coherent Xcode & serial headers (#453): {head}"
+                );
                 if head.starts_with("GET /lookup ") {
                     let body = format!(
                         r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>urls</key><dict><key>midStartProvisioning</key><string>http://{apple_addr}/start</string><key>midFinishProvisioning</key><string>http://{apple_addr}/finish</string></dict></dict></plist>"#
@@ -1842,5 +1998,304 @@ mod tests {
 
         // `make_apple_http_client` stays compatible as an owned `Client` cloned from the shared pool.
         let _owned = omnisette::remote_anisette_v3::make_apple_http_client().unwrap();
+    }
+
+    /// #453: default Mac serial is C02000000000, `cpd` declares `capp=Xcode` and omits `X-Apple-I-MD-RINFO`
+    /// (while non-cpd headers for 2FA/developer calls keep `X-Apple-I-MD-RINFO` and modern `X-Xcode-Version`),
+    /// and `AnisetteData::new` propagates the normalized `User-Agent` from `omnisette`.
+    #[tokio::test]
+    async fn gsa_cpd_omits_rinfo_names_app_and_propagates_user_agent_and_serial() {
+        install_ring_provider();
+
+        assert_eq!(AnisetteConfiguration::default().macos_serial(), omnisette::adi_proxy::DEFAULT_MAC_SERIAL);
+        assert_eq!(omnisette::adi_proxy::DEFAULT_MAC_SERIAL, "C02000000000");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut tcp, _)) = listener.accept().await else { break };
+                let (head, _) = read_http_head_and_body(&mut tcp).await;
+                if head.starts_with("GET /v3/client_info ") {
+                    let body = r#"{"client_info":"<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>","user_agent":"akd/1.0 CFNetwork/808.1.4"}"#;
+                    write_http_close(&mut tcp, "200 OK", "application/json", body).await;
+                } else if head.starts_with("POST /v3/get_headers ") {
+                    let body = r#"{"result":"Headers","X-Apple-I-MD-M":"MID-453","X-Apple-I-MD":"OTP-453","X-Apple-I-MD-RINFO":"17106176"}"#;
+                    write_http_close(&mut tcp, "200 OK", "application/json", body).await;
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        write_provisioned_anisette_state(&dir);
+        let cfg =
+            AnisetteConfiguration::default().set_configuration_path(dir).set_anisette_url_v3(format!("http://{addr}"));
+        let data = plume_core::auth::anisette_data::AnisetteData::new(cfg).await.unwrap();
+
+        assert_eq!(data.user_agent.as_deref(), Some(omnisette::adi_proxy::CURRENT_MAC_USER_AGENT));
+        assert_eq!(data.gsa_user_agent(), omnisette::adi_proxy::CURRENT_MAC_USER_AGENT);
+        assert_eq!(data.get_header("x-mme-client-info").unwrap(), omnisette::adi_proxy::CURRENT_MAC_CLIENT_INFO);
+        assert_eq!(data.get_header("x-apple-i-srl-no").unwrap(), "C02000000000");
+        assert_eq!(data.get_header("x-apple-i-md-rinfo").unwrap(), "17106176");
+
+        // `cpd` plist sent in `GsService2` init/complete/apptokens must declare `capp=Xcode` and omit `X-Apple-I-MD-RINFO`.
+        let cpd = data.to_plist(true, false, false).unwrap();
+        assert_eq!(cpd.get("capp").and_then(|v| v.as_string()), Some("Xcode"));
+        assert_eq!(cpd.get("loc").and_then(|v| v.as_string()), Some("en_US"));
+        assert_eq!(cpd.get("X-Apple-I-SRL-NO").and_then(|v| v.as_string()), Some("C02000000000"));
+        assert!(
+            !cpd.keys().any(|k| k.eq_ignore_ascii_case("x-apple-i-md-rinfo")),
+            "cpd must omit X-Apple-I-MD-RINFO: {cpd:?}"
+        );
+        assert!(
+            !cpd.keys().any(|k| k.eq_ignore_ascii_case("x-mme-client-info")),
+            "cpd must omit X-Mme-Client-Info: {cpd:?}"
+        );
+
+        // Non-cpd headers (2FA & DeveloperSession) still carry `X-Apple-I-MD-RINFO` and modern `X-Xcode-Version`.
+        let dev_headers = data.generate_headers(false, true, true).unwrap();
+        assert_eq!(dev_headers.get("X-Apple-I-MD-RINFO").map(String::as_str), Some("17106176"));
+        assert_eq!(
+            dev_headers.get("X-Xcode-Version").map(String::as_str),
+            Some(omnisette::adi_proxy::GSA_XCODE_VERSION)
+        );
+        assert!(!dev_headers.contains_key("capp"));
+        server.await.unwrap();
+    }
+
+    /// #453: real wire HTTP check verifying `PlumeAccount::login_email_pass` (`o=init`) and
+    /// `PlumeAccount::get_app_token` (`o=apptokens`) send the normalized modern `User-Agent` (not legacy
+    /// `Darwin/18.7.0`), `X-Apple-Client-App-Name`, `X-Apple-I-Client-Bundle-Id`, `X-Apple-App-Info`,
+    /// `X-Xcode-Version`, `X-Apple-I-SRL-NO`, and XML plist `cpd` with `capp=Xcode` and without `X-Apple-I-MD-RINFO`.
+    #[tokio::test]
+    async fn gsa_login_and_app_token_send_modern_headers_and_app_name_on_the_wire() {
+        use std::collections::HashMap;
+        install_ring_provider();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+        let captured_srv = std::sync::Arc::clone(&captured);
+        let server = tokio::spawn(async move {
+            for i in 0..3 {
+                let Ok((mut tcp, _)) = listener.accept().await else { break };
+                let (head, body) = read_http_head_and_body(&mut tcp).await;
+                captured_srv.lock().await.push((head, body));
+                if i == 0 {
+                    // First `o=init` hits a transient 503 edge hiccup; `login_email_pass` must retry automatically.
+                    write_http_close(&mut tcp, "503 Service Unavailable", "text/plain", "edge busy").await;
+                } else {
+                    let reply = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Response</key><dict><key>Status</key><dict><key>ec</key><integer>-29004</integer><key>em</key><string>This action could not be completed due to possible environment mismatch.</string><key>hsc</key><integer>433</integer></dict></dict></dict></plist>"#;
+                    write_http_close(&mut tcp, "200 OK", "text/x-xml-plist", reply).await;
+                }
+            }
+        });
+
+        let headers = HashMap::from([
+            ("X-Mme-Client-Info".to_owned(), omnisette::adi_proxy::CURRENT_MAC_CLIENT_INFO.to_owned()),
+            ("X-Apple-I-SRL-NO".to_owned(), omnisette::adi_proxy::DEFAULT_MAC_SERIAL.to_owned()),
+            ("X-Apple-I-MD-RINFO".to_owned(), "17106176".to_owned()),
+            ("X-Apple-I-MD".to_owned(), "OTP-WIRE".to_owned()),
+            ("X-Apple-I-MD-M".to_owned(), "MID-WIRE".to_owned()),
+            ("X-Mme-Device-Id".to_owned(), "11111111-2222-3333-4444-555555555555".to_owned()),
+        ]);
+        let anisette = plume_core::auth::anisette_data::AnisetteData::from_parts(
+            headers,
+            Some(omnisette::adi_proxy::CURRENT_MAC_USER_AGENT.to_owned()),
+            AnisetteConfiguration::default(),
+        );
+        let no_proxy_client = omnisette::remote_anisette_v3::make_apple_http_client_no_proxy().unwrap();
+        let mut acct = PlumeAccount::new_with_anisette(anisette)
+            .unwrap()
+            .with_client(no_proxy_client)
+            .with_gsa_endpoint(format!("http://{addr}/grandslam/GsService2"));
+
+        let login_err = acct.login_email_pass("probe@example.invalid", "pw").await.unwrap_err();
+        assert!(
+            matches!(login_err, plume_core::Error::AuthSrpWithMessage(-29004, _)),
+            "expected SRP -29004 from mock GSA, got {login_err:?}"
+        );
+
+        let mut spd = plist::Dictionary::new();
+        spd.insert("adsid".into(), plist::Value::String("dsid-1".into()));
+        spd.insert("GsIdmsToken".into(), plist::Value::String("tok-1".into()));
+        spd.insert("sk".into(), plist::Value::Data(vec![7u8; 32]));
+        spd.insert("c".into(), plist::Value::Data(vec![9u8; 16]));
+        acct.spd = Some(spd);
+        let tok_err = acct.get_app_token("com.apple.gs.xcode.auth").await.unwrap_err();
+        assert!(
+            matches!(tok_err, plume_core::Error::AuthSrpWithMessage(-29004, _)),
+            "expected SRP -29004 on apptokens, got {tok_err:?}"
+        );
+
+        server.await.unwrap();
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 3, "expected 503-retried init (2 attempts) + apptokens wire requests");
+        for (idx, (head, body)) in reqs.iter().enumerate() {
+            let lower = head.to_ascii_lowercase();
+            assert!(!lower.contains("darwin/18.7.0"), "request #{idx} must never send legacy Darwin/18.7.0 UA: {head}");
+            assert!(
+                lower.contains(&format!(
+                    "user-agent: {}\r\n",
+                    omnisette::adi_proxy::CURRENT_MAC_USER_AGENT.to_ascii_lowercase()
+                )),
+                "request #{idx} missing modern User-Agent: {head}"
+            );
+            assert!(lower.contains("accept: text/x-xml-plist\r\n"), "request #{idx} missing plist Accept: {head}");
+            assert!(lower.contains("x-apple-client-app-name: xcode\r\n"), "request #{idx} missing app name: {head}");
+            assert!(
+                lower.contains("x-apple-i-client-bundle-id: com.apple.dt.xcode\r\n"),
+                "request #{idx} missing bundle id: {head}"
+            );
+            assert!(
+                lower.contains("x-apple-app-info: com.apple.gs.xcode.auth\r\n"),
+                "request #{idx} missing app info: {head}"
+            );
+            assert!(
+                lower.contains("x-xcode-version: 27.0 (27a5218g)\r\n"),
+                "request #{idx} missing modern Xcode version: {head}"
+            );
+            assert!(
+                lower.contains("x-apple-i-srl-no: c02000000000\r\n"),
+                "request #{idx} missing Mac serial header: {head}"
+            );
+            let plist_val: plist::Dictionary = plist::from_bytes(body).unwrap();
+            let req_dict = plist_val.get("Request").and_then(|v| v.as_dictionary()).unwrap();
+            let cpd = req_dict.get("cpd").and_then(|v| v.as_dictionary()).unwrap();
+            assert_eq!(cpd.get("capp").and_then(|v| v.as_string()), Some("Xcode"), "request #{idx} missing cpd.capp");
+            assert!(
+                !cpd.keys().any(|k| k.eq_ignore_ascii_case("x-apple-i-md-rinfo")),
+                "request #{idx} must omit X-Apple-I-MD-RINFO from cpd"
+            );
+        }
+    }
+
+    /// #453: SRP `-29004` triggers bounded in-memory candidate reprovisioning and retry:
+    /// 1) transient candidate-provisioning failures are skipped and a subsequent accepted candidate commits atomically
+    ///    to `state.plist` with a matching `StateIdentity`;
+    /// 2) exhausting all retries leaves the previously stored `state.plist` untouched on disk;
+    /// 3) non-`-29004` errors (`-20970`, `-22406`) and configuration errors (`AnisetteCaInvalid`) never retry.
+    #[tokio::test]
+    async fn env_mismatch_29004_reprovisions_in_memory_commits_only_on_accept_and_preserves_disk_on_failure() {
+        use std::cell::RefCell;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        write_provisioned_anisette_state(&dir);
+        let original_bytes = std::fs::read(dir.join("state.plist")).unwrap();
+        let acct_dir = AccountDir {
+            dir: dir.clone(),
+            anisette_url: Some("https://ani.example.com".into()),
+            anisette_ca: None,
+            require_known_origin: false,
+        };
+
+        let make_state = |tag: u8| {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>keychain_identifier</key><data>{}</data>
+  <key>adi_pb</key><data>{}</data>
+  <key>provisioned_by</key><string>https://ani.example.com</string>
+</dict></plist>"#,
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [tag; 16]),
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, vec![tag; 8]),
+            );
+            plist::from_bytes::<omnisette::remote_anisette_v3::AnisetteState>(xml.as_bytes()).unwrap()
+        };
+
+        // Case 1: non--29004 error (-20970) on initial try -> zero candidate provisions, zero sleeps, disk untouched.
+        let prov_calls = RefCell::new(0usize);
+        let err = start_login_with_env_mismatch_retry(
+            0usize,
+            5,
+            Duration::from_millis(10),
+            |_| {
+                *prov_calls.borrow_mut() += 1;
+                async { Ok((make_state(1), 1usize)) }
+            },
+            |_| async { Err(plume_core::Error::AuthSrpWithMessage(-20970, "bad acct".into())) },
+            |_| async {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("-20970"), "got {err:?}");
+        assert_eq!(*prov_calls.borrow(), 0, "non--29004 must never reprovision");
+        assert_eq!(std::fs::read(dir.join("state.plist")).unwrap(), original_bytes);
+
+        // Case 2: -29004 on initial + all 3 candidates -> exhausts 3 retries, sleeps only before #2 and #3, disk untouched.
+        let sleeps = RefCell::new(Vec::<Duration>::new());
+        let attempts = RefCell::new(Vec::<usize>::new());
+        let err = start_login_with_env_mismatch_retry(
+            0usize,
+            3,
+            Duration::from_millis(50),
+            |n| async move { Ok((make_state(n as u8), n)) },
+            |id| {
+                attempts.borrow_mut().push(id);
+                async { Err(plume_core::Error::AuthSrpWithMessage(-29004, "environment mismatch".into())) }
+            },
+            |d| {
+                sleeps.borrow_mut().push(d);
+                async {}
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("-29004"), "got {err:?}");
+        assert_eq!(*attempts.borrow(), vec![0, 1, 2, 3]);
+        assert_eq!(sleeps.borrow().len(), 2, "retry #1 must not sleep; only retries #2..=N sleep");
+        assert_eq!(std::fs::read(dir.join("state.plist")).unwrap(), original_bytes);
+
+        // Case 3: configuration error during candidate provisioning aborts immediately without retrying further.
+        let cfg_calls = RefCell::new(0usize);
+        let err = start_login_with_env_mismatch_retry(
+            0usize,
+            5,
+            Duration::from_millis(10),
+            |_| {
+                *cfg_calls.borrow_mut() += 1;
+                async { Err(SignError::AnisetteCaInvalid("bad ca".into())) }
+            },
+            |_| async { Err(plume_core::Error::AuthSrpWithMessage(-29004, "mismatch".into())) },
+            |_| async {},
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SignError::AnisetteCaInvalid(_)));
+        assert_eq!(*cfg_calls.borrow(), 1);
+        assert_eq!(std::fs::read(dir.join("state.plist")).unwrap(), original_bytes);
+
+        // Case 4: initial -29004 -> candidate #1 transient network error -> candidate #2 -29004 -> candidate #3 accepted;
+        // disk stays untouched until `commit_candidate_state` writes candidate #3 atomically and matches `anisette_identity`.
+        let (accepted_id, login_state, cand_state) = start_login_with_env_mismatch_retry(
+            0usize,
+            5,
+            Duration::from_millis(10),
+            |n| async move {
+                if n == 1 { Err(SignError::Transient("ws drop".into())) } else { Ok((make_state(n as u8), n)) }
+            },
+            |id| async move {
+                if id == 3 {
+                    Ok((id, plume_core::auth::LoginState::NeedsDevice2FA))
+                } else {
+                    Err(plume_core::Error::AuthSrpWithMessage(-29004, "mismatch".into()))
+                }
+            },
+            |_| async {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted_id, 3);
+        assert!(matches!(login_state, plume_core::auth::LoginState::NeedsDevice2FA));
+        let cand_state = cand_state.expect("retry recovery must return accepted candidate state");
+        // Disk still holds the original state until explicit commit.
+        assert_eq!(std::fs::read(dir.join("state.plist")).unwrap(), original_bytes);
+
+        let committed_identity = acct_dir.commit_candidate_state(&cand_state).await.unwrap();
+        assert_eq!(committed_identity.origin, account::OriginCheck::Known);
+        assert_eq!(acct_dir.anisette_identity().unwrap(), committed_identity);
+        assert_ne!(std::fs::read(dir.join("state.plist")).unwrap(), original_bytes);
     }
 }

@@ -17,6 +17,7 @@ pub struct Account {
     pub anisette: Arc<Mutex<AnisetteData>>,
     pub spd: Option<plist::Dictionary>,
     pub client: Client,
+    gsa_endpoint: String,
 }
 
 impl Account {
@@ -31,7 +32,20 @@ impl Account {
             anisette: Arc::new(Mutex::new(anisette)),
             spd: None,
             client,
+            gsa_endpoint: GSA_ENDPOINT.to_string(),
         })
+    }
+
+    #[doc(hidden)]
+    pub fn with_gsa_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.gsa_endpoint = endpoint.into();
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_client(mut self, client: Client) -> Self {
+        self.client = client;
+        self
     }
 }
 

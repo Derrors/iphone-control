@@ -97,7 +97,8 @@ impl AnisetteConfiguration {
             anisette_url_v3: DEFAULT_ANISETTE_URL_V3.to_string(),
             anisette_ca: None,
             configuration_path: PathBuf::new(),
-            macos_serial: "0".to_string(),
+            // iphone-control (#453): default to a valid Mac serial number instead of "0".
+            macos_serial: adi_proxy::DEFAULT_MAC_SERIAL.to_string(),
             require_known_origin: false,
         }
     }
@@ -130,6 +131,11 @@ impl AnisetteConfiguration {
     pub fn set_macos_serial(mut self, macos_serial: String) -> AnisetteConfiguration {
         self.macos_serial = macos_serial;
         self
+    }
+
+    // iphone-control (#453): expose configured serial number for in-memory candidate provisioning.
+    pub fn macos_serial(&self) -> &str {
+        &self.macos_serial
     }
 
     pub fn set_configuration_path(mut self, configuration_path: PathBuf) -> AnisetteConfiguration {

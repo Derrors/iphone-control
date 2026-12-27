@@ -9,7 +9,9 @@ use std::{
     time::Duration,
 };
 
-use crate::adi_proxy::LOOKUP_CLIENT_INFO;
+use crate::adi_proxy::{
+    DEFAULT_MAC_SERIAL, GSA_APP_INFO, GSA_CLIENT_APP_NAME, GSA_CLIENT_BUNDLE_ID, GSA_XCODE_VERSION,
+};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose;
@@ -127,6 +129,16 @@ impl Default for AnisetteState {
     }
 }
 
+// iphone-control (#453): redacted Debug so AnisetteState never logs secret adi_pb or keychain_identifier.
+impl std::fmt::Debug for AnisetteState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnisetteState")
+            .field("provisioned", &self.is_provisioned())
+            .field("provisioned_by", &self.provisioned_by)
+            .finish_non_exhaustive()
+    }
+}
+
 impl AnisetteState {
     pub fn new() -> AnisetteState {
         AnisetteState::default()
@@ -149,6 +161,8 @@ impl AnisetteState {
 pub struct AnisetteClient {
     client_info: AnisetteClientInfo,
     url: String,
+    // iphone-control (#453): Mac serial sent on provisioning requests alongside Xcode headers
+    serial: String,
     // iphone-control: reuse per-instance HTTP client configured for this server's loopback/CA policy
     anisette_http: Client,
     anisette_ca_ders: Vec<Vec<u8>>,
@@ -425,10 +439,22 @@ impl AnisetteClient {
         Ok(AnisetteClient {
             client_info,
             url,
+            serial: DEFAULT_MAC_SERIAL.to_string(),
             anisette_http,
             anisette_ca_ders: ca_ders,
             connect_timeout,
         })
+    }
+
+    // iphone-control (#453): configure the Mac serial sent during Apple provisioning.
+    pub fn with_serial(mut self, serial: String) -> Self {
+        self.serial = serial;
+        self
+    }
+
+    // iphone-control (#453): normalized User-Agent matching `X-Mme-Client-Info`.
+    pub fn user_agent(&self) -> &str {
+        &self.client_info.user_agent
     }
 
     fn build_apple_request(
@@ -439,13 +465,25 @@ impl AnisetteClient {
     ) -> RequestBuilder {
         let dt: DateTime<Utc> = Utc::now().round_subsecs(0);
 
+        // iphone-control (#453): send the coherent Xcode/GSA headers and Mac serial during
+        // provisioning (`lookup`, `midStartProvisioning`, `midFinishProvisioning`) as well as
+        // sign-in; provisioning without them triggers SRP `-29004` environment mismatch.
         builder
             .header("X-Mme-Client-Info", client_info)
             .header("User-Agent", &self.client_info.user_agent)
             .header("Content-Type", "text/x-xml-plist")
+            .header("Accept", "text/x-xml-plist")
+            .header("X-Apple-Client-App-Name", GSA_CLIENT_APP_NAME)
+            .header("X-Apple-I-Client-Bundle-Id", GSA_CLIENT_BUNDLE_ID)
+            .header("X-Xcode-Version", GSA_XCODE_VERSION)
+            .header("X-Apple-App-Info", GSA_APP_INFO)
+            .header("X-Apple-I-SRL-NO", &self.serial)
             .header("X-Apple-I-MD-LU", encode_hex(&state.md_lu()))
             .header("X-Mme-Device-Id", state.device_id())
-            .header("X-Apple-I-Client-Time", dt.format("%+").to_string())
+            .header(
+                "X-Apple-I-Client-Time",
+                dt.format("%+").to_string().replace("+00:00", "Z"),
+            )
             .header("X-Apple-I-TimeZone", "UTC")
             .header("X-Apple-Locale", "en_US")
     }
@@ -577,7 +615,7 @@ impl AnisetteClient {
     ) -> Result<(), AnisetteError> {
         debug!("Provisioning Anisette");
         let resp = self
-            .build_apple_request(&state, apple_http.get(lookup_url), LOOKUP_CLIENT_INFO)
+            .build_apple_request(&state, apple_http.get(lookup_url), &self.client_info.client_info)
             .send()
             .await?
             .error_for_status()?;
@@ -775,6 +813,33 @@ impl AnisetteClient {
 
         Ok(())
     }
+
+    // iphone-control (#453): provision a fresh candidate Anisette state strictly in memory (never
+    // touching `state.plist` on disk) and return `(state, headers, user_agent)` so sign-in can
+    // retry after `-29004` without clobbering an existing working state until Apple accepts it.
+    pub async fn provision_candidate(
+        &self,
+    ) -> Result<(AnisetteState, HashMap<String, String>, String), AnisetteError> {
+        let apple_http = shared_apple_http_client()?;
+        self.provision_candidate_with(
+            "https://gsa.apple.com/grandslam/GsService2/lookup",
+            apple_http,
+        )
+        .await
+    }
+
+    #[doc(hidden)]
+    pub async fn provision_candidate_with(
+        &self,
+        lookup_url: &str,
+        apple_http: &Client,
+    ) -> Result<(AnisetteState, HashMap<String, String>, String), AnisetteError> {
+        let mut state = AnisetteState::new();
+        self.provision_with(&mut state, lookup_url, apple_http).await?;
+        state.provisioned_by = Some(self.url.clone());
+        let headers = self.get_headers(&state).await?.get_headers(self.serial.clone());
+        Ok((state, headers, self.client_info.user_agent.clone()))
+    }
 }
 
 pub struct RemoteAnisetteProviderV3 {
@@ -876,7 +941,8 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
                     self.anisette_ca.as_deref(),
                     REQUEST_CONNECT_TIMEOUT,
                 )
-                .await?,
+                .await?
+                .with_serial(self.serial.clone()),
             );
         }
         if !self.state.as_ref().is_some_and(|s| s.is_provisioned()) {
@@ -899,6 +965,10 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
             Err(err) => return Err(err),
         };
         Ok(data.get_headers(self.serial.clone()))
+    }
+
+    fn user_agent(&self) -> Option<&str> {
+        self.client.as_ref().map(AnisetteClient::user_agent)
     }
 }
 

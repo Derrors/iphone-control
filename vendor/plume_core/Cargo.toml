@@ -8,6 +8,10 @@
 #     拆分 AnisetteExpired（瞬态）与 AnisetteHeaderInvalid（非瞬态），消除 anisette 刷新、时钟回拨、过期校验、
 #     请求头构造、V1ErrorResponse 空数组索引，以及 auth/account/ 下全部 GSA/2FA/token 服务端响应解析与加解密处的
 #     unwrap()/expect()/panic!，统一返回 Result<_, Error>（B1-19）
+#   - src/auth/{mod,anisette_data}.rs、src/auth/account/{mod,login,token,two_factor_auth}.rs：透传 omnisette 规范化后的
+#     User-Agent 替代硬编码 Darwin/18.7.0，补齐 GSA/2FA 的 Xcode 应用标识与 Mac 序列号头（X-Apple-Client-App-Name、
+#     X-Apple-I-Client-Bundle-Id、X-Apple-App-Info、X-Xcode-Version 27.0、X-Apple-I-SRL-NO），在 cpd 中加入 capp=Xcode
+#     并剔除 X-Apple-I-MD-RINFO，拆分 finish_login_from_state 支持遇 -29004 时在 2FA 前自动重签重试（#453）
 [package]
 name = "plume_core"
 description = "Core library for Impactor tools."

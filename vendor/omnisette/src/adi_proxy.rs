@@ -145,6 +145,14 @@ pub const CURRENT_MAC_CLIENT_INFO: &str =
     "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
 pub const CURRENT_MAC_USER_AGENT: &str = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0";
 
+// iphone-control (#453): coherent Mac serial number and Xcode app headers required by Apple's
+// GrandSlam provisioning and sign-in endpoints since Dec 2026 (fixes -29004 and -20970).
+pub const DEFAULT_MAC_SERIAL: &str = "C02000000000";
+pub const GSA_CLIENT_APP_NAME: &str = "Xcode";
+pub const GSA_CLIENT_BUNDLE_ID: &str = "com.apple.dt.Xcode";
+pub const GSA_APP_INFO: &str = "com.apple.gs.xcode.auth";
+pub const GSA_XCODE_VERSION: &str = "27.0 (27A5218g)";
+
 /// Returns the middle `<os;version;build>` field of a three-field `<model> <os> <client>` client info.
 fn os_segment(client_info: &str) -> Option<&str> {
     client_info.split("> <").nth(1)

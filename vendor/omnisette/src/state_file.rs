@@ -102,6 +102,13 @@ pub async fn discard(dir: &Path) -> Result<(), AnisetteError> {
     Ok(())
 }
 
+/// Atomically replaces the state in `dir` with an already-provisioned `state` under `state.lock`,
+/// returning the exact XML plist bytes written so callers can record its digest without a second read.
+pub async fn commit_state(dir: &Path, state: &AnisetteState) -> Result<Vec<u8>, AnisetteError> {
+    let _lock = lock(dir).await?;
+    write_returning_bytes(dir, state)
+}
+
 /// Held while the state is read, provisioned and written
 pub struct StateLock(#[allow(dead_code)] File);
 
@@ -145,6 +152,10 @@ pub(crate) fn read(dir: &Path) -> Result<Option<AnisetteState>, AnisetteError> {
 
 /// `state` written in place of the one in `dir`, whole: a crash leaves the old one or the new one
 pub(crate) fn write(dir: &Path, state: &AnisetteState) -> Result<(), AnisetteError> {
+    write_returning_bytes(dir, state).map(|_| ())
+}
+
+fn write_returning_bytes(dir: &Path, state: &AnisetteState) -> Result<Vec<u8>, AnisetteError> {
     let mut data = Vec::new();
     plist::to_writer_xml(&mut data, state)?;
     let tmp: PathBuf = dir.join(format!(".{STATE_FILE}.tmp-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
@@ -167,7 +178,8 @@ pub(crate) fn write(dir: &Path, state: &AnisetteState) -> Result<(), AnisetteErr
     if r.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    Ok(r?)
+    r?;
+    Ok(data)
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {

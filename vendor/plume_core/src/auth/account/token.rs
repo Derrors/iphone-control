@@ -4,14 +4,13 @@ use aes_gcm::aes::Aes256;
 use aes_gcm::{AeadInOut, Nonce};
 use hmac::digest::KeyInit;
 use hmac::{Hmac, Mac};
-use reqwest::header::{HeaderMap, HeaderValue};
 
 use crate::Error;
 use sha2::Sha256;
 
-use crate::auth::account::{check_error, parse_response};
+use crate::auth::account::{build_gsa_headers, check_error, parse_response};
 use crate::auth::{
-    Account, AppToken, AuthTokenRequest, AuthTokenRequestBody, GSA_ENDPOINT, RequestHeader,
+    Account, AppToken, AuthTokenRequest, AuthTokenRequestBody, RequestHeader,
 };
 
 impl Account {
@@ -32,22 +31,7 @@ impl Account {
         let c = spd.get("c").and_then(|v| v.as_data()).ok_or(Error::Parse)?;
 
         let checksum = Self::create_checksum(sk, dsid, app_name)?;
-
-        let mut gsa_headers = HeaderMap::new();
-        gsa_headers.insert(
-            "Content-Type",
-            HeaderValue::from_static("text/x-xml-plist"),
-        );
-        gsa_headers.insert("Accept", HeaderValue::from_static("*/*"));
-        gsa_headers.insert(
-            "User-Agent",
-            HeaderValue::from_static("akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"),
-        );
-        gsa_headers.insert(
-            "X-MMe-Client-Info",
-            HeaderValue::from_str(&valid_anisette.get_header("x-mme-client-info")?)
-                .map_err(|e| Error::AnisetteHeaderInvalid(e.to_string()))?,
-        );
+        let gsa_headers = build_gsa_headers(&valid_anisette)?;
 
         let header = RequestHeader {
             version: "1.0.1".to_string(),
@@ -73,8 +57,8 @@ impl Account {
 
         let res = self
             .client
-            .post(GSA_ENDPOINT)
-            .headers(gsa_headers.clone())
+            .post(&self.gsa_endpoint)
+            .headers(gsa_headers)
             .body(buffer)
             .send()
             .await;

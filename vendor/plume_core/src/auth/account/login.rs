@@ -1,17 +1,15 @@
 use omnisette::AnisetteConfiguration;
 use plist::{Dictionary, Value};
-use reqwest::header::{HeaderMap, HeaderValue};
 use sha2::{Digest, Sha256};
 use srp::groups::G2048;
 
 use crate::Error;
 
-use crate::auth::account::{check_error, parse_response};
+use crate::auth::account::{build_gsa_headers, check_error, parse_response};
 use crate::auth::anisette_data::AnisetteData;
 use crate::auth::{
-    Account, ChallengeRequest, ChallengeRequestBody, GSA_ENDPOINT, InitRequest, InitRequestBody,
-    LoginState, RequestHeader, TrustedPhoneNumber, TwoFactorAction, TwoFactorMethod,
-    TwoFactorRequest,
+    Account, ChallengeRequest, ChallengeRequestBody, InitRequest, InitRequestBody, LoginState,
+    RequestHeader, TrustedPhoneNumber, TwoFactorAction, TwoFactorMethod, TwoFactorRequest,
 };
 
 impl Account {
@@ -37,7 +35,25 @@ impl Account {
             Error::AuthSrpWithMessage(0, format!("Failed to get Apple ID credentials: {}", e))
         })?;
 
-        let mut response = _self.login_email_pass(&username, &password).await?;
+        let response = _self.login_email_pass(&username, &password).await?;
+        _self
+            .finish_login_from_state(&username, &password, response, tfa_closure)
+            .await?;
+        Ok(_self)
+    }
+
+    // iphone-control (#453): continue 2FA / finalization after `login_email_pass` succeeded,
+    // allowing callers to retry `-29004` environment mismatch with fresh candidate Anisette states
+    // and commit the accepted state to disk before waiting on interactive 2FA input.
+    pub async fn finish_login_from_state<
+        G: Fn(TwoFactorRequest) -> Result<TwoFactorAction, String>,
+    >(
+        &mut self,
+        username: &str,
+        password: &str,
+        mut response: LoginState,
+        tfa_closure: G,
+    ) -> Result<(), Error> {
         // Cached so the caller can be offered an SMS fallback even when a trusted
         // device handled the push. Fetched lazily the first time 2FA is needed.
         let mut trusted_phone_numbers: Vec<TrustedPhoneNumber> = Vec::new();
@@ -45,16 +61,16 @@ impl Account {
         loop {
             match response {
                 LoginState::NeedsDevice2FA => {
-                    response = _self.send_2fa_to_devices().await?;
+                    response = self.send_2fa_to_devices().await?;
                     if trusted_phone_numbers.is_empty() {
-                        if let Ok(extras) = _self.get_auth_extras().await {
+                        if let Ok(extras) = self.get_auth_extras().await {
                             trusted_phone_numbers = extras.trusted_phone_numbers;
                         }
                     }
                 }
                 LoginState::Needs2FAVerification => {
                     if trusted_phone_numbers.is_empty() {
-                        if let Ok(extras) = _self.get_auth_extras().await {
+                        if let Ok(extras) = self.get_auth_extras().await {
                             trusted_phone_numbers = extras.trusted_phone_numbers;
                         }
                     }
@@ -66,21 +82,21 @@ impl Account {
                         Error::AuthSrpWithMessage(0, format!("Failed to get 2FA code: {}", e))
                     })? {
                         TwoFactorAction::SubmitCode(code) => {
-                            response = _self.verify_2fa(code).await?
+                            response = self.verify_2fa(code).await?
                         }
                         TwoFactorAction::SendSms(id) => {
-                            response = _self.send_sms_2fa_to_devices(id).await?
+                            response = self.send_sms_2fa_to_devices(id).await?
                         }
                     }
                 }
                 LoginState::NeedsSMS2FA => {
                     if trusted_phone_numbers.is_empty() {
-                        if let Ok(extras) = _self.get_auth_extras().await {
+                        if let Ok(extras) = self.get_auth_extras().await {
                             trusted_phone_numbers = extras.trusted_phone_numbers;
                         }
                     }
                     let id = trusted_phone_numbers.first().map(|p| p.id).unwrap_or(1);
-                    response = _self.send_sms_2fa_to_devices(id).await?;
+                    response = self.send_sms_2fa_to_devices(id).await?;
                 }
                 LoginState::NeedsSMS2FAVerification(body) => {
                     let request = TwoFactorRequest {
@@ -91,20 +107,20 @@ impl Account {
                         Error::AuthSrpWithMessage(0, format!("Failed to get SMS 2FA code: {}", e))
                     })? {
                         TwoFactorAction::SubmitCode(code) => {
-                            response = _self.verify_sms_2fa(code, body).await?
+                            response = self.verify_sms_2fa(code, body).await?
                         }
                         TwoFactorAction::SendSms(id) => {
-                            response = _self.send_sms_2fa_to_devices(id).await?
+                            response = self.send_sms_2fa_to_devices(id).await?
                         }
                     }
                 }
                 LoginState::NeedsLogin => {
-                    response = _self.login_email_pass(&username, &password).await?
+                    response = self.login_email_pass(username, password).await?
                 }
-                LoginState::LoggedIn => return Ok(_self),
+                LoginState::LoggedIn => return Ok(()),
                 LoginState::NeedsExtraStep(step) => {
-                    if _self.get_pet().is_some() {
-                        return Ok(_self);
+                    if self.get_pet().is_some() {
+                        return Ok(());
                     } else {
                         return Err(Error::ExtraStep(step));
                     }
@@ -124,22 +140,7 @@ impl Account {
         let a_pub = srp_client.compute_public_ephemeral(&a);
 
         let anisette = self.get_anisette().await?;
-
-        let mut gsa_headers = HeaderMap::new();
-        gsa_headers.insert(
-            "Content-Type",
-            HeaderValue::from_static("text/x-xml-plist"),
-        );
-        gsa_headers.insert("Accept", HeaderValue::from_static("*/*"));
-        gsa_headers.insert(
-            "User-Agent",
-            HeaderValue::from_static("akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"),
-        );
-        gsa_headers.insert(
-            "X-MMe-Client-Info",
-            HeaderValue::from_str(&anisette.get_header("x-mme-client-info")?)
-                .map_err(|e| Error::AnisetteHeaderInvalid(e.to_string()))?,
-        );
+        let gsa_headers = build_gsa_headers(&anisette)?;
 
         let header = RequestHeader {
             version: "1.0.1".to_string(),
@@ -160,15 +161,32 @@ impl Account {
         let mut buffer = Vec::new();
         plist::to_writer_xml(&mut buffer, &init_packet)?;
 
-        let res = self
-            .client
-            .post(GSA_ENDPOINT)
-            .headers(gsa_headers.clone())
-            .body(buffer)
-            .send()
-            .await;
-
-        let res = parse_response(res).await?;
+        // iphone-control (#453): retry transient connection drops and 5xx hiccups on the
+        // passwordless `o=init` step (Apple's GSA edge periodically drops connections / 503s).
+        const INIT_RETRY_DELAYS: [std::time::Duration; 2] = [
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_secs(1),
+        ];
+        let mut attempt = 0usize;
+        let res = loop {
+            let res = self
+                .client
+                .post(&self.gsa_endpoint)
+                .headers(gsa_headers.clone())
+                .body(buffer.clone())
+                .send()
+                .await;
+            match parse_response(res).await {
+                Ok(dict) => break dict,
+                Err(Error::Reqwest(_) | Error::GeneralHttpError { status: 500..=599, .. })
+                    if attempt < INIT_RETRY_DELAYS.len() =>
+                {
+                    tokio::time::sleep(INIT_RETRY_DELAYS[attempt]).await;
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        };
         check_error(&res)?;
 
         let salt = res.get("s").and_then(|v| v.as_data()).ok_or(Error::Parse)?;
@@ -211,11 +229,9 @@ impl Account {
         let mut buffer = Vec::new();
         plist::to_writer_xml(&mut buffer, &challenge_packet)?;
 
-        gsa_headers.insert("Connection", HeaderValue::from_static("close"));
-
         let res = self
             .client
-            .post(GSA_ENDPOINT)
+            .post(&self.gsa_endpoint)
             .headers(gsa_headers)
             .body(buffer)
             .send()

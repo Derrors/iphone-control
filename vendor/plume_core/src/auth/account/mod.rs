@@ -6,10 +6,60 @@ use aes::cipher::BlockModeDecrypt;
 use cbc::cipher::{KeyIvInit, block_padding::Pkcs7};
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::Response;
+use reqwest::header::{HeaderMap, HeaderValue};
 use sha2::Sha256;
 use srp::ClientVerifier;
 
 use crate::Error;
+use crate::auth::anisette_data::AnisetteData;
+
+// iphone-control (#453): shared GrandSlam (`GsService2`) HTTP headers for `init`, `complete`, and
+// `apptokens`, matching provisioning's modern Mac UA, serial number, and Xcode app identity
+// (fixes SRP -29004 and -20970).
+pub(super) fn build_gsa_headers(anisette: &AnisetteData) -> Result<HeaderMap, Error> {
+    let mut gsa_headers = HeaderMap::new();
+    gsa_headers.insert(
+        "Content-Type",
+        HeaderValue::from_static("text/x-xml-plist"),
+    );
+    gsa_headers.insert("Accept", HeaderValue::from_static("text/x-xml-plist"));
+    gsa_headers.insert(
+        "User-Agent",
+        HeaderValue::from_str(anisette.gsa_user_agent())
+            .map_err(|e| Error::AnisetteHeaderInvalid(e.to_string()))?,
+    );
+    gsa_headers.insert(
+        "X-MMe-Client-Info",
+        HeaderValue::from_str(&anisette.get_header("x-mme-client-info")?)
+            .map_err(|e| Error::AnisetteHeaderInvalid(e.to_string()))?,
+    );
+    gsa_headers.insert(
+        "X-Apple-Client-App-Name",
+        HeaderValue::from_static(omnisette::adi_proxy::GSA_CLIENT_APP_NAME),
+    );
+    gsa_headers.insert(
+        "X-Apple-I-Client-Bundle-Id",
+        HeaderValue::from_static(omnisette::adi_proxy::GSA_CLIENT_BUNDLE_ID),
+    );
+    gsa_headers.insert(
+        "X-Apple-App-Info",
+        HeaderValue::from_static(omnisette::adi_proxy::GSA_APP_INFO),
+    );
+    gsa_headers.insert(
+        "X-Xcode-Version",
+        HeaderValue::from_static(omnisette::adi_proxy::GSA_XCODE_VERSION),
+    );
+    let serial = anisette
+        .get_header("x-apple-i-srl-no")
+        .unwrap_or_else(|_| omnisette::adi_proxy::DEFAULT_MAC_SERIAL.to_owned());
+    gsa_headers.insert(
+        "X-Apple-I-SRL-NO",
+        HeaderValue::from_str(&serial)
+            .map_err(|e| Error::AnisetteHeaderInvalid(e.to_string()))?,
+    );
+    gsa_headers.insert("Connection", HeaderValue::from_static("close"));
+    Ok(gsa_headers)
+}
 
 pub async fn parse_response(
     res: Result<Response, reqwest::Error>,

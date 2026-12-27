@@ -155,6 +155,15 @@ impl Account {
             headers.insert("Accept", HeaderValue::from_static("application/json"));
         }
         headers.insert("User-Agent", HeaderValue::from_static("Xcode"));
+        // iphone-control (#453): name the client app on 2FA endpoints too (matching AltSign #68 / isideload).
+        headers.insert(
+            "X-Apple-Client-App-Name",
+            HeaderValue::from_static(omnisette::adi_proxy::GSA_CLIENT_APP_NAME),
+        );
+        headers.insert(
+            "X-Apple-I-Client-Bundle-Id",
+            HeaderValue::from_static(omnisette::adi_proxy::GSA_CLIENT_BUNDLE_ID),
+        );
         headers.insert("Accept-Language", HeaderValue::from_static("en-us"));
         headers.append(
             "X-Apple-Identity-Token",

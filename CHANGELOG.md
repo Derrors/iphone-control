@@ -19,6 +19,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 - The control page shows an iPad mini 6 the right way up and lets you touch it (#438).
 - Typing on an iPad no longer fails when iPadOS asks whether to allow the paste (#439).
+- Apple ID sign-in no longer fails with SRP `-29004` ("possible environment mismatch") or `-20970` after Apple's December 2026 GrandSlam changes: provisioning and sign-in requests now send matching modern Mac headers, Xcode app identification, and Mac serial number, omit `X-Apple-I-MD-RINFO` from `cpd`, and automatically retry with freshly provisioned in-memory Anisette states on `-29004` without overwriting a working state on disk (#453).
 
 ## [0.5.5] - 2026-12-24
 

@@ -155,6 +155,20 @@ impl AccountDir {
         Ok(())
     }
 
+    /// Atomically persists an Apple-accepted candidate Anisette state to `state.plist` under `state.lock`,
+    /// restores private permissions, and returns its new [`StateIdentity`].
+    pub(crate) async fn commit_candidate_state(
+        &self,
+        state: &omnisette::remote_anisette_v3::AnisetteState,
+    ) -> Result<StateIdentity> {
+        crate::restrict_dir(&self.dir)?;
+        let bytes = omnisette::state_file::commit_state(&self.dir, state)
+            .await
+            .map_err(|e| SignError::Transient(e.to_string()))?;
+        crate::restrict_tree(&self.dir)?;
+        Ok(StateIdentity { origin: OriginCheck::Known, digest: Some(hex(&Sha256::digest(&bytes))) })
+    }
+
     /// The account lock, waited for up to [`LOCK_WAIT`]
     pub async fn lock(&self) -> Result<AccountLock> {
         self.lock_within(LOCK_WAIT).await

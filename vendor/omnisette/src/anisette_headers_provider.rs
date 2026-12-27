@@ -28,4 +28,10 @@ pub trait AnisetteHeadersProvider: Send + Sync {
 
         headers
     }
+
+    // iphone-control (#453): expose the provider's normalized User-Agent so GSA requests
+    // (`GsService2` login/apptokens) match `X-Mme-Client-Info` instead of a stale hardcoded UA.
+    fn user_agent(&self) -> Option<&str> {
+        None
+    }
 }

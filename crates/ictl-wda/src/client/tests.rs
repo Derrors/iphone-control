@@ -576,6 +576,9 @@ async fn open_url_waits_for_the_opening_app() {
         (200, r#"{"value":{"bundleId":"com.apple.DocumentManager.DockFolderViewService"}}"#),
         (200, r#"{"value":{"bundleId":"com.apple.mobilesafari"}}"#),
         (200, r#"{"value":{"bundleId":"com.apple.mobilesafari"}}"#),
+        // settle_launched -> begin_polling() reads baseline and switches to NO_COOL_OFF
+        (200, r#"{"value":{"waitForIdleTimeout":10.0,"animationCoolOffTimeout":2.0}}"#),
+        (200, r#"{"value":null}"#),
         (200, r#"{"value":"<a/>"}"#),
         (200, r#"{"value":"<a/>"}"#),
     ]);
@@ -586,7 +589,143 @@ async fn open_url_waits_for_the_opening_app() {
     assert!(t0.elapsed() >= LAUNCH_MIN);
     let paths: Vec<_> = m.seen.lock().unwrap().iter().map(|s| s.1.clone()).collect();
     assert_eq!(paths[2], "/session/S/url");
-    assert!(paths[6].starts_with("/source"), "{paths:?}");
+    assert_eq!(paths[6], "/session/S/appium/settings");
+    assert_eq!(paths[7], "/session/S/appium/settings");
+    assert!(paths[8].starts_with("/source"), "{paths:?}");
+}
+
+/// P1-3 #2: `settle_launched` uses `begin_polling`/`end_polling` (`NO_COOL_OFF`, 0 settings RTT when already in
+/// `NO_COOL_OFF`) with 200 ms stepping, and refuses to exit early on matching splash-screen trees before `LAUNCH_MIN`
+/// (guarding against regression case #13 where cold-launch taps are swallowed).
+#[tokio::test]
+async fn settle_launched_uses_polling_and_guards_against_early_splash_exit() {
+    // 1. Cold client: launch_app foreground poll uses 200 ms step (2nd activeAppInfo hits in < 450 ms),
+    //    settle_launched enters NO_COOL_OFF, does NOT break early on two identical `<splash/>` reads before
+    //    LAUNCH_MIN (800 ms), catches the transition to `<real/>` after LAUNCH_MIN, and leaves DeferredRestore.
+    let m = Mock::with(&[
+        (200, r#"{"value":null}"#),                                 // POST /wda/apps/launchUnattached
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // activeAppInfo #1 (not yet front)
+        (200, r#"{"value":{"bundleId":"com.example.cold"}}"#),      // activeAppInfo #2 (~200 ms)
+        (200, r#"{"sessionId":"S"}"#),                              // begin_polling -> session
+        (200, r#"{"value":{"waitForIdleTimeout":10.0,"animationCoolOffTimeout":2.0}}"#), // baseline GET settings
+        (200, r#"{"value":null}"#),                                 // set NO_COOL_OFF POST settings
+        (200, r#"{"value":"<splash/>"}"#),                          // ~200 ms
+        (200, r#"{"value":"<splash/>"}"#),                          // ~400 ms (matches, < LAUNCH_MIN -> keep polling!)
+        (200, r#"{"value":"<splash/>"}"#),                          // ~600 ms (< LAUNCH_MIN -> keep polling!)
+        (200, r#"{"value":"<real/>"}"#),                            // ~800 ms (UI transitioned -> not yet steady!)
+        (200, r#"{"value":"<real/>"}"#),                            // ~1000 ms (steady & >= LAUNCH_MIN -> break!)
+    ]);
+    let mut c = WdaClient::new(&m);
+    let t0 = std::time::Instant::now();
+    assert_eq!(c.launch_app("com.example.cold").await.unwrap(), Launch::Foreground);
+    assert!(t0.elapsed() >= LAUNCH_MIN, "must never return before LAUNCH_MIN");
+    let seen = m.seen.lock().unwrap().clone();
+    let source_count = seen.iter().filter(|(_, p, _)| p.starts_with("/source")).count();
+    assert!(
+        source_count >= 4,
+        "must not break early on matching <splash/> trees before LAUNCH_MIN (saw {source_count} /source reads): {seen:?}"
+    );
+    // Verify NO_COOL_OFF was applied and restore was deferred (no immediate baseline POST at end_polling).
+    let settings_posts: Vec<_> =
+        seen.iter().filter(|(meth, p, _)| meth == "POST" && p == "/session/S/appium/settings").collect();
+    assert_eq!(settings_posts.len(), 1, "only NO_COOL_OFF POST, restore must be deferred: {settings_posts:?}");
+    let posted: Value = serde_json::from_str(settings_posts[0].2.as_deref().unwrap()).unwrap();
+    assert_eq!(posted["settings"]["animationCoolOffTimeout"], 0.0);
+    assert_eq!(c.idle_mode, IdleMode::DeferredRestore);
+
+    // 2. Warm client already in NO_COOL_OFF (DeferredRestore from the launch above): second launch_app pays ZERO
+    //    `/appium/settings` round trips during `settle_launched`!
+    let m2 = Mock::with(&[
+        (200, r#"{"value":null}"#),                            // POST /wda/apps/launchUnattached
+        (200, r#"{"value":{"bundleId":"com.example.warm"}}"#), // activeAppInfo #1 (immediate)
+        (200, r#"{"value":"<a/>"}"#),
+        (200, r#"{"value":"<a/>"}"#),
+        (200, r#"{"value":"<a/>"}"#),
+        (200, r#"{"value":"<a/>"}"#),
+        (200, r#"{"value":"<a/>"}"#),
+        (200, r#"{"value":"<a/>"}"#),
+    ]);
+    let mut warm = WdaClient::new(&m2);
+    warm.session = Some("S".into());
+    warm.idle_baseline = Some(IdleSettings::DEFAULT);
+    warm.idle_current = Some(IdleSettings::NO_COOL_OFF);
+    warm.idle_mode = IdleMode::DeferredRestore;
+    assert_eq!(warm.launch_app("com.example.warm").await.unwrap(), Launch::Foreground);
+    let warm_seen = m2.seen.lock().unwrap().clone();
+    assert!(
+        warm_seen.iter().all(|(_, p, _)| !p.ends_with("/appium/settings")),
+        "warm client already in NO_COOL_OFF must send 0 /appium/settings requests: {warm_seen:?}"
+    );
+
+    // 3. Foreground polling in `launch_app` uses 200 ms stepping (not 500 ms): privacy sheet appearing on the 2nd
+    //    `active_app` poll returns `Launch::Blocked` in < 450 ms.
+    let m3 = Mock::with(&[
+        (200, r#"{"value":null}"#),
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#),
+        (200, r#"{"value":{"bundleId":"com.apple.PDUIApp"}}"#),
+    ]);
+    let mut c3 = WdaClient::new(&m3);
+    let t3 = std::time::Instant::now();
+    assert!(matches!(c3.launch_app("com.apple.mobilenotes").await.unwrap(), Launch::Blocked(_)));
+    assert!(
+        t3.elapsed() < Duration::from_millis(450),
+        "200 ms poll step should finish in < 450 ms, took {:?}",
+        t3.elapsed()
+    );
+}
+
+/// P0-5: `WdaClient::xctest_answered_within` records only real XCTest answers (never `/status` or
+/// `/wda/apps/launchUnattached`, and never transport failures), and expires cleanly at the exact `window` boundary.
+#[tokio::test]
+async fn xctest_last_answer_tracks_only_xctest_requests_and_never_status_or_unattached() {
+    let t = Script::new(vec![
+        ok(r#"{"value":{"ready":true}}"#), // GET /status (must NOT update)
+        Ok((500, br#"{"value":{"error":"bad","message":"no"}}"#.to_vec())), // POST /wda/apps/launchUnattached (must NOT update)
+        Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "offline")), // GET /wda/activeAppInfo fail (must NOT update)
+        ok(r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // GET /wda/activeAppInfo ok (MUST update)
+        timed_out(),                                             // short xctest_responsive timeout (unanswered=1)
+        Ok((500, br#"{"value":{"error":"unknown error","message":"busy"}}"#.to_vec())), // XCTest Remote error (MUST update & clear unanswered)
+    ]);
+    let mut c = WdaClient::new(&t);
+    let win = Duration::from_secs(10);
+    assert!(!c.xctest_answered_within(win), "fresh client has no XCTest answer yet");
+
+    // 1. `/status` NEVER updates last_xctest_ms.
+    assert!(c.ready().await.unwrap());
+    assert!(!c.xctest_answered_within(win), "/status must never update last_xctest_ms");
+
+    // 2. `/wda/apps/launchUnattached` (non-XCTest) NEVER updates last_xctest_ms.
+    assert!(matches!(c.launch_app("com.example.bad").await, Err(WdaError::Remote { .. })));
+    assert!(!c.xctest_answered_within(win), "launchUnattached must never update last_xctest_ms");
+
+    // 3. Transport error (NotConnected) NEVER updates last_xctest_ms.
+    assert!(matches!(c.xctest_responsive().await, Err(WdaError::Unavailable(_))));
+    assert!(!c.xctest_answered_within(win), "NotConnected must never update last_xctest_ms");
+
+    // 4. Real XCTest answer updates last_xctest_ms and expires at exact `window` boundary.
+    assert!(c.xctest_responsive().await.is_ok());
+    let answered_at = Instant::now();
+    assert!(c.xctest_answered_within_at(win, answered_at));
+    assert!(c.xctest_answered_within_at(win, answered_at + Duration::from_millis(9_900)));
+    assert!(!c.xctest_answered_within_at(win, answered_at + win + Duration::from_millis(10)));
+
+    // 5. After timeout (`unanswered == 1`), a Remote error from XCTest proves WDA answered -> updates timestamp & clears unanswered.
+    assert!(c.xctest_responsive().await.unwrap_err().no_answer());
+    assert_eq!(c.unanswered(), 1);
+    assert!(matches!(c.xctest_responsive().await, Err(WdaError::Remote { .. })));
+    assert_eq!(c.unanswered(), 0);
+    assert!(c.xctest_answered_within(win));
+
+    // 6. Long request timeout followed by an answered short `/wda/activeAppInfo` probe ALSO updates `last_xctest_ms`.
+    let t2 = Script::new(vec![
+        timed_out(),                                             // long wda_reports_locked (10s > 5s)
+        ok(r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // short probe answers
+    ]);
+    let c2 = WdaClient::new(&t2);
+    assert!(!c2.xctest_answered_within(win));
+    assert!(c2.wda_reports_locked().await.unwrap_err().no_answer());
+    assert_eq!(c2.unanswered(), 0);
+    assert!(c2.xctest_answered_within(win), "answered short probe must record XCTest timestamp");
 }
 
 #[tokio::test]

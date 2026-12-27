@@ -16,6 +16,8 @@ impl<T: Transport> WdaClient<T> {
             idle_mode: IdleMode::Normal,
             fast_stream: false,
             unanswered: AtomicU32::new(0),
+            created_at: Instant::now(),
+            last_xctest_ms: AtomicU64::new(0),
             snapshot_level: 0,
             snapshot_applied: None,
             snapshot_read: 0,
@@ -47,7 +49,12 @@ impl<T: Transport> WdaClient<T> {
         }
         self.gate()?;
         let r = self.send(method, path, body, timeout).await;
-        self.settle(&r, timeout, abandon).await;
+        // `/wda/apps/launchUnattached` goes through LSApplicationWorkspace rather than XCTest, so its answer does not
+        // prove the XCTest runner is responsive.
+        let is_xctest = path != "/wda/apps/launchUnattached";
+        let no_answer = r.as_ref().is_err_and(WdaError::no_answer);
+        let did_answer = answered(&r);
+        self.settle(no_answer, did_answer, timeout, abandon, is_xctest).await;
         r
     }
 
@@ -69,30 +76,62 @@ impl<T: Transport> WdaClient<T> {
         Ok(())
     }
 
-    /// Updates `unanswered` stall tracking after a non-`/status` XCTest request completes: resets on any answer
-    /// (`Ok` or `WdaError::Remote`), or on `no_answer()` optionally abandons the session, increments `unanswered`, and
-    /// issues a short `/wda/activeAppInfo` probe after long unanswered requests.
-    pub(super) async fn settle<R>(&self, r: &Result<R>, timeout: Duration, abandon: Option<&str>) {
-        match r {
-            Err(e) if e.no_answer() => {
-                if let Some(sid) = abandon {
-                    self.delete_session(sid).await;
-                }
-                let n = self.unanswered.fetch_add(1, Ordering::Relaxed) + 1;
-                // 长请求未应答，补一次短探测；保留实际计数，不把两个请求写成三次无应答。
-                if n < STALL_LIMIT && timeout > XCTEST_PROBE_TIMEOUT {
-                    match self.send("GET", "/wda/activeAppInfo", None, XCTEST_PROBE_TIMEOUT).await {
-                        Err(p) if p.no_answer() => {
-                            self.unanswered.store((n + 1) | UNANSWERED_PROBE, Ordering::Relaxed);
-                        }
-                        reply if answered(&reply) => self.unanswered.store(0, Ordering::Relaxed),
-                        _ => {}
+    /// Updates `unanswered` stall tracking and (when `is_xctest`) [`Self::last_xctest_ms`] after a non-`/status`
+    /// request completes: resets on any answer (`did_answer`), or on `no_answer` optionally abandons the session,
+    /// increments `unanswered`, and issues a short `/wda/activeAppInfo` probe after long unanswered requests.
+    pub(super) async fn settle(
+        &self,
+        no_answer: bool,
+        did_answer: bool,
+        timeout: Duration,
+        abandon: Option<&str>,
+        is_xctest: bool,
+    ) {
+        if no_answer {
+            if let Some(sid) = abandon {
+                self.delete_session(sid).await;
+            }
+            let n = self.unanswered.fetch_add(1, Ordering::Relaxed) + 1;
+            // 长请求未应答，补一次短探测；保留实际计数，不把两个请求写成三次无应答。
+            if n < STALL_LIMIT && timeout > XCTEST_PROBE_TIMEOUT {
+                match self.send("GET", "/wda/activeAppInfo", None, XCTEST_PROBE_TIMEOUT).await {
+                    Err(p) if p.no_answer() => {
+                        self.unanswered.store((n + 1) | UNANSWERED_PROBE, Ordering::Relaxed);
                     }
+                    reply if answered(&reply) => {
+                        self.unanswered.store(0, Ordering::Relaxed);
+                        self.record_xctest_answer_at(Instant::now());
+                    }
+                    _ => {}
                 }
             }
-            _ if answered(r) => self.unanswered.store(0, Ordering::Relaxed),
-            _ => {}
+        } else if did_answer {
+            self.unanswered.store(0, Ordering::Relaxed);
+            if is_xctest {
+                self.record_xctest_answer_at(Instant::now());
+            }
         }
+    }
+
+    fn record_xctest_answer_at(&self, now: Instant) {
+        let elapsed_ms = now.saturating_duration_since(self.created_at).as_millis().min(u64::MAX as u128 - 1) as u64;
+        self.last_xctest_ms.store(elapsed_ms + 1, Ordering::Relaxed);
+    }
+
+    /// Whether a real XCTest request (never `/status` or `/wda/apps/launchUnattached`) received an answer within
+    /// `window`. Used by the supervisor to skip redundant `GET /wda/activeAppInfo` probes when `unanswered() == 0`.
+    pub fn xctest_answered_within(&self, window: Duration) -> bool {
+        self.xctest_answered_within_at(window, Instant::now())
+    }
+
+    pub(crate) fn xctest_answered_within_at(&self, window: Duration, now: Instant) -> bool {
+        let raw = self.last_xctest_ms.load(Ordering::Relaxed);
+        if raw == 0 {
+            return false;
+        }
+        let at_ms = raw - 1;
+        let now_ms = now.saturating_duration_since(self.created_at).as_millis().min(u64::MAX as u128) as u64;
+        Duration::from_millis(now_ms.saturating_sub(at_ms)) < window
     }
 
     /// 连续三次无应答，或长请求和其短探测均无应答时，后续请求不再发送，等待守护进程恢复。

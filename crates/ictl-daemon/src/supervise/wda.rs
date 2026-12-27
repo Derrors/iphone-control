@@ -69,13 +69,43 @@ pub(crate) enum StartOutcome {
     Refused(String),
 }
 
+/// Window within which a real XCTest answer (never `/status` or `/wda/apps/launchUnattached`) proves WDA's XCTest
+/// runner is responsive, letting the 10 s supervisor skip a redundant `GET /wda/activeAppInfo` probe when
+/// `unanswered() == 0`.
+pub(super) const XCTEST_RECENT: Duration = Duration::from_secs(10);
+
+/// Result of [`Daemon::xctest_stalled`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum XctestCheck {
+    /// XCTest is responsive (or skipped because a real XCTest request answered within [`XCTEST_RECENT`] with 0 unanswered).
+    Ok,
+    /// WDA has reached the stall threshold and should be restarted.
+    Stalled,
+    /// The background HTTP probe yielded to a queued foreground action without incrementing `unanswered`.
+    Yielded,
+}
+
 impl Daemon {
     /// 按客户端记录的连续无应答或长请求后的失败短探测判断是否需恢复。
-    /// 尚未判定时再探测一次；正常回答或远端错误都表明仍有响应，会清零计数。
-    pub(super) async fn xctest_stalled(&self, g: &mut Inner) -> bool {
-        let Some(w) = g.session.wda.as_ref() else { return false };
-        if !w.stalled()
-            && let Err(e) = w.xctest_responsive().await
+    /// `unanswered() == 0` 且近 10 秒内已有真实 XCTest 应答时跳过本轮 `GET /wda/activeAppInfo`；
+    /// 否则探测一次（`yield_to_foreground` 为 true 且前台有排队请求时取消本次 HTTP 探测本身，不计 `unanswered`）。
+    pub(super) async fn xctest_stalled(&self, g: &mut Inner, yield_to_foreground: bool) -> XctestCheck {
+        let Some(w) = g.session.wda.as_ref() else { return XctestCheck::Ok };
+        if w.stalled() {
+            return XctestCheck::Stalled;
+        }
+        if w.unanswered() == 0 && w.xctest_answered_within(XCTEST_RECENT) {
+            return XctestCheck::Ok;
+        }
+        let res = if yield_to_foreground {
+            let Some(r) = self.run_unless_waiting(Box::pin(w.xctest_responsive())).await else {
+                return XctestCheck::Yielded;
+            };
+            r
+        } else {
+            w.xctest_responsive().await
+        };
+        if let Err(e) = res
             && e.no_answer()
         {
             tracing::debug!(
@@ -86,7 +116,7 @@ impl Daemon {
                 )
             );
         }
-        w.stalled()
+        if w.stalled() { XctestCheck::Stalled } else { XctestCheck::Ok }
     }
 
     /// WDA 卡死（[`WdaClient::stalled`]）：丢掉会话，重新启动。巡检和每个工具请求开头都会检查：

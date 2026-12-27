@@ -214,7 +214,7 @@ impl Daemon {
                         None
                     };
                     let g = &mut *guard;
-                    self.online(g, &d, paused).await;
+                    self.online(g, &d, paused, true).await;
                     self.maybe_block_identity(g).await;
                     self.describe_lease(g);
                     self.adopt_legacy_passcode(g);
@@ -247,7 +247,7 @@ impl Daemon {
 
     /// Returns the rotation actually observed in this sample and whether the published view changed.
     pub(crate) async fn sample_display(&self, g: &mut Inner, gesture_start: bool) -> (Option<Rotation>, bool) {
-        let (_, rotation, changed) = self.sample_display_with(g, gesture_start, !gesture_start).await;
+        let (_, rotation, changed) = self.sample_display_with(g, gesture_start, !gesture_start, false).await;
         (rotation, changed)
     }
 
@@ -257,6 +257,9 @@ impl Daemon {
     /// - `allow_size_refresh`: whether WDA may run a stale `/wda/screen` refresh (0.95 s on iPad mini 5) when idle.
     ///   Foreground WDA screenshots pass `gesture_start = false, allow_size_refresh = false` so they keep passive
     ///   30 s `DISPLAY_SAMPLE_GRACE` protection while never paying a foreground 950 ms `/wda/screen` refresh.
+    /// - `yield_to_foreground`: for background supervisor / rotation polls — cancels ONLY the WDA HTTP probe if a
+    ///   foreground action queues up (`self.waiting > 0`), returning `(None, None, false)` without calling
+    ///   `record_display_sample` (preserving `g.dev.display`) and without incrementing `unanswered`.
     ///
     /// Returns `(portrait_size, rotation, display_changed)`.
     pub(crate) async fn sample_display_with(
@@ -264,6 +267,7 @@ impl Daemon {
         g: &mut Inner,
         gesture_start: bool,
         allow_size_refresh: bool,
+        yield_to_foreground: bool,
     ) -> (Option<ictl_device::ScreenSize>, Option<Rotation>, bool) {
         let previous = g.dev.display.as_ref().map(|v| v.rotation);
         let device = g.conn.device().cloned();
@@ -282,10 +286,17 @@ impl Daemon {
             }
             Route::Hid | Route::Unavailable => return (None, None, self.update_display(g, None).await),
         };
-        let (size, rotation) = Box::pin(
+        let sample_fut = Box::pin(
             wda.display_sample(previous, refresh, async { device?.interface_rotation().await.ok().flatten() }),
-        )
-        .await;
+        );
+        let (size, rotation) = if yield_to_foreground {
+            let Some(sampled) = self.run_unless_waiting(sample_fut).await else {
+                return (None, None, false);
+            };
+            sampled
+        } else {
+            sample_fut.await
+        };
         let changed = self.record_display_sample(g, size, rotation, gesture_start, RotationSource::Wda).await;
         (size, rotation, changed)
     }
@@ -397,7 +408,13 @@ impl Daemon {
         resume_native
     }
 
-    pub(crate) async fn online(&self, g: &mut Inner, seen: &Endpoint, paused: Option<crate::admission::Handoff<'_>>) {
+    pub(crate) async fn online(
+        &self,
+        g: &mut Inner,
+        seen: &Endpoint,
+        paused: Option<crate::admission::Handoff<'_>>,
+        yield_to_foreground: bool,
+    ) {
         let resume_native = self.attach(g, seen).await;
         // The old device and its sockets have been retired. Preparation works on the new generation.
         drop(paused);
@@ -473,12 +490,30 @@ impl Daemon {
         let just_attached = take_fresh_wda_ready(&mut g.session.wda_attached_at, Instant::now());
         let ready = match (&g.session.wda, runner_alive) {
             (Some(_), true) if just_attached => true,
+            (Some(w), true) if yield_to_foreground => match self.run_unless_waiting(Box::pin(w.ready())).await {
+                Some(r) => r.unwrap_or(false),
+                None => {
+                    if g.conn.state != DeviceState::Ready {
+                        self.wake.notify_one();
+                    }
+                    return;
+                }
+            },
             (Some(w), true) => w.ready().await.unwrap_or(false),
             _ => false,
         };
         // /status 不经 XCTest：WDA 半死时它照样 ready。经 XCTest 的请求（工具调用的、这里探测的）接连没有应答就当它卡死
-        if ready && self.xctest_stalled(g).await {
-            return self.restart_stalled_wda(g).await;
+        if ready {
+            match self.xctest_stalled(g, yield_to_foreground).await {
+                wda::XctestCheck::Stalled => return self.restart_stalled_wda(g).await,
+                wda::XctestCheck::Yielded => {
+                    if g.conn.state != DeviceState::Ready {
+                        self.wake.notify_one();
+                    }
+                    return;
+                }
+                wda::XctestCheck::Ok => {}
+            }
         }
         if ready && g.session.wda.as_ref().is_some_and(|w| w.unanswered() > 0) {
             // 刚有请求没应答、还没到判定卡死：先不采样屏幕（同样经 XCTest，每次还要白等 10 秒）
@@ -486,7 +521,7 @@ impl Daemon {
         }
         if ready {
             g.session.wda_misses.reset();
-            self.sample_display(g, false).await;
+            self.sample_display_with(g, false, true, yield_to_foreground).await;
             if g.conn.state != DeviceState::Ready {
                 if g.conn.state == DeviceState::NeedsAutomationPin || g.upkeep.dedup.was_sent("pin") {
                     g.upkeep.dedup.clear("pin");
@@ -1116,6 +1151,239 @@ mod connection_tests {
         assert_eq!(g.session.wda_attached_at, Some(ready_at), "poll_start must propagate ready_at");
         d.clear_wda_session(&mut g);
         assert!(g.session.wda_attached_at.is_none());
+    }
+
+    /// P0-5 #1: `xctest_stalled` skips `GET /wda/activeAppInfo` ONLY when `unanswered() == 0` AND a real XCTest
+    /// request (never `/status`) answered within 10 s; when `unanswered() > 0` or only `/status` ran, it still probes.
+    #[tokio::test]
+    async fn xctest_stalled_skips_probe_only_when_unanswered_zero_and_recent_xctest_answer() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active_app_hits = Arc::new(AtomicUsize::new(0));
+        let drop_active_app = Arc::new(AtomicBool::new(false));
+        let hits_bg = active_app_hits.clone();
+        let drop_bg = drop_active_app.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let hits = hits_bg.clone();
+                let drop_req = drop_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let Ok(n) = sock.read(&mut buf).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                    let body = if path == "/status" {
+                        r#"{"value":{"ready":true}}"#
+                    } else if path == "/wda/activeAppInfo" {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        if drop_req.load(Ordering::SeqCst) {
+                            // Half-written HTTP reply -> AFTER_SENT -> WdaError::Interrupted (no_answer = true, unanswered += 1)
+                            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n{").await;
+                            return;
+                        }
+                        r#"{"value":{"bundleId":"com.apple.springboard"}}"#
+                    } else {
+                        r#"{"value":null}"#
+                    };
+                    let resp =
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let (runner, client, _) = ictl_wda::WdaRunner::attach(
+            ictl_wda::http::DeviceTransport::for_test_tcp(addr),
+            Duration::from_secs(2),
+            None,
+        )
+        .await
+        .unwrap();
+        let d = test_daemon("xctest-recent-skip");
+        let mut g = d.inner.lock().await;
+        g.session.runner = Some(runner);
+        g.session.wda = Some(client);
+
+        // 1. Only `/status` ran during attach: MUST NOT skip `/wda/activeAppInfo`.
+        assert_eq!(active_app_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(d.xctest_stalled(&mut g, true).await, wda::XctestCheck::Ok);
+        assert_eq!(active_app_hits.load(Ordering::SeqCst), 1, "first check after /status must probe activeAppInfo");
+
+        // 2. Immediately after a real XCTest answer with `unanswered == 0`: MUST skip `/wda/activeAppInfo`!
+        assert_eq!(d.xctest_stalled(&mut g, true).await, wda::XctestCheck::Ok);
+        assert_eq!(
+            active_app_hits.load(Ordering::SeqCst),
+            1,
+            "recent XCTest answer with unanswered==0 must skip probe"
+        );
+
+        // 3. Even though an XCTest answer happened milliseconds ago, once `unanswered > 0` we MUST STILL probe!
+        drop_active_app.store(true, Ordering::SeqCst);
+        let _ = g.session.wda.as_ref().unwrap().xctest_responsive().await;
+        assert_eq!(g.session.wda.as_ref().unwrap().unanswered(), 1);
+        drop_active_app.store(false, Ordering::SeqCst);
+        assert_eq!(d.xctest_stalled(&mut g, true).await, wda::XctestCheck::Ok);
+        assert_eq!(active_app_hits.load(Ordering::SeqCst), 3, "unanswered > 0 must never skip activeAppInfo probe");
+        assert_eq!(g.session.wda.as_ref().unwrap().unanswered(), 0);
+
+        // 4. Once stalled (`STALL_LIMIT = 3` unanswered), `xctest_stalled` returns `Stalled` immediately with 0 extra hits.
+        drop_active_app.store(true, Ordering::SeqCst);
+        for _ in 0..3 {
+            let _ = g.session.wda.as_ref().unwrap().xctest_responsive().await;
+        }
+        assert!(g.session.wda.as_ref().unwrap().stalled());
+        let hits_before_stalled = active_app_hits.load(Ordering::SeqCst);
+        assert_eq!(d.xctest_stalled(&mut g, true).await, wda::XctestCheck::Stalled);
+        assert_eq!(active_app_hits.load(Ordering::SeqCst), hits_before_stalled);
+
+        srv.abort();
+    }
+
+    /// P0-5 #2: Background WDA HTTP probes (`xctest_stalled` and `sample_display_with(..., yield_to_foreground=true)`)
+    /// cancel immediately when a foreground action queues (`waiting > 0`), NEVER increment `unanswered`, and NEVER
+    /// pass empty `(None, None)` results to `record_display_sample` (so `g.dev.display` stays intact even past grace).
+    #[tokio::test]
+    async fn background_wda_probes_yield_to_waiting_foreground_without_counting_unanswered_or_clearing_display() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold_requests = Arc::new(AtomicBool::new(false));
+        let in_flight = Arc::new(tokio::sync::Notify::new());
+        let total_hits = Arc::new(AtomicUsize::new(0));
+        let hold_bg = hold_requests.clone();
+        let in_flight_bg = in_flight.clone();
+        let hits_bg = total_hits.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let hold = hold_bg.clone();
+                let notify = in_flight_bg.clone();
+                let hits = hits_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let Ok(n) = sock.read(&mut buf).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                    if path == "/status" {
+                        let body = r#"{"value":{"ready":true}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if hold.load(Ordering::SeqCst) {
+                        notify.notify_waiters();
+                        // Hold the socket open until the client yields and drops it.
+                        let mut drain = [0u8; 16];
+                        let _ = sock.read(&mut drain).await;
+                        return;
+                    }
+                    let body = if path == "/session" {
+                        r#"{"sessionId":"S"}"#
+                    } else if path.ends_with("/rotation") {
+                        r#"{"value":{"x":0,"y":0,"z":0}}"#
+                    } else if path == "/wda/screen" {
+                        r#"{"value":{"screenSize":{"width":393,"height":852},"scale":3}}"#
+                    } else {
+                        r#"{"value":{"bundleId":"com.apple.springboard"}}"#
+                    };
+                    let resp =
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let (runner, client, _) = ictl_wda::WdaRunner::attach(
+            ictl_wda::http::DeviceTransport::for_test_tcp(addr),
+            Duration::from_secs(2),
+            None,
+        )
+        .await
+        .unwrap();
+        let d = test_daemon("wda-probe-yield");
+        let mut g = d.inner.lock().await;
+        g.session.runner = Some(runner);
+        g.session.wda = Some(client);
+
+        // Seed a verified display with EXPIRED grace: if a yielded sample ever passed `(None, None)` into
+        // `record_display_sample`, `g.dev.display` would be wiped to `None`!
+        let seed_size = ictl_device::ScreenSize { width: 393., height: 852. };
+        d.record_display_sample(&mut g, Some(seed_size), Some(Rotation::Portrait), false, RotationSource::Wda).await;
+        let orig_id = g.dev.display.as_ref().unwrap().id.clone();
+        g.dev.display_verified_at = Some(Instant::now() - crate::core::DISPLAY_SAMPLE_GRACE);
+
+        // 1. Pre-queued foreground waiter (`waiting > 0`): both background probes yield immediately with 0 HTTP hits!
+        {
+            let _wait = d.begin_waiting_for_test();
+            assert_eq!(d.xctest_stalled(&mut g, true).await, wda::XctestCheck::Yielded);
+            assert_eq!(d.sample_display_with(&mut g, false, true, true).await, (None, None, false));
+            assert_eq!(total_hits.load(Ordering::SeqCst), 0, "pre-queued waiter must skip HTTP completely");
+            assert_eq!(g.session.wda.as_ref().unwrap().unanswered(), 0);
+            assert_eq!(g.dev.display.as_ref().map(|v| v.id.as_str()), Some(orig_id.as_str()));
+        }
+
+        // 2. In-flight `xctest_stalled` probe yields when foreground waiter arrives -> `Yielded`, `unanswered == 0`!
+        hold_requests.store(true, Ordering::SeqCst);
+        {
+            let d_bg = d.clone();
+            let arrived = in_flight.notified();
+            tokio::pin!(arrived);
+            arrived.as_mut().enable();
+            let (check, ()) = tokio::join!(d.xctest_stalled(&mut g, true), async {
+                tokio::time::timeout(Duration::from_secs(2), arrived).await.expect("probe must reach mock server");
+                let _wait = d_bg.begin_waiting_for_test();
+                tokio::task::yield_now().await;
+            });
+            assert_eq!(check, wda::XctestCheck::Yielded);
+            assert_eq!(g.session.wda.as_ref().unwrap().unanswered(), 0, "yielded probe must NOT increment unanswered");
+        }
+
+        // 3. In-flight `sample_display_with(..., yield_to_foreground=true)` yields -> `unanswered == 0` AND
+        //    `g.dev.display` stays intact despite expired `DISPLAY_SAMPLE_GRACE`!
+        {
+            let d_bg = d.clone();
+            let arrived = in_flight.notified();
+            tokio::pin!(arrived);
+            arrived.as_mut().enable();
+            let (res, ()) = tokio::join!(d.sample_display_with(&mut g, false, true, true), async {
+                tokio::time::timeout(Duration::from_secs(2), arrived).await.expect("sample must reach mock server");
+                let _wait = d_bg.begin_waiting_for_test();
+                tokio::task::yield_now().await;
+            });
+            assert_eq!(res, (None, None, false));
+            assert_eq!(g.session.wda.as_ref().unwrap().unanswered(), 0, "yielded sample must NOT increment unanswered");
+            assert_eq!(
+                g.dev.display.as_ref().map(|v| v.id.as_str()),
+                Some(orig_id.as_str()),
+                "yielded display sample must NEVER clear g.dev.display even past grace"
+            );
+        }
+
+        // 4. Foreground caller (`yield_to_foreground = false`) does NOT yield even when `waiting > 0`!
+        hold_requests.store(false, Ordering::SeqCst);
+        {
+            let _wait = d.begin_waiting_for_test();
+            let (size, rot, _) = d.sample_display_with(&mut g, false, false, false).await;
+            assert_eq!((size, rot), (Some(seed_size), Some(Rotation::Portrait)));
+        }
+
+        srv.abort();
     }
 }
 

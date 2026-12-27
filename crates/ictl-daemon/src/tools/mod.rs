@@ -642,7 +642,7 @@ impl Daemon {
     /// refresh (`allow_size_refresh = false`), while preserving `DISPLAY_SAMPLE_GRACE` (`gesture_start = false`).
     /// Reuses the sampled `(size, rotation)` directly and falls back to [`Self::screen`] only when either is missing.
     async fn wda_screenshot_screen(&self, g: &mut Inner) -> crate::error::Result<ScreenSize> {
-        let (size, rotation, _) = self.sample_display_with(g, false, false).await;
+        let (size, rotation, _) = self.sample_display_with(g, false, false, false).await;
         match size.zip(rotation) {
             Some((s, r)) => Ok(r.orient(s)),
             None => self.screen(g).await,

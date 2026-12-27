@@ -234,7 +234,9 @@ impl<T: Transport> WdaClient<T> {
             }
             Err(e) => Err(e),
         };
-        self.settle(&r, DEFAULT_TIMEOUT, None).await;
+        let no_answer = r.as_ref().is_err_and(WdaError::no_answer);
+        let did_answer = answered(&r);
+        self.settle(no_answer, did_answer, DEFAULT_TIMEOUT, None, true).await;
         r?
     }
 

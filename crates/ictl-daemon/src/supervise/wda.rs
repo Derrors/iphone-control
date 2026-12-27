@@ -807,5 +807,37 @@ mod tests {
             assert!(matches!(err, DeviceError::LaunchRefused(_)));
             assert_eq!(ops.events, vec!["open_log", "launch_with_start"]);
         }
+
+        // 7. Known record matches address, but pre-launch `processes()` fails: MUST return `Err` and MUST NOT call
+        //    `open_log` or `launch_with_start` (otherwise a transient RPC error would kill a healthy WDA).
+        {
+            let mut ops = MockPrepareOps {
+                events: Vec::new(),
+                procs_queue: [Err(DeviceError::Idevice("appservice transient error".into()))].into(),
+                start_time: None,
+                launch_result: Some(Ok((103, Some("903.0".into())))),
+                launched_use_ip: None,
+            };
+            let err = prepare_detached_with(&mut ops, Some(record(true, None)), lo, "example.wda").await.unwrap_err();
+            assert!(matches!(err, DeviceError::Idevice(_)));
+            assert_eq!(ops.events, vec!["processes"]);
+        }
+
+        // 8. Launch succeeds, then post-launch `processes()` fails: MUST STILL return `Detached::Launched` with
+        //    `executable: None` and the `started` timestamp intact.
+        {
+            let mut ops = MockPrepareOps {
+                events: Vec::new(),
+                procs_queue: [Err(DeviceError::Idevice("post-launch list failed".into()))].into(),
+                start_time: None,
+                launch_result: Some(Ok((104, Some("904.0".into())))),
+                launched_use_ip: None,
+            };
+            let (det, proof, log) = prepare_detached_with(&mut ops, None, lo, "example.wda").await.unwrap();
+            assert_eq!(det, Detached::Launched(104));
+            assert_eq!(proof, Proof { executable: None, started: Some("904.0".into()) });
+            assert_eq!(log, Some("log-stream"));
+            assert_eq!(ops.events, vec!["open_log", "launch_with_start", "processes"]);
+        }
     }
 }

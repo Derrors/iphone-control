@@ -72,8 +72,9 @@ async fn valid_manifest_async(path: PathBuf) -> bool {
     tokio::task::spawn_blocking(move || valid_manifest(&path)).await.unwrap_or(false)
 }
 
-/// Removes a temporary `.part` download file on drop unless disarmed after a successful atomic rename, ensuring
-/// sibling aborts or task cancellation never leave orphan `.part` files behind.
+/// Best-effort cleanup of a temporary `.part` download file on drop unless disarmed after a successful atomic rename.
+/// On cancellation, an in-flight `tokio::fs::File::create` (or an open file handle on Windows) may still finish after
+/// `Drop` runs, so this minimizes rather than strictly guarantees zero leftover `.part` files.
 struct PartGuard(Option<PathBuf>);
 
 impl PartGuard {

@@ -3417,3 +3417,73 @@ async fn native_paste_sleeps_prompt_shown_once_and_rereads_before_tapping() {
         ops.sleeps
     );
 }
+
+/// Batch 2 sub-items A & B: `NativeScreen::check_lock` queries lockdown's `PasswordProtected` only (both `strict=false`
+/// and `strict=true`), returning `tree: None, view: None` without calling `read_keys()`, touching `RotationPin`, or
+/// closing HID (`hid.closed_at` stays untouched).
+#[tokio::test]
+async fn native_screen_check_lock_queries_lockdown_only_without_closing_hid_or_reading_ax() {
+    use ictl_unlock::Screen;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let d = crate::core::tests::test_daemon("native-check-lock-only");
+    let ep = ictl_device::Endpoint {
+        udid: "00008130-00AA00AA00AA00AA".into(),
+        device_id: 21,
+        link: ictl_device::Link::Usb,
+        network_address: None,
+    };
+    let device = ictl_device::Device::from_endpoint(&ep);
+    let mut peer = device.seed_kept_lockdown_for_test();
+    let locked_flag = Arc::new(AtomicBool::new(true));
+    let queries = Arc::new(AtomicUsize::new(0));
+    let lockdown_task = {
+        let locked_flag = locked_flag.clone();
+        let queries = queries.clone();
+        tokio::spawn(async move {
+            while let Ok(len) = peer.read_u32().await {
+                let mut req = vec![0u8; len as usize];
+                if peer.read_exact(&mut req).await.is_err() {
+                    break;
+                }
+                let req_str = std::str::from_utf8(&req).unwrap_or("");
+                assert!(req_str.contains("PasswordProtected"), "unexpected lockdown request: {req_str}");
+                queries.fetch_add(1, Ordering::SeqCst);
+                let val_tag = if locked_flag.load(Ordering::SeqCst) { "<true/>" } else { "<false/>" };
+                let reply = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>Value</key>{val_tag}</dict></plist>"#
+                );
+                if peer.write_u32(reply.len() as u32).await.is_err()
+                    || peer.write_all(reply.as_bytes()).await.is_err()
+                    || peer.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+        })
+    };
+
+    let mut g = d.inner.lock().await;
+    g.conn.set_device_for_test(Some(device));
+    // Deliberately leave `g.session.tunnel == None`: any attempt to call `read_keys()` / AX would fail or stall.
+    assert!(g.session.hid.closed_at.is_none());
+
+    let mut screen = NativeScreen { d: &d, g: &mut g, pin: RotationPin::Pinned(Rotation::Portrait) };
+    for strict in [false, true] {
+        let c = screen.check_lock(None, strict).await.unwrap();
+        assert!(c.locked, "strict={strict} must report locked=true from PasswordProtected");
+        assert!(!c.uncertain);
+        assert!(c.tree.is_none(), "strict={strict} must not call read_keys()");
+        assert!(c.view.is_none());
+    }
+    locked_flag.store(false, Ordering::SeqCst);
+    let c = screen.check_lock(None, true).await.unwrap();
+    assert!(!c.locked, "strict=true must report locked=false once unlocked");
+    assert!(!c.uncertain && c.tree.is_none() && c.view.is_none());
+    assert_eq!(screen.pin, RotationPin::Pinned(Rotation::Portrait), "check_lock must not alter RotationPin");
+    assert!(screen.g.session.hid.closed_at.is_none(), "check_lock must not close HID or update closed_at");
+    assert_eq!(queries.load(Ordering::SeqCst), 3);
+
+    lockdown_task.abort();
+}

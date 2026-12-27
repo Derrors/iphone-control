@@ -18,7 +18,7 @@
 //! 7. 只支持纯数字；开机后首次解锁（BFU）永远需要人工
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ictl_ui as elements;
 
@@ -243,10 +243,16 @@ async fn read_passcode_field<D: Screen>(wda: &mut D, els: &[elements::Element]) 
 }
 
 /// 用删除键把 `entered` 位残留删到 0；找不到删除键或某次没删掉返回 false（这轮作废，一位没输）
-async fn clear_residual<D: Screen>(wda: &mut D, delete: Option<(i64, i64)>, entered: u32, t: &Timing) -> Result<bool> {
+async fn clear_residual<D: Screen>(
+    wda: &mut D,
+    delete: Option<(i64, i64)>,
+    entered: u32,
+    t: &Timing,
+    retried: bool,
+) -> Result<bool> {
     let Some(del) = delete else { return Ok(false) };
     for left in (0..entered).rev() {
-        if tap_key(wda, del, left as i64 + 1, t).await? != left as i64 {
+        if tap_key(wda, del, left as i64 + 1, t, "delete", left + 1, entered, retried).await? != left as i64 {
             return Ok(false);
         }
     }
@@ -255,13 +261,33 @@ async fn clear_residual<D: Screen>(wda: &mut D, delete: Option<(i64, i64)>, ente
 
 /// 按一下键（数字或删除），等密码栏已输入位数离开 `before`；返回最后读到的位数（读不到密码栏为 -1）。
 /// 只认「变了」不认方向：删除键是变少，数字键是变多，按键被记成两下时会多变一位
-async fn tap_key<D: Screen>(wda: &mut D, at: (i64, i64), before: i64, t: &Timing) -> Result<i64> {
+#[allow(clippy::too_many_arguments)]
+async fn tap_key<D: Screen>(
+    wda: &mut D,
+    at: (i64, i64),
+    before: i64,
+    t: &Timing,
+    step: &'static str,
+    digit: u32,
+    total: u32,
+    retried: bool,
+) -> Result<i64> {
+    let tap_t0 = Instant::now();
     press(wda, at, t).await?;
+    let press_ms = tap_t0.elapsed().as_millis();
+    let confirm_t0 = Instant::now();
     let deadline = tokio::time::Instant::now() + t.key_confirm;
+    let mut polls = 0u32;
     loop {
+        polls += 1;
         let got = wda.passcode_field().await?.map(|f| f.1 as i64).unwrap_or(-1);
         // 读不到密码栏可能只是动画中，等到超时再算
         if (got >= 0 && got != before) || tokio::time::Instant::now() >= deadline {
+            tracing::debug!(
+                "unlock step={step} digit={digit}/{total} retried={retried} before={before} got={got} press_ms={press_ms} confirm_ms={} polls={polls} total_ms={}",
+                confirm_t0.elapsed().as_millis(),
+                tap_t0.elapsed().as_millis()
+            );
             return Ok(got);
         }
         tokio::time::sleep(t.poll.min(Duration::from_millis(150))).await;
@@ -287,12 +313,26 @@ enum Attempt {
 }
 
 async fn unlock<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) -> Result<Outcome> {
+    let unlock_t0 = Instant::now();
     let mut retries_left = SWALLOWED_RETRIES;
+    let mut attempt = 0u32;
+    let len = code.len() as u32;
     loop {
-        match unlock_once(wda, cfg, code).await? {
-            Attempt::Unlocked => return Ok(Outcome::Unlocked),
+        let retried = attempt > 0;
+        match unlock_once(wda, cfg, code, attempt).await? {
+            Attempt::Unlocked => {
+                tracing::debug!(
+                    "unlock attempt={attempt} retried={retried}: result=unlocked total_ms={}",
+                    unlock_t0.elapsed().as_millis()
+                );
+                return Ok(Outcome::Unlocked);
+            }
             Attempt::Swallowed(n) if retries_left > 0 => {
                 retries_left -= 1;
+                tracing::debug!(
+                    "unlock attempt={attempt} retried={retried}: result=swallowed digit={n}/{len} retries_left={retries_left} elapsed_ms={}",
+                    unlock_t0.elapsed().as_millis()
+                );
                 tracing::info!(
                     "{}",
                     ictl_l10n::log_trf!(
@@ -301,19 +341,28 @@ async fn unlock<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) -> Resu
                         n - 1
                     )
                 );
+                attempt += 1;
             }
-            Attempt::Swallowed(n) => return Err(UnlockError::Incomplete(n)),
+            Attempt::Swallowed(n) => {
+                tracing::debug!(
+                    "unlock attempt={attempt} retried={retried}: result=incomplete digit={n}/{len} total_ms={}",
+                    unlock_t0.elapsed().as_millis()
+                );
+                return Err(UnlockError::Incomplete(n));
+            }
         }
     }
 }
 
-async fn unlock_once<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) -> Result<Attempt> {
+async fn unlock_once<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8], attempt: u32) -> Result<Attempt> {
     let t = &cfg.timing;
     let digit = |i: usize| (code[i] - b'0') as usize;
     let len = code.len() as u32;
+    let retried = attempt > 0;
 
     let mut keys = None;
     for round in 0..FIRST_DIGIT_ROUNDS {
+        let round_t0 = Instant::now();
         // Home 唤醒（键盘已打开时 iOS 27 只是把键收起，半截输入还在，下面用删除键处理）
         // 熄屏锁屏刚唤醒时上滑偶尔卡十几秒后报 `point.x != INFINITY`（WDA 还拿不到界面尺寸）：一位没输，算这轮落空重来。
         // 唤醒后才问方向（iPad 横竖屏的上滑位置、键位换算都靠它）：熄屏时的第一个无障碍查询要等约 8 秒
@@ -340,35 +389,64 @@ async fn unlock_once<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) ->
             }
             Err(other) => return Err(other.into()),
         };
+        tracing::debug!(
+            "unlock round={round} retried={retried}: phase=wake_swipe ms={}",
+            round_t0.elapsed().as_millis()
+        );
+        let first_keys_t0 = Instant::now();
+        let mut cheap_els = None;
+        let mut cheap_polls = 0u32;
         if wda.reads_cheaply() {
             let deadline = tokio::time::Instant::now() + t.swipe_settle;
             loop {
                 tokio::time::sleep(t.poll.min(Duration::from_millis(200))).await;
+                cheap_polls += 1;
                 let els = wda.elements().await?;
-                if (elements::keypad(&els).is_some() && elements::passcode_field(&els).is_some())
-                    || tokio::time::Instant::now() >= deadline
-                {
+                let ready = elements::keypad(&els).is_some() && elements::passcode_field(&els).is_some();
+                cheap_els = Some(els);
+                if ready || tokio::time::Instant::now() >= deadline {
                     break;
                 }
             }
         } else {
             tokio::time::sleep(t.swipe_settle).await;
         }
+        let check_lock_t0 = Instant::now();
         let check = wda.check_lock(None, false).await?;
+        let check_lock_ms = check_lock_t0.elapsed().as_millis();
         // 按过 Home、上滑之后还是认不出的锁屏样式界面：不算解开，接着找键盘（找不到就重来一轮）
         if !check.locked && !check.uncertain {
+            tracing::debug!(
+                "unlock round={round} retried={retried}: phase=first_keys result=unlocked ms={} check_lock_ms={check_lock_ms} polls={cheap_polls}",
+                first_keys_t0.elapsed().as_millis()
+            );
             return Ok(Attempt::Unlocked);
         }
-        tracing::debug!("unlock round {round}: locked, tree read with the check: {}", check.tree.is_some());
         // 核对时已取到元素树就直接用，密码栏也从树里读。那棵树是上滑后马上取的，键盘有时还没进树：
-        // 缺键盘或密码栏时再取一次（真机上这样省掉一整轮，约 4.5 秒）
-        let mut els = match &check.tree {
-            Some(src) => elements::Tree::of(src, check.view.unwrap_or(view)).elements,
-            None => wda.elements().await?,
+        // 缺键盘或密码栏时再取一次（真机上这样省掉一整轮，约 4.5 秒）。
+        // `reads_cheaply()` 路线（原生）在上面轮询里已拿到完整键盘+密码栏且刚确认仍锁着时直接复用，
+        // 避免再读一次锁屏树并二次推迟 `HID_REOPEN_GAP`。
+        let mut reused_cheap = false;
+        let mut els = match (&check.tree, cheap_els) {
+            (_, Some(els)) if elements::keypad(&els).is_some() && elements::passcode_field(&els).is_some() => {
+                reused_cheap = true;
+                els
+            }
+            (Some(src), _) => {
+                let els = elements::Tree::of(src, check.view.unwrap_or(view)).elements;
+                if elements::keypad(&els).is_none() || elements::passcode_field(&els).is_none() {
+                    wda.elements().await?
+                } else {
+                    els
+                }
+            }
+            (None, _) => wda.elements().await?,
         };
-        if check.tree.is_some() && (elements::keypad(&els).is_none() || elements::passcode_field(&els).is_none()) {
-            els = wda.elements().await?;
-        }
+        tracing::debug!(
+            "unlock round={round} retried={retried}: phase=first_keys locked=true ms={} check_lock_ms={check_lock_ms} polls={cheap_polls} reused_cheap={reused_cheap} tree_from_check={}",
+            first_keys_t0.elapsed().as_millis(),
+            check.tree.is_some()
+        );
         // Touch ID 机型：点「使用密码」调出键盘。不是数字键，点了不会算输错
         if elements::keypad(&els).is_none()
             && let Some(at) = elements::use_passcode_button(&els)
@@ -416,11 +494,11 @@ async fn unlock_once<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) ->
             return Err(UnlockError::LengthMismatch { expected: total, configured: len });
         }
         // 有残留输入：iOS 27 上 Home 不会清空，用右下角「删除」逐位删掉，每删一位核对一次
-        if entered != 0 && !clear_residual(wda, elements::delete_key(&els, &pad), entered, t).await? {
+        if entered != 0 && !clear_residual(wda, elements::delete_key(&els, &pad), entered, t, retried).await? {
             continue;
         }
         // 第一位不可能凑满整串（至少 4 位），出什么情况都不算输错
-        match tap_key(wda, pad[digit(0)], 0, t).await? {
+        match tap_key(wda, pad[digit(0)], 0, t, "digit", 1, len, retried).await? {
             1 => {
                 keys = Some(pad);
                 break;
@@ -442,7 +520,7 @@ async fn unlock_once<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) ->
             "entering the passcode, result not confirmed (if this persists: the last attempt failed midway or the process exited)"
         ),
     )?;
-    let verdict = enter_rest(wda, cfg, &pad, code).await;
+    let verdict = enter_rest(wda, cfg, &pad, code, attempt).await;
     let clear = || match cfg.disabled.clear() {
         Ok(()) => true,
         Err(e) => {
@@ -495,13 +573,15 @@ async fn enter_rest<D: Screen>(
     cfg: &UnlockConfig,
     pad: &[(i64, i64); 10],
     code: &[u8],
+    attempt: u32,
 ) -> Result<Verdict> {
     let t = &cfg.timing;
     let len = code.len() as u32;
+    let retried = attempt > 0;
     let key = |i: usize| pad[(code[i] - b'0') as usize];
     let mut last_pressed = true;
     for n in 2..len {
-        let got = tap_key(wda, key(n as usize - 1), n as i64 - 1, t).await?;
+        let got = tap_key(wda, key(n as usize - 1), n as i64 - 1, t, "digit", n, len, retried).await?;
         if got == n as i64 {
             continue;
         }
@@ -524,25 +604,84 @@ async fn enter_rest<D: Screen>(
         last_pressed = false;
         break;
     }
+    let last_t0 = Instant::now();
     if last_pressed {
         press(wda, key(code.len() - 1), t).await?;
     }
+    let last_press_ms = if last_pressed { last_t0.elapsed().as_millis() } else { 0 };
+    let confirm_t0 = Instant::now();
     let deadline = tokio::time::Instant::now() + t.unlock_confirm;
+    let mut confirm_polls = 0u32;
     loop {
         tokio::time::sleep(t.poll).await;
+        confirm_polls += 1;
         // 严格判断：核对出错一律当仍锁着继续等，宁可多停用一次也不把错误密码当成解开
         if let Ok(c) = wda.check_lock(None, true).await
             && !c.locked
         {
+            tracing::debug!(
+                "unlock final digit={len}/{len} retried={retried} last_pressed={last_pressed} result=unlocked last_press_ms={last_press_ms} confirm_ms={} polls={confirm_polls}",
+                confirm_t0.elapsed().as_millis()
+            );
             return Ok(Verdict::Unlocked);
         }
         if tokio::time::Instant::now() >= deadline {
             break;
         }
     }
-    // 仍锁着。最后一位被吞时密码栏停在 len-1 位，说明根本没提交，不算输错，可清残留后重试一次
-    if last_pressed && matches!(wda.passcode_field().await, Ok(Some((_, e))) if e == len - 1) {
-        return Ok(Verdict::Swallowed(len));
+    // 仍锁着。最后一位被吞时密码栏停在 len-1 位，说明根本没提交，不算输错，可清残留后重试一次。
+    // 原生路线在确认期间不关 HID，此处首次读密码栏刚关完 HID 可能瞬态返回 None；仅在此处做有界短重试
+    // （不放进共享 `passcode_field()`），并在重试期间复查严格锁屏状态，接住晚到的解锁。
+    if last_pressed {
+        let field_t0 = Instant::now();
+        let field_deadline = tokio::time::Instant::now() + t.key_confirm;
+        let mut field_polls = 0u32;
+        loop {
+            field_polls += 1;
+            match wda.passcode_field().await {
+                Ok(Some((_, e))) => {
+                    let result = if e == len - 1 { "swallowed" } else { "wrong" };
+                    tracing::debug!(
+                        "unlock final digit={len}/{len} retried={retried} result={result} last_press_ms={last_press_ms} confirm_ms={} polls={confirm_polls} field_got={e} field_ms={} field_polls={field_polls}",
+                        confirm_t0.elapsed().as_millis(),
+                        field_t0.elapsed().as_millis()
+                    );
+                    if e == len - 1 {
+                        return Ok(Verdict::Swallowed(len));
+                    }
+                    break;
+                }
+                Ok(None) => {
+                    if let Ok(c) = wda.check_lock(None, true).await
+                        && !c.locked
+                    {
+                        tracing::debug!(
+                            "unlock final digit={len}/{len} retried={retried} result=late_unlocked last_press_ms={last_press_ms} confirm_ms={} polls={confirm_polls} field_got=-1 field_ms={} field_polls={field_polls}",
+                            confirm_t0.elapsed().as_millis(),
+                            field_t0.elapsed().as_millis()
+                        );
+                        return Ok(Verdict::Unlocked);
+                    }
+                    if tokio::time::Instant::now() >= field_deadline {
+                        tracing::debug!(
+                            "unlock final digit={len}/{len} retried={retried} result=wrong last_press_ms={last_press_ms} confirm_ms={} polls={confirm_polls} field_got=-1 field_ms={} field_polls={field_polls}",
+                            confirm_t0.elapsed().as_millis(),
+                            field_t0.elapsed().as_millis()
+                        );
+                        break;
+                    }
+                    tokio::time::sleep(t.poll.min(Duration::from_millis(150))).await;
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        "unlock final digit={len}/{len} retried={retried} result=wrong_field_err last_press_ms={last_press_ms} confirm_ms={} polls={confirm_polls} field_ms={} field_polls={field_polls}",
+                        confirm_t0.elapsed().as_millis(),
+                        field_t0.elapsed().as_millis()
+                    );
+                    break;
+                }
+            }
+        }
     }
     Ok(Verdict::Wrong)
 }

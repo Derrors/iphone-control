@@ -30,23 +30,38 @@ impl Daemon {
             disabled: cfg.disabled.clone(),
             timing: ictl_unlock::Timing { wake_settle: NATIVE_WAKE_SETTLE, ..cfg.timing },
         };
+        let total_t0 = Instant::now();
         let mut screen = NativeScreen { d: self, g, pin: RotationPin::default() };
         let r = Box::pin(ictl_unlock::ensure_unlocked(&mut screen, &cfg)).await;
+        let unlock_ms = total_t0.elapsed().as_millis();
+        let hid_still_open = g.session.tunnel.as_ref().is_some_and(ictl_device::Tunnel::hid_open);
+        let mut settle_ms = 0u128;
         if matches!(r, Ok(ictl_unlock::Outcome::Unlocked)) {
+            let settle_t0 = Instant::now();
             // the lock screen is still sliding away: a tap now is lost (a tap by text right after unlocking did
             // nothing on the phone)
             tokio::time::sleep(UNLOCK_SETTLE).await;
+            settle_ms = settle_t0.elapsed().as_millis();
         }
+        let outcome = match &r {
+            Ok(ictl_unlock::Outcome::NotLocked) => "not_locked",
+            Ok(ictl_unlock::Outcome::Unlocked) => "unlocked",
+            Err(_) => "error",
+        };
+        tracing::debug!(
+            "native unlock finished: outcome={outcome} unlock_ms={unlock_ms} settle_ms={settle_ms} total_ms={} hid_still_open={hid_still_open}",
+            total_t0.elapsed().as_millis()
+        );
         r
     }
 }
 
 /// The phone as [`ictl_unlock`] sees it, driven natively
-struct NativeScreen<'a> {
-    d: &'a Daemon,
-    g: &'a mut Inner,
+pub(super) struct NativeScreen<'a> {
+    pub(super) d: &'a Daemon,
+    pub(super) g: &'a mut Inner,
     /// The rotation the keys of the last read that could give the keypad are in: taps go by it
-    pin: RotationPin,
+    pub(super) pin: RotationPin,
 }
 
 /// The lock screen read put in screen points, as taps take them; returns the screen size it is in then.
@@ -178,8 +193,11 @@ impl NativeScreen<'_> {
     /// Measures SpringBoard's live rotation (retrying once after 100 ms on a missed lockdown reply) and records it so
     /// [`Daemon::screen`] and [`Daemon::ax_render_with_rotation`] see the fresh orientation.
     async fn live_rotation(&mut self) -> Option<Rotation> {
+        let t0 = Instant::now();
         let mut rotation = self.d.native_rotation(self.g).await;
+        let mut retried = false;
         if rotation.is_none() {
+            retried = true;
             // lockdown missed one answer: once more before leaving the tree unturned or refusing a tap
             tokio::time::sleep(Duration::from_millis(100)).await;
             rotation = self.d.native_rotation(self.g).await;
@@ -187,10 +205,15 @@ impl NativeScreen<'_> {
         if let Some(r) = rotation {
             self.d.observe_rotation(self.g, r, crate::core::RotationSource::SpringBoard).await;
         }
+        tracing::debug!(
+            "native unlock live_rotation: ms={} retried={retried} ok={}",
+            t0.elapsed().as_millis(),
+            rotation.is_some()
+        );
         rotation
     }
 
-    /// A read the keypad may come from (`elements`, `check_lock`): [`Self::read_turned`], and the rotation taps go
+    /// A read the keypad may come from (`elements`): [`Self::read_turned`], and the rotation taps go
     /// by pinned to it ([`RotationPin`])
     async fn read_keys(&mut self) -> crate::error::Result<(elements::Source, ScreenSize)> {
         let (src, size, rotation) = self.read_turned().await?;
@@ -208,13 +231,19 @@ impl NativeScreen<'_> {
     /// read before.
     async fn read_turned(&mut self) -> crate::error::Result<(elements::Source, ScreenSize, Option<Rotation>)> {
         let was_open = self.g.session.tunnel.as_ref().is_some_and(ictl_device::Tunnel::hid_open);
+        let lands_t0 = Instant::now();
         if was_open && let Some(left) = touch_lands_in(self.g.session.hid.used.map(|t| t.elapsed())) {
             tokio::time::sleep(left).await;
         }
+        let touch_lands_ms = lands_t0.elapsed().as_millis();
+        let close_t0 = Instant::now();
         crate::core::close_hid(self.g).await;
+        let close_hid_ms = close_t0.elapsed().as_millis();
         let t0 = Instant::now();
         let is_ipad = self.g.conn.info.as_ref().is_some_and(|i| i.product_type.starts_with("iPad"));
+        let mut ax_polls = 0u32;
         loop {
+            ax_polls += 1;
             let snap = Box::pin(self.d.ax_snapshot(self.g, Duration::from_secs(3), true)).await?;
             // While the lock screen is still coming back after closing HID, a bare app element with no children or
             // overlays cannot produce > 1 node — wait before spending a lockdown rotation query.
@@ -222,15 +251,19 @@ impl NativeScreen<'_> {
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 continue;
             }
+            let rot_t0 = Instant::now();
             let rotation = self.live_rotation().await;
+            let rot_ms = rot_t0.elapsed().as_millis();
+            let render_t0 = Instant::now();
             let (mut src, size, _) =
                 Box::pin(self.d.ax_render_with_rotation(self.g, &snap, SpringBoardRotation::Measured(rotation)))
                     .await?;
+            let render_ms = render_t0.elapsed().as_millis();
             let shown = src.nodes().nth(1).is_some();
             if shown || !was_open || t0.elapsed() >= LOCK_SCREEN_BACK {
                 tracing::debug!(
-                    "lock screen read {:.0} ms after closing HID, elements shown: {shown}",
-                    t0.elapsed().as_secs_f64() * 1000.0
+                    "native unlock read_turned: was_open={was_open} touch_lands_ms={touch_lands_ms} close_hid_ms={close_hid_ms} ax_wait_ms={} ax_polls={ax_polls} rot_ms={rot_ms} render_ms={render_ms} shown={shown}",
+                    t0.elapsed().as_millis()
                 );
                 // the next touch reopens HID no sooner than the gap after this read, as it used to (the read can take
                 // from 0.1 to 3 s)
@@ -265,17 +298,16 @@ impl Screen for NativeScreen<'_> {
         true
     }
 
-    async fn check_lock(&mut self, _reported: Option<bool>, _strict: bool) -> ScreenResult<LockCheck> {
+    async fn check_lock(&mut self, _reported: Option<bool>, strict: bool) -> ScreenResult<LockCheck> {
+        let t0 = Instant::now();
         let locked = self.d.native_locked(self.g).await.map_err(unavailable)?;
-        let (tree, view) = if locked {
-            match self.read_keys().await {
-                Ok((src, size)) => (Some(src), Some(View::from(size))),
-                Err(_) => (None, None),
-            }
-        } else {
-            (None, None)
-        };
-        Ok(LockCheck { locked, uncertain: false, tree, view })
+        tracing::debug!("native unlock check_lock: strict={strict} locked={locked} ms={}", t0.elapsed().as_millis());
+        // Lockdown's `PasswordProtected` is authoritative (`lock_state_trusted() == true`) without needing a tree read:
+        // - In strict mode (post-final-digit confirmation in `enter_rest`), skipping `read_keys()` avoids closing HID
+        //   while waiting for unlock, so the first post-unlock action hits a warm HID session.
+        // - In non-strict mode, `unlock_once` already polled `elements()` in its `reads_cheaply()` loop and reuses it
+        //   (or falls back to `elements()` if incomplete), and `ensure_unlocked`'s pre-check discards `tree`.
+        Ok(LockCheck { locked, uncertain: false, tree: None, view: None })
     }
 
     async fn quick_waits(&mut self) -> ScreenResult<Option<()>> {
@@ -286,8 +318,15 @@ impl Screen for NativeScreen<'_> {
         Ok(())
     }
 
-    async fn press_home(&mut self, _round: u32) -> ScreenResult<()> {
-        self.d.hid_do(self.g, |h| Box::pin(h.press(Button::Home))).await.map_err(step)
+    async fn press_home(&mut self, round: u32) -> ScreenResult<()> {
+        let t0 = Instant::now();
+        let was_hid_open = self.g.session.tunnel.as_ref().is_some_and(ictl_device::Tunnel::hid_open);
+        self.d.hid_do(self.g, |h| Box::pin(h.press(Button::Home))).await.map_err(step)?;
+        tracing::debug!(
+            "native unlock press_home: round={round} was_hid_open={was_hid_open} ms={}",
+            t0.elapsed().as_millis()
+        );
+        Ok(())
     }
 
     async fn key_space(&mut self) -> ScreenResult<bool> {
@@ -302,21 +341,48 @@ impl Screen for NativeScreen<'_> {
     }
 
     async fn swipe(&mut self, from: (f64, f64), to: (f64, f64), ms: u64) -> ScreenResult<()> {
+        let t0 = Instant::now();
+        let was_hid_open = self.g.session.tunnel.as_ref().is_some_and(ictl_device::Tunnel::hid_open);
         let seconds = ms as f64 / 1000.0;
         self.d.hid_do_rotated(self.g, None, move |h| Box::pin(h.drag(from, to, seconds))).await.map_err(step)?;
+        let arrived_t0 = Instant::now();
         touch_arrived(self.g).await;
+        tracing::debug!(
+            "native unlock swipe: was_hid_open={was_hid_open} arrived_ms={} total_ms={}",
+            arrived_t0.elapsed().as_millis(),
+            t0.elapsed().as_millis()
+        );
         Ok(())
     }
 
     async fn tap(&mut self, x: f64, y: f64, _press_ms: u64) -> ScreenResult<()> {
+        let t0 = Instant::now();
+        let was_hid_open = self.g.session.tunnel.as_ref().is_some_and(ictl_device::Tunnel::hid_open);
+        let rot_t0 = Instant::now();
         let now = match self.live_rotation().await {
             Some(r) => Some(r),
             None if self.pin.is_unturned() => self.d.hid_touch_rotation(self.g).await.ok(),
             None => None,
         };
+        let rot_ms = rot_t0.elapsed().as_millis();
         let rotation = self.pin.for_tap(now).map_err(|e| step(std::io::Error::other(e)))?;
+        let open_hid_ms = if rotation.is_some() {
+            let open_t0 = Instant::now();
+            let _ = self.d.hid(self.g).await.map_err(step)?;
+            open_t0.elapsed().as_millis()
+        } else {
+            0
+        };
+        let send_t0 = Instant::now();
         self.d.native_tap_with_rotation(self.g, x, y, rotation).await.map_err(step)?;
+        let send_ms = send_t0.elapsed().as_millis();
+        let arrived_t0 = Instant::now();
         touch_arrived(self.g).await;
+        let arrived_ms = arrived_t0.elapsed().as_millis();
+        tracing::debug!(
+            "native unlock tap: was_hid_open={was_hid_open} rot_ms={rot_ms} open_hid_ms={open_hid_ms} send_ms={send_ms} arrived_ms={arrived_ms} total_ms={}",
+            t0.elapsed().as_millis()
+        );
         Ok(())
     }
 

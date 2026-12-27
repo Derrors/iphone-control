@@ -2162,6 +2162,70 @@ mod tests {
             assert!(paths.iter().any(|p| p.ends_with("/orientation")), "must fall back to /orientation: {paths:?}");
         }
 
+        // 6. Direct orientation + stale-refresh checks closing `#470` surviving mutants 1, 2, and 5:
+        //    - `wda_screenshot_screen` must orient portrait `display_sample` output to landscape (1024x768), NOT 768x1024.
+        //    - `cached_wda_display_screen` must orient portrait `DisplayGeometry` (768x1024, rot=90) to 1024x768.
+        //    - `sample_display(g, false)` passes `allow_size_refresh = true` so idle stale screen DOES call `/wda/screen`,
+        //      while `sample_display(g, true)` passes `allow_size_refresh = false` and skips `/wda/screen`.
+        *rotation_reply.lock().unwrap() = (200, r#"{"value":{"z":90.0}}"#.to_owned());
+        *screen_reply.lock().unwrap() = r#"{"value":{"screenSize":{"width":768,"height":1024}}}"#.to_owned();
+        let (runner2, mut wda2, _) =
+            ictl_wda::WdaRunner::attach(DeviceTransport::for_test_tcp(addr), Duration::from_secs(2), None)
+                .await
+                .unwrap();
+        wda2.seed_stale_screen_for_test(ScreenSize { width: 768.0, height: 1024.0 });
+        g.session.runner = Some(runner2);
+        g.session.wda = Some(wda2);
+        assert!(
+            d.update_display(&mut g, Some((ScreenSize { width: 768.0, height: 1024.0 }, Rotation::TopToRight))).await
+        );
+        let oriented = d.wda_screenshot_screen(&mut g).await.unwrap();
+        assert_eq!(
+            oriented,
+            ScreenSize { width: 1024.0, height: 768.0 },
+            "wda_screenshot_screen must orient portrait size by landscape rotation"
+        );
+
+        let land_view =
+            crate::protocol::DisplayGeometry { id: "v-land".into(), width: 768.0, height: 1024.0, rotation: 90 };
+        assert_eq!(
+            cached_wda_display_screen(Some(&land_view), (80, 40)),
+            Some(ScreenSize { width: 1024.0, height: 768.0 }),
+            "cached_wda_display_screen must orient portrait DisplayGeometry to landscape"
+        );
+        assert_eq!(
+            cached_wda_display_screen(Some(&land_view), (40, 80)),
+            None,
+            "aspect ratio mismatch must return None"
+        );
+        assert_eq!(
+            cached_wda_display_screen(Some(&land_view), (64, 64)),
+            Some(ScreenSize { width: 1024.0, height: 768.0 }),
+            "square image must accept and orient cached geometry"
+        );
+
+        // `sample_display(g, false)` with stale screen and idle daemon MUST trigger `/wda/screen`.
+        g.session.wda.as_mut().unwrap().seed_stale_screen_for_test(ScreenSize { width: 768.0, height: 1024.0 });
+        seen_paths.lock().unwrap().clear();
+        let (rot, _) = d.sample_display(&mut g, false).await;
+        assert_eq!(rot, Some(Rotation::TopToRight));
+        assert!(
+            seen_paths.lock().unwrap().iter().any(|p| p == "/wda/screen"),
+            "passive sample_display(false) must allow stale /wda/screen refresh when idle: {:?}",
+            seen_paths.lock().unwrap()
+        );
+
+        // `sample_display(g, true)` (gesture start) with stale screen must NOT trigger `/wda/screen`.
+        g.session.wda.as_mut().unwrap().seed_stale_screen_for_test(ScreenSize { width: 768.0, height: 1024.0 });
+        seen_paths.lock().unwrap().clear();
+        let (rot, _) = d.sample_display(&mut g, true).await;
+        assert_eq!(rot, Some(Rotation::TopToRight));
+        assert!(
+            !seen_paths.lock().unwrap().iter().any(|p| p == "/wda/screen"),
+            "gesture-start sample_display(true) must never trigger stale /wda/screen refresh: {:?}",
+            seen_paths.lock().unwrap()
+        );
+
         server.abort();
     }
 }

@@ -1620,3 +1620,156 @@ async fn check_lock_view_overrides_stale_round_view_for_tree_clipping() {
         assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4]);
     }
 }
+
+/// Batch 2 sub-item A: `reads_cheaply()` reuses the complete `keypad + passcode_field` elements read during the
+/// swipe-settle loop once `check_lock(None, false)` confirms the phone is still locked (0 redundant `elements()`),
+/// still exits with 0 digit taps if `check_lock(None, false)` reports unlocked, and falls back to `elements()` when
+/// the `reads_cheaply()` loop timed out without a complete keypad + field.
+#[tokio::test]
+async fn reads_cheaply_reuses_complete_elements_after_lock_check_and_respects_unlocked_or_incomplete() {
+    // 1. Complete keypad + field found on poll #3 -> reused directly after `check_lock(None, false)` (exact 3 reads,
+    //    NOT 4).
+    {
+        let mut env = TempCfg::new(Some("1234"));
+        env.cfg.timing.swipe_settle = Duration::from_secs(5);
+        env.cfg.timing.poll = Duration::from_millis(2);
+        let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
+        screen.reads_cheaply = true;
+        screen.elements_until_keypad = 2;
+
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert_eq!(
+            screen.elements_calls, 3,
+            "must reuse elements from reads_cheaply loop after check_lock confirms locked"
+        );
+        assert!(screen.check_lock_calls.contains(&(None, false)));
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4]);
+    }
+
+    // 2. Complete keypad + field read in loop, then `check_lock(None, false)` confirms unlocked -> returns Unlocked
+    //    with 0 digit taps (never skips lock confirmation!).
+    {
+        let mut env = TempCfg::new(Some("1234"));
+        env.cfg.timing.swipe_settle = Duration::from_secs(5);
+        env.cfg.timing.poll = Duration::from_millis(2);
+        let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
+        screen.reads_cheaply = true;
+        screen.check_lock_queue.push_back(Ok(LockCheck { locked: false, uncertain: false, tree: None, view: None }));
+
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert_eq!(screen.elements_calls, 1);
+        assert!(screen.taps.is_empty(), "unlocked check_lock must return immediately without tapping any digit");
+    }
+
+    // 3. `reads_cheaply` loop times out with incomplete elements (no keypad yet) -> falls back to `elements()` after
+    //    `check_lock(None, false)` confirms locked and unlocks cleanly.
+    {
+        let mut env = TempCfg::new(Some("1234"));
+        env.cfg.timing.swipe_settle = Duration::ZERO;
+        env.cfg.timing.poll = Duration::from_millis(1);
+        let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
+        screen.reads_cheaply = true;
+        // Poll 1 (inside reads_cheaply loop) returns empty; poll 2 (post-check_lock fallback) returns full keypad!
+        screen.elements_until_keypad = 1;
+
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert_eq!(
+            screen.elements_calls, 2,
+            "incomplete cheap_els must fall back to a fresh elements() read after check_lock"
+        );
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4]);
+    }
+}
+
+/// Batch 2 sub-item B: bounded final-field retry at `enter_rest` handles transient `Ok(None)` right after closing HID,
+/// catches late unlock during `Ok(None)` retries via `check_lock(None, true)`, and strictly preserves anti-false-retry
+/// red lines (wrong passcode `Some((_, 0))` stops immediately, persistent `None` disables, early break never retries).
+#[tokio::test]
+async fn enter_rest_final_field_retry_recovers_transient_none_and_late_unlock_without_weakening_safety() {
+    // 1. Final digit swallowed, and the first 2 post-close-HID `passcode_field()` reads transiently return `Ok(None)`
+    //    before the 3rd returns `Some((4, 3))` -> classifies as `Swallowed(4)`, clears DisableStore, retries once, and
+    //    unlocks!
+    {
+        let mut env = TempCfg::new(Some("1234"));
+        env.cfg.timing.key_confirm = Duration::from_millis(120);
+        env.cfg.timing.unlock_confirm = Duration::from_millis(10);
+        env.cfg.timing.poll = Duration::from_millis(2);
+        let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
+        // Swallow digit 4 on attempt 1 (4th digit tap overall).
+        screen.digit_faults = vec![(4, DigitFault::Swallow)];
+        // Digit 1, 2, 3 each consume 1 passcode_field() call (from live state -> queue entries come AFTER digits 1..3!).
+        // Queue exact responses for digits 1..3 (1, 2, 3) followed by 2 transient `None`s on final check, then live `Some((4, 3))`.
+        screen.field_queue.push_back(Ok(Some((4, 1))));
+        screen.field_queue.push_back(Ok(Some((4, 2))));
+        screen.field_queue.push_back(Ok(Some((4, 3))));
+        screen.field_queue.push_back(Ok(None));
+        screen.field_queue.push_back(Ok(None));
+
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert!(!env.cfg.disabled_by_failure(), "transient None before confirmed Swallowed(4) must not leave disabled");
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4, 1, 2, 3, 4]);
+    }
+
+    // 2. Late unlock: `unlock_confirm` expires while still locked, then `passcode_field()` returns `Ok(None)` because
+    //    the lock screen just dismissed; the strict `check_lock(None, true)` inside the retry sees `locked=false` ->
+    //    returns `Outcome::Unlocked` and clears `DisableStore` (no false `WrongPasscode`!).
+    {
+        let mut env = TempCfg::new(Some("1234"));
+        env.cfg.timing.key_confirm = Duration::from_millis(120);
+        env.cfg.timing.unlock_confirm = Duration::from_millis(5);
+        env.cfg.timing.poll = Duration::from_millis(3);
+        let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
+        // Post-swipe check_lock(None, false) -> locked; all unlock_confirm polls (up to 3) -> locked; then late unlock!
+        screen.check_lock_queue.push_back(Ok(LockCheck { locked: true, uncertain: false, tree: None, view: None }));
+        // Force enough locked answers to outlast unlock_confirm (5ms / 3ms = 2 polls), then unlocked on the retry check!
+        screen.check_lock_queue.push_back(Ok(LockCheck { locked: true, uncertain: false, tree: None, view: None }));
+        screen.check_lock_queue.push_back(Ok(LockCheck { locked: true, uncertain: false, tree: None, view: None }));
+        // After digit 4, `MockScreen::submit_if_full` already set `screen.locked = false` and `live_field() == None`,
+        // so once the queued locked checks drain, the `check_lock(None, true)` inside `Ok(None)` retry reads `locked=false`!
+
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert!(!env.cfg.disabled_by_failure(), "late unlock during final field retry must clear DisableStore");
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4]);
+    }
+
+    // 3. Wrong passcode: `passcode_field()` returns `Some((4, 0))` -> stops immediately on the first read, returns
+    //    `WrongPasscode`, and keeps `DisableStore` disabled (never retries!).
+    {
+        let mut env = TempCfg::new(Some("9999"));
+        env.cfg.timing.key_confirm = Duration::from_millis(120);
+        env.cfg.timing.unlock_confirm = Duration::from_millis(10);
+        env.cfg.timing.poll = Duration::from_millis(2);
+        let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
+
+        let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
+        assert!(matches!(err, UnlockError::WrongPasscode), "{err:?}");
+        assert!(env.cfg.disabled_by_failure(), "wrong passcode must keep DisableStore disabled");
+        assert_eq!(screen.digit_taps(), vec![9, 9, 9, 9], "must never retry after wrong submission");
+    }
+
+    // 4. Persistent `Ok(None)` until `key_confirm` expires while strict `check_lock` errors or stays locked ->
+    //    returns `WrongPasscode` and keeps `DisableStore` disabled.
+    {
+        let mut env = TempCfg::new(Some("9999"));
+        env.cfg.timing.key_confirm = Duration::from_millis(20);
+        env.cfg.timing.unlock_confirm = Duration::from_millis(5);
+        env.cfg.timing.poll = Duration::from_millis(3);
+        let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
+        screen.field_queue.push_back(Ok(Some((4, 1))));
+        screen.field_queue.push_back(Ok(Some((4, 2))));
+        screen.field_queue.push_back(Ok(Some((4, 3))));
+        for _ in 0..20 {
+            screen.field_queue.push_back(Ok(None));
+        }
+        // First check_lock is post-swipe (locked); subsequent strict checks error -> treated as still locked!
+        screen.check_lock_queue.push_back(Ok(LockCheck { locked: true, uncertain: false, tree: None, view: None }));
+        for _ in 0..20 {
+            screen.check_lock_queue.push_back(Err(other_err("lockdown transient error")));
+        }
+
+        let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
+        assert!(matches!(err, UnlockError::WrongPasscode), "{err:?}");
+        assert!(env.cfg.disabled_by_failure(), "persistent None + check_lock errors must stay disabled");
+        assert_eq!(screen.digit_taps(), vec![9, 9, 9, 9]);
+    }
+}

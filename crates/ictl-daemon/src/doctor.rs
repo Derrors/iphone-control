@@ -1714,4 +1714,57 @@ mod tests {
         assert!(wda_text.contains("The provisioning profile has expired"), "{wda_text}");
         assert!(wda_fails >= 1, "expired profile must count as a failure in WDA mode: {wda_text}");
     }
+
+    /// Closes `#470` surviving mutants 3 & 4: `Daemon::doctor` excludes `signing_fails` from the total failure count
+    /// when `native == true`, and includes `signing_fails` when `native == false`.
+    #[tokio::test]
+    async fn doctor_counts_signing_failures_only_when_not_native() {
+        use ictl_sign::account::OriginCheck;
+
+        let daemon = crate::core::tests::test_daemon("doctor-signing-fails-gate");
+        let ep = usb_endpoint("00008130-00AA00AA00AA00AA", 12);
+        let make_host = || DoctorHost {
+            listed_gen: 0,
+            usbmuxd: Ok(vec![ep.clone()]),
+            usbmuxd_up: true,
+            usb: Some(true),
+            // Not signed in (+1 signing fail) + no wda_bundle (+1 signing fail) = 2 signing fails.
+            signed_in: false,
+            anisette: Ok(OriginCheck::Fresh),
+            picture: "✅ picture ok".into(),
+            removed_env: Vec::new(),
+        };
+
+        let mut g = daemon.inner.lock().await;
+        g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+        g.persisted.wda_bundle = None;
+
+        // 1. Native device (iOS 27.3): 2 signing fails must NOT be added to total `fails` (only `ax_read` fails = 1).
+        g.conn.info = Some(crate::protocol::DeviceInfo {
+            udid: ep.udid.clone(),
+            name: "iPhone".into(),
+            product_type: "iPhone16,2".into(),
+            product_version: "27.3".into(),
+        });
+        assert!(daemon.native(&g));
+        let native_out = ictl_l10n::scope(ictl_l10n::Lang::En, daemon.doctor(&mut g, make_host(), None)).await;
+        assert!(
+            native_out.ends_with("1 item(s) need attention"),
+            "native doctor must exclude 2 signing fails (expect 1 fail from unavailable AX only):\n{native_out}"
+        );
+
+        // 2. WDA device (iOS 26.7): 2 signing fails MUST be added to total `fails` (2 signing + 1 WDA unavailable = 3).
+        g.conn.info = Some(crate::protocol::DeviceInfo {
+            udid: ep.udid.clone(),
+            name: "iPad".into(),
+            product_type: "iPad11,1".into(),
+            product_version: "26.7.4".into(),
+        });
+        assert!(!daemon.native(&g));
+        let wda_out = ictl_l10n::scope(ictl_l10n::Lang::En, daemon.doctor(&mut g, make_host(), None)).await;
+        assert!(
+            wda_out.ends_with("3 item(s) need attention"),
+            "non-native doctor must include 2 signing fails + 1 WDA fail = 3:\n{wda_out}"
+        );
+    }
 }

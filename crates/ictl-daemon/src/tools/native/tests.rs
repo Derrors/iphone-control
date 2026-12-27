@@ -3466,10 +3466,23 @@ async fn native_screen_check_lock_queries_lockdown_only_without_closing_hid_or_r
 
     let mut g = d.inner.lock().await;
     g.conn.set_device_for_test(Some(device));
-    // Deliberately leave `g.session.tunnel == None`: any attempt to call `read_keys()` / AX would fail or stall.
+    // Seed an active HID touch rotation: `read_keys() -> read_turned() -> close_hid()` unconditionally clears
+    // `g.session.hid.touch_rotation` via `HidState::clear_active()` even when no tunnel is open, so both
+    // `read_keys_calls` and `touch_rotation` catch any swallowed `let _ = self.read_keys().await;`.
+    g.session.hid.touch_rotation = Some(Rotation::Portrait);
     assert!(g.session.hid.closed_at.is_none());
 
-    let mut screen = NativeScreen { d: &d, g: &mut g, pin: RotationPin::Pinned(Rotation::Portrait) };
+    let mut screen = NativeScreen {
+        d: &d,
+        g: &mut g,
+        pin: RotationPin::Pinned(Rotation::Portrait),
+        merge_digits: true,
+        read_keys_calls: 0,
+    };
+    assert!(screen.merges_leading_digits(), "NativeScreen must honor merge_digits=true");
+    screen.merge_digits = false;
+    assert!(!screen.merges_leading_digits(), "NativeScreen must honor merge_digits=false");
+
     for strict in [false, true] {
         let c = screen.check_lock(None, strict).await.unwrap();
         assert!(c.locked, "strict={strict} must report locked=true from PasswordProtected");
@@ -3481,7 +3494,13 @@ async fn native_screen_check_lock_queries_lockdown_only_without_closing_hid_or_r
     let c = screen.check_lock(None, true).await.unwrap();
     assert!(!c.locked, "strict=true must report locked=false once unlocked");
     assert!(!c.uncertain && c.tree.is_none() && c.view.is_none());
+    assert_eq!(screen.read_keys_calls, 0, "check_lock must never invoke read_keys() even with swallowed errors");
     assert_eq!(screen.pin, RotationPin::Pinned(Rotation::Portrait), "check_lock must not alter RotationPin");
+    assert_eq!(
+        screen.g.session.hid.touch_rotation,
+        Some(Rotation::Portrait),
+        "check_lock must not invoke close_hid()/clear_active()"
+    );
     assert!(screen.g.session.hid.closed_at.is_none(), "check_lock must not close HID or update closed_at");
     assert_eq!(queries.load(Ordering::SeqCst), 3);
 

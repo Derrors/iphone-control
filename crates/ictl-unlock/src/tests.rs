@@ -72,6 +72,8 @@ impl TempCfg {
                 key_confirm: Duration::from_millis(if cfg!(windows) { 150 } else { 15 }),
                 unlock_confirm: Duration::from_millis(if cfg!(windows) { 150 } else { 15 }),
                 poll: Duration::from_millis(1),
+                merged_key_gap: Duration::ZERO,
+                merged_same_key_gap: Duration::ZERO,
             },
         };
         Self { dir, shadow, cfg }
@@ -188,6 +190,7 @@ enum DigitFault {
     ResetFieldToZero,
     VanishField,
     TapStepErr,
+    TapOtherErr,
     FieldOtherErr,
 }
 
@@ -198,12 +201,15 @@ struct MockScreen {
     reports_locked_err: Option<&'static str>,
     trusted: bool,
     reads_cheaply: bool,
+    merges_leading_digits: bool,
     expected: String,
     entered: Vec<u8>,
     field_total: u32,
     field_visible: bool,
     with_delete: bool,
     with_field_in_elements: bool,
+    /// When > 0, omits `SecureTextField` from the first N `elements()` calls (keypad present, field missing).
+    elements_without_field_calls: usize,
     touch_id_prompt: bool,
     /// A Home-button iPhone on iOS 27: the swipe opens Notification Center, only a keyboard Space shows the keypad
     home_button: bool,
@@ -247,6 +253,11 @@ struct MockScreen {
     home_rounds: Vec<u32>,
     swipes: usize,
     elements_calls: usize,
+    passcode_field_calls: usize,
+    /// Value of `digit_tap_count` observed at each `passcode_field()` call
+    field_calls_on_digit_tap: Vec<usize>,
+    /// Timestamps of each digit tap
+    digit_tap_times: Vec<std::time::Instant>,
     check_lock_calls: Vec<(Option<bool>, bool)>,
     quick_waits_calls: usize,
     restored_waits: Vec<u32>,
@@ -271,12 +282,14 @@ impl MockScreen {
             reports_locked_err: None,
             trusted: true,
             reads_cheaply: false,
+            merges_leading_digits: false,
             expected: expected.to_owned(),
             entered: Vec::new(),
             field_total,
             field_visible: true,
             with_delete: true,
             with_field_in_elements: true,
+            elements_without_field_calls: 0,
             touch_id_prompt: false,
             home_button: false,
             keypad_from_round: 0,
@@ -302,6 +315,9 @@ impl MockScreen {
             home_rounds: Vec::new(),
             swipes: 0,
             elements_calls: 0,
+            passcode_field_calls: 0,
+            field_calls_on_digit_tap: Vec::new(),
+            digit_tap_times: Vec::new(),
             check_lock_calls: Vec::new(),
             quick_waits_calls: 0,
             restored_waits: Vec::new(),
@@ -439,6 +455,7 @@ impl Screen for MockScreen {
             }
             TapTarget::Digit(d) => {
                 self.digit_tap_count += 1;
+                self.digit_tap_times.push(std::time::Instant::now());
                 let idx = self.digit_tap_count;
                 if idx == 1
                     && let Some(blocker) = &self.block_disable_dir_on_digit_1
@@ -458,6 +475,7 @@ impl Screen for MockScreen {
                 let fault = self.digit_faults.iter().find(|(i, _)| *i == idx).map(|(_, f)| *f);
                 match fault {
                     Some(DigitFault::TapStepErr) => return Err(step_err("tap failed")),
+                    Some(DigitFault::TapOtherErr) => return Err(other_err("hid send failed")),
                     Some(DigitFault::FieldOtherErr) => {
                         self.entered.push(d);
                         self.field_queue.push_back(Err(other_err("passcode_field failed")));
@@ -520,16 +538,18 @@ impl Screen for MockScreen {
             return Ok(invalid_layout_keypad(self.field_total));
         }
         let with_delete = self.with_delete && !self.hide_delete_on_round.contains(&self.current_round);
-        Ok(keypad_elements(
-            &self.pad,
-            self.field_total,
-            self.entered.len() as u32,
-            with_delete,
-            self.with_field_in_elements,
-        ))
+        let with_field = if self.elements_without_field_calls > 0 {
+            self.elements_without_field_calls -= 1;
+            false
+        } else {
+            self.with_field_in_elements
+        };
+        Ok(keypad_elements(&self.pad, self.field_total, self.entered.len() as u32, with_delete, with_field))
     }
 
     async fn passcode_field(&mut self) -> ScreenResult<Option<(u32, u32)>> {
+        self.passcode_field_calls += 1;
+        self.field_calls_on_digit_tap.push(self.digit_tap_count);
         if let Some(res) = self.field_queue.pop_front() {
             return res;
         }
@@ -538,6 +558,10 @@ impl Screen for MockScreen {
 
     fn reads_cheaply(&self) -> bool {
         self.reads_cheaply
+    }
+
+    fn merges_leading_digits(&self) -> bool {
+        self.merges_leading_digits
     }
 }
 
@@ -557,6 +581,8 @@ async fn pure_screen_mock_short_circuits_when_unlocked_or_disabled() {
             key_confirm: Duration::from_millis(5),
             unlock_confirm: Duration::from_millis(5),
             poll: Duration::from_millis(1),
+            merged_key_gap: Duration::ZERO,
+            merged_same_key_gap: Duration::ZERO,
         },
     };
     let mut unlocked = MockScreen::new("123456", cfg.disabled.clone());
@@ -1448,7 +1474,7 @@ async fn check_tree_reuse_fallback_refetch_invalid_layout_and_reads_cheaply() {
         assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4]);
     }
 
-    // Partial check.tree (missing keypad) -> falls back to elements() once and unlocks
+    // Partial check.tree (missing keypad) -> falls back to elements() once in round 0 and unlocks
     {
         let env = TempCfg::new(Some("1234"));
         let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
@@ -1459,6 +1485,11 @@ async fn check_tree_reuse_fallback_refetch_invalid_layout_and_reads_cheaply() {
             view: None,
         }));
         assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert_eq!(
+            screen.home_rounds,
+            vec![0],
+            "incomplete check.tree must re-read in round 0, not burn another round"
+        );
         assert_eq!(screen.elements_calls, 1);
         assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4]);
     }
@@ -1661,8 +1692,8 @@ async fn reads_cheaply_reuses_complete_elements_after_lock_check_and_respects_un
         assert!(screen.taps.is_empty(), "unlocked check_lock must return immediately without tapping any digit");
     }
 
-    // 3. `reads_cheaply` loop times out with incomplete elements (no keypad yet) -> falls back to `elements()` after
-    //    `check_lock(None, false)` confirms locked and unlocks cleanly.
+    // 3. `reads_cheaply` loop times out with incomplete elements (no keypad yet) -> falls back to `elements()` in
+    //    round 0 after `check_lock(None, false)` confirms locked (NOT burning round 1) and unlocks cleanly.
     {
         let mut env = TempCfg::new(Some("1234"));
         env.cfg.timing.swipe_settle = Duration::ZERO;
@@ -1677,13 +1708,52 @@ async fn reads_cheaply_reuses_complete_elements_after_lock_check_and_respects_un
             screen.elements_calls, 2,
             "incomplete cheap_els must fall back to a fresh elements() read after check_lock"
         );
+        assert_eq!(screen.home_rounds, vec![0], "fallback must happen in round 0, not burn another round");
+        assert_eq!(screen.swipes, 1);
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4]);
+    }
+
+    // 4. `reads_cheaply` loop sees keypad WITHOUT `passcode_field`: poll must NOT stop early nor reuse
+    //    keypad-only elements without re-reading once both keypad and field are present (round 0 only).
+    {
+        let mut env = TempCfg::new(Some("1234"));
+        env.cfg.timing.swipe_settle = Duration::ZERO;
+        env.cfg.timing.poll = Duration::from_millis(1);
+        let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
+        screen.reads_cheaply = true;
+        screen.elements_without_field_calls = 1;
+
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert_eq!(screen.elements_calls, 2, "keypad-only cheap_els must trigger a fallback elements() read");
+        assert_eq!(screen.home_rounds, vec![0]);
+        assert_eq!(screen.swipes, 1);
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4]);
+    }
+
+    // 5. `reads_cheaply` with a long swipe_settle keeps polling past a keypad-only read until `passcode_field`
+    //    appears too, then reuses that complete read without an extra post-check_lock `elements()`.
+    {
+        let mut env = TempCfg::new(Some("1234"));
+        env.cfg.timing.swipe_settle = Duration::from_secs(5);
+        env.cfg.timing.poll = Duration::from_millis(2);
+        let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
+        screen.reads_cheaply = true;
+        screen.elements_without_field_calls = 1;
+
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert_eq!(
+            screen.elements_calls, 2,
+            "reads_cheaply poll must wait for passcode_field in addition to keypad, then reuse the complete read"
+        );
+        assert_eq!(screen.home_rounds, vec![0]);
         assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4]);
     }
 }
 
 /// Batch 2 sub-item B: bounded final-field retry at `enter_rest` handles transient `Ok(None)` right after closing HID,
 /// catches late unlock during `Ok(None)` retries via `check_lock(None, true)`, and strictly preserves anti-false-retry
-/// red lines (wrong passcode `Some((_, 0))` stops immediately, persistent `None` disables, early break never retries).
+/// red lines (wrong passcode `Some((_, 0))` stops immediately, `Err(_)` disables without retry, persistent `None`
+/// disables, early break never retries).
 #[tokio::test]
 async fn enter_rest_final_field_retry_recovers_transient_none_and_late_unlock_without_weakening_safety() {
     // 1. Final digit swallowed, and the first 2 post-close-HID `passcode_field()` reads transiently return `Ok(None)`
@@ -1697,7 +1767,6 @@ async fn enter_rest_final_field_retry_recovers_transient_none_and_late_unlock_wi
         let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
         // Swallow digit 4 on attempt 1 (4th digit tap overall).
         screen.digit_faults = vec![(4, DigitFault::Swallow)];
-        // Digit 1, 2, 3 each consume 1 passcode_field() call (from live state -> queue entries come AFTER digits 1..3!).
         // Queue exact responses for digits 1..3 (1, 2, 3) followed by 2 transient `None`s on final check, then live `Some((4, 3))`.
         screen.field_queue.push_back(Ok(Some((4, 1))));
         screen.field_queue.push_back(Ok(Some((4, 2))));
@@ -1712,28 +1781,37 @@ async fn enter_rest_final_field_retry_recovers_transient_none_and_late_unlock_wi
 
     // 2. Late unlock: `unlock_confirm` expires while still locked, then `passcode_field()` returns `Ok(None)` because
     //    the lock screen just dismissed; the strict `check_lock(None, true)` inside the retry sees `locked=false` ->
-    //    returns `Outcome::Unlocked` and clears `DisableStore` (no false `WrongPasscode`!).
+    //    returns `Outcome::Unlocked` and clears `DisableStore` (no false `WrongPasscode`!), and MUST pass `strict=true`.
     {
         let mut env = TempCfg::new(Some("1234"));
         env.cfg.timing.key_confirm = Duration::from_millis(120);
         env.cfg.timing.unlock_confirm = Duration::from_millis(5);
         env.cfg.timing.poll = Duration::from_millis(3);
         let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
-        // Post-swipe check_lock(None, false) -> locked; all unlock_confirm polls (up to 3) -> locked; then late unlock!
-        screen.check_lock_queue.push_back(Ok(LockCheck { locked: true, uncertain: false, tree: None, view: None }));
-        // Force enough locked answers to outlast unlock_confirm (5ms / 3ms = 2 polls), then unlocked on the retry check!
+        // Post-swipe check_lock(None, false) -> locked; all unlock_confirm polls -> locked; then late unlock!
         screen.check_lock_queue.push_back(Ok(LockCheck { locked: true, uncertain: false, tree: None, view: None }));
         screen.check_lock_queue.push_back(Ok(LockCheck { locked: true, uncertain: false, tree: None, view: None }));
-        // After digit 4, `MockScreen::submit_if_full` already set `screen.locked = false` and `live_field() == None`,
-        // so once the queued locked checks drain, the `check_lock(None, true)` inside `Ok(None)` retry reads `locked=false`!
+        screen.check_lock_queue.push_back(Ok(LockCheck { locked: true, uncertain: false, tree: None, view: None }));
+        // Force entering final `Ok(None)` check with a queued `Ok(None)` so the retry `check_lock` is guaranteed to run.
+        screen.field_queue.push_back(Ok(Some((4, 1))));
+        screen.field_queue.push_back(Ok(Some((4, 2))));
+        screen.field_queue.push_back(Ok(Some((4, 3))));
+        screen.field_queue.push_back(Ok(None));
 
         assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
         assert!(!env.cfg.disabled_by_failure(), "late unlock during final field retry must clear DisableStore");
         assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4]);
+        assert_eq!(screen.passcode_field_calls, 4, "must have reached the final Ok(None) field check");
+        assert_eq!(screen.check_lock_calls[0], (None, false));
+        assert!(
+            screen.check_lock_calls[1..].iter().all(|&c| c == (None, true)),
+            "every post-final-digit check_lock (including Ok(None) late-unlock retry) must use strict=true: {:?}",
+            screen.check_lock_calls
+        );
     }
 
-    // 3. Wrong passcode: `passcode_field()` returns `Some((4, 0))` -> stops immediately on the first read, returns
-    //    `WrongPasscode`, and keeps `DisableStore` disabled (never retries!).
+    // 3. Wrong passcode: `passcode_field()` returns `Some((4, 0))` -> stops immediately on the first read (no extra
+    //    polling until timeout), returns `WrongPasscode`, and keeps `DisableStore` disabled (never retries!).
     {
         let mut env = TempCfg::new(Some("9999"));
         env.cfg.timing.key_confirm = Duration::from_millis(120);
@@ -1745,10 +1823,14 @@ async fn enter_rest_final_field_retry_recovers_transient_none_and_late_unlock_wi
         assert!(matches!(err, UnlockError::WrongPasscode), "{err:?}");
         assert!(env.cfg.disabled_by_failure(), "wrong passcode must keep DisableStore disabled");
         assert_eq!(screen.digit_taps(), vec![9, 9, 9, 9], "must never retry after wrong submission");
+        assert_eq!(
+            screen.passcode_field_calls, 4,
+            "3 reads for digits 1..3 + exactly 1 final read returning 0 (must break immediately without retrying)"
+        );
     }
 
     // 4. Persistent `Ok(None)` until `key_confirm` expires while strict `check_lock` errors or stays locked ->
-    //    returns `WrongPasscode` and keeps `DisableStore` disabled.
+    //    returns `WrongPasscode`, keeps `DisableStore` disabled, and every retry check uses `strict=true`.
     {
         let mut env = TempCfg::new(Some("9999"));
         env.cfg.timing.key_confirm = Duration::from_millis(20);
@@ -1771,5 +1853,371 @@ async fn enter_rest_final_field_retry_recovers_transient_none_and_late_unlock_wi
         assert!(matches!(err, UnlockError::WrongPasscode), "{err:?}");
         assert!(env.cfg.disabled_by_failure(), "persistent None + check_lock errors must stay disabled");
         assert_eq!(screen.digit_taps(), vec![9, 9, 9, 9]);
+        assert!(screen.check_lock_calls[1..].iter().all(|&c| c == (None, true)));
+    }
+
+    // 5. `#472` safety gap 1: final `passcode_field()` returns `Err(_)` after `unlock_confirm` expires ->
+    //    MUST return `WrongPasscode`, keep `DisableStore` disabled, and NEVER treat `Err(_)` as `Swallowed(len)`.
+    {
+        let mut env = TempCfg::new(Some("9999"));
+        env.cfg.timing.key_confirm = Duration::from_millis(120);
+        env.cfg.timing.unlock_confirm = Duration::from_millis(10);
+        env.cfg.timing.poll = Duration::from_millis(2);
+        let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
+        screen.field_queue.push_back(Ok(Some((4, 1))));
+        screen.field_queue.push_back(Ok(Some((4, 2))));
+        screen.field_queue.push_back(Ok(Some((4, 3))));
+        screen.field_queue.push_back(Err(step_err("ax read failed on final check")));
+
+        let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
+        assert!(matches!(err, UnlockError::WrongPasscode), "final field Err must yield WrongPasscode, got {err:?}");
+        assert!(env.cfg.disabled_by_failure(), "final field Err must keep DisableStore disabled");
+        assert_eq!(screen.digit_taps(), vec![9, 9, 9, 9], "final field Err must never retry");
+        assert_eq!(screen.passcode_field_calls, 4, "must stop immediately on Err without polling");
+    }
+}
+
+/// Batch 2b (E-1): happy path for 6-digit passcode (merges `d2..d5` into 1 confirmation read, keeping `d1` and `d6`
+/// individual), slow UI settling (`1 -> 3 -> 4 -> 5`) without premature exit, wider gap on adjacent identical digits
+/// (`merged_same_key_gap`), and switch-off reverting to 5 individual confirmation reads.
+#[tokio::test]
+async fn merged_leading_digits_happy_path_slow_settle_same_key_gap_and_switch_off() {
+    // 1. 6-digit all registered with merged middle digits: only 2 `passcode_field()` reads total (after d1 and d5).
+    {
+        let env = TempCfg::new(Some("123456"));
+        let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
+        screen.reads_cheaply = true;
+        screen.merges_leading_digits = true;
+
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert!(!env.cfg.disabled_by_failure());
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4, 5, 6]);
+        // DisableStore must still be unset on digit 1 and set on digits 2..6!
+        assert!(!screen.taps[0].disabled_at_tap, "d1 runs before DisableStore is written");
+        assert!(screen.taps[1..].iter().all(|t| t.disabled_at_tap), "d2..d6 must run after DisableStore is written");
+        assert_eq!(
+            screen.field_calls_on_digit_tap,
+            vec![1, 5],
+            "must confirm only after d1 and once after merged batch d2..d5"
+        );
+    }
+
+    // 2. Slow UI settling during merged batch confirmation (`1 -> 3 -> 4 -> 5`): must NOT exit early on `3` or `4`!
+    {
+        let mut env = TempCfg::new(Some("123456"));
+        env.cfg.timing.key_confirm = Duration::from_millis(200);
+        env.cfg.timing.poll = Duration::from_millis(2);
+        let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
+        screen.merges_leading_digits = true;
+        screen.field_queue.push_back(Ok(Some((6, 1)))); // d1 confirm
+        screen.field_queue.push_back(Ok(Some((6, 3)))); // transient during batch settle
+        screen.field_queue.push_back(Ok(Some((6, 4)))); // transient 4 (must NOT misclassify as single-miss!)
+        screen.field_queue.push_back(Ok(Some((6, 5)))); // settled at expected_after = 5
+
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4, 5, 6], "slow settling must not trigger spurious retry");
+        assert_eq!(screen.field_calls_on_digit_tap, vec![1, 5, 5, 5]);
+    }
+
+    // 3. Adjacent identical digits inside the merged batch (`122345`: `d2 == d3 == 2`) use `merged_same_key_gap`,
+    //    while distinct consecutive digits (`d3 -> d4`, `d4 -> d5`) use `merged_key_gap`.
+    {
+        let mut env = TempCfg::new(Some("122345"));
+        env.cfg.timing.merged_key_gap = Duration::from_millis(10);
+        env.cfg.timing.merged_same_key_gap = Duration::from_millis(60);
+        let mut screen = MockScreen::new("122345", env.cfg.disabled.clone());
+        screen.merges_leading_digits = true;
+
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert_eq!(screen.digit_taps(), vec![1, 2, 2, 3, 4, 5]);
+        let gap_2_3 = screen.digit_tap_times[2].duration_since(screen.digit_tap_times[1]);
+        let gap_3_4 = screen.digit_tap_times[3].duration_since(screen.digit_tap_times[2]);
+        let gap_4_5 = screen.digit_tap_times[4].duration_since(screen.digit_tap_times[3]);
+        assert!(
+            gap_2_3 >= Duration::from_millis(50),
+            "identical adjacent digits d2->d3 must wait merged_same_key_gap (60ms), got {gap_2_3:?}"
+        );
+        assert!(
+            gap_3_4 < Duration::from_millis(50) && gap_4_5 < Duration::from_millis(50),
+            "distinct adjacent digits should use shorter merged_key_gap (10ms): d3->d4={gap_3_4:?}, d4->d5={gap_4_5:?}"
+        );
+    }
+
+    // 4. Switch disabled (`merges_leading_digits == false`, matching WDA or `IPHONE_CONTROL_UNLOCK_MERGE_DIGITS=0`):
+    //    confirms every digit d1..d5 individually (`[1, 2, 3, 4, 5]`).
+    {
+        let env = TempCfg::new(Some("123456"));
+        let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
+        screen.merges_leading_digits = false;
+
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert_eq!(screen.field_calls_on_digit_tap, vec![1, 2, 3, 4, 5]);
+    }
+}
+
+/// Batch 2b (E-1): single-digit miss (`got == expected_after - 1`) clears `DisableStore`, deletes residual digits,
+/// and retries STRICTLY digit-by-digit (`retried = true`, never merging again); a second drop on the retry stops with
+/// `UnlockError::Incomplete` (keeping `DisableStore` cleared, no third attempt).
+#[tokio::test]
+async fn merged_leading_digits_single_miss_falls_back_to_digit_by_digit_and_second_miss_stops() {
+    // 1. Attempt 1 drops 1 key in `d2..d5` (`got == 4 == expected - 1`) -> clears DisableStore, clears 4 residual
+    //    digits, retries strictly digit-by-digit (every digit confirmed individually) and unlocks!
+    {
+        let env = TempCfg::new(Some("123456"));
+        let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
+        screen.reads_cheaply = true;
+        screen.merges_leading_digits = true;
+        screen.digit_faults = vec![(3, DigitFault::Swallow)]; // d3 dropped during merged batch -> got = 4
+
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert!(!env.cfg.disabled_by_failure());
+        // Attempt 1 tapped d1..d5 (5 digits, stopped before d6), then cleared 4 residual digits, then attempt 2 tapped d1..d6.
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 6]);
+        let deletes = screen.taps.iter().filter(|t| t.target == TapTarget::Delete).count();
+        assert_eq!(deletes, 4, "must clear all 4 residual digits before digit-by-digit retry");
+        // Verify attempt 2 confirmed EVERY digit individually (after digit taps 6, 7, 8, 9, 10 — never merged again!).
+        for digit_idx in [6usize, 7, 8, 9, 10] {
+            assert!(
+                screen.field_calls_on_digit_tap.contains(&digit_idx),
+                "retry attempt must confirm every digit individually (missing confirm after digit tap #{digit_idx}): {:?}",
+                screen.field_calls_on_digit_tap
+            );
+        }
+    }
+
+    // 2. Fallback retry also drops a digit (attempt 1 merged drops d4 -> got 4; attempt 2 digit-by-digit drops d3) ->
+    //    returns `UnlockError::Incomplete(3)`, clears DisableStore, and does NOT attempt a 3rd time.
+    {
+        let env = TempCfg::new(Some("123456"));
+        let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
+        screen.reads_cheaply = true;
+        screen.merges_leading_digits = true;
+        // Tap #4 = d4 on attempt 1 (merged); taps 6, 7, 8 = d1, d2, d3 on attempt 2 (digit-by-digit).
+        screen.digit_faults = vec![(4, DigitFault::Swallow), (8, DigitFault::Swallow)];
+
+        let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
+        assert!(matches!(err, UnlockError::Incomplete(3)), "expected Incomplete(3), got {err:?}");
+        assert!(!env.cfg.disabled_by_failure(), "confirmed non-submission drop on retry must clear DisableStore");
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4, 5, 1, 2, 3]);
+    }
+}
+
+/// Batch 2b (E-1) strict safety mathematical boundary:
+/// - 2 missing (`got == 3`), whole-batch dropped / double-register-submit-plus-1 (`got == 1`), reset (`got == 0`),
+///   1 extra (`got == 6`), 1-swallow+1-double (`got == 5` wrong content -> max 1 submission), unreadable (`Ok(None)`),
+///   and `passcode_field()` `Err` MUST NEVER clear `DisableStore` or retry (unless strict `check_lock` confirms unlocked).
+#[tokio::test]
+async fn merged_leading_digits_unsafe_counts_and_errors_keep_disabled_without_retry() {
+    // 1. 2 digits dropped in batch (`got == 3 == expected - 2`) -> NO d6, WrongPasscode, KEEP DisableStore disabled!
+    {
+        let env = TempCfg::new(Some("123456"));
+        let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
+        screen.merges_leading_digits = true;
+        screen.digit_faults = vec![(2, DigitFault::Swallow), (4, DigitFault::Swallow)];
+
+        let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
+        assert!(matches!(err, UnlockError::WrongPasscode), "{err:?}");
+        assert!(env.cfg.disabled_by_failure(), "2 dropped digits must keep DisableStore disabled");
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4, 5], "must NOT press d6 or retry");
+    }
+
+    // 2. Whole batch dropped (`got == 1`) -> NO d6, WrongPasscode, KEEP DisableStore disabled!
+    {
+        let env = TempCfg::new(Some("123456"));
+        let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
+        screen.merges_leading_digits = true;
+        screen.digit_faults = vec![
+            (2, DigitFault::Swallow),
+            (3, DigitFault::Swallow),
+            (4, DigitFault::Swallow),
+            (5, DigitFault::Swallow),
+        ];
+
+        let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
+        assert!(matches!(err, UnlockError::WrongPasscode), "{err:?}");
+        assert!(env.cfg.disabled_by_failure(), "whole-batch drop (got=1) must keep DisableStore disabled");
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4, 5]);
+    }
+
+    // 3. Double-register x2 triggers submission (6 digits -> reset to 0) then trailing d5 adds 1 -> `got == 1`!
+    //    Mathematically indistinguishable from whole-batch drop: MUST keep DisableStore disabled and NEVER retry!
+    {
+        let env = TempCfg::new(Some("123456"));
+        let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
+        screen.merges_leading_digits = true;
+        // d1(1) + d2(2->3) + d3(2->5) + d4(1->6 submit wrong & clear to 0) + d5(1->1) => live_field == 1!
+        screen.digit_faults = vec![(2, DigitFault::DoubleRegister), (3, DigitFault::DoubleRegister)];
+
+        let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
+        assert!(matches!(err, UnlockError::WrongPasscode), "{err:?}");
+        assert!(env.cfg.disabled_by_failure(), "double-register submit leaving got=1 must keep DisableStore disabled");
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4, 5], "must NOT press d6 or retry after submission");
+    }
+
+    // 4. 1 extra digit (`got == 6 == len`, e.g. d5 double-registered -> submitted wrong and reset to 0, or mocked `6`):
+    //    (a) still locked -> NO d6, WrongPasscode, KEEP DisableStore disabled.
+    {
+        let env = TempCfg::new(Some("123456"));
+        let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
+        screen.merges_leading_digits = true;
+        screen.field_queue.push_back(Ok(Some((6, 1))));
+        for _ in 0..20 {
+            screen.field_queue.push_back(Ok(Some((6, 6))));
+        }
+
+        let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
+        assert!(matches!(err, UnlockError::WrongPasscode), "{err:?}");
+        assert!(env.cfg.disabled_by_failure(), "got==len while locked must keep DisableStore disabled");
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4, 5], "must NOT press d6 when got==len");
+    }
+
+    //    (b) 1 extra digit caused early submission that actually UNLOCKED (e.g. passcode `122345` where d2 double-registered) ->
+    //        NO d6, `unlock_confirm` sees unlocked, returns `Outcome::Unlocked` and clears DisableStore.
+    {
+        let env = TempCfg::new(Some("122345"));
+        let mut screen = MockScreen::new("122345", env.cfg.disabled.clone());
+        screen.merges_leading_digits = true;
+        // d1=1, d2=2(double -> 1,2,2), d3=2 -> wrong; better: expected="122234", code="122345":
+        // Simulate d5 causing unlock by queueing field=None (locked=false) after d2..d5!
+        screen.digit_faults = vec![(5, DigitFault::DoubleRegister)];
+        // Override expected so `1,2,2,3,4,4` matches!
+        screen.expected = "122344".into();
+
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert!(!env.cfg.disabled_by_failure());
+        assert_eq!(screen.digit_taps(), vec![1, 2, 2, 3, 4], "already unlocked on batch must NOT press d6");
+    }
+
+    // 5. 1 swallow + 1 double-register coincides at `got == 5 == expected_after` (wrong content):
+    //    d6 pressed once -> wrong submission -> WrongPasscode, KEEP DisableStore disabled, NEVER submits twice!
+    {
+        let env = TempCfg::new(Some("123456"));
+        let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
+        screen.merges_leading_digits = true;
+        // d2 swallowed, d3 double-registered -> entered = [1, 3, 3, 4, 5] (len 5 == expected_after!).
+        screen.digit_faults = vec![(2, DigitFault::Swallow), (3, DigitFault::DoubleRegister)];
+
+        let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
+        assert!(matches!(err, UnlockError::WrongPasscode), "{err:?}");
+        assert!(env.cfg.disabled_by_failure(), "wrong submission after swallow+double must keep DisableStore disabled");
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4, 5, 6], "hard ceiling: at most 1 submission, never retried");
+    }
+
+    // 6. Unreadable passcode field (`Ok(None)` until `key_confirm` expires):
+    //    (a) still locked -> NO d6, WrongPasscode, KEEP DisableStore disabled.
+    {
+        let env = TempCfg::new(Some("123456"));
+        let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
+        screen.merges_leading_digits = true;
+        screen.field_queue.push_back(Ok(Some((6, 1))));
+        for _ in 0..30 {
+            screen.field_queue.push_back(Ok(None));
+        }
+
+        let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
+        assert!(matches!(err, UnlockError::WrongPasscode), "{err:?}");
+        assert!(env.cfg.disabled_by_failure(), "unreadable field after batch must keep DisableStore disabled");
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4, 5]);
+    }
+
+    // 7. `passcode_field()` returns `Err(...)` after merged batch -> NO d6, `Uncertain`, KEEP DisableStore disabled!
+    {
+        let env = TempCfg::new(Some("123456"));
+        let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
+        screen.merges_leading_digits = true;
+        screen.field_queue.push_back(Ok(Some((6, 1))));
+        screen.field_queue.push_back(Err(other_err("ax read failed after batch")));
+
+        let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
+        assert!(matches!(err, UnlockError::Uncertain(_)), "field Err must return Uncertain, got {err:?}");
+        assert!(env.cfg.disabled_by_failure(), "field Err after batch must keep DisableStore disabled");
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4, 5], "must NOT press d6 after field Err");
+    }
+}
+
+/// Batch 2b (E-1): mid-batch rotation change (`TapStepErr`, matching `NativeScreen::tap`'s `RotationPin::for_tap`
+/// error) or HID send failure (`TapOtherErr`) aborts the batch immediately without sending remaining keys and keeps
+/// `DisableStore` disabled.
+#[tokio::test]
+async fn merged_leading_digits_mid_batch_rotation_or_send_error_aborts_immediately() {
+    // 1. Mid-batch rotation change on d3 (`TapStepErr`): aborts before d4, d5, d6!
+    {
+        let env = TempCfg::new(Some("123456"));
+        let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
+        screen.merges_leading_digits = true;
+        screen.digit_faults = vec![(3, DigitFault::TapStepErr)];
+
+        let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
+        assert!(matches!(err, UnlockError::Uncertain(_)), "mid-batch rotation error must yield Uncertain, got {err:?}");
+        assert!(env.cfg.disabled_by_failure(), "mid-batch rotation error must keep DisableStore disabled");
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3], "must stop immediately on d3 error without sending d4..d6");
+    }
+
+    // 2. Mid-batch HID transport send error on d4 (`TapOtherErr`): aborts before d5, d6!
+    {
+        let env = TempCfg::new(Some("123456"));
+        let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
+        screen.merges_leading_digits = true;
+        screen.digit_faults = vec![(4, DigitFault::TapOtherErr)];
+
+        let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
+        assert!(matches!(err, UnlockError::Uncertain(_)), "mid-batch send error must yield Uncertain, got {err:?}");
+        assert!(env.cfg.disabled_by_failure(), "mid-batch send error must keep DisableStore disabled");
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4], "must stop immediately on d4 error without sending d5..d6");
+    }
+}
+
+/// Batch 2b (E-1): 4-digit passcode (middle batch has 2 digits `d2, d3`, `expected_after = 3`) covers happy path,
+/// single-digit miss (`got == 2`) fallback to digit-by-digit retry, and 2-digit / whole-batch miss (`got == 1`)
+/// keeping `DisableStore` disabled.
+#[tokio::test]
+async fn merged_leading_digits_four_digit_passcode_covers_all_outcomes() {
+    // 1. 4-digit all registered -> 2 `passcode_field()` reads (`[1, 3]`), unlocks!
+    {
+        let env = TempCfg::new(Some("2468"));
+        let mut screen = MockScreen::new("2468", env.cfg.disabled.clone());
+        screen.reads_cheaply = true;
+        screen.merges_leading_digits = true;
+
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert!(!env.cfg.disabled_by_failure());
+        assert_eq!(screen.digit_taps(), vec![2, 4, 6, 8]);
+        assert_eq!(screen.field_calls_on_digit_tap, vec![1, 3]);
+    }
+
+    // 2. 4-digit single miss (`got == 2 == expected - 1`) -> clears DisableStore, clears 2 residual digits,
+    //    retries digit-by-digit (`d1, d2, d3` each confirmed) -> unlocks!
+    {
+        let env = TempCfg::new(Some("2468"));
+        let mut screen = MockScreen::new("2468", env.cfg.disabled.clone());
+        screen.reads_cheaply = true;
+        screen.merges_leading_digits = true;
+        screen.digit_faults = vec![(2, DigitFault::Swallow)];
+
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert!(!env.cfg.disabled_by_failure());
+        assert_eq!(screen.digit_taps(), vec![2, 4, 6, 2, 4, 6, 8]);
+        let deletes = screen.taps.iter().filter(|t| t.target == TapTarget::Delete).count();
+        assert_eq!(deletes, 2);
+        for digit_idx in [4usize, 5, 6] {
+            assert!(
+                screen.field_calls_on_digit_tap.contains(&digit_idx),
+                "4-digit retry must confirm every digit individually: {:?}",
+                screen.field_calls_on_digit_tap
+            );
+        }
+    }
+
+    // 3. 4-digit whole-batch miss (`got == 1 == expected - 2`) -> NO d4, WrongPasscode, KEEP DisableStore disabled!
+    {
+        let env = TempCfg::new(Some("2468"));
+        let mut screen = MockScreen::new("2468", env.cfg.disabled.clone());
+        screen.merges_leading_digits = true;
+        screen.digit_faults = vec![(2, DigitFault::Swallow), (3, DigitFault::Swallow)];
+
+        let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
+        assert!(matches!(err, UnlockError::WrongPasscode), "{err:?}");
+        assert!(env.cfg.disabled_by_failure(), "4-digit got==1 must keep DisableStore disabled");
+        assert_eq!(screen.digit_taps(), vec![2, 4, 6]);
     }
 }

@@ -238,7 +238,7 @@ pub struct FocusedField {
 }
 
 /// 正常响应和远端错误都证明请求获得了回答；连接失败则不算。
-fn answered(reply: &Result<Value>) -> bool {
+fn answered<R>(reply: &Result<R>) -> bool {
     matches!(reply, Ok(_) | Err(WdaError::Remote { .. }))
 }
 

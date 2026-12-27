@@ -14,6 +14,34 @@ use std::time::Duration;
 use idevice::provider::IdeviceProvider;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// HTTP response payload backed by an owned buffer and a byte slice range, avoiding `Vec::drain(..split)` memmoves
+/// on multi-megabyte `Content-Length` responses (such as `/screenshot`) while still allowing chunked bodies to own
+/// their decoded bytes at `0..len`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseBody {
+    raw: Vec<u8>,
+    range: std::ops::Range<usize>,
+}
+
+impl ResponseBody {
+    pub fn from_vec(raw: Vec<u8>) -> Self {
+        let len = raw.len();
+        Self { raw, range: 0..len }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.raw[self.range.clone()]
+    }
+
+    pub fn into_vec(mut self) -> Vec<u8> {
+        self.raw.truncate(self.range.end);
+        if self.range.start > 0 {
+            self.raw.drain(..self.range.start);
+        }
+        self.raw
+    }
+}
+
 /// 一次 HTTP 请求的传输。抽象出来便于单测里换成假的。
 ///
 /// 错误的 kind 区分请求有没有送到 WDA（决定能不能退到 HID 重做）：
@@ -27,6 +55,21 @@ pub trait Transport: Send + Sync {
         body: Option<Vec<u8>>,
         timeout: Duration,
     ) -> impl Future<Output = std::io::Result<(u16, Vec<u8>)>> + Send;
+
+    /// Same as [`Self::send`], returning a sliced [`ResponseBody`] so transports backed by raw HTTP buffers
+    /// ([`DeviceTransport`]) avoid `Vec::drain(..split)` memmoves on multi-megabyte `Content-Length` bodies.
+    fn send_body(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+        timeout: Duration,
+    ) -> impl Future<Output = std::io::Result<(u16, ResponseBody)>> + Send {
+        async move {
+            let (status, bytes) = self.send(method, path, body, timeout).await?;
+            Ok((status, ResponseBody::from_vec(bytes)))
+        }
+    }
 }
 
 /// The route selected for a WDA process. Readiness, commands and the viewer use the same endpoint. Clones share the
@@ -167,6 +210,17 @@ impl Transport for DeviceTransport {
         body: Option<Vec<u8>>,
         timeout: Duration,
     ) -> std::io::Result<(u16, Vec<u8>)> {
+        let (status, body) = self.send_body(method, path, body, timeout).await?;
+        Ok((status, body.into_vec()))
+    }
+
+    async fn send_body(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+        timeout: Duration,
+    ) -> std::io::Result<(u16, ResponseBody)> {
         let t0 = std::time::Instant::now();
         // nanoseconds the connection took, 0 before it is made; [`REUSED`] for a kept one
         let connected = std::sync::atomic::AtomicU64::new(0);
@@ -207,7 +261,7 @@ const REUSED: u64 = u64::MAX;
 
 /// 诊断只记录方法、短路径、耗时与状态，不记录请求正文或查询参数。耗时后面是其中建连接用的时间
 /// （经 Wi-Fi 时每个请求都要经隧道新建一条，见 docs/dev/wifi.md）
-fn request_log(method: &str, path: &str, took: Took, result: &std::io::Result<(u16, Vec<u8>)>) -> String {
+fn request_log(method: &str, path: &str, took: Took, result: &std::io::Result<(u16, ResponseBody)>) -> String {
     let short = path.split('?').next().unwrap_or(path);
     let secs = took.all.as_secs_f64();
     let connect = match took.connect {
@@ -241,7 +295,7 @@ impl DeviceTransport {
         body: Option<&[u8]>,
         timeout: Duration,
         connected: &std::sync::atomic::AtomicU64,
-    ) -> std::io::Result<(u16, Vec<u8>)> {
+    ) -> std::io::Result<(u16, ResponseBody)> {
         let req = build_request(method, path, body);
         if let Some(sock) = self.take_idle().await {
             connected.store(REUSED, std::sync::atomic::Ordering::Relaxed);
@@ -269,7 +323,7 @@ impl DeviceTransport {
         mut sock: Box<dyn idevice::ReadWrite>,
         req: &[u8],
         timeout: Duration,
-    ) -> Result<(u16, Vec<u8>), Exchange> {
+    ) -> Result<(u16, ResponseBody), Exchange> {
         let mut written = false;
         let fut = async {
             // After writing starts, a failed write/flush isn't evidence that the phone didn't act.
@@ -291,7 +345,7 @@ impl DeviceTransport {
                 ))));
             }
             let keep = reusable(&buf);
-            let r = parse_response(buf).map_err(|e| Exchange::Failed(after_sent(e)))?;
+            let r = parse_response_body(buf).map_err(|e| Exchange::Failed(after_sent(e)))?;
             Ok((r, keep))
         };
         let (r, keep) = tokio::time::timeout(timeout, fut).await.map_err(|_| {
@@ -513,9 +567,9 @@ fn response_complete(raw: &[u8]) -> bool {
 }
 
 /// 解析完整的 HTTP 响应：状态码和正文。支持 Content-Length、chunked 和读到 EOF 三种正文。
-/// 拿走缓冲区，正文原地截取不再复制（截图正文约 11MB）
-pub(crate) fn parse_response(raw: impl Into<Vec<u8>>) -> std::io::Result<(u16, Vec<u8>)> {
-    let mut raw = raw.into();
+/// Content-Length 和 UntilEof 直接记录缓冲区切片范围，避免搬移十几 MB 的截图正文
+pub(crate) fn parse_response_body(raw: impl Into<Vec<u8>>) -> std::io::Result<(u16, ResponseBody)> {
+    let raw = raw.into();
     let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_owned());
     let (split, framing) = parse_head(&raw)
         .ok_or_else(|| bad(ictl_l10n::tr!("HTTP 响应没有头部结束标记", "HTTP response has no end of headers")))?;
@@ -529,23 +583,28 @@ pub(crate) fn parse_response(raw: impl Into<Vec<u8>>) -> std::io::Result<(u16, V
     match framing {
         Framing::Chunked => Ok((
             status,
-            dechunk(&raw[split..])
-                .ok_or_else(|| bad(ictl_l10n::tr!("chunked 正文不完整", "incomplete chunked body")))?,
+            ResponseBody::from_vec(
+                dechunk(&raw[split..])
+                    .ok_or_else(|| bad(ictl_l10n::tr!("chunked 正文不完整", "incomplete chunked body")))?,
+            ),
         )),
         Framing::Length(n) if raw.len() - split < n => Err(bad(ictl_l10n::tr!(
             "正文比 Content-Length 短，连接提前断了",
             "body shorter than Content-Length, the connection closed early"
         ))),
-        Framing::Length(n) => {
-            raw.truncate(split + n);
-            raw.drain(..split);
-            Ok((status, raw))
-        }
+        Framing::Length(n) => Ok((status, ResponseBody { raw, range: split..split + n })),
         Framing::UntilEof => {
-            raw.drain(..split);
-            Ok((status, raw))
+            let end = raw.len();
+            Ok((status, ResponseBody { raw, range: split..end }))
         }
     }
+}
+
+/// 解析完整的 HTTP 响应为独立正文字节缓冲区，便于旧调用方与单测使用
+#[cfg(test)]
+pub(crate) fn parse_response(raw: impl Into<Vec<u8>>) -> std::io::Result<(u16, Vec<u8>)> {
+    let (status, body) = parse_response_body(raw)?;
+    Ok((status, body.into_vec()))
 }
 
 /// The chunked body's data; `None` until it is whole: each chunk followed by its CRLF, the last one (size 0) by any
@@ -791,7 +850,7 @@ mod tests {
 
     #[test]
     fn successful_request_log_does_not_include_response_body() {
-        let result = Ok((200, b"private response".to_vec()));
+        let result = Ok((200, ResponseBody::from_vec(b"private response".to_vec())));
         let line = request_log("GET", "/status", Took { all: Duration::from_millis(10), connect: None }, &result);
         assert!(line.contains("GET /status"));
         assert!(line.contains("200"));
@@ -876,5 +935,77 @@ mod tests {
         assert_eq!(parse_response(b"HTTP/1.1 200 OK\r\n\r\n{}").unwrap(), (200, b"{}".to_vec()));
         assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort").is_err());
         assert!(parse_response(b"garbage").is_err());
+    }
+
+    #[test]
+    fn parse_response_body_slices_content_length_and_eof_without_shifting_buffer() {
+        // Content-Length: keeps the original buffer allocation and slices past headers without `Vec::drain`.
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nServer: x\r\n\r\n";
+        let mut raw = Vec::with_capacity(head.len() + 10);
+        raw.extend_from_slice(head);
+        raw.extend_from_slice(b"helloEXTRA");
+        let orig_ptr = raw.as_ptr();
+        let (status, body) = parse_response_body(raw).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body.range, head.len()..head.len() + 5);
+        assert_eq!(body.raw.as_ptr(), orig_ptr, "must not reallocate Content-Length buffer");
+        assert_eq!(body.as_bytes(), b"hello");
+        assert_eq!(body.as_bytes().as_ptr() as usize, (orig_ptr as usize) + head.len());
+        assert_eq!(body.into_vec(), b"hello");
+
+        // UntilEof: also slices without shifting.
+        let eof_head = b"HTTP/1.1 200 OK\r\n\r\n";
+        let mut eof_raw = [eof_head.as_slice(), b"{}"].concat();
+        let eof_ptr = eof_raw.as_ptr();
+        let (status, eof_body) = parse_response_body(std::mem::take(&mut eof_raw)).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(eof_body.range, eof_head.len()..eof_head.len() + 2);
+        assert_eq!(eof_body.raw.as_ptr(), eof_ptr);
+        assert_eq!(eof_body.as_bytes(), b"{}");
+
+        // Chunked: decodes into an owned buffer at 0..len.
+        let chunked_raw =
+            b"HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+        let (status, chunked_body) = parse_response_body(chunked_raw.as_slice()).unwrap();
+        assert_eq!(status, 404);
+        assert_eq!(chunked_body.range, 0..5);
+        assert_eq!(chunked_body.as_bytes(), b"abcde");
+    }
+
+    #[tokio::test]
+    async fn device_transport_send_body_slices_zero_copy_reuses_connection_and_decodes_screenshot() {
+        use base64::Engine;
+        let (sender, mut connections) = tokio::sync::mpsc::unbounded_channel();
+        let transport = DeviceTransport::new(Arc::new(Phone(sender)), crate::runner::WDA_PORT);
+        let sample_png = b"\x89PNG\r\n\x1a\nhello-screenshot";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(sample_png);
+        let shot_json = format!(r#"{{"value":"{b64}","sessionId":"S"}}"#);
+        let serve = tokio::spawn(async move {
+            let (_, mut sock) = connections.recv().await.unwrap();
+            // Request 1: raw send_body on /screenshot (Content-Length)
+            let expected1 = build_request("GET", "/screenshot", None);
+            let mut got1 = vec![0; expected1.len()];
+            sock.read_exact(&mut got1).await.unwrap();
+            assert_eq!(got1, expected1);
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{shot_json}", shot_json.len());
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            // Request 2: WdaClient::screenshot_png on the SAME reused keep-alive connection
+            let mut got2 = vec![0; expected1.len()];
+            sock.read_exact(&mut got2).await.unwrap();
+            assert_eq!(got2, expected1);
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            assert!(connections.try_recv().is_err(), "both requests must share one kept connection");
+        });
+
+        let (status, body) = transport.send_body("GET", "/screenshot", None, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(status, 200);
+        assert!(body.range.start > 0, "DeviceTransport::send_body must slice past HTTP headers without drain");
+        assert!(std::str::from_utf8(body.as_bytes()).unwrap().contains(&b64));
+
+        let client = crate::WdaClient::new(transport);
+        assert_eq!(client.screenshot_png().await.unwrap(), sample_png);
+        serve.await.unwrap();
     }
 }

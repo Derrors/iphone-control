@@ -41,9 +41,26 @@ impl<T: Transport> WdaClient<T> {
         timeout: Duration,
         abandon: Option<&str>,
     ) -> Result<Value> {
+        self.tracked(path, timeout, abandon, || self.send(method, path, body, timeout)).await
+    }
+
+    /// Runs one WDA request with shared stall gating, `unanswered` tracking, optional session abandonment, and the
+    /// short `/wda/activeAppInfo` probe after long unanswered requests. Both generic JSON calls and the specialized
+    /// `/screenshot` path share this helper so stall and `unanswered` semantics stay identical.
+    pub(super) async fn tracked<R, F, Fut>(
+        &self,
+        path: &str,
+        timeout: Duration,
+        abandon: Option<&str>,
+        op: F,
+    ) -> Result<R>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<R>>,
+    {
         // `/status` 不经 XCTest：WDA 半死时它照样应答，不能拿它算 WDA 还活着
         if path == "/status" {
-            return self.send(method, path, body, timeout).await;
+            return op().await;
         }
         // 已判定卡死：不再发、不再一次次等超时（一个工具调用里接连几个请求，每个都等满时限的话，
         // 设备会被占好几分钟，守护进程没机会重启 WDA）
@@ -54,7 +71,7 @@ impl<T: Transport> WdaClient<T> {
                 "WDA is considered stuck: {why}; waiting for the daemon to restart it"
             )));
         }
-        let r = self.send(method, path, body, timeout).await;
+        let r = op().await;
         match &r {
             Err(e) if e.no_answer() => {
                 if let Some(sid) = abandon {
@@ -100,15 +117,25 @@ impl<T: Transport> WdaClient<T> {
         self.unanswered.load(Ordering::Relaxed) & !UNANSWERED_PROBE
     }
 
-    pub(super) async fn send(&self, method: &str, path: &str, body: Option<Value>, timeout: Duration) -> Result<Value> {
-        let body = body.map(|b| b.to_string().into_bytes());
-        let (status, raw) = self.transport.send(method, path, body, timeout).await.map_err(|e| match e.kind() {
+    pub(super) async fn transport_send_body(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+        timeout: Duration,
+    ) -> Result<(u16, crate::http::ResponseBody)> {
+        self.transport.send_body(method, path, body, timeout).await.map_err(|e| match e.kind() {
             std::io::ErrorKind::TimedOut => WdaError::Timeout(e.to_string().into()),
             crate::http::WRITE_FAILED if acts(method, path) => WdaError::Write(e.to_string().into()),
             crate::http::AFTER_SENT => WdaError::Interrupted(e.to_string().into()),
             _ => WdaError::Unavailable(e.to_string().into()),
-        })?;
-        let v: Value = match serde_json::from_slice(&raw) {
+        })
+    }
+
+    pub(super) async fn send(&self, method: &str, path: &str, body: Option<Value>, timeout: Duration) -> Result<Value> {
+        let body = body.map(|b| b.to_string().into_bytes());
+        let (status, raw) = self.transport_send_body(method, path, body, timeout).await?;
+        let v: Value = match serde_json::from_slice(raw.as_bytes()) {
             Ok(v) => v,
             Err(_) if status >= 400 => {
                 return Err(WdaError::Remote { kind: "http".into(), message: status.to_string() });

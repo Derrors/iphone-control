@@ -978,3 +978,176 @@ async fn the_first_tree_read_moves_the_detection_point_once() {
     assert_eq!(sent.len(), 7, "{sent:?}");
     assert!(sent[6].starts_with("GET /source?"));
 }
+
+#[test]
+fn screenshot_envelope_borrows_unescaped_base64_and_handles_json_escapes() {
+    let raw = br#"{"sessionId":"S","extra":[1,{"k":true}],"value":"iVBORw0KGgo="}"#;
+    let env: screen::ScreenshotEnvelope<'_> = serde_json::from_slice(raw).unwrap();
+    match env.value {
+        screen::ScreenshotValue::String(std::borrow::Cow::Borrowed(s)) => {
+            assert_eq!(s, "iVBORw0KGgo=");
+            assert!(
+                raw.as_ptr_range().contains(&s.as_ptr()),
+                "unescaped screenshot base64 must borrow directly from raw HTTP buffer"
+            );
+        }
+        _ => panic!("expected Cow::Borrowed string"),
+    }
+
+    // Older NSJSONSerialization escapes `/` as `\/`; must decode seamlessly via Cow::Owned.
+    let escaped = br#"{"value":"\/\/\/\/\r\n"}"#;
+    let env_esc: screen::ScreenshotEnvelope<'_> = serde_json::from_slice(escaped).unwrap();
+    match env_esc.value {
+        screen::ScreenshotValue::String(s) => assert_eq!(s.as_ref(), "////\r\n"),
+        _ => panic!("expected decoded string for escaped JSON"),
+    }
+}
+
+#[tokio::test]
+async fn screenshot_png_preserves_protocol_error_and_unanswered_contracts() {
+    let sample_png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xff, 0xff];
+    let sample_b64 = base64::engine::general_purpose::STANDARD.encode(&sample_png);
+    assert!(sample_b64.contains('/'), "sample must include `/` to test escaped-slash JSON");
+
+    // 1. Happy path (unescaped + extra fields) and escaped/whitespace Base64 both decode to exact PNG bytes
+    //    and reset any prior `unanswered` count back to 0.
+    {
+        let escaped_with_ws =
+            format!("{}\\r\\n{}", sample_b64[..8].replace('/', "\\/"), sample_b64[8..].replace('/', "\\/"));
+        let t = Script::new(vec![
+            timed_out(), // short xctest_responsive probe -> unanswered = 1
+            ok(&format!(r#"{{"sessionId":"S","value":"{sample_b64}"}}"#)),
+            timed_out(), // unanswered = 1 again
+            ok(&format!(r#"{{"value":"{escaped_with_ws}  \n"}}"#)),
+        ]);
+        let c = WdaClient::new(&t);
+        assert!(c.xctest_responsive().await.unwrap_err().no_answer());
+        assert_eq!(c.unanswered(), 1);
+        assert_eq!(c.screenshot_png().await.unwrap(), sample_png);
+        assert_eq!(c.unanswered(), 0, "successful screenshot must reset unanswered");
+
+        assert!(c.xctest_responsive().await.unwrap_err().no_answer());
+        assert_eq!(c.unanswered(), 1);
+        assert_eq!(c.screenshot_png().await.unwrap(), sample_png);
+        assert_eq!(c.unanswered(), 0);
+    }
+
+    // 2. W3C `value.error` (both HTTP 500 and HTTP 200, multi-line message and non-string message) maps to
+    //    `WdaError::Remote` with first line only, and resets `unanswered`.
+    for (status, body, want_kind, want_msg) in [
+        (
+            500,
+            r#"{"value":{"error":"unknown error","message":"line 1\nline 2","stacktrace":"..."}}"#,
+            "unknown error",
+            "line 1",
+        ),
+        (200, r#"{"value":{"error":"session not created","message":"boom\ndetails"}}"#, "session not created", "boom"),
+        (500, r#"{"value":{"error":"weird","message":123}}"#, "weird", ""),
+    ] {
+        let t = Script::new(vec![timed_out(), Ok((status, body.as_bytes().to_vec()))]);
+        let c = WdaClient::new(&t);
+        assert!(c.xctest_responsive().await.unwrap_err().no_answer());
+        assert_eq!(c.unanswered(), 1);
+        match c.screenshot_png().await {
+            Err(WdaError::Remote { kind, message }) => {
+                assert_eq!((kind.as_str(), message.as_str()), (want_kind, want_msg));
+            }
+            other => panic!("expected Remote for status={status} body={body}, got {other:?}"),
+        }
+        assert_eq!(c.unanswered(), 0, "Remote error proves WDA answered");
+    }
+
+    // 3. HTTP status >= 400 without a string `value.error` (JSON 404 without value, non-string error, string value,
+    //    or non-JSON 502) maps to `WdaError::Remote { kind: "http", message: status }` and resets `unanswered`.
+    for (status, body) in [
+        (404, r#"{"message":"unknown route"}"#),
+        (404, r#"{"value":{"error":123,"message":"ignored"}}"#),
+        (404, r#"{"value":"AAAA"}"#),
+        (502, "Bad Gateway"),
+    ] {
+        let t = Script::new(vec![timed_out(), Ok((status, body.as_bytes().to_vec()))]);
+        let c = WdaClient::new(&t);
+        assert!(c.xctest_responsive().await.unwrap_err().no_answer());
+        assert_eq!(c.unanswered(), 1);
+        match c.screenshot_png().await {
+            Err(WdaError::Remote { kind, message }) => {
+                assert_eq!(kind, "http");
+                assert_eq!(message, status.to_string());
+            }
+            other => panic!("expected http Remote for status={status} body={body}, got {other:?}"),
+        }
+        assert_eq!(c.unanswered(), 0);
+    }
+
+    // 4. Non-JSON body with HTTP 200 maps to `WdaError::Interrupted` (`no_answer() == true`), increments `unanswered`,
+    //    and triggers the short `/wda/activeAppInfo` probe (since screenshot uses DEFAULT_TIMEOUT > 5s).
+    {
+        let t = Script::new(vec![
+            Ok((200, b"<html>truncated".to_vec())),
+            ok(r#"{"value":{"bundleId":"com.apple.springboard"}}"#),
+        ]);
+        let c = WdaClient::new(&t);
+        assert!(matches!(c.screenshot_png().await, Err(WdaError::Interrupted(_))));
+        assert_eq!(t.sent(), vec!["GET /screenshot", "GET /wda/activeAppInfo"]);
+        assert_eq!(c.unanswered(), 0, "answered short probe clears unanswered");
+    }
+
+    // 5. Valid JSON with HTTP 200 where `value` is not a string (or top-level is non-object JSON) or Base64 is invalid
+    //    maps to `WdaError::Unavailable` AND still resets `unanswered` (WDA answered with valid HTTP 200 JSON).
+    for body in [
+        r#"{"value":null}"#,
+        r#"{"value":false}"#,
+        r#"{"value":-1}"#,
+        r#"{"value":123}"#,
+        r#"{"value":1.5}"#,
+        r#"{"value":{}}"#,
+        r#"{"value":[1,2]}"#,
+        r#"{"value":{"error":123}}"#,
+        r#"{}"#,
+        r#"null"#,
+        r#"false"#,
+        r#"-1"#,
+        r#"42"#,
+        r#"1.5"#,
+        r#"[1,2]"#,
+        r#""plain""#,
+        r#"{"value":"!!!not-base64"}"#,
+        r#"{"value":"!!!\nnot-base64"}"#,
+    ] {
+        let t = Script::new(vec![timed_out(), ok(body)]);
+        let c = WdaClient::new(&t);
+        assert!(c.xctest_responsive().await.unwrap_err().no_answer());
+        assert_eq!(c.unanswered(), 1);
+        assert!(
+            matches!(c.screenshot_png().await, Err(WdaError::Unavailable(_))),
+            "expected Unavailable for body={body}"
+        );
+        assert_eq!(c.unanswered(), 0, "valid HTTP 200 JSON must reset unanswered for body={body}");
+    }
+
+    // 6. Transport `NotConnected` leaves `unanswered` intact; timeout + unanswered probe triggers stall.
+    {
+        let t = Script::new(vec![
+            timed_out(),
+            Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "offline")),
+            timed_out(),
+            timed_out(),
+        ]);
+        let c = WdaClient::new(&t);
+        assert!(c.xctest_responsive().await.unwrap_err().no_answer());
+        assert_eq!(c.unanswered(), 1);
+        assert!(matches!(c.screenshot_png().await, Err(WdaError::Unavailable(_))));
+        assert_eq!(c.unanswered(), 1, "NotConnected must not reset unanswered");
+
+        assert!(matches!(c.screenshot_png().await, Err(WdaError::Timeout(_))));
+        assert!(c.stalled());
+        assert_eq!(c.stall_reason(), Some(StallReason::LongRequestAndProbe));
+        assert_eq!(
+            t.sent(),
+            vec!["GET /wda/activeAppInfo", "GET /screenshot", "GET /screenshot", "GET /wda/activeAppInfo"]
+        );
+        // Once stalled, subsequent screenshot_png fails immediately without issuing another transport request.
+        assert!(matches!(c.screenshot_png().await, Err(WdaError::Unavailable(_))));
+        assert_eq!(t.sent().len(), 4);
+    }
+}

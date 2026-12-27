@@ -15,6 +15,7 @@ impl<T: Transport> WdaClient<T> {
             idle_current: None,
             idle_mode: IdleMode::Normal,
             fast_stream: false,
+            fast_stream_applied: false,
             unanswered: AtomicU32::new(0),
             created_at: Instant::now(),
             last_xctest_ms: AtomicU64::new(0),
@@ -204,36 +205,49 @@ impl<T: Transport> WdaClient<T> {
     }
 
     pub(super) async fn session_id(&mut self) -> Result<String> {
-        if let Some(s) = &self.session {
-            return Ok(s.clone());
-        }
-        let r =
-            self.call("POST", "/session", Some(json!({"capabilities": {"alwaysMatch": {}}})), DEFAULT_TIMEOUT).await?;
-        let id = r
-            .get("sessionId")
-            .and_then(|s| s.as_str())
-            .or_else(|| r["value"].get("sessionId").and_then(|s| s.as_str()))
-            .ok_or_else(|| {
-                WdaError::Unavailable(ictl_l10n::text!(
-                    "创建会话没有返回 sessionId",
-                    "creating a session returned no sessionId"
-                ))
-            })?
-            .to_owned();
-        self.session = Some(id.clone());
-        self.idle_current = None;
-        self.snapshot_applied = Some(0);
-        if self.fast_stream {
+        let id = match &self.session {
+            Some(s) => s.clone(),
+            None => {
+                let r = self
+                    .call("POST", "/session", Some(json!({"capabilities": {"alwaysMatch": {}}})), DEFAULT_TIMEOUT)
+                    .await?;
+                let id = r
+                    .get("sessionId")
+                    .and_then(|s| s.as_str())
+                    .or_else(|| r["value"].get("sessionId").and_then(|s| s.as_str()))
+                    .ok_or_else(|| {
+                        WdaError::Unavailable(ictl_l10n::text!(
+                            "创建会话没有返回 sessionId",
+                            "creating a session returned no sessionId"
+                        ))
+                    })?
+                    .to_owned();
+                self.session = Some(id.clone());
+                self.idle_current = None;
+                self.snapshot_applied = Some(0);
+                self.fast_stream_applied = false;
+                id
+            }
+        };
+        if self.fast_stream && !self.fast_stream_applied {
             // fixOrientation explicitly off: a WDA left running in the background keeps what an
-            // older version set
+            // older version set. Mark applied only after the request completes so cancelling a
+            // background probe mid-flight (or a transient transport error) retries on the next call.
             let settings = json!({
                 "mjpegServerFramerate": MJPEG_FPS,
                 "mjpegScalingFactor": MJPEG_SCALE,
                 "mjpegFixOrientation": false,
             });
             let path = format!("/session/{id}/appium/settings");
-            if let Err(e) = self.call("POST", &path, Some(json!({"settings": settings})), DEFAULT_TIMEOUT).await {
-                tracing::debug!("MJPEG settings: {e}");
+            match self.call("POST", &path, Some(json!({"settings": settings})), DEFAULT_TIMEOUT).await {
+                Ok(_) => self.fast_stream_applied = true,
+                Err(WdaError::Remote { kind, .. }) if kind != "invalid session id" => {
+                    tracing::debug!("MJPEG settings: remote error ({kind})");
+                    self.fast_stream_applied = true;
+                }
+                Err(e) => {
+                    tracing::debug!("MJPEG settings: {e}");
+                }
             }
         }
         Ok(id)
@@ -285,6 +299,7 @@ impl<T: Transport> WdaClient<T> {
         self.session = None;
         self.idle_current = None;
         self.idle_mode = IdleMode::Normal;
+        self.fast_stream_applied = false;
     }
 
     pub(super) async fn post(&mut self, path: &str, body: Value) -> Result<Value> {

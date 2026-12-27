@@ -832,23 +832,26 @@ impl Daemon {
     /// callers skip state updates (never counting `unanswered` and never passing empty samples to
     /// `record_display_sample`).
     ///
-    /// Takes a boxed trait object so callers (`Daemon::online`, `sample_display_with`) do not add concrete future
-    /// nesting layers to rustc's layout query depth on Windows.
-    pub(crate) async fn run_unless_waiting<T>(
-        &self,
-        fut: std::pin::Pin<Box<dyn std::future::Future<Output = T> + '_>>,
-    ) -> Option<T> {
-        let action = self.give_way.notified();
-        tokio::pin!(action);
-        action.as_mut().enable();
-        if self.has_waiting_action() {
-            return None;
-        }
-        tokio::select! {
-            biased;
-            _ = &mut action => None,
-            v = fut => Some(v),
-        }
+    /// Both input and return futures are boxed trait objects so callers (`Daemon::online`, `Daemon::xctest_stalled`,
+    /// `Daemon::sample_display_with`) do not add `tokio::select!` or concrete probe future nesting layers to rustc's
+    /// layout query depth on Windows.
+    pub(crate) fn run_unless_waiting<'a, T: 'a>(
+        &'a self,
+        fut: std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<T>> + 'a>> {
+        Box::pin(async move {
+            let action = self.give_way.notified();
+            tokio::pin!(action);
+            action.as_mut().enable();
+            if self.has_waiting_action() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut action => None,
+                v = fut => Some(v),
+            }
+        })
     }
 
     /// Whether an action was done in the last `within`, or one waits for the device lock: slow background requests

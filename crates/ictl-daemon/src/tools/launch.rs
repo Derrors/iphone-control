@@ -68,7 +68,7 @@ impl LaunchOps for WdaLaunchOps<'_> {
 
     async fn launch(&mut self) -> crate::error::Result<LaunchOutcome> {
         // WDA `launch_app` does not check for system alerts after reaching foreground; never mark `alert_checked`.
-        Ok(LaunchOutcome { launch: self.client.launch_app(self.bundle_id).await?, alert_checked: false })
+        Ok(LaunchOutcome { launch: Box::pin(self.client.launch_app(self.bundle_id)).await?, alert_checked: false })
     }
 }
 
@@ -183,7 +183,7 @@ impl Daemon {
         self.ensure_unlocked(g).await?;
         let (outcome, app) = match self.route(g) {
             Route::Wda { client: w, .. } => {
-                let (launch, app) = w.open_url(url).await?;
+                let (launch, app) = Box::pin(w.open_url(url)).await?;
                 // WDA `open_url` does not check for system alerts after reaching foreground; never mark `alert_checked`.
                 (LaunchOutcome { launch, alert_checked: false }, app)
             }

@@ -674,6 +674,146 @@ async fn settle_launched_uses_polling_and_guards_against_early_splash_exit() {
     );
 }
 
+/// Kills the mutation that drops `cur == prev` (breaking on the first tree read after `LAUNCH_MIN`) and verifies
+/// repeated empty XML strings never count as a settled screen.
+#[tokio::test]
+async fn settle_launched_requires_two_matching_non_empty_trees_after_launch_min() {
+    // 1. Even when `started.elapsed() >= LAUNCH_MIN` on the very first read, `settle_launched` must NOT break until
+    //    two consecutive reads match (`<frame1/>` -> `<frame2/>` -> `<frame2/>` = exactly 3 `/source` reads).
+    let m = Mock::with(&[
+        (200, r#"{"value":"<frame1/>"}"#),
+        (200, r#"{"value":"<frame2/>"}"#),
+        (200, r#"{"value":"<frame2/>"}"#),
+        (200, r#"{"value":"<unexpected/>"}"#),
+    ]);
+    let mut c = WdaClient::new(&m);
+    c.session = Some("S".into());
+    c.idle_baseline = Some(IdleSettings::DEFAULT);
+    c.idle_current = Some(IdleSettings::NO_COOL_OFF);
+    c.idle_mode = IdleMode::DeferredRestore;
+    let started = tokio::time::Instant::now() - LAUNCH_MIN;
+    c.settle_launched(started).await;
+    let sources: Vec<_> = m.seen.lock().unwrap().iter().filter(|(_, p, _)| p.starts_with("/source")).cloned().collect();
+    assert_eq!(sources.len(), 3, "must read exactly <frame1/>, <frame2/>, <frame2/> before settling: {sources:?}");
+
+    // 2. Two consecutive empty `""` trees must NOT settle; must wait for two matching non-empty trees (4 reads).
+    let m2 = Mock::with(&[
+        (200, r#"{"value":""}"#),
+        (200, r#"{"value":""}"#),
+        (200, r#"{"value":"<real/>"}"#),
+        (200, r#"{"value":"<real/>"}"#),
+        (200, r#"{"value":"<unexpected/>"}"#),
+    ]);
+    let mut c2 = WdaClient::new(&m2);
+    c2.session = Some("S".into());
+    c2.idle_baseline = Some(IdleSettings::DEFAULT);
+    c2.idle_current = Some(IdleSettings::NO_COOL_OFF);
+    c2.idle_mode = IdleMode::DeferredRestore;
+    let started = tokio::time::Instant::now() - LAUNCH_MIN;
+    c2.settle_launched(started).await;
+    let sources2: Vec<_> =
+        m2.seen.lock().unwrap().iter().filter(|(_, p, _)| p.starts_with("/source")).cloned().collect();
+    assert_eq!(sources2.len(), 4, "must ignore repeated empty XML and settle on <real/>x2: {sources2:?}");
+}
+
+/// Cancelling a background `display_sample` mid-`/session/{id}/appium/settings` (e.g. when a supervisor tick yields
+/// to a queued foreground action) must NOT silently drop `fast_stream` MJPEG settings for the remainder of the session:
+/// the next `in_session` call reuses session `S` and retries the MJPEG settings POST, then skips it once applied.
+#[tokio::test]
+async fn fast_stream_mjpeg_settings_retry_after_mid_flight_cancellation() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct HoldSettings {
+        hold_settings: Arc<AtomicBool>,
+        settings_entered: Arc<tokio::sync::Notify>,
+        seen: Mutex<Vec<(String, String, Option<Value>)>>,
+    }
+
+    impl Transport for &HoldSettings {
+        async fn send(
+            &self,
+            method: &str,
+            path: &str,
+            body: Option<Vec<u8>>,
+            _: Duration,
+        ) -> std::io::Result<(u16, Vec<u8>)> {
+            let parsed = body.map(|b| serde_json::from_slice::<Value>(&b).unwrap());
+            self.seen.lock().unwrap().push((method.into(), path.into(), parsed));
+            if path.ends_with("/appium/settings") && self.hold_settings.load(Ordering::SeqCst) {
+                self.settings_entered.notify_waiters();
+                std::future::pending::<()>().await;
+            }
+            let reply = match path {
+                "/session" => r#"{"sessionId":"S"}"#,
+                p if p.ends_with("/appium/settings") => r#"{"value":null}"#,
+                p if p.ends_with("/rotation") => r#"{"value":{"x":0,"y":0,"z":0}}"#,
+                "/wda/screen" => r#"{"value":{"screenSize":{"width":393,"height":852}}}"#,
+                other => panic!("unexpected path: {other}"),
+            };
+            Ok((200, reply.as_bytes().to_vec()))
+        }
+    }
+
+    let hold = Arc::new(AtomicBool::new(true));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let t =
+        HoldSettings { hold_settings: hold.clone(), settings_entered: entered.clone(), seen: Mutex::new(Vec::new()) };
+    let mut c = WdaClient::new(&t);
+    c.fast_stream();
+
+    // 1. First `display_sample` creates session `S`, enters `POST /session/S/appium/settings`, and gets cancelled!
+    let wait_entered = entered.notified();
+    tokio::pin!(wait_entered);
+    wait_entered.as_mut().enable();
+    {
+        let sample = c.display_sample(None, true, async { None });
+        tokio::pin!(sample);
+        tokio::select! {
+            biased;
+            _ = &mut wait_entered => {}
+            _ = &mut sample => panic!("sample should stay parked on /appium/settings"),
+        }
+    }
+    assert_eq!(c.session.as_deref(), Some("S"));
+    assert!(!c.fast_stream_applied, "cancelled settings POST must leave fast_stream_applied = false");
+    assert_eq!(c.unanswered(), 0);
+
+    // 2. Release `/appium/settings` and sample again: must reuse session `S`, RE-SEND MJPEG settings, then sample.
+    hold.store(false, Ordering::SeqCst);
+    let (size, rot) = c.display_sample(None, true, async { None }).await;
+    assert_eq!(size, Some(ScreenSize { width: 393.0, height: 852.0 }));
+    assert_eq!(rot, Some(Rotation::Portrait));
+    assert!(c.fast_stream_applied);
+
+    // 3. Third sample: settings already applied -> must NOT re-send `/appium/settings`.
+    let (size2, rot2) = c.display_sample(Some(0), false, async { None }).await;
+    assert_eq!(size2, Some(ScreenSize { width: 393.0, height: 852.0 }));
+    assert_eq!(rot2, Some(Rotation::Portrait));
+
+    let seen = t.seen.lock().unwrap().clone();
+    let reqs: Vec<String> = seen.iter().map(|(m, p, _)| format!("{m} {p}")).collect();
+    assert_eq!(
+        reqs,
+        [
+            "POST /session",
+            "POST /session/S/appium/settings", // cancelled mid-flight
+            "POST /session/S/appium/settings", // retried cleanly on next call
+            "GET /session/S/rotation",
+            "GET /wda/screen",
+            "GET /session/S/rotation", // no duplicate settings POST once applied
+        ]
+    );
+    let settings_body = seen[2].2.as_ref().expect("settings body");
+    assert_eq!(settings_body["settings"]["mjpegServerFramerate"], MJPEG_FPS);
+    assert_eq!(settings_body["settings"]["mjpegScalingFactor"], MJPEG_SCALE);
+    assert_eq!(settings_body["settings"]["mjpegFixOrientation"], false);
+
+    // 4. Forgetting the session clears `fast_stream_applied` so the next session re-applies MJPEG settings.
+    c.forget_session();
+    assert!(!c.fast_stream_applied);
+}
+
 /// P0-5: `WdaClient::xctest_answered_within` records only real XCTest answers (never `/status` or
 /// `/wda/apps/launchUnattached`, and never transport failures), and expires cleanly at the exact `window` boundary.
 #[tokio::test]

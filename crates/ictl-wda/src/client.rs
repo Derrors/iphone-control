@@ -332,6 +332,11 @@ pub struct WdaClient<T> {
     idle_mode: IdleMode,
     /// See [`Self::fast_stream`]
     fast_stream: bool,
+    /// Whether the current session has finished applying [`Self::fast_stream`] MJPEG settings. Left `false` if the
+    /// settings POST is cancelled mid-flight (e.g. a background display sample yielding to a foreground action) or
+    /// fails transiently, so the next [`Self::session_id`] retries applying them instead of dropping them for the
+    /// rest of the session.
+    fast_stream_applied: bool,
     /// 低位为连续无应答数；高位记录长请求后的短探测也未应答，详见 [`Self::stall_reason`]。
     /// 工具调用和守护进程的探测都算；获得正常回答或远端错误才清零。
     unanswered: AtomicU32,

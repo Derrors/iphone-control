@@ -286,7 +286,8 @@ impl Daemon {
             }
             Route::Hid | Route::Unavailable => return (None, None, self.update_display(g, None).await),
         };
-        let sample_fut = Box::pin(
+        type DisplaySample = (Option<ictl_device::ScreenSize>, Option<Rotation>);
+        let sample_fut: std::pin::Pin<Box<dyn std::future::Future<Output = DisplaySample> + '_>> = Box::pin(
             wda.display_sample(previous, refresh, async { device?.interface_rotation().await.ok().flatten() }),
         );
         let (size, rotation) = if yield_to_foreground {
@@ -420,22 +421,34 @@ impl Daemon {
         drop(paused);
         let device = g.conn.device().cloned().expect("刚设置过");
 
-        match device.paired().await {
-            Ok(true) => {}
-            Ok(false) => {
-                self.update_display(g, None).await;
-                return self.set_state(g, DeviceState::NeedsTrust);
+        #[cfg(test)]
+        let test_paired = self
+            .test_paired_udids
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(&device.udid));
+        #[cfg(not(test))]
+        let test_paired = false;
+
+        if !test_paired {
+            match device.paired().await {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.update_display(g, None).await;
+                    return self.set_state(g, DeviceState::NeedsTrust);
+                }
+                // usbmuxd 出错：这一轮不下结论
+                Err(e) => {
+                    return tracing::debug!(
+                        "{}",
+                        ictl_l10n::log_trf!("查配对记录失败：{e}", "Checking the pairing record failed: {e}")
+                    );
+                }
             }
-            // usbmuxd 出错：这一轮不下结论
-            Err(e) => {
-                return tracing::debug!(
-                    "{}",
-                    ictl_l10n::log_trf!("查配对记录失败：{e}", "Checking the pairing record failed: {e}")
-                );
+            if g.conn.state != DeviceState::Ready && !device.developer_mode_enabled().await.unwrap_or(true) {
+                return self.set_state(g, DeviceState::DeveloperModeOff);
             }
-        }
-        if g.conn.state != DeviceState::Ready && !device.developer_mode_enabled().await.unwrap_or(true) {
-            return self.set_state(g, DeviceState::DeveloperModeOff);
         }
         // which way it is driven depends on its iOS version: not known yet (its details not read), it isn't taken for
         // a WDA device (which would sign and launch WDA on an iOS 27 phone); read again next round
@@ -1381,6 +1394,98 @@ mod connection_tests {
             let _wait = d.begin_waiting_for_test();
             let (size, rot, _) = d.sample_display_with(&mut g, false, false, false).await;
             assert_eq!((size, rot), (Some(seed_size), Some(Rotation::Portrait)));
+        }
+
+        srv.abort();
+    }
+
+    /// Kills the mutation that drops `self.wake.notify_one()` when `Daemon::online` yields to a waiting foreground
+    /// action while `g.conn.state != DeviceState::Ready` (both on `w.ready()` and on `xctest_stalled()`), and checks
+    /// that yielding while already `DeviceState::Ready` does NOT schedule a spurious immediate re-wake.
+    #[tokio::test]
+    async fn online_notifies_wake_when_yielding_before_ready_and_stays_quiet_when_ready() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"value":{"ready":true}}"#;
+                    let resp =
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let (runner, client, _) = ictl_wda::WdaRunner::attach(
+            ictl_wda::http::DeviceTransport::for_test_tcp(addr),
+            Duration::from_secs(2),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let d = test_daemon("online-yield-wake");
+        let ep = Endpoint { udid: "A".into(), device_id: 1, link: Link::Usb, network_address: None };
+        d.test_paired_udids.lock().unwrap().push("A".into());
+
+        let mut g = d.inner.lock().await;
+        g.conn.info =
+            Some(ictl_device::DeviceInfo { udid: "A".into(), product_version: "26.7.4".into(), ..Default::default() });
+        g.conn.infos.entry("A".into()).or_default().value = g.conn.info.clone();
+        g.conn.set_device_for_test(Some(Device::from_endpoint(&ep)));
+        g.dev.device_profile = DeviceProfile::Missing;
+        g.persisted.wda_bundle = Some("com.example.wda".into());
+        g.session.runner = Some(runner);
+        g.session.wda = Some(client);
+
+        let _wait = d.begin_waiting_for_test();
+
+        // 1. Yielding during `w.ready()` when state != Ready MUST call `self.wake.notify_one()`.
+        g.conn.state = DeviceState::WdaStarting { last_error: None };
+        g.session.wda_attached_at = None;
+        {
+            let woken = d.wake.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            d.online(&mut g, &ep, None, true).await;
+            tokio::time::timeout(Duration::from_millis(50), woken)
+                .await
+                .expect("online() yielding at w.ready() while not Ready must notify wake");
+            assert_eq!(g.conn.state, DeviceState::WdaStarting { last_error: None });
+        }
+
+        // 2. Yielding during `xctest_stalled()` (fresh attach skips `w.ready()`) when state != Ready MUST notify wake.
+        g.conn.state = DeviceState::WdaStarting { last_error: None };
+        g.session.wda_attached_at = Some(Instant::now());
+        {
+            let woken = d.wake.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            d.online(&mut g, &ep, None, true).await;
+            tokio::time::timeout(Duration::from_millis(50), woken)
+                .await
+                .expect("online() yielding at xctest_stalled() while not Ready must notify wake");
+            assert_eq!(g.conn.state, DeviceState::WdaStarting { last_error: None });
+        }
+
+        // 3. Yielding at either point while already Ready must NOT notify wake spuriously.
+        g.conn.state = DeviceState::Ready;
+        for fresh_attach in [false, true] {
+            g.session.wda_attached_at = fresh_attach.then(Instant::now);
+            let woken = d.wake.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            d.online(&mut g, &ep, None, true).await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), woken).await.is_err(),
+                "online() yielding while already Ready must not wake immediately (fresh_attach={fresh_attach})"
+            );
         }
 
         srv.abort();

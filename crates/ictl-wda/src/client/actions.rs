@@ -211,6 +211,7 @@ impl<T: Transport> WdaClient<T> {
         let t0 = tokio::time::Instant::now();
         let deadline = t0 + Duration::from_secs(8);
         let mut foreground = false;
+        let mut last_alert_check: Option<tokio::time::Instant> = None;
         while tokio::time::Instant::now() < deadline {
             match self.active_app().await {
                 Ok(a) if a == bundle_id => {
@@ -227,15 +228,27 @@ impl<T: Transport> WdaClient<T> {
                     ));
                 }
                 // 系统弹窗（权限请求）挡着时前台一直是 SpringBoard，原来要白等满 8 秒。
-                // 刚启动的一瞬间前台也还是 SpringBoard，过 1 秒还是才去查弹窗（查一次约 0.4 秒）
-                Ok(a) if a == SPRINGBOARD && bundle_id != SPRINGBOARD && t0.elapsed() >= Duration::from_secs(1) => {
+                // 刚启动的一瞬间前台也还是 SpringBoard，过 1 秒还是才去查弹窗（查一次约 0.4 秒），
+                // 且至少间隔 1 秒再查一次，避免慢启动 App 停在 SpringBoard 时频繁经 XCTest 查弹窗。
+                Ok(a)
+                    if a == SPRINGBOARD
+                        && bundle_id != SPRINGBOARD
+                        && t0.elapsed() >= Duration::from_secs(1)
+                        && last_alert_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) =>
+                {
+                    last_alert_check = Some(tokio::time::Instant::now());
                     if let Ok(Some(text)) = self.alert_text().await {
                         return Ok(Launch::Blocked(text));
                     }
                 }
                 _ => {}
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            let step = if t0.elapsed() < Duration::from_secs(1) {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_millis(500)
+            };
+            tokio::time::sleep(step).await;
         }
         if !foreground {
             return Ok(match self.alert_text().await {
@@ -256,7 +269,7 @@ impl<T: Transport> WdaClient<T> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let mut prev = None;
         while tokio::time::Instant::now() < deadline {
-            let cur = self.source_xml().await.ok();
+            let cur = self.source_xml().await.ok().filter(|s| !s.is_empty());
             if cur.is_some() && cur == prev && started.elapsed() >= LAUNCH_MIN {
                 break;
             }

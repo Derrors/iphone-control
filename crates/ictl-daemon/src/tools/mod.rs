@@ -264,7 +264,8 @@ impl Daemon {
     pub(crate) async fn screen(&self, g: &mut Inner) -> crate::error::Result<ScreenSize> {
         let native = match self.route(g) {
             Route::Wda { client: w, then } => {
-                if let Ok(s) = w.screen_size().await {
+                // Boxed to keep `screen -> screen_size` out of `reopen<F>`'s inline layout depth on Windows.
+                if let Ok(s) = Box::pin(w.screen_size()).await {
                     return Ok(s);
                 }
                 then == After::Native

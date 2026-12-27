@@ -318,6 +318,25 @@ impl ElementRef {
             && matches!((self.frame, e.frame), (Some(a), Some(b)) if near(a, b))
     }
 
+    /// Whether `e`, this element asked again, still has the exact same object, kind, label, shown name (`identifier`
+    /// or `label`), shown value, and whole-point rounded frame (zero-point tolerance, matching [`to_node`]). Used when
+    /// verifying that a target found by scrolling has come to rest, so a list still creeping by 1 point or a recycled
+    /// cell at the same frame is never mistaken for settled.
+    pub fn unchanged_exact(&self, expected_name: &str, e: &Element) -> bool {
+        let finite = |f: (f64, f64, f64, f64)| f.0.is_finite() && f.1.is_finite() && f.2.is_finite() && f.3.is_finite();
+        let same_whole = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| {
+            let w = |v: f64| v.round() as i64;
+            finite(a) && finite(b) && (w(a.0), w(a.1), w(a.2), w(a.3)) == (w(b.0), w(b.1), w(b.2), w(b.3))
+        };
+        let shown_name = text(if e.identifier.is_empty() { &e.label } else { &e.identifier });
+        e.object.is_none_or(|o| o == self.object)
+            && kind(e) == self.kind
+            && text(&e.label) == self.label
+            && shown_name == expected_name
+            && shown_value(e) == self.value
+            && matches!((self.frame, e.frame), (Some(a), Some(b)) if same_whole(a, b))
+    }
+
     /// Whether `part` lies within this element (to two points) in the same process, as a button's text does, or a
     /// checkbox's label: frames of one process are measured alike
     pub fn holds(&self, part: &ElementRef) -> bool {
@@ -1048,5 +1067,70 @@ mod tests {
         for s in &samples {
             assert_eq!(text(s), text_ref(s), "mismatch for {s:?}");
         }
+    }
+
+    #[test]
+    fn element_ref_unchanged_exact_rejects_one_point_creep_and_cell_reuse() {
+        let base = Element {
+            object: Some(crate::ObjectRef { pid: 42, id: 7, is_app: false }),
+            parent: Some(0),
+            label: "隐私与安全".into(),
+            identifier: "PRIVACY".into(),
+            value: "已开启".into(),
+            placeholder: String::new(),
+            frame: Some((20.0, 831.2, 400.0, 51.0)),
+            xc_type: 9,
+            is_element: true,
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        };
+        let app = vec![el(42, 1, None, "设置", 2, (0.0, 0.0, 440.0, 956.0)), base.clone()];
+        let refs = element_refs(&app);
+        let k = refs.iter().find(|r| r.object.id == 7).unwrap();
+
+        // Identical element (and sub-half-point rounding within the exact same whole integer) passes.
+        assert!(k.unchanged_exact("PRIVACY", &base));
+        let subpixel = Element { frame: Some((20.4, 830.8, 399.6, 51.4)), ..base.clone() };
+        assert!(k.unchanged_exact("PRIVACY", &subpixel));
+
+        // 1-point creep in y (accepted by `unchanged()`'s <=1.0 tolerance!) MUST be rejected by `unchanged_exact`.
+        let crept_y = Element { frame: Some((20.0, 830.2, 400.0, 51.0)), ..base.clone() };
+        assert!(k.unchanged(&crept_y), "sanity: unchanged() permits 1pt tolerance");
+        assert!(!k.unchanged_exact("PRIVACY", &crept_y), "1pt creep must fail unchanged_exact");
+
+        // 1-point shift in x, width, or height -> rejected.
+        for bad_frame in [
+            Some((21.0, 831.2, 400.0, 51.0)),
+            Some((20.0, 831.2, 399.0, 51.0)),
+            Some((20.0, 831.2, 400.0, 52.0)),
+            Some((f64::NAN, 831.2, 400.0, 51.0)),
+            None,
+        ] {
+            let moved = Element { frame: bad_frame, ..base.clone() };
+            assert!(!k.unchanged_exact("PRIVACY", &moved), "bad_frame={bad_frame:?}");
+        }
+
+        // Recycled cell at the EXACT same frame with different label, value, placeholder, identifier, kind, or object -> rejected.
+        assert!(!k.unchanged_exact("PRIVACY", &Element { label: "通用".into(), ..base.clone() }));
+        assert!(!k.unchanged_exact("PRIVACY", &Element { value: "已关闭".into(), ..base.clone() }));
+        assert!(
+            !k.unchanged_exact(
+                "PRIVACY",
+                &Element { value: String::new(), placeholder: "占位".into(), ..base.clone() }
+            )
+        );
+        assert!(!k.unchanged_exact("PRIVACY", &Element { identifier: "OTHER_ID".into(), ..base.clone() }));
+        assert!(!k.unchanged_exact("PRIVACY", &Element { identifier: String::new(), ..base.clone() }));
+        assert!(!k.unchanged_exact("PRIVACY", &Element { xc_type: 48, ..base.clone() }));
+        assert!(!k.unchanged_exact(
+            "PRIVACY",
+            &Element { object: Some(crate::ObjectRef { pid: 42, id: 8, is_app: false }), ..base.clone() }
+        ));
+
+        // Element without explicit identifier uses label as `shown_name`.
+        let no_id = Element { identifier: String::new(), ..base };
+        assert!(k.unchanged_exact("隐私与安全", &no_id));
+        assert!(!k.unchanged_exact("PRIVACY", &no_id));
     }
 }

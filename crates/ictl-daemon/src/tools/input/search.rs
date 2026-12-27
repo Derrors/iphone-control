@@ -129,22 +129,174 @@ pub(crate) enum TapResult {
     Ask(SensitiveAsk),
 }
 
-impl Daemon {
-    /// 边滑边找的一次慢滑（[`search_stroke`]），等停下后读一棵新树。`x`：在这个横坐标上滑（iPad 分栏界面的左栏），
-    /// 不给就是屏幕正中
-    pub(in crate::tools) async fn search_scroll(
-        &self,
-        g: &mut Inner,
-        down: bool,
-        x: Option<f64>,
-    ) -> crate::error::Result<Tree> {
-        Ok(self.search_scroll_with(g, down, x, true).await?.0)
+/// Outcome of probing a single native target element after [`TARGET_REST_GAP`] during scroll-search settling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SingleProbe {
+    /// Target element was read and matched kind, label, name, value, and exact whole-point frame (0-point tolerance):
+    /// the list is at rest; caller still MUST attach SpringBoard overlays before tapping.
+    AtRest,
+    /// Target moved, changed identity (e.g. recycled list cell), disappeared, or probe failed: fall back immediately
+    /// to full tree reads (which include overlays) for this check and any remaining wait iterations.
+    Fallback,
+}
+
+/// Result of [`settle_scrolled_target`].
+pub(super) struct ScrolledSettle {
+    pub tree: Tree,
+    /// Whether SpringBoard overlays are guaranteed to be present on `tree` (always `true` for WDA, or for native
+    /// once `with_overlays_or` or a full `self.tree` read succeeded).
+    pub has_overlays: bool,
+    /// True when the final native tree reused the pre-sleep app snapshot via `with_overlays_or` instead of a fresh
+    /// full tree walk, so `check_tap_target_context` should verify `ax_frontmost_pid` in parallel with rotation.
+    pub verify_foreground: bool,
+}
+
+/// Injectable I/O operations for [`settle_scrolled_target`] so production code and unit tests share one state machine.
+pub(super) trait ScrollSettleOps {
+    fn probe_single(&mut self) -> impl std::future::Future<Output = SingleProbe>;
+    fn attach_overlays(&mut self, tree: Tree) -> impl std::future::Future<Output = Option<Tree>>;
+    fn read_full_tree(&mut self) -> impl std::future::Future<Output = Option<Tree>>;
+}
+
+/// Resolves the target element `(sel, index)` in `tree` to its native `(ElementRef, expected_name)` from `screen.app`,
+/// only when the element belongs to the frontmost app process itself (`object.pid == screen.app_pid`, guaranteeing its
+/// frame is in screen coordinates rather than relative to a remote host) and has a frame.
+pub(super) fn single_rest_target(
+    tree: &Tree,
+    screen: &ictl_device::ax::AxScreen,
+    sel: elements::Selector<'_>,
+    index: usize,
+) -> Option<(ictl_ax::node::ElementRef, String)> {
+    let e = elements::find_matching(&tree.elements, sel).get(index).copied()?;
+    let refs = ictl_ax::node::element_refs(&screen.app);
+    let k = ref_of(tree, e, &refs)?;
+    if k.object.pid != screen.app_pid || k.frame.is_none() {
+        return None;
+    }
+    Some((k, e.name.clone()))
+}
+
+/// Waits for a scroll-search target to come to rest and guarantees SpringBoard overlays are attached before returning.
+///
+/// On native iOS 27+, intermediate scroll viewports skip SpringBoard overlay walks (`has_overlays = false`). When the
+/// target resolves to a unique same-PID element (`can_probe_single = true`), this waits [`TARGET_REST_GAP`] and probes
+/// that single element first (`probe_single`):
+/// - `SingleProbe::AtRest` skips a full app walk and unconditionally runs `attach_overlays` (`with_overlays_or`),
+///   preventing tapping underneath a system alert while setting `verify_foreground = true` for `check_tap_target_context`.
+/// - `SingleProbe::Fallback` (moved by >=1 pt, recycled cell with changed label/value/name/kind, disappeared, or read
+///   error) immediately falls back to `read_full_tree` (which includes overlays) without an extra sleep and continues
+///   [`target_at_rest`] for any remaining budget.
+pub(super) async fn settle_scrolled_target<Ops: ScrollSettleOps>(
+    mut tree: Tree,
+    mut has_overlays: bool,
+    can_probe_single: bool,
+    (sel, index): (elements::Selector<'_>, usize),
+    (gap, max): (Duration, Duration),
+    ops: &mut Ops,
+) -> ScrolledSettle {
+    let started_overlay_free = !has_overlays;
+    let mut full_tree_read = false;
+    if let Some(was) = target_place(&tree, sel, index) {
+        if can_probe_single {
+            let t0 = Instant::now();
+            if t0.elapsed() < max {
+                tokio::time::sleep(gap).await;
+                match ops.probe_single().await {
+                    SingleProbe::AtRest => {}
+                    SingleProbe::Fallback => {
+                        if let Some(next) = ops.read_full_tree().await {
+                            has_overlays = true;
+                            full_tree_read = true;
+                            let still = target_place(&next, sel, index) == Some(was);
+                            tree = next;
+                            if !still {
+                                let remaining = max.saturating_sub(t0.elapsed());
+                                if !remaining.is_zero() {
+                                    tree = target_at_rest(tree, (sel, index), (gap, remaining), async || {
+                                        ops.read_full_tree().await
+                                    })
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            tree = target_at_rest(tree, (sel, index), (gap, max), async || {
+                let next = ops.read_full_tree().await?;
+                full_tree_read = true;
+                Some(next)
+            })
+            .await;
+            if full_tree_read {
+                has_overlays = true;
+            }
+        }
+    }
+    if !has_overlays {
+        if let Some(updated) = ops.attach_overlays(tree.clone()).await {
+            tree = updated;
+            has_overlays = true;
+        } else if let Some(full) = ops.read_full_tree().await {
+            tree = full;
+            has_overlays = true;
+            full_tree_read = true;
+        }
+    }
+    ScrolledSettle { tree, has_overlays, verify_foreground: started_overlay_free && !full_tree_read }
+}
+
+/// Runs the native `ax_frontmost_pid` tunnel probe (when `check_pid`) and SpringBoard lockdown `interface_rotation`
+/// probe concurrently via `tokio::join!`.
+pub(super) async fn join_native_context<P, R>(
+    check_pid: bool,
+    pid_fut: P,
+    rot_fut: R,
+) -> (Option<i64>, Option<Rotation>)
+where
+    P: std::future::Future<Output = Option<i64>>,
+    R: std::future::Future<Output = Option<Rotation>>,
+{
+    tokio::join!(async { if check_pid { pid_fut.await } else { None } }, rot_fut)
+}
+
+struct DaemonScrollSettleOps<'a> {
+    daemon: &'a Daemon,
+    g: &'a mut Inner,
+    single_target: Option<(ictl_ax::node::ElementRef, String)>,
+    last_screen: Option<ictl_device::ax::AxScreen>,
+}
+
+impl ScrollSettleOps for DaemonScrollSettleOps<'_> {
+    async fn probe_single(&mut self) -> SingleProbe {
+        let Some((ref k, ref expected_name)) = self.single_target else {
+            return SingleProbe::Fallback;
+        };
+        match self.daemon.ax_element(self.g, k.object).await {
+            Some(fresh) if k.unchanged_exact(expected_name, &fresh) => SingleProbe::AtRest,
+            _ => SingleProbe::Fallback,
+        }
     }
 
-    /// Like [`Self::search_scroll`], optionally skipping SpringBoard overlay walks on intermediate viewports when
-    /// `overlays` is false. Under native control, an overlay-free tree is not stored in `g.cache.elements`, and its
-    /// underlying [`ictl_device::ax::AxScreen`] is returned so the caller can attach overlays via `with_overlays_or`
-    /// once scrolling ends.
+    async fn attach_overlays(&mut self, tree: Tree) -> Option<Tree> {
+        let screen = self.last_screen.take()?;
+        self.g.session.tunnel.as_ref()?;
+        let updated = Box::pin(self.daemon.with_overlays_or(self.g, screen, tree)).await.ok()?;
+        self.g.cache.elements = Some((Instant::now(), updated.clone()));
+        self.g.cache.seen.saw_tree(&updated);
+        Some(updated)
+    }
+
+    async fn read_full_tree(&mut self) -> Option<Tree> {
+        Box::pin(self.daemon.tree(self.g, Duration::ZERO)).await.ok()
+    }
+}
+
+impl Daemon {
+    /// 边滑边找的一次慢滑（[`search_stroke`]），等停下后读一棵新树。`x`：在这个横坐标上滑（iPad 分栏界面的左栏），
+    /// 不给就是屏幕正中。`overlays` 为 false 时跳过原生中间页的 SpringBoard 浮层遍历（不写入 `g.cache.elements`），
+    /// 并返回底层 [`ictl_device::ax::AxScreen`] 以便滚动结束后经 `with_overlays_or` 补齐浮层。
     pub(in crate::tools) async fn search_scroll_with(
         &self,
         g: &mut Inner,
@@ -211,6 +363,7 @@ impl Daemon {
         let mut scrolled = 0;
         let mut back = 0;
         let mut at_end = false;
+        let mut last_screen: Option<ictl_device::ax::AxScreen> = None;
         if let Some(s) = scroll {
             let failed_scroll = |e: Error, completed: u32| {
                 let message = ictl_l10n::trf!(
@@ -234,11 +387,13 @@ impl Daemon {
                 if !may_continue() {
                     return Err(Error::preflight(stopped_searching(scrolled)));
                 }
-                let next =
-                    Box::pin(self.search_scroll(g, s.down, None)).await.map_err(|e| failed_scroll(e, scrolled))?;
+                let (next, screen) = Box::pin(self.search_scroll_with(g, s.down, None, false))
+                    .await
+                    .map_err(|e| failed_scroll(e, scrolled))?;
                 scrolled += 1;
                 at_end = super::scroll::unchanged_viewport(&tree, &next);
                 tree = next;
+                last_screen = screen;
             }
             // 没有文字完全相同的，包含它的又已经滑过去了：往回滑到看到它的地方（多滑一次，前后两屏有重叠）
             if !reachable_exact(&tree, sel, index)
@@ -249,17 +404,41 @@ impl Daemon {
                     if !may_continue() {
                         return Err(Error::preflight(stopped_searching(scrolled + back)));
                     }
-                    tree = Box::pin(self.search_scroll(g, !s.down, None))
+                    let (next, screen) = Box::pin(self.search_scroll_with(g, !s.down, None, false))
                         .await
                         .map_err(|e| failed_scroll(e, scrolled + back))?;
+                    tree = next;
+                    last_screen = screen;
                     back += 1;
                 }
             }
         }
+        let mut verify_foreground = false;
         if scrolled + back > 0 {
             from_cache = false;
-            let pace = (TARGET_REST_GAP, TARGET_REST_MAX);
-            tree = target_at_rest(tree, (sel, index), pace, async || self.tree(g, Duration::ZERO).await.ok()).await;
+            let native_overlay_free = matches!(self.route(g), Route::Native);
+            let single_target = last_screen
+                .as_ref()
+                .filter(|_| native_overlay_free)
+                .and_then(|s| single_rest_target(&tree, s, sel, index));
+            let can_probe_single = single_target.is_some();
+            let mut ops = DaemonScrollSettleOps { daemon: self, g, single_target, last_screen };
+            let settled = Box::pin(settle_scrolled_target(
+                tree,
+                !native_overlay_free,
+                can_probe_single,
+                (sel, index),
+                (TARGET_REST_GAP, TARGET_REST_MAX),
+                &mut ops,
+            ))
+            .await;
+            tree = if settled.has_overlays {
+                settled.tree
+            } else {
+                // Never proceed with an overlay-free native tree if both `with_overlays_or` and fallback `tree()` failed.
+                self.tree(g, Duration::ZERO).await.map_err(Error::preflight)?
+            };
+            verify_foreground = settled.verify_foreground;
         }
         let searched = match (scrolled, at_end, back) {
             (0, ..) => String::new(),
@@ -347,7 +526,7 @@ impl Daemon {
         if !may_continue() {
             return Err(Error::preflight(stopped_searching(scrolled + back)));
         }
-        let (drift, measured_rot) = self.check_tap_target_context(g, &tree, from_cache, x, y).await;
+        let (drift, measured_rot) = self.check_tap_target_context(g, &tree, from_cache, verify_foreground, x, y).await;
         if let Some(drift) = drift {
             g.cache.elements = None;
             return Ok(TapResult::Done((drift, true)));
@@ -473,14 +652,16 @@ impl Daemon {
     }
 
     /// Lightweight TOCTOU check right before tapping an element: verify the tap point stays inside the tree's screen,
-    /// the orientation didn't flip, and (when tapping from a cached tree) the foreground app didn't switch since the
-    /// tree was read (PID under native control; bundle ID under WDA). Under native control, always measures live
+    /// the orientation didn't flip, and (when tapping from a cached tree or a single-element scroll-settle fast path)
+    /// the foreground app didn't switch since the tree was read (PID under native control, queried in parallel with
+    /// SpringBoard rotation via `tokio::join!`; bundle ID under WDA). Under native control, always measures live
     /// interface rotation and returns it so [`Self::tap_at_with_rotation`] skips a duplicate lockdown query.
     async fn check_tap_target_context(
         &self,
         g: &mut Inner,
         tree: &Tree,
         from_cache: bool,
+        verify_foreground: bool,
         x: f64,
         y: f64,
     ) -> (Option<String>, Option<Rotation>) {
@@ -490,14 +671,21 @@ impl Daemon {
         let mut measured_rot = None;
         match self.route(g) {
             Route::Native => {
-                if from_cache
-                    && tree.app_pid.is_some()
-                    && let Some(t) = g.session.tunnel.as_mut()
-                    && let Ok(pid) = t.ax_frontmost_pid(Duration::from_millis(500)).await
-                {
-                    current_pid = Some(pid);
-                }
-                if let Some(rot) = self.native_rotation(g).await {
+                let device = g.conn.device().cloned();
+                let check_pid = (from_cache || verify_foreground) && tree.app_pid.is_some();
+                let (pid_res, rot) = join_native_context(
+                    check_pid,
+                    async {
+                        let t = g.session.tunnel.as_mut()?;
+                        let pid = Box::pin(t.ax_frontmost_pid(Duration::from_millis(500))).await.ok();
+                        g.session.ax_used = Some(Instant::now());
+                        pid
+                    },
+                    self.native_rotation_for(device),
+                )
+                .await;
+                current_pid = pid_res;
+                if let Some(rot) = rot {
                     self.observe_rotation(g, rot, crate::core::RotationSource::SpringBoard).await;
                     current_landscape = Some(rot.is_landscape());
                     measured_rot = Some(rot);

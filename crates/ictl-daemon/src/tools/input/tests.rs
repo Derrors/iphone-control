@@ -484,3 +484,340 @@ fn a_tree_element_is_found_among_the_reads_elements() {
     other.value = "typed".into();
     assert_eq!(ref_of(&tree, &other, &refs), None);
 }
+
+type TestAxRow<'a> = (i64, u64, &'a str, Option<(f64, f64, f64, f64)>);
+
+fn ax_screen_with_rows(app_pid: i64, rows: &[TestAxRow<'_>]) -> ictl_device::ax::AxScreen {
+    let mut app = vec![ictl_ax::Element {
+        object: Some(ictl_ax::ObjectRef { pid: app_pid, id: 1, is_app: true }),
+        parent: None,
+        label: "设置".into(),
+        frame: Some((0.0, 0.0, 440.0, 956.0)),
+        xc_type: 2,
+        is_element: true,
+        enabled: true,
+        visible: true,
+        ..Default::default()
+    }];
+    for &(pid, id, label, frame) in rows {
+        app.push(ictl_ax::Element {
+            object: Some(ictl_ax::ObjectRef { pid, id, is_app: false }),
+            parent: Some(0),
+            label: label.into(),
+            frame,
+            xc_type: 9,
+            is_element: true,
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        });
+    }
+    ictl_device::ax::AxScreen {
+        app,
+        app_complete: true,
+        app_cutoff: None,
+        overlays: Vec::new(),
+        overlays_complete: true,
+        overlays_cutoff: None,
+        app_pid,
+        springboard_front: false,
+        at: Instant::now(),
+    }
+}
+
+#[test]
+fn single_rest_target_requires_same_pid_and_frame_and_picks_indexed_match() {
+    let tree = settings_at(831.0);
+    let sel = elements::Selector::text("隐私与安全");
+
+    // 1. Same-PID app element with matching frame resolves cleanly.
+    let screen = ax_screen_with_rows(
+        50,
+        &[
+            (50, 10, "SOS紧急联络", Some((20.0, 753.5, 400.0, 51.0))),
+            (50, 11, "隐私与安全", Some((20.0, 805.5, 400.0, 51.0))),
+            (50, 12, "钱包与Apple Pay", Some((20.0, 891.5, 400.0, 51.0))),
+        ],
+    );
+    let (k, name) = single_rest_target(&tree, &screen, sel, 0).expect("same-PID target must resolve");
+    assert_eq!(k.object, ictl_ax::ObjectRef { pid: 50, id: 11, is_app: false });
+    assert_eq!(name, "隐私与安全");
+
+    // 2. Foreign-PID element (e.g. remote-hosted widget whose frame is relative to its host) MUST return None.
+    let foreign = ax_screen_with_rows(50, &[(99, 11, "隐私与安全", Some((20.0, 805.5, 400.0, 51.0)))]);
+    assert!(
+        single_rest_target(&tree, &foreign, sel, 0).is_none(),
+        "foreign-PID element must fall back to full tree reads"
+    );
+
+    // 3. Element with missing frame or unmatched text returns None.
+    let no_frame = ax_screen_with_rows(50, &[(50, 11, "隐私与安全", None)]);
+    assert!(single_rest_target(&tree, &no_frame, sel, 0).is_none());
+    assert!(single_rest_target(&tree, &screen, elements::Selector::text("不存在"), 0).is_none());
+
+    // 4. Duplicate labels at distinct centers resolve exact index's ObjectRef.
+    let dup_tree = fields_at(&[("Zip", 200), ("Zip", 300)]);
+    let mut dup_screen = ax_screen_with_rows(50, &[]);
+    for (id, y) in [(21, 185.0), (22, 285.0)] {
+        dup_screen.app.push(ictl_ax::Element {
+            object: Some(ictl_ax::ObjectRef { pid: 50, id, is_app: false }),
+            parent: Some(0),
+            label: "Zip".into(),
+            frame: Some((10.0, y, 100.0, 30.0)),
+            xc_type: 49,
+            is_element: true,
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        });
+    }
+    let (k0, _) = single_rest_target(&dup_tree, &dup_screen, elements::Selector::text("Zip"), 0).unwrap();
+    let (k1, _) = single_rest_target(&dup_tree, &dup_screen, elements::Selector::text("Zip"), 1).unwrap();
+    assert_eq!((k0.object.id, k1.object.id), (21, 22));
+}
+
+struct MockScrollSettleOps {
+    probe_result: SingleProbe,
+    overlay_result: Option<Tree>,
+    full_reads: std::collections::VecDeque<Option<Tree>>,
+    events: Vec<&'static str>,
+}
+
+impl ScrollSettleOps for MockScrollSettleOps {
+    async fn probe_single(&mut self) -> SingleProbe {
+        self.events.push("probe_single");
+        self.probe_result
+    }
+
+    async fn attach_overlays(&mut self, tree: Tree) -> Option<Tree> {
+        self.events.push("attach_overlays");
+        self.overlay_result.take().or(Some(tree))
+    }
+
+    async fn read_full_tree(&mut self) -> Option<Tree> {
+        self.events.push("read_full_tree");
+        self.full_reads.pop_front().flatten()
+    }
+}
+
+struct FailingOverlayOps {
+    probe_result: SingleProbe,
+    full_reads: std::collections::VecDeque<Option<Tree>>,
+    events: Vec<&'static str>,
+}
+
+impl ScrollSettleOps for FailingOverlayOps {
+    async fn probe_single(&mut self) -> SingleProbe {
+        self.events.push("probe_single");
+        self.probe_result
+    }
+
+    async fn attach_overlays(&mut self, _tree: Tree) -> Option<Tree> {
+        self.events.push("attach_overlays_none");
+        None
+    }
+
+    async fn read_full_tree(&mut self) -> Option<Tree> {
+        self.events.push("read_full_tree");
+        self.full_reads.pop_front().flatten()
+    }
+}
+
+fn settings_covered_by_alert(y: f64) -> Tree {
+    let row = format!(
+        r#"<XCUIElementTypeButton type="XCUIElementTypeButton" name="隐私与安全" label="隐私与安全" x="20" y="{}" width="400" height="51"/>"#,
+        y - 25.5
+    );
+    let alert = format!(
+        r#"<XCUIElementTypeAlert type="XCUIElementTypeAlert" name="允许通知" label="允许通知" x="10" y="{}" width="420" height="160"><XCUIElementTypeButton type="XCUIElementTypeButton" name="允许" label="允许" x="220" y="{}" width="120" height="44"/></XCUIElementTypeAlert>"#,
+        y - 80.0,
+        y + 10.0
+    );
+    let xml = format!(
+        r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" name="设置" label="设置" x="0" y="0" width="440" height="956"><XCUIElementTypeTable type="XCUIElementTypeTable" x="0" y="0" width="440" height="956">{row}</XCUIElementTypeTable>{alert}</XCUIElementTypeApplication>"#
+    );
+    elements::parse_tree(&xml, ScreenSize { width: 440.0, height: 956.0 })
+}
+
+#[tokio::test]
+async fn settle_scrolled_target_fast_path_attaches_mandatory_overlays_and_falls_back_on_mismatch() {
+    let sel = elements::Selector::text("隐私与安全");
+    let pace = (Duration::from_millis(1), Duration::from_millis(300));
+
+    // 1. Native fast path (AtRest + alert appeared over target): 0 full reads, MUST run `attach_overlays` after
+    //    `probe_single`, returning the alert-covered tree so `tap_point` refuses to tap underneath the alert!
+    {
+        let mut ops = MockScrollSettleOps {
+            probe_result: SingleProbe::AtRest,
+            overlay_result: Some(settings_covered_by_alert(831.0)),
+            full_reads: Default::default(),
+            events: Vec::new(),
+        };
+        let out = settle_scrolled_target(settings_at(831.0), false, true, (sel, 0), pace, &mut ops).await;
+        assert!(out.has_overlays);
+        assert!(out.verify_foreground, "fast path must ask check_tap_target_context to verify frontmost PID");
+        assert_eq!(ops.events, vec!["probe_single", "attach_overlays"]);
+        let target = elements::find_matching(&out.tree.elements, sel)[0];
+        assert!(
+            matches!(out.tree.tap_point(target), TapPoint::Covered { .. }),
+            "mandatory overlay check must surface covering alert"
+        );
+    }
+
+    // 2. Native single-probe Fallback (creeping list 850 -> 846 -> 831 -> 831): falls back immediately to full tree
+    //    reads (which include overlays), continues until settled, and skips redundant `attach_overlays`.
+    {
+        let mut ops = MockScrollSettleOps {
+            probe_result: SingleProbe::Fallback,
+            overlay_result: None,
+            full_reads: [Some(settings_at(846.0)), Some(settings_at(831.0)), Some(settings_at(831.0))].into(),
+            events: Vec::new(),
+        };
+        let out = settle_scrolled_target(settings_at(850.0), false, true, (sel, 0), pace, &mut ops).await;
+        assert!(out.has_overlays);
+        assert!(!out.verify_foreground, "fresh full tree already confirmed foreground");
+        assert_eq!(ops.events, vec!["probe_single", "read_full_tree", "read_full_tree", "read_full_tree"]);
+        assert_eq!(target_place(&out.tree, sel, 0).map(|(c, _)| c.1), Some(831));
+    }
+
+    // 3. Native single-probe Fallback when target actually hadn't moved (e.g. transient ax_element timeout):
+    //    single immediate full read sees 831 == 831 and settles in 1 read, 0 `attach_overlays`.
+    {
+        let mut ops = MockScrollSettleOps {
+            probe_result: SingleProbe::Fallback,
+            overlay_result: None,
+            full_reads: [Some(settings_at(831.0)), Some(settings_at(999.0))].into(),
+            events: Vec::new(),
+        };
+        let out = settle_scrolled_target(settings_at(831.0), false, true, (sel, 0), pace, &mut ops).await;
+        assert!(out.has_overlays);
+        assert!(!out.verify_foreground);
+        assert_eq!(ops.events, vec!["probe_single", "read_full_tree"]);
+        assert_eq!(target_place(&out.tree, sel, 0).map(|(c, _)| c.1), Some(831));
+    }
+
+    // 4. Native single-probe Fallback where first `read_full_tree` fails (`None`), then `attach_overlays` succeeds:
+    //    still attaches overlays and keeps `verify_foreground = true`.
+    {
+        let mut ops = MockScrollSettleOps {
+            probe_result: SingleProbe::Fallback,
+            overlay_result: Some(settings_covered_by_alert(831.0)),
+            full_reads: [None].into(),
+            events: Vec::new(),
+        };
+        let out = settle_scrolled_target(settings_at(831.0), false, true, (sel, 0), pace, &mut ops).await;
+        assert!(out.has_overlays);
+        assert!(out.verify_foreground);
+        assert_eq!(ops.events, vec!["probe_single", "read_full_tree", "attach_overlays"]);
+    }
+
+    // 5. Native target NOT found after scroll (`target_place == None`): skips rest sleep/probe, still runs mandatory
+    //    `attach_overlays` so alerts and cache stay accurate.
+    {
+        let missing = elements::Selector::text("不存在");
+        let mut ops = MockScrollSettleOps {
+            probe_result: SingleProbe::AtRest,
+            overlay_result: Some(settings_covered_by_alert(831.0)),
+            full_reads: Default::default(),
+            events: Vec::new(),
+        };
+        let out = settle_scrolled_target(settings_at(831.0), false, true, (missing, 0), pace, &mut ops).await;
+        assert!(out.has_overlays);
+        assert!(out.verify_foreground);
+        assert_eq!(ops.events, vec!["attach_overlays"]);
+    }
+
+    // 6. Native `attach_overlays` fails (`None`): falls back to `read_full_tree`; if BOTH fail, `has_overlays == false`.
+    {
+        let mut ops = FailingOverlayOps {
+            probe_result: SingleProbe::AtRest,
+            full_reads: [Some(settings_at(831.0))].into(),
+            events: Vec::new(),
+        };
+        let out = settle_scrolled_target(settings_at(831.0), false, true, (sel, 0), pace, &mut ops).await;
+        assert!(out.has_overlays);
+        assert!(!out.verify_foreground);
+        assert_eq!(ops.events, vec!["probe_single", "attach_overlays_none", "read_full_tree"]);
+
+        let mut both_fail =
+            FailingOverlayOps { probe_result: SingleProbe::AtRest, full_reads: [None].into(), events: Vec::new() };
+        let out2 = settle_scrolled_target(settings_at(831.0), false, true, (sel, 0), pace, &mut both_fail).await;
+        assert!(!out2.has_overlays, "must report has_overlays=false when both overlay attachment and full tree fail");
+        assert_eq!(both_fail.events, vec!["probe_single", "attach_overlays_none", "read_full_tree"]);
+    }
+
+    // 7. Native without `can_probe_single` (e.g. foreign PID / ambiguous ref): uses full `target_at_rest`, skips
+    //    duplicate `attach_overlays` once a full read succeeds; falls back to `attach_overlays` if first read fails.
+    {
+        let mut ops = MockScrollSettleOps {
+            probe_result: SingleProbe::AtRest,
+            overlay_result: None,
+            full_reads: [Some(settings_at(831.0))].into(),
+            events: Vec::new(),
+        };
+        let out = settle_scrolled_target(settings_at(831.0), false, false, (sel, 0), pace, &mut ops).await;
+        assert!(out.has_overlays);
+        assert!(!out.verify_foreground);
+        assert_eq!(ops.events, vec!["read_full_tree"]);
+
+        let mut fail_first = MockScrollSettleOps {
+            probe_result: SingleProbe::AtRest,
+            overlay_result: Some(settings_covered_by_alert(831.0)),
+            full_reads: [None].into(),
+            events: Vec::new(),
+        };
+        let out_fail = settle_scrolled_target(settings_at(831.0), false, false, (sel, 0), pace, &mut fail_first).await;
+        assert!(out_fail.has_overlays);
+        assert!(out_fail.verify_foreground);
+        assert_eq!(fail_first.events, vec!["read_full_tree", "attach_overlays"]);
+    }
+
+    // 8. WDA path (`has_overlays = true, can_probe_single = false`): 0 single probes, 0 `attach_overlays`, exact
+    //    existing `target_at_rest` full-tree reads.
+    {
+        let mut ops = MockScrollSettleOps {
+            probe_result: SingleProbe::AtRest,
+            overlay_result: None,
+            full_reads: [Some(settings_at(840.0)), Some(settings_at(840.0))].into(),
+            events: Vec::new(),
+        };
+        let out = settle_scrolled_target(settings_at(850.0), true, false, (sel, 0), pace, &mut ops).await;
+        assert!(out.has_overlays);
+        assert!(!out.verify_foreground);
+        assert_eq!(ops.events, vec!["read_full_tree", "read_full_tree"]);
+        assert_eq!(target_place(&out.tree, sel, 0).map(|(c, _)| c.1), Some(840));
+    }
+}
+
+#[tokio::test]
+async fn join_native_context_runs_tunnel_pid_and_lockdown_rotation_concurrently() {
+    // 1. `check_pid = true`: a 2-way Barrier proves both futures execute concurrently (sequential would deadlock).
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let b1 = barrier.clone();
+    let b2 = barrier.clone();
+    let (pid, rot) = tokio::time::timeout(
+        Duration::from_secs(2),
+        join_native_context(
+            true,
+            async move {
+                b1.wait().await;
+                Some(4242)
+            },
+            async move {
+                b2.wait().await;
+                Some(Rotation::TopToLeft)
+            },
+        ),
+    )
+    .await
+    .expect("tunnel ax_frontmost_pid and lockdown interface_rotation must run concurrently");
+    assert_eq!((pid, rot), (Some(4242), Some(Rotation::TopToLeft)));
+
+    // 2. `check_pid = false`: `pid_fut` must never be polled while `rot_fut` still completes.
+    let (pid2, rot2) =
+        join_native_context(false, async { panic!("pid_fut must not be polled when check_pid is false") }, async {
+            Some(Rotation::Portrait)
+        })
+        .await;
+    assert_eq!((pid2, rot2), (None, Some(Rotation::Portrait)));
+}

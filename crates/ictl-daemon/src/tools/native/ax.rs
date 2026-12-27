@@ -627,7 +627,13 @@ impl Daemon {
     }
 
     /// The interface's rotation, from SpringBoard (a lockdown service: no tunnel, no screenshot)
-    pub(crate) async fn native_rotation(&self, g: &Inner) -> Option<Rotation> {
+    pub(crate) fn native_rotation<'a>(&'a self, g: &Inner) -> impl std::future::Future<Output = Option<Rotation>> + 'a {
+        self.native_rotation_for(g.conn.device().cloned())
+    }
+
+    /// Like [`Self::native_rotation`], taking a cloned `Device` handle instead of borrowing `Inner` so callers can
+    /// run it concurrently with tunnel AX queries via `tokio::join!`.
+    pub(crate) async fn native_rotation_for(&self, device: Option<ictl_device::Device>) -> Option<Rotation> {
         #[cfg(test)]
         {
             let hook = self.test_interface_rotation.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -635,7 +641,7 @@ impl Daemon {
                 return hook();
             }
         }
-        Box::pin(g.conn.device()?.interface_rotation()).await.ok().flatten()
+        Box::pin(device?.interface_rotation()).await.ok().flatten()
     }
 
     /// The rotation to turn SpringBoard's frames by: the one recorded in the last second if the app element's frame

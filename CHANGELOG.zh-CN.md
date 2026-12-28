@@ -6,25 +6,47 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
+在浏览器里直接用电脑键盘向手机打字，自动解锁更快，AI 任务执行网页脚本前必须由人确认，并再次修复 Apple ID 登录。
+
 ### 升级注意事项
 
-- **控制台局域网 HTTPS（`viewer --lan`）**：控制台现改为在 `viewer-tls/` 建立本机持久自签根 CA（导出至 `viewer-tls/cert.pem` 供远端 `--ca` 与浏览器长期信任），并由该根 CA 动态签发服务器叶子证书；后续网卡 DHCP 换 IP 时会自动热重签叶子证书扩展 SAN，无需重启控制台也无需重新信任证书。首次从旧版单张叶子证书升级时，`viewer-tls/cert.pem` 会替换为新的本机根 CA（同时自动清理旧版 `viewer-tls/key.pem` 与 `viewer-tls/names.json`），此前使用 `--ca` 或浏览器手动信任过旧叶子证书的客户端需重新信任一次新的 `cert.pem`。
+- 控制台开放到局域网（`viewer --lan`）时，改用本机长期有效的根证书。浏览器和使用 `--ca` 的客户端需要重新信任一次新的 `viewer-tls/cert.pem`；之后换 IP 不用重启，也不用再次信任（#448）。
+- AI 任务里每次用 `iphone_web_eval` 执行脚本都要由人确认，不论任务有没有限定 App（#444）。
+- 自建 anisette 服务器的证书现在必须能通过校验。用自签或私有证书的，要把 `ICTL_ANISETTE_CA` 指向它的 CA 证书，否则登录和重签会失败（#442）。
 
 ### 新功能
 
 - `iphone_screenshot` 新增可选参数 `grid` 和 `mark_last_tap`（默认均关闭），可在截图画幅内部叠加点坐标网格与边缘刻度，以及用空心红十字标出最近一次点击或长按的落点，不改变图像像素尺寸与坐标换算公式。使用前请先更新守护进程（#478）。
 - `iphone_batch` 新增可选参数 `stop_on_app_change`（默认关闭），步骤间若检测到前台 App 意外切换会立刻中止剩余步骤并按 `then` 返回当前界面；步骤中主动切换 App 后会以新的前台 App 为准继续。使用前请先更新守护进程（#478）。
-- 新增 `iphone-control install-app <路径>` 命令行子命令，经守护进程直接安装已签名的 `.ipa` 或 `.app`（仅安装、不负责签名，无需登录 Apple ID，也无需开启 `IPHONE_CONTROL_DEV_TOOLS`）（#485）。
+- `iphone-control install-app <路径>` 可以把已签名的 `.ipa` 或 `.app` 装到手机上，不用登录 Apple ID，也不用开启开发者工具（#485）。
+- `iphone-control element-at <x> <y>` 可以查出屏幕上某个点是哪个元素（#488）。
 - 可选开关 `IPHONE_CONTROL_SKIP_KEYBOARD_CHECK` 支持在自绘输入弹窗或外接键盘隐藏软键盘时直接粘贴与替换文本（iOS 27 及以上）（#492）。
 - `iphone_tap_element` 和 `iphone_wait_for` 可用 `within` 和 `within_kind` 把目标限定在某一行、弹窗或其他容器内。使用前请先更新守护进程（#476）。
 - 在窗口里显示手机画面的程序现在可以通过控制接口新增的 `keys` 请求，把你在键盘上按的键（包括快捷键）逐个传给手机（iOS 27 及以上）（#433）。
 - 在控制台点一下画面（或下方键盘状态按钮），就能直接用电脑键盘向手机输入——支持常用快捷键（非 Mac 上 Ctrl 自动映射为 Command）、AltGr/欧式死键/ISO 布局，以及 Ctrl/Cmd+V 粘贴电脑剪贴板（iOS 27 及以上）（#440、#462）。
 
+### 改进
+
+- iOS 27 及以上，自动解锁快了约三分之一。想恢复逐位核对，设 `IPHONE_CONTROL_UNLOCK_MERGE_DIGITS=0`（#474）。
+- iOS 27 及以上，`iphone_tap_element` 带 `scroll` 时，能更快找到并点中列表下方的内容（#484）。
+- 截图时电脑占用的内存和 CPU 更少（#477、#480）。
+- iOS 27 及以上，读取界面时给前台 App 带来的负担更小（#487）。
+- 控制台的画面卡顿更少，在画面上拖动更顺（#467、#486）。
+- 控制台标签页切到后台时暂停视频，切回来自动恢复（#449）。
+- 在使用 AMD 显卡的 Linux 上，为不支持 HEVC 的浏览器转换视频时，CPU 占用大幅降低（#475）。
+- 在 Windows 上，控制台可以用 NVIDIA 和 Intel 显卡转换视频；还没有在这类电脑上实测（#463）。
+- `iphone-control doctor` 经 Wi-Fi 检查其他手机时，不再耽误别的操作（#446）。
+
 ### 修复
 
 - 控制台现在能把 iPad mini 6 的画面摆正并可以触控（#438）。
 - iPadOS 询问是否允许粘贴时，在 iPad 上输入文字不再失败（#439）。
-- 修复 Apple ID 登录在 2026 年 12 月苹果 GrandSlam 校验收紧后报 SRP `-29004`（环境不一致）或 `-20970` 的问题：provisioning 与登录/取令牌请求统一发送一致的现代 Mac `User-Agent`、Xcode 应用标识与 Mac 序列号，从 `cpd` 中剔除 `X-Apple-I-MD-RINFO`，并在遇 `-29004` 时自动于内存重新生成候选 Anisette 身份重试、仅在苹果接受后原子替换磁盘状态（#453）。
+- 苹果 2026 年 12 月的改动之后，Apple ID 登录不再报 SRP `-29004` 或 `-20970`（#466）。
+- 按键过程中连接断开时，手机上的键不会再一直处于按下状态（#443）。
+- 设了 `IPHONE_CONTROL_TAP_KNOWN=1` 时，展开的折叠屏 iPhone 也能点中内屏上的内容（#445）。
+- 手机锁着导致 WDA 起不来时，会直接说明是锁屏，不再让你去信任开发者（#445）。
 
 ## [0.5.5] - 2026-12-24
 
@@ -760,7 +782,8 @@ Linux 上也能经 Wi-Fi 控制；iOS 17–26 的 iPhone 和 iPad 也能经 Wi-F
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.5...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Derrors/iphone-control/compare/v0.5.5...v0.6.0
 [0.5.5]: https://github.com/Derrors/iphone-control/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/Derrors/iphone-control/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/Derrors/iphone-control/compare/v0.5.2...v0.5.3

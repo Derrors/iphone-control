@@ -576,9 +576,6 @@ async fn open_url_waits_for_the_opening_app() {
         (200, r#"{"value":{"bundleId":"com.apple.DocumentManager.DockFolderViewService"}}"#),
         (200, r#"{"value":{"bundleId":"com.apple.mobilesafari"}}"#),
         (200, r#"{"value":{"bundleId":"com.apple.mobilesafari"}}"#),
-        // settle_launched -> begin_polling() reads baseline and switches to NO_COOL_OFF
-        (200, r#"{"value":{"waitForIdleTimeout":10.0,"animationCoolOffTimeout":2.0}}"#),
-        (200, r#"{"value":null}"#),
         (200, r#"{"value":"<a/>"}"#),
         (200, r#"{"value":"<a/>"}"#),
     ]);
@@ -589,131 +586,68 @@ async fn open_url_waits_for_the_opening_app() {
     assert!(t0.elapsed() >= LAUNCH_MIN);
     let paths: Vec<_> = m.seen.lock().unwrap().iter().map(|s| s.1.clone()).collect();
     assert_eq!(paths[2], "/session/S/url");
-    assert_eq!(paths[6], "/session/S/appium/settings");
-    assert_eq!(paths[7], "/session/S/appium/settings");
-    assert!(paths[8].starts_with("/source"), "{paths:?}");
+    assert!(paths[6].starts_with("/source"), "{paths:?}");
 }
 
-/// P1-3 #2: `settle_launched` uses `begin_polling`/`end_polling` (`NO_COOL_OFF`, 0 settings RTT when already in
-/// `NO_COOL_OFF`) with 200 ms stepping, and refuses to exit early on matching splash-screen trees before `LAUNCH_MIN`
-/// (guarding against regression case #13 where cold-launch taps are swallowed).
-#[tokio::test]
-async fn settle_launched_uses_polling_and_guards_against_early_splash_exit() {
-    // 1. Cold client: launch_app foreground poll uses 200 ms step (2nd activeAppInfo hits in < 450 ms),
-    //    settle_launched enters NO_COOL_OFF, does NOT break early on two identical `<splash/>` reads before
-    //    LAUNCH_MIN (800 ms), catches the transition to `<real/>` after LAUNCH_MIN, and leaves DeferredRestore.
+/// Verifies `launch_app`'s foreground polling ramp (`200 ms` while `< 1 s`, then `500 ms` once `>= 1 s`),
+/// `alert_text()` 1 s throttling on SpringBoard, and that `settle_launched` keeps WDA's default animation cool-off
+/// (no `/appium/settings` toggle during launch settle).
+#[tokio::test(start_paused = true)]
+async fn launch_app_polls_fast_early_ramps_to_500ms_throttles_alerts_and_keeps_settle_cool_off() {
+    // 1. Fast early poll (< 1 s uses 200 ms step) + `settle_launched` never toggles `/appium/settings`.
     let m = Mock::with(&[
         (200, r#"{"value":null}"#),                                 // POST /wda/apps/launchUnattached
-        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // activeAppInfo #1 (not yet front)
-        (200, r#"{"value":{"bundleId":"com.example.cold"}}"#),      // activeAppInfo #2 (~200 ms)
-        (200, r#"{"sessionId":"S"}"#),                              // begin_polling -> session
-        (200, r#"{"value":{"waitForIdleTimeout":10.0,"animationCoolOffTimeout":2.0}}"#), // baseline GET settings
-        (200, r#"{"value":null}"#),                                 // set NO_COOL_OFF POST settings
-        (200, r#"{"value":"<splash/>"}"#),                          // ~200 ms
-        (200, r#"{"value":"<splash/>"}"#),                          // ~400 ms (matches, < LAUNCH_MIN -> keep polling!)
-        (200, r#"{"value":"<splash/>"}"#),                          // ~600 ms (< LAUNCH_MIN -> keep polling!)
-        (200, r#"{"value":"<real/>"}"#),                            // ~800 ms (UI transitioned -> not yet steady!)
-        (200, r#"{"value":"<real/>"}"#),                            // ~1000 ms (steady & >= LAUNCH_MIN -> break!)
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // t=0 ms
+        (200, r#"{"value":{"bundleId":"com.example.app"}}"#),       // t=200 ms
+        (200, r#"{"value":"<ui/>"}"#),                              // settle_launched /source #1
+        (200, r#"{"value":"<ui/>"}"#),                              // settle_launched /source #2
     ]);
     let mut c = WdaClient::new(&m);
-    let t0 = std::time::Instant::now();
-    assert_eq!(c.launch_app("com.example.cold").await.unwrap(), Launch::Foreground);
-    assert!(t0.elapsed() >= LAUNCH_MIN, "must never return before LAUNCH_MIN");
+    let t0 = tokio::time::Instant::now();
+    assert_eq!(c.launch_app("com.example.app").await.unwrap(), Launch::Foreground);
+    assert_eq!(t0.elapsed(), LAUNCH_MIN, "settle_launched enforces LAUNCH_MIN");
     let seen = m.seen.lock().unwrap().clone();
-    let source_count = seen.iter().filter(|(_, p, _)| p.starts_with("/source")).count();
     assert!(
-        source_count >= 4,
-        "must not break early on matching <splash/> trees before LAUNCH_MIN (saw {source_count} /source reads): {seen:?}"
+        seen.iter().all(|(_, p, _)| !p.ends_with("/appium/settings")),
+        "settle_launched must preserve WDA's default animation cool-off without /appium/settings: {seen:?}"
     );
-    // Verify NO_COOL_OFF was applied and restore was deferred (no immediate baseline POST at end_polling).
-    let settings_posts: Vec<_> =
-        seen.iter().filter(|(meth, p, _)| meth == "POST" && p == "/session/S/appium/settings").collect();
-    assert_eq!(settings_posts.len(), 1, "only NO_COOL_OFF POST, restore must be deferred: {settings_posts:?}");
-    let posted: Value = serde_json::from_str(settings_posts[0].2.as_deref().unwrap()).unwrap();
-    assert_eq!(posted["settings"]["animationCoolOffTimeout"], 0.0);
-    assert_eq!(c.idle_mode, IdleMode::DeferredRestore);
 
-    // 2. Warm client already in NO_COOL_OFF (DeferredRestore from the launch above): second launch_app pays ZERO
-    //    `/appium/settings` round trips during `settle_launched`!
+    // 2. Privacy sheet appearing on the 2nd activeAppInfo returns at t=200 ms (not 500 ms).
     let m2 = Mock::with(&[
-        (200, r#"{"value":null}"#),                            // POST /wda/apps/launchUnattached
-        (200, r#"{"value":{"bundleId":"com.example.warm"}}"#), // activeAppInfo #1 (immediate)
-        (200, r#"{"value":"<a/>"}"#),
-        (200, r#"{"value":"<a/>"}"#),
-        (200, r#"{"value":"<a/>"}"#),
-        (200, r#"{"value":"<a/>"}"#),
-        (200, r#"{"value":"<a/>"}"#),
-        (200, r#"{"value":"<a/>"}"#),
-    ]);
-    let mut warm = WdaClient::new(&m2);
-    warm.session = Some("S".into());
-    warm.idle_baseline = Some(IdleSettings::DEFAULT);
-    warm.idle_current = Some(IdleSettings::NO_COOL_OFF);
-    warm.idle_mode = IdleMode::DeferredRestore;
-    assert_eq!(warm.launch_app("com.example.warm").await.unwrap(), Launch::Foreground);
-    let warm_seen = m2.seen.lock().unwrap().clone();
-    assert!(
-        warm_seen.iter().all(|(_, p, _)| !p.ends_with("/appium/settings")),
-        "warm client already in NO_COOL_OFF must send 0 /appium/settings requests: {warm_seen:?}"
-    );
-
-    // 3. Foreground polling in `launch_app` uses 200 ms stepping (not 500 ms): privacy sheet appearing on the 2nd
-    //    `active_app` poll returns `Launch::Blocked` in < 450 ms.
-    let m3 = Mock::with(&[
         (200, r#"{"value":null}"#),
         (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#),
         (200, r#"{"value":{"bundleId":"com.apple.PDUIApp"}}"#),
     ]);
-    let mut c3 = WdaClient::new(&m3);
-    let t3 = std::time::Instant::now();
-    assert!(matches!(c3.launch_app("com.apple.mobilenotes").await.unwrap(), Launch::Blocked(_)));
-    assert!(
-        t3.elapsed() < Duration::from_millis(450),
-        "200 ms poll step should finish in < 450 ms, took {:?}",
-        t3.elapsed()
-    );
-}
-
-/// Kills the mutation that drops `cur == prev` (breaking on the first tree read after `LAUNCH_MIN`) and verifies
-/// repeated empty XML strings never count as a settled screen.
-#[tokio::test]
-async fn settle_launched_requires_two_matching_non_empty_trees_after_launch_min() {
-    // 1. Even when `started.elapsed() >= LAUNCH_MIN` on the very first read, `settle_launched` must NOT break until
-    //    two consecutive reads match (`<frame1/>` -> `<frame2/>` -> `<frame2/>` = exactly 3 `/source` reads).
-    let m = Mock::with(&[
-        (200, r#"{"value":"<frame1/>"}"#),
-        (200, r#"{"value":"<frame2/>"}"#),
-        (200, r#"{"value":"<frame2/>"}"#),
-        (200, r#"{"value":"<unexpected/>"}"#),
-    ]);
-    let mut c = WdaClient::new(&m);
-    c.session = Some("S".into());
-    c.idle_baseline = Some(IdleSettings::DEFAULT);
-    c.idle_current = Some(IdleSettings::NO_COOL_OFF);
-    c.idle_mode = IdleMode::DeferredRestore;
-    let started = tokio::time::Instant::now() - LAUNCH_MIN;
-    c.settle_launched(started).await;
-    let sources: Vec<_> = m.seen.lock().unwrap().iter().filter(|(_, p, _)| p.starts_with("/source")).cloned().collect();
-    assert_eq!(sources.len(), 3, "must read exactly <frame1/>, <frame2/>, <frame2/> before settling: {sources:?}");
-
-    // 2. Two consecutive empty `""` trees must NOT settle; must wait for two matching non-empty trees (4 reads).
-    let m2 = Mock::with(&[
-        (200, r#"{"value":""}"#),
-        (200, r#"{"value":""}"#),
-        (200, r#"{"value":"<real/>"}"#),
-        (200, r#"{"value":"<real/>"}"#),
-        (200, r#"{"value":"<unexpected/>"}"#),
-    ]);
     let mut c2 = WdaClient::new(&m2);
-    c2.session = Some("S".into());
-    c2.idle_baseline = Some(IdleSettings::DEFAULT);
-    c2.idle_current = Some(IdleSettings::NO_COOL_OFF);
-    c2.idle_mode = IdleMode::DeferredRestore;
-    let started = tokio::time::Instant::now() - LAUNCH_MIN;
-    c2.settle_launched(started).await;
-    let sources2: Vec<_> =
-        m2.seen.lock().unwrap().iter().filter(|(_, p, _)| p.starts_with("/source")).cloned().collect();
-    assert_eq!(sources2.len(), 4, "must ignore repeated empty XML and settle on <real/>x2: {sources2:?}");
+    let t2 = tokio::time::Instant::now();
+    assert!(matches!(c2.launch_app("com.apple.mobilenotes").await.unwrap(), Launch::Blocked(_)));
+    assert_eq!(t2.elapsed(), Duration::from_millis(200));
+
+    // 3. Slow launch staying on SpringBoard:
+    //    - 0, 200, 400, 600, 800 ms: 200 ms steps, 0 alert checks
+    //    - 1000 ms: 1st alert_text() (returns no alert -> 404), then step ramps to 500 ms
+    //    - 1500 ms: within 1 s throttle -> skipped alert_text(), next step is 500 ms
+    //    - 2000 ms: 1 s elapsed since last alert_text() -> 2nd alert_text() sees system prompt and returns Blocked
+    let m3 = Mock::with(&[
+        (200, r#"{"value":null}"#),                                 // launchUnattached
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // t=0 ms
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // t=200 ms
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // t=400 ms
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // t=600 ms
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // t=800 ms
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // t=1000 ms -> triggers alert #1
+        (200, r#"{"sessionId":"S"}"#),                              // session for alert_text
+        (404, r#"{"value":{"error":"no such alert","message":""}}"#),
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // t=1500 ms -> throttled (no alert)
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // t=2000 ms -> triggers alert #2
+        (200, r#"{"value":"Allow Notifications?"}"#),
+    ]);
+    let mut c3 = WdaClient::new(&m3);
+    let t3 = tokio::time::Instant::now();
+    assert_eq!(c3.launch_app("com.example.slow").await.unwrap(), Launch::Blocked("Allow Notifications?".into()));
+    assert_eq!(t3.elapsed(), Duration::from_millis(2000), "expected 5x200 ms (<1 s) + 2x500 ms (>=1 s) = 2000 ms");
+    let alert_calls = m3.seen.lock().unwrap().iter().filter(|(_, p, _)| p.ends_with("/alert/text")).count();
+    assert_eq!(alert_calls, 2, "alert_text must be throttled to once per second on SpringBoard");
 }
 
 /// Cancelling a background `display_sample` mid-`/session/{id}/appium/settings` (e.g. when a supervisor tick yields

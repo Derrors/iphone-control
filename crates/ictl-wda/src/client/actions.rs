@@ -262,28 +262,18 @@ impl<T: Transport> WdaClient<T> {
 
     /// App 到了前台之后再等它画出来。`started`：发出启动请求的时刻
     pub(super) async fn settle_launched(&mut self, started: tokio::time::Instant) {
-        // 冷启动后立即点击会被吞（回归用例 #13）。用 `begin_polling()` 关掉 WDA 默认 2 秒动画冷却
-        // （`NO_COOL_OFF`），按 200 ms 步进轮询元素树直到连续两次一致，并要求已过 `LAUNCH_MIN`（800 ms）
-        // 才认定稳定：既避免每次启动白付 ~2 秒动画冷却，也防止冷启动静止启动图或进场放大动画期间提前返回。
-        let polling = self.begin_polling().await.is_ok();
+        // 冷启动后立即点击会被吞（回归用例 #13）。原来固定再等 1 秒；改为等界面稳定：连续两次元素树一样
+        // （读元素树时 WDA 本身也等界面空闲），最多仍是 1 秒
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let mut prev = None;
         while tokio::time::Instant::now() < deadline {
-            let cur = self.source_xml().await.ok().filter(|s| !s.is_empty());
-            if cur.is_some() && cur == prev && started.elapsed() >= LAUNCH_MIN {
+            let cur = self.source_xml().await.ok();
+            if cur.is_some() && cur == prev {
                 break;
             }
             prev = cur;
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if rem.is_zero() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(200).min(rem)).await;
         }
-        if polling {
-            self.end_polling().await;
-        }
-        // 切回已在后台的 App 时元素树马上就稳定了，放大进场的动画还没完，这时点击会被吞（真机：小红书、高德各一次）
+        // 切回已在后台的 App 时元素树马上就稳定了（约 0.4 秒），放大进场的动画还没完，这时点击会被吞（真机：小红书、高德各一次）
         if let Some(left) = LAUNCH_MIN.checked_sub(started.elapsed()) {
             tokio::time::sleep(left).await;
         }

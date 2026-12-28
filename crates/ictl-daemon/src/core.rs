@@ -524,6 +524,9 @@ pub(crate) struct SessionState {
     pub tunnel: Option<Tunnel>,
     pub runner: Option<WdaRunner>,
     pub wda: Option<WdaClient<DeviceTransport>>,
+    /// Timestamp when `WdaRunner::attach` / `attach_for_pid` just confirmed `/status` ready; consumed once by
+    /// `Daemon::online` within 1 s to skip a duplicate same-second `GET /status`.
+    pub wda_attached_at: Option<Instant>,
     /// 后台启动 WDA 的任务（含挂开发者镜像），巡检里收结果
     pub starting: Option<JoinHandle<StartOutcome>>,
     /// 原生控制：后台挂开发者镜像（结果：挂上的版本，已挂载为 None；失败时带上「是不是挂载这一步」）
@@ -737,6 +740,23 @@ pub struct Daemon {
     /// Test-only counter of full-bitrate upgrade `close_hid` triggers executed by `Viewer::drop` (A6-b).
     #[cfg(test)]
     pub(crate) test_low_bw_upgrade_closes: std::sync::atomic::AtomicUsize,
+    /// Test-only scripted `(Tree, Option<AxScreen>)` queue for `Daemon::search_scroll_with` so `tap_element(scroll)`
+    /// unit tests exercise real post-scroll settling, overlay attachment, and foreground-PID verification.
+    #[cfg(test)]
+    pub(crate) test_search_scroll: std::sync::Mutex<std::collections::VecDeque<TestScrollStep>>,
+}
+
+#[cfg(test)]
+pub(crate) type TestScrollStep = crate::error::Result<(ictl_ui::Tree, Option<ictl_device::ax::AxScreen>)>;
+
+#[cfg(test)]
+pub(crate) struct TestWaiting<'a>(&'a Daemon);
+
+#[cfg(test)]
+impl Drop for TestWaiting<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 #[cfg(test)]
@@ -808,10 +828,49 @@ impl Daemon {
             .with_ax_request_timeout(self.cfg.ax_request_timeout)
     }
 
+    /// Whether any foreground action is currently queued waiting for the device lock.
+    pub(crate) fn has_waiting_action(&self) -> bool {
+        self.waiting.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_waiting_for_test(&self) -> TestWaiting<'_> {
+        self.waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.give_way.notify_waiters();
+        TestWaiting(self)
+    }
+
+    /// Runs a read-only background WDA HTTP probe `fut`, cancelling ONLY `fut` immediately if a foreground action
+    /// queues up waiting for the device lock (`self.waiting > 0` / `self.give_way`). Returns `None` when yielded so
+    /// callers skip state updates (never counting `unanswered` and never passing empty samples to
+    /// `record_display_sample`).
+    ///
+    /// Both input and return futures are boxed trait objects so callers (`Daemon::online`, `Daemon::xctest_stalled`,
+    /// `Daemon::sample_display_with`) do not add `tokio::select!` or concrete probe future nesting layers to rustc's
+    /// layout query depth on Windows.
+    pub(crate) fn run_unless_waiting<'a, T: 'a>(
+        &'a self,
+        fut: std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<T>> + 'a>> {
+        Box::pin(async move {
+            let action = self.give_way.notified();
+            tokio::pin!(action);
+            action.as_mut().enable();
+            if self.has_waiting_action() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut action => None,
+                v = fut => Some(v),
+            }
+        })
+    }
+
     /// Whether an action was done in the last `within`, or one waits for the device lock: slow background requests
     /// to WDA wait for a quiet moment ([`ictl_protocol::BACKGROUND`], the screen size in `sample_display`)
     pub(crate) fn acting_now(&self, within: Duration) -> bool {
-        self.waiting.load(std::sync::atomic::Ordering::SeqCst) > 0
+        self.has_waiting_action()
             || self.last_action.lock().unwrap_or_else(|p| p.into_inner()).is_some_and(|t| t.elapsed() < within)
     }
 
@@ -1075,6 +1134,7 @@ impl Daemon {
                 tunnel: None,
                 runner: None,
                 wda: None,
+                wda_attached_at: None,
                 starting: None,
                 preparing: None,
                 wda_misses: Misses::default(),
@@ -1184,6 +1244,8 @@ impl Daemon {
             test_hid_bitrate_below_full: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             test_low_bw_upgrade_closes: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            test_search_scroll: std::sync::Mutex::new(std::collections::VecDeque::new()),
         })
     }
 
@@ -1416,6 +1478,7 @@ impl Daemon {
             r.stop();
         }
         g.session.wda = None;
+        g.session.wda_attached_at = None;
         g.dev.display = None;
         g.dev.display_verified_at = None;
         g.cache.reset();

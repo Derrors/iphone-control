@@ -493,33 +493,65 @@ impl Tunnel {
         }
     }
 
-    /// 在后台启动一个 App（DVT processcontrol，选项 `ActivateSuspended`），先结束已在运行的实例，返回进程号。
+    /// 在后台启动一个 App（DVT processcontrol，选项 `ActivateSuspended`），先结束已在运行的实例，返回进程号；
+    /// 并复接同一条 DVT `RemoteServerClient` 连接打开 `DeviceInfoClient` 读新进程的启动时间（`startDate`），省去
+    /// 第二次 DVT RSD 握手。
     ///
     /// 不带启动参数。前台启动（CoreDevice appservice，或 processcontrol 不带 `ActivateSuspended`）
     /// 锁屏时会被 SpringBoard 拒绝（`RequestDenied … Locked`），后台启动不会（iPhone16,2 / iOS 27.0.1 真机）。
     /// 用来启动 WDA 时，runner 自己合成测试配置，不需要主机持有 XCTest 会话（见 `docs/dev/archive/wda-dependency-research.md`）。
-    /// `env` 是这个进程的环境变量（WDA 的 `USE_IP` 就靠它）
-    pub async fn launch_in_background(&mut self, bundle_id: &str, env: &[(&str, &str)]) -> Result<u64> {
+    /// `env` 是这个进程的环境变量（WDA 的 `USE_IP` 就靠它）。
+    ///
+    /// 60 秒时限只覆盖 DVT 建连与启动本身；启动成功后读启动时间在 60 秒之外独立限时 20 秒，失败或超时仅降级为
+    /// `(pid, None)`，绝不把已成功的启动报成失败。
+    pub async fn launch_in_background_with_start(
+        &mut self,
+        bundle_id: &str,
+        env: &[(&str, &str)],
+    ) -> Result<(u64, Option<String>)> {
         use idevice::dvt::{
-            errors::DvtError, process_control::ProcessControlClient, remote_server::RemoteServerClient,
+            device_info::DeviceInfoClient, errors::DvtError, process_control::ProcessControlClient,
+            remote_server::RemoteServerClient,
         };
-        limit(ictl_l10n::text!("后台启动 App", "launch an app in the background"), Duration::from_secs(60), async {
-            let mut dvt: RemoteServerClient<Box<dyn idevice::ReadWrite>> =
-                RemoteServerClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
-            let mut pc = ProcessControlClient::new(&mut dvt).await?;
-            let mut opts = plist::Dictionary::new();
-            opts.insert("StartSuspendedKey".into(), plist::Value::Boolean(false));
-            opts.insert("ActivateSuspended".into(), plist::Value::Boolean(true));
-            opts.insert("KillExisting".into(), plist::Value::Boolean(true));
-            match pc.launch_with_options(bundle_id, environment(env), Vec::new(), opts).await {
-                Ok(pid) => Ok(pid),
-                Err(IdeviceError::Dvt(DvtError::LaunchFailed(info))) => {
-                    Err(DeviceError::LaunchRefused(format_launch_error(&info)))
-                }
-                Err(e) => Err(e.into()),
-            }
+        let (mut dvt, pid) = limit(
+            ictl_l10n::text!("后台启动 App", "launch an app in the background"),
+            Duration::from_secs(60),
+            async {
+                let mut dvt: RemoteServerClient<Box<dyn idevice::ReadWrite>> =
+                    RemoteServerClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
+                let mut pc = ProcessControlClient::new(&mut dvt).await?;
+                let mut opts = plist::Dictionary::new();
+                opts.insert("StartSuspendedKey".into(), plist::Value::Boolean(false));
+                opts.insert("ActivateSuspended".into(), plist::Value::Boolean(true));
+                opts.insert("KillExisting".into(), plist::Value::Boolean(true));
+                let pid = match pc.launch_with_options(bundle_id, environment(env), Vec::new(), opts).await {
+                    Ok(pid) => pid,
+                    Err(IdeviceError::Dvt(DvtError::LaunchFailed(info))) => {
+                        return Err(DeviceError::LaunchRefused(format_launch_error(&info)));
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                Ok((dvt, pid))
+            },
+        )
+        .await?;
+        let started = match tokio::time::timeout(Duration::from_secs(20), async {
+            let mut info = DeviceInfoClient::new(&mut dvt).await?;
+            info.running_processes().await
         })
         .await
+        {
+            Ok(Ok(procs)) => process_starts_of(&procs).remove(&pid),
+            Ok(Err(e)) => {
+                tracing::debug!("reading launched process start time on reused DVT failed: {e}");
+                None
+            }
+            Err(_) => {
+                tracing::debug!("reading launched process start time on reused DVT timed out");
+                None
+            }
+        };
+        Ok((pid, started))
     }
 
     /// When each running process started, as the phone says (DVT deviceinfo `runningProcesses`, `startDate`): by

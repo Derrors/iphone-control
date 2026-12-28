@@ -22,9 +22,9 @@ fn test_ctx(dir: &Path, socket: &Path) -> Ctx {
         socket: socket.to_owned(),
         data_dir: dir.into(),
         port: 0,
-        page: String::new(),
+        page: bytes::Bytes::new(),
         page_csp: String::new(),
-        page_gz: Vec::new(),
+        page_gz: bytes::Bytes::new(),
         checking: Arc::default(),
         check_error: Arc::default(),
         names: Default::default(),
@@ -561,7 +561,7 @@ fn plain_http_from_the_network_goes_to_the_same_page_over_https() {
 async fn a_client_that_reads_nothing_is_let_go() {
     let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
-    ctx.page = "x".repeat(32 << 20);
+    ctx.page = bytes::Bytes::from("x".repeat(32 << 20));
     let ctx = Arc::new(ctx);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let (client, accepted) =
@@ -609,6 +609,48 @@ fn the_page_is_gzipped_for_browsers_that_take_it() {
     // two lines make one list: the explicit refusal on the second wins over the first line's `*`
     let two = Head::parse(b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: *\r\nAccept-Encoding: gzip;q=0\r\n").unwrap();
     assert!(!two.gzip);
+}
+
+/// `GET /` stores plain and gzipped page bodies in `bytes::Bytes` so repeated loads share backing memory without
+/// copying, while serving exact plain/gzip responses according to `Accept-Encoding`.
+#[tokio::test]
+async fn root_page_serves_plain_and_gzip_bytes_zero_copy() {
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
+    let html = "<!doctype html><title>ictl</title><p>hello</p>";
+    ctx.page = bytes::Bytes::from_static(html.as_bytes());
+    ctx.page_gz = bytes::Bytes::from(gzip(html.as_bytes()));
+    ctx.page_csp = "default-src 'none'".into();
+    assert_eq!(ctx.page.clone().as_ptr(), ctx.page.as_ptr());
+    assert_eq!(ctx.page_gz.clone().as_ptr(), ctx.page_gz.as_ptr());
+    let ctx = Arc::new(ctx);
+
+    let plain =
+        exchange(&ctx, "GET / HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nAccept-Encoding: identity\r\n\r\n".into()).await;
+    assert!(plain.starts_with("HTTP/1.1 200 OK"), "{plain}");
+    assert!(!plain.contains("Content-Encoding: gzip"), "{plain}");
+    assert!(plain.ends_with(html), "{plain}");
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (client, accepted) =
+        tokio::join!(tokio::net::TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+    let mut stream = client.unwrap();
+    let ctx2 = ctx.clone();
+    let srv = tokio::spawn(async move { serve(Conn::Plain(accepted.unwrap().0), &ctx2, None, None).await });
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let _ = srv.await;
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("HTTP header separator");
+    let head = String::from_utf8_lossy(&raw[..split]);
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    assert!(head.contains("Content-Encoding: gzip"), "{head}");
+    let mut decoded = String::new();
+    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&raw[split + 4..]), &mut decoded).unwrap();
+    assert_eq!(decoded, html);
 }
 
 /// The pages run their own inline scripts only: the policy names each by its hash, and a script changed or added
@@ -1173,7 +1215,7 @@ fn page_actions_map_to_daemon_requests() {
         })
     );
     assert_eq!(
-        action("tap_element", &json!({"kind": "Button", "match": "exact"})),
+        action("tap_element", &json!({"kind": "Button", "match": "exact", "within": " Alice ", "within_kind": "Cell"})),
         Some(Request::TapElement {
             text: String::new(),
             index: 0,
@@ -1183,16 +1225,19 @@ fn page_actions_map_to_daemon_requests() {
                 kind: Some("Button".into()),
                 id: None,
                 mode: protocol::MatchMode::Exact,
+                within: Some("Alice".into()),
+                within_kind: Some("Cell".into()),
             },
         })
     );
+    assert_eq!(action("tap_element", &json!({"within": "Alice"})), None);
     assert_eq!(action("tap_element", &json!({})), None);
     assert_eq!(
         action("wait_for", &json!({"text": "x", "timeout": 99})),
         Some(Request::WaitFor { text: "x".into(), timeout_ms: 30_000, selector: protocol::ElementSelector::default() })
     );
     assert_eq!(
-        action("wait_for", &json!({"id": "login.btn"})),
+        action("wait_for", &json!({"id": "login.btn", "within_kind": "Alert"})),
         Some(Request::WaitFor {
             text: String::new(),
             timeout_ms: 5_000,
@@ -1200,6 +1245,8 @@ fn page_actions_map_to_daemon_requests() {
                 kind: None,
                 id: Some("login.btn".into()),
                 mode: protocol::MatchMode::Auto,
+                within: None,
+                within_kind: Some("Alert".into()),
             },
         })
     );
@@ -3906,4 +3953,24 @@ async fn keys_action_validates_chords_requires_explicit_device_and_rejects_reado
     assert!(op_resp.starts_with("HTTP/1.1 200"), "operate token must get 200 on /api/keys: {op_resp}");
     assert_eq!(http_req["op"], "keys");
     assert_eq!(http_req["expect_udid"], "phone-http");
+}
+
+#[test]
+fn viewer_scope_validation_and_disappearance() {
+    for key in ["within", "within_kind"] {
+        for v in [json!("  "), json!(null), json!(true), json!(123)] {
+            for op in ["tap_element", "wait_for"] {
+                assert_eq!(action(op, &json!({"text":"Delete", (key):v})), None);
+            }
+        }
+    }
+    assert_eq!(action("wait_for", &json!({"text":"Delete","state":"gone"})), None);
+    assert_eq!(action("wait_for", &json!({"text":"Delete","timeout":"bad"})), None);
+    assert_eq!(action("tap_element", &json!({"text":"Delete","match":""})), None);
+    assert_eq!(action("tap_element", &json!({"text":"Delete","within_kind":"Cell","index":-1})), None);
+    assert_eq!(action("tap_element", &json!({"text":"","within":"Alice"})), None);
+    let req = action("wait_for", &json!({"text":"Delete", "within_kind":"Alert", "state":"disappeared"}));
+    assert!(
+        matches!(req, Some(Request::WaitForDisappearance {selector,..}) if selector.within_kind.as_deref()==Some("Alert"))
+    );
 }

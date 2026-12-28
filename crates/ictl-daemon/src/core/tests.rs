@@ -608,8 +608,8 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
             "touch Down on Unavailable must set retry_as_gesture: {touch_err:?}"
         );
 
-        let mut verified = None;
-        let type_err = d.type_text(&mut g, "hi", false, &mut verified).await.unwrap_err();
+        let mut outcome = crate::protocol::Outcome::default();
+        let type_err = d.type_text(&mut g, "hi", false, &mut outcome).await.unwrap_err();
         assert!(
             matches!(
                 &type_err,
@@ -622,7 +622,8 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
             "type_text on Unavailable: {type_err:?}"
         );
 
-        let rep_err = d.replace_text(&mut g, "hi", false).await.unwrap_err();
+        let mut outcome = crate::protocol::Outcome::default();
+        let rep_err = d.replace_text(&mut g, "hi", false, &mut outcome).await.unwrap_err();
         assert!(
             matches!(
                 &rep_err,
@@ -647,7 +648,8 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
         // Switch to iOS 27 WDA-mode (Route::Hid): replace_text still refuses because HID cannot read back fields.
         g.conn.info.as_mut().unwrap().product_version = "27.2.1".into();
         assert_eq!(d.after_wda(&g), After::Hid);
-        let rep_hid = d.replace_text(&mut g, "hi", false).await.unwrap_err();
+        let mut outcome = crate::protocol::Outcome::default();
+        let rep_hid = d.replace_text(&mut g, "hi", false, &mut outcome).await.unwrap_err();
         assert!(
             matches!(
                 &rep_hid,
@@ -4123,22 +4125,21 @@ async fn sensitive_action_guard_confirms_in_task_and_respects_rejection_and_togg
             {
                 let tree = pay_nested_tree();
                 let partial = ictl_ui::find_matching(&tree.elements, ictl_ui::Selector::text("极速"))[0];
-                let ask = crate::tools::tap_element_sensitive_ask(&tree, partial, 200.0, 625.0, "极速")
+                let ask = crate::tools::tap_element_sensitive_ask(&tree, partial, 200.0, 625.0, "极速", None)
                     .expect("partial match on 极速支付 must require confirmation");
                 assert!(ask.action.contains("极速支付"), "{}", ask.action);
 
-                let by_id = ictl_ui::find_matching(
-                    &tree.elements,
-                    ictl_ui::Selector { text: "", kind: None, id: Some("primaryAction"), mode: ictl_ui::MatchMode::Auto },
+                let by_id = tree.find_matching(
+                    ictl_ui::Selector { text: "", id: Some("primaryAction"), ..Default::default() },
                 )[0];
-                let ask = crate::tools::tap_element_sensitive_ask(&tree, by_id, 200.0, 625.0, "id=primaryAction")
+                let ask = crate::tools::tap_element_sensitive_ask(&tree, by_id, 200.0, 625.0, "id=primaryAction", None)
                     .expect("id selector matching 极速支付 must require confirmation");
                 assert!(ask.action.contains("极速支付"), "{}", ask.action);
 
                 let mt = multi_tree();
                 let del_key = ictl_ui::find_matching(&mt.elements, ictl_ui::Selector::text("Delete"))[0];
                 assert!(
-                    crate::tools::tap_element_sensitive_ask(&mt, del_key, 330.0, 725.0, "Delete").is_none(),
+                    crate::tools::tap_element_sensitive_ask(&mt, del_key, 330.0, 725.0, "Delete", None).is_none(),
                     "Key 'Delete' without selector.kind must never trigger confirmation"
                 );
             }
@@ -4424,6 +4425,60 @@ async fn sensitive_action_guard_confirms_in_task_and_respects_rejection_and_togg
                 assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));
                 assert_eq!(task_state_of(&d, task.id()), "running");
             }
+        })
+        .await;
+}
+
+/// A scroll search that settled for a partial match asks once: after the approval the target still on screen is tapped,
+/// not searched for again (the list would scroll away and come back a few points off, and be asked about again)
+#[tokio::test]
+async fn an_approved_partial_match_is_not_scrolled_for_again() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let tree = || {
+                ictl_ui::parse_tree(
+                    r#"<Application x="0" y="0" width="400" height="800">
+                        <Button label="永久删除这张照片" x="100" y="600" width="200" height="50"/>
+                    </Application>"#,
+                    ictl_ui::ScreenSize { width: 400.0, height: 800.0 },
+                )
+            };
+            let (d, _ops, _ipa) = simulated_phone_daemon("sensitive-approved-scroll");
+            {
+                let mut g = d.inner.lock().await;
+                g.cache.unlocked_at = Some(Instant::now());
+                g.cache.elements = Some((Instant::now(), tree()));
+            }
+            // the first search swipes once, sees nothing new and settles for the partial match
+            d.test_search_scroll.lock().unwrap().push_back(Ok((tree(), None)));
+            let (task, token) = d.tasks.open("批准后不再滚动", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
+            let req = Request::TapElement {
+                text: "永久删除".into(),
+                index: 0,
+                max_age_ms: 5000,
+                scroll: Some(crate::protocol::ScrollSearch { down: true, max: 3 }),
+                selector: Default::default(),
+            };
+            let d2 = d.clone();
+            let call = tokio::task::spawn_local(async move {
+                let ctx = CallCtx { task: Some(token), ..Default::default() };
+                d2.handle(req, Instant::now(), ctx).await
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while task_state_of(&d, task.id()) != "waiting" {
+                assert!(Instant::now() < deadline, "never asked");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(d.test_search_scroll.lock().unwrap().is_empty(), "the first search scrolls");
+            d.inner.lock().await.cache.elements = Some((Instant::now(), tree()));
+            d.test_search_scroll.lock().unwrap().push_back(Ok((tree(), None)));
+            answer_pending_confirm(&d, task.id(), true).await;
+            // no phone behind it: the tap itself fails, which is past the point checked here
+            let _ = tokio::time::timeout(Duration::from_secs(5), call).await.expect("must not ask again").unwrap();
+            assert_eq!(d.test_search_scroll.lock().unwrap().len(), 1, "scrolled again after the approval");
+            let events = task.subscribe().await.events;
+            assert_eq!(events.iter().filter(|(_, e)| e.event == "confirm").count(), 1);
         })
         .await;
 }

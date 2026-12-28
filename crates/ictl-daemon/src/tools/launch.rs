@@ -78,7 +78,7 @@ impl LaunchOps for WdaLaunchOps<'_> {
 
     async fn launch(&mut self) -> crate::error::Result<LaunchOutcome> {
         // WDA `launch_app` does not check for system alerts after reaching foreground; never mark `alert_checked`.
-        Ok(LaunchOutcome { launch: self.client.launch_app(self.bundle_id).await?, alert_checked: false })
+        Ok(LaunchOutcome { launch: Box::pin(self.client.launch_app(self.bundle_id)).await?, alert_checked: false })
     }
 }
 
@@ -193,7 +193,7 @@ impl Daemon {
         self.ensure_unlocked(g).await?;
         let (outcome, app) = match self.route(g) {
             Route::Wda { client: w, .. } => {
-                let (launch, app) = w.open_url(url).await?;
+                let (launch, app) = Box::pin(w.open_url(url)).await?;
                 // WDA `open_url` does not check for system alerts after reaching foreground; never mark `alert_checked`.
                 (LaunchOutcome { launch, alert_checked: false }, app)
             }
@@ -493,7 +493,15 @@ mod tests {
         };
         let (out, already) = run_launch_app("com.apple.mobileslideshow", &mut ops).await.unwrap();
         assert_eq!(out, LaunchOutcome { launch: Launch::Foreground, alert_checked: true });
-        assert_eq!(LaunchFlags::from_outcome(&out), LaunchFlags { alert_reported: false, alert_checked: true });
+        assert_eq!(
+            LaunchFlags::from_outcome(&out, "com.apple.mobileslideshow"),
+            LaunchFlags {
+                alert_reported: false,
+                alert_checked: true,
+                app_switch_unconfirmed: false,
+                foreground_app: Some("com.apple.mobileslideshow".into()),
+            }
+        );
         assert!(already);
         assert!(!ops.launched);
 
@@ -520,7 +528,15 @@ mod tests {
         };
         let (out, already) = run_launch_app("com.apple.Preferences", &mut ops).await.unwrap();
         assert!(matches!(&out.launch, Launch::Blocked(msg) if msg == "Allow access?"));
-        assert_eq!(LaunchFlags::from_outcome(&out), LaunchFlags { alert_reported: true, alert_checked: false });
+        assert_eq!(
+            LaunchFlags::from_outcome(&out, "com.apple.Preferences"),
+            LaunchFlags {
+                alert_reported: true,
+                alert_checked: false,
+                app_switch_unconfirmed: true,
+                foreground_app: None,
+            }
+        );
         assert!(already);
         assert!(!ops.launched);
     }

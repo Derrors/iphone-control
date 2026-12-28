@@ -42,7 +42,9 @@ impl Daemon {
             .with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
         if ctx.task.is_some()
-            && (req.is_device_action() || ictl_tasks::observes(&req) || matches!(req, Request::Resign { .. }))
+            && (req.is_device_action()
+                || ictl_tasks::observes(&req)
+                || matches!(req, Request::ElementAt { .. } | Request::Resign { .. }))
             && ctx.expect_endpoint.is_none()
         {
             ctx.expect_endpoint = Some(self.endpoint_id());
@@ -917,7 +919,7 @@ impl Daemon {
             };
             let view = ctx.expect_view.as_deref();
             // 改变界面的操作做完后缓存的元素树就作废；只有调用方声明「不改变布局」的按名字点击（max_age_ms > 0）保留
-            let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
+            let keeps_cache = matches!(req, Request::TapElement { max_age_ms, ref selector, .. } if max_age_ms > 0 && !selector.has_scope());
             let invalidates = req.is_device_action() && !keeps_cache;
             // WDA 卡死（经 XCTest 的请求接连没有应答）：先重启它，这个请求按 WDA 正在启动处理。工具调用接连不断时巡检抢不到设备，
             // 等不到它来重启
@@ -1103,6 +1105,10 @@ impl Daemon {
                     data = Some(elements);
                     text
                 }),
+            Request::ElementAt { x, y } => self.element_at(g, x, y).await.map(|(text, hit)| {
+                data = Some(hit);
+                text
+            }),
             Request::ScrollCollect(ref scan) => {
                 self.scroll_collect(g, scan, || may_continue(&req)).await.map(|(text, collection)| {
                     data = Some(collection);
@@ -1161,11 +1167,10 @@ impl Daemon {
                 self.swipe(g, crate::tools::Stroke { from, to, seconds, hold }, view, watched, sensitive.into_cleared())
                     .await
             }
-            Request::TypeText { text, submit } => self.type_text(g, &text, submit, &mut outcome.field_verified).await,
+            Request::TypeText { text, submit } => self.type_text(g, &text, submit, &mut outcome).await,
             Request::ReplaceText { text, submit } => {
-                Box::pin(self.replace_text(g, &text, submit)).await.map(|(message, delivery)| {
+                Box::pin(self.replace_text(g, &text, submit, &mut outcome)).await.map(|(message, delivery)| {
                     outcome.delivery = Some(delivery);
-                    outcome.field_verified = Some(true);
                     message
                 })
             }
@@ -1332,6 +1337,7 @@ pub(super) fn lane(req: &Request) -> Lane {
         | Request::MjpegStream
         | Request::Screenshot { .. }
         | Request::ListElements { .. }
+        | Request::ElementAt { .. }
         | Request::Tap { .. }
         | Request::TapSequence { .. }
         | Request::ScrollCollect(_)
@@ -1655,7 +1661,10 @@ pub(super) fn check_request(req: &Request) -> Result<(), String> {
                 MAX_WAIT_MS / 1000
             ));
         }
-        Request::Touch { x, y, .. } | Request::Tap { x, y, .. } | Request::LongPress { x, y, .. }
+        Request::Touch { x, y, .. }
+        | Request::Tap { x, y, .. }
+        | Request::LongPress { x, y, .. }
+        | Request::ElementAt { x, y }
             if !x.is_finite() || !y.is_finite() =>
         {
             return Err(ictl_l10n::tr!("x、y 要是有效的数", "x and y must be valid numbers").into());

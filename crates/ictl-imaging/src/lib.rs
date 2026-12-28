@@ -3,7 +3,7 @@
 use std::io::Cursor;
 
 use ictl_types::{ImageGeometry, ImageRegion, ScreenSize};
-use image::{DynamicImage, codecs::jpeg::JpegEncoder, imageops::FilterType};
+use image::{DynamicImage, GenericImageView, codecs::jpeg::JpegEncoder, imageops::FilterType};
 
 mod overlay;
 pub use overlay::OverlayOptions;
@@ -125,6 +125,33 @@ fn fill_rgb_row(color: png::ColorType, src: &[u8], dst: &mut [u8], w: usize) -> 
     Ok(())
 }
 
+#[inline]
+fn color_bpp(color: png::ColorType) -> Option<usize> {
+    match color {
+        png::ColorType::Grayscale => Some(1),
+        png::ColorType::GrayscaleAlpha => Some(2),
+        png::ColorType::Rgb => Some(3),
+        png::ColorType::Rgba => Some(4),
+        _ => None,
+    }
+}
+
+fn fill_rgb_row_slice(
+    color: png::ColorType,
+    src: &[u8],
+    x_start: usize,
+    cw: usize,
+    dst: &mut [u8],
+) -> Result<(), String> {
+    let bpp = color_bpp(color).ok_or_else(|| decode_err(format!("unexpected PNG color type {color:?}")))?;
+    let byte_start = x_start * bpp;
+    let byte_end = (x_start + cw) * bpp;
+    if src.len() < byte_end {
+        return Err(decode_err("truncated PNG row"));
+    }
+    fill_rgb_row(color, &src[byte_start..byte_end], dst, cw)
+}
+
 fn sample_luma_row(
     color: png::ColorType,
     src: &[u8],
@@ -177,12 +204,25 @@ type DecodedPng = (DynamicImage, Option<Vec<u8>>);
 struct StreamingPng<'a> {
     reader: png::Reader<Cursor<&'a [u8]>>,
     color: png::ColorType,
+    bpp: usize,
     w: u32,
     h: u32,
 }
 
+impl StreamingPng<'_> {
+    #[inline]
+    fn read_row_into(&mut self, buf: &mut [u8]) -> Result<(), String> {
+        match self.reader.read_row(buf) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(decode_err("unexpected end of PNG rows")),
+            Err(e) => Err(decode_err(e)),
+        }
+    }
+}
+
 /// Validates and opens a non-interlaced PNG with `STRIP_16 | EXPAND` into an 8-bit row reader.
-/// Returns `None` for non-PNG, interlaced, or unsupported color/depth inputs so callers fall back to `image`.
+/// Returns `None` for non-PNG, interlaced, partial-subframe APNG, or unsupported color/depth inputs
+/// so callers fall back to `image`.
 fn open_streaming_png(bytes: &[u8]) -> Option<Result<StreamingPng<'_>, String>> {
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
@@ -197,30 +237,24 @@ fn open_streaming_png(bytes: &[u8]) -> Option<Result<StreamingPng<'_>, String>> 
         return None;
     }
     let (color, depth) = reader.output_color_type();
-    if depth != png::BitDepth::Eight
-        || !matches!(
-            color,
-            png::ColorType::Rgb | png::ColorType::Rgba | png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha
-        )
-    {
-        return None;
-    }
+    let bpp = if depth == png::BitDepth::Eight { color_bpp(color)? } else { return None };
     let (w, h) = (reader.info().width, reader.info().height);
     if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_DECODE_PIXELS {
         return Some(Err(decode_err(format!("invalid PNG dimensions {w}x{h}"))));
     }
-    Some(Ok(StreamingPng { reader, color, w, h }))
+    if reader.info().frame_control.is_some_and(|fc| fc.width != w || fc.height != h) {
+        return None;
+    }
+    if reader.output_line_size(w) != Some(w as usize * bpp) {
+        return None;
+    }
+    Some(Ok(StreamingPng { reader, color, bpp, w, h }))
 }
 
-/// Streams a non-interlaced PNG row-by-row with `STRIP_16 | EXPAND` directly into an 8-bit RGB buffer
-/// (plus an optional 48×104 grayscale thumbnail in the same pass), avoiding the ~29 MB intermediate RGBA16 frame
-/// allocated by `image::load_from_memory` on iOS 16-bit screenshots. Returns `None` for non-PNG or interlaced inputs
-/// so the caller falls back to `image::load_from_memory`.
-fn decode_png_streaming(bytes: &[u8], with_thumb: bool) -> Option<Result<DecodedPng, String>> {
-    let StreamingPng { mut reader, color, w, h } = match open_streaming_png(bytes)? {
-        Ok(p) => p,
-        Err(e) => return Some(Err(e)),
-    };
+/// Streams an already-opened [`StreamingPng`] row-by-row into an 8-bit RGB buffer (plus an optional
+/// `THUMB_W × THUMB_H` grayscale thumbnail in the same pass).
+fn finish_streaming_rgb8(mut stream: StreamingPng<'_>, with_thumb: bool) -> Result<DecodedPng, String> {
+    let (w, h, color, bpp) = (stream.w, stream.h, stream.color, stream.bpp);
     let (wu, hu) = (w as usize, h as usize);
     let mut rgb = vec![0u8; wu * hu * 3];
     let (tw, th) = (THUMB_W as usize, THUMB_H as usize);
@@ -229,54 +263,78 @@ fn decode_png_streaming(bytes: &[u8], with_thumb: bool) -> Option<Result<Decoded
     let mut thumb = with_thumb.then(|| vec![0u8; tw * th]);
     let mut next_ty = 0usize;
 
-    for y in 0..hu {
-        let row = match reader.next_row() {
-            Ok(Some(r)) => r,
-            Ok(None) => return Some(Err(decode_err("unexpected end of PNG rows"))),
-            Err(e) => return Some(Err(decode_err(e))),
-        };
-        let dst_row = &mut rgb[y * wu * 3..(y + 1) * wu * 3];
-        if let Err(e) = fill_rgb_row(color, row.data(), dst_row, wu) {
-            return Some(Err(e));
-        }
-        if let Some(tbuf) = thumb.as_deref_mut() {
-            while next_ty < th && y_samples[next_ty] == y {
-                let t_row = &mut tbuf[next_ty * tw..(next_ty + 1) * tw];
-                for (&x, out) in x_samples.iter().zip(t_row.iter_mut()) {
-                    let off = x * 3;
-                    *out = rgb_to_luma(dst_row[off], dst_row[off + 1], dst_row[off + 2]);
+    if color == png::ColorType::Rgb {
+        // Direct decode into the destination RGB buffer avoids an intermediate row copy.
+        for y in 0..hu {
+            let dst_row = &mut rgb[y * wu * 3..(y + 1) * wu * 3];
+            stream.read_row_into(dst_row)?;
+            if let Some(tbuf) = thumb.as_deref_mut() {
+                while next_ty < th && y_samples[next_ty] == y {
+                    let t_row = &mut tbuf[next_ty * tw..(next_ty + 1) * tw];
+                    for (&x, out) in x_samples.iter().zip(t_row.iter_mut()) {
+                        let off = x * 3;
+                        *out = rgb_to_luma(dst_row[off], dst_row[off + 1], dst_row[off + 2]);
+                    }
+                    next_ty += 1;
                 }
-                next_ty += 1;
+            }
+        }
+    } else {
+        let mut row_buf = vec![0u8; wu * bpp];
+        for y in 0..hu {
+            stream.read_row_into(&mut row_buf)?;
+            let dst_row = &mut rgb[y * wu * 3..(y + 1) * wu * 3];
+            fill_rgb_row(color, &row_buf, dst_row, wu)?;
+            if let Some(tbuf) = thumb.as_deref_mut() {
+                while next_ty < th && y_samples[next_ty] == y {
+                    let t_row = &mut tbuf[next_ty * tw..(next_ty + 1) * tw];
+                    for (&x, out) in x_samples.iter().zip(t_row.iter_mut()) {
+                        let off = x * 3;
+                        *out = rgb_to_luma(dst_row[off], dst_row[off + 1], dst_row[off + 2]);
+                    }
+                    next_ty += 1;
+                }
             }
         }
     }
     let img = image::RgbImage::from_raw(w, h, rgb).expect("w * h * 3 matches buffer length");
-    Some(Ok((DynamicImage::ImageRgb8(img), thumb)))
+    Ok((DynamicImage::ImageRgb8(img), thumb))
+}
+
+/// Streams a non-interlaced PNG row-by-row with `STRIP_16 | EXPAND` directly into an 8-bit RGB buffer
+/// (plus an optional 48×104 grayscale thumbnail in the same pass), avoiding the ~29 MB intermediate RGBA16 frame
+/// allocated by `image::load_from_memory` on iOS 16-bit screenshots. Returns `None` for non-PNG or interlaced inputs
+/// so the caller falls back to `image::load_from_memory`.
+fn decode_png_streaming(bytes: &[u8], with_thumb: bool) -> Option<Result<DecodedPng, String>> {
+    let stream = match open_streaming_png(bytes)? {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(finish_streaming_rgb8(stream, with_thumb))
 }
 
 /// Computes the `THUMB_W × THUMB_H` grayscale thumbnail from a non-interlaced PNG row-by-row with zero full-frame
 /// allocation (~20 KiB peak instead of ~29 MB).
 fn thumbnail_png_streaming(bytes: &[u8]) -> Option<Result<Vec<u8>, String>> {
-    let StreamingPng { mut reader, color, w, h } = match open_streaming_png(bytes)? {
+    let mut stream = match open_streaming_png(bytes)? {
         Ok(p) => p,
         Err(e) => return Some(Err(e)),
     };
-    let (wu, hu) = (w as usize, h as usize);
+    let (wu, hu, color, bpp) = (stream.w as usize, stream.h as usize, stream.color, stream.bpp);
     let (tw, th) = (THUMB_W as usize, THUMB_H as usize);
     let x_samples: [usize; THUMB_W as usize] = std::array::from_fn(|tx| nearest_sample(tx, tw, wu));
     let y_samples: [usize; THUMB_H as usize] = std::array::from_fn(|ty| nearest_sample(ty, th, hu));
     let mut thumb = vec![0u8; tw * th];
+    let mut row_buf = vec![0u8; wu * bpp];
     let mut next_ty = 0usize;
 
     for y in 0..hu {
-        let row = match reader.next_row() {
-            Ok(Some(r)) => r,
-            Ok(None) => return Some(Err(decode_err("unexpected end of PNG rows"))),
-            Err(e) => return Some(Err(decode_err(e))),
-        };
+        if let Err(e) = stream.read_row_into(&mut row_buf) {
+            return Some(Err(e));
+        }
         while next_ty < th && y_samples[next_ty] == y {
             let t_row = &mut thumb[next_ty * tw..(next_ty + 1) * tw];
-            if let Err(e) = sample_luma_row(color, row.data(), wu, &x_samples, t_row) {
+            if let Err(e) = sample_luma_row(color, &row_buf, wu, &x_samples, t_row) {
                 return Some(Err(e));
             }
             next_ty += 1;
@@ -285,22 +343,238 @@ fn thumbnail_png_streaming(bytes: &[u8]) -> Option<Result<Vec<u8>, String>> {
     Some(Ok(thumb))
 }
 
+#[inline]
+fn exact_box_scale(sw: u32, sh: u32, dst_w: u32, dst_h: u32) -> Option<usize> {
+    if dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    for scale in [3u32, 2, 4] {
+        if dst_w.checked_mul(scale) == Some(sw) && dst_h.checked_mul(scale) == Some(sh) {
+            return Some(scale as usize);
+        }
+    }
+    None
+}
+
+#[inline(always)]
+fn sum_rgb2(p: &[u8; 6]) -> [u16; 3] {
+    [u16::from(p[0]) + u16::from(p[3]), u16::from(p[1]) + u16::from(p[4]), u16::from(p[2]) + u16::from(p[5])]
+}
+
+#[inline(always)]
+fn sum_rgb3(p: &[u8; 9]) -> [u16; 3] {
+    [
+        u16::from(p[0]) + u16::from(p[3]) + u16::from(p[6]),
+        u16::from(p[1]) + u16::from(p[4]) + u16::from(p[7]),
+        u16::from(p[2]) + u16::from(p[5]) + u16::from(p[8]),
+    ]
+}
+
+#[inline(always)]
+fn sum_rgb4(p: &[u8; 12]) -> [u16; 3] {
+    [
+        u16::from(p[0]) + u16::from(p[3]) + u16::from(p[6]) + u16::from(p[9]),
+        u16::from(p[1]) + u16::from(p[4]) + u16::from(p[7]) + u16::from(p[10]),
+        u16::from(p[2]) + u16::from(p[5]) + u16::from(p[8]) + u16::from(p[11]),
+    ]
+}
+
+/// Accumulates one RGB8 or RGBA8 scanline into an L1-resident `dst_w * 3` `u16` box-filter accumulator.
+/// Max per-channel sum for `4×4` is `16 * 255 = 4080`, safely within `u16`.
+/// Device screenshots are only ever RGB or RGBA; grayscale PNGs take the full-frame decode path instead.
+#[inline]
+fn accumulate_scanline_box(color: png::ColorType, scale: usize, src: &[u8], acc: &mut [u16]) {
+    let (acc_px, _) = acc.as_chunks_mut::<3>();
+    match (color, scale) {
+        (png::ColorType::Rgba, 3) => {
+            let (src_px, _) = src.as_chunks::<12>();
+            for (s, a) in src_px.iter().zip(acc_px) {
+                a[0] += u16::from(s[0]) + u16::from(s[4]) + u16::from(s[8]);
+                a[1] += u16::from(s[1]) + u16::from(s[5]) + u16::from(s[9]);
+                a[2] += u16::from(s[2]) + u16::from(s[6]) + u16::from(s[10]);
+            }
+        }
+        (png::ColorType::Rgba, 2) => {
+            let (src_px, _) = src.as_chunks::<8>();
+            for (s, a) in src_px.iter().zip(acc_px) {
+                a[0] += u16::from(s[0]) + u16::from(s[4]);
+                a[1] += u16::from(s[1]) + u16::from(s[5]);
+                a[2] += u16::from(s[2]) + u16::from(s[6]);
+            }
+        }
+        (png::ColorType::Rgba, 4) => {
+            let (src_px, _) = src.as_chunks::<16>();
+            for (s, a) in src_px.iter().zip(acc_px) {
+                a[0] += u16::from(s[0]) + u16::from(s[4]) + u16::from(s[8]) + u16::from(s[12]);
+                a[1] += u16::from(s[1]) + u16::from(s[5]) + u16::from(s[9]) + u16::from(s[13]);
+                a[2] += u16::from(s[2]) + u16::from(s[6]) + u16::from(s[10]) + u16::from(s[14]);
+            }
+        }
+        (png::ColorType::Rgb, 3) => {
+            let (src_px, _) = src.as_chunks::<9>();
+            for (s, a) in src_px.iter().zip(acc_px) {
+                let rgb = sum_rgb3(s);
+                a[0] += rgb[0];
+                a[1] += rgb[1];
+                a[2] += rgb[2];
+            }
+        }
+        (png::ColorType::Rgb, 2) => {
+            let (src_px, _) = src.as_chunks::<6>();
+            for (s, a) in src_px.iter().zip(acc_px) {
+                let rgb = sum_rgb2(s);
+                a[0] += rgb[0];
+                a[1] += rgb[1];
+                a[2] += rgb[2];
+            }
+        }
+        (png::ColorType::Rgb, 4) => {
+            let (src_px, _) = src.as_chunks::<12>();
+            for (s, a) in src_px.iter().zip(acc_px) {
+                let rgb = sum_rgb4(s);
+                a[0] += rgb[0];
+                a[1] += rgb[1];
+                a[2] += rgb[2];
+            }
+        }
+        _ => unreachable!("callers pass RGB/RGBA rows and a scale of 2, 3, or 4 from exact_box_scale"),
+    }
+}
+
+#[inline]
+fn flush_box_acc(scale: usize, acc: &[u16], dst_row: &mut [u8]) {
+    match scale {
+        2 => {
+            for (&sum, d) in acc.iter().zip(dst_row.iter_mut()) {
+                *d = ((sum + 2) >> 2) as u8;
+            }
+        }
+        3 => {
+            for (&sum, d) in acc.iter().zip(dst_row.iter_mut()) {
+                *d = ((u32::from(sum) + 4) / 9) as u8;
+            }
+        }
+        4 => {
+            for (&sum, d) in acc.iter().zip(dst_row.iter_mut()) {
+                *d = ((sum + 8) >> 4) as u8;
+            }
+        }
+        _ => unreachable!("exact_box_scale only returns 2, 3, or 4"),
+    }
+}
+
+/// Fused single-pass streaming PNG decode + exact 2×/3×/4× box downscale + motion thumbnail.
+/// Avoids allocating the full-resolution ~11 MB RGB8 buffer on Retina full-screen screenshots
+/// when the caller doesn't need to retain the full-res decoded frame.
+fn stream_downscale_box_with_thumb(
+    mut stream: StreamingPng<'_>,
+    dst_w: u32,
+    dst_h: u32,
+    scale: usize,
+) -> Result<(image::RgbImage, Vec<u8>), String> {
+    let (wu, hu, color, bpp) = (stream.w as usize, stream.h as usize, stream.color, stream.bpp);
+    let (dw, dh) = (dst_w as usize, dst_h as usize);
+    let (tw, th) = (THUMB_W as usize, THUMB_H as usize);
+    let x_samples: [usize; THUMB_W as usize] = std::array::from_fn(|tx| nearest_sample(tx, tw, wu));
+    let y_samples: [usize; THUMB_H as usize] = std::array::from_fn(|ty| nearest_sample(ty, th, hu));
+
+    let mut out = vec![0u8; dw * dh * 3];
+    let mut acc = vec![0u16; dw * 3];
+    let mut row_buf = vec![0u8; wu * bpp];
+    let mut thumb = vec![0u8; tw * th];
+    let mut next_ty = 0usize;
+
+    for dy in 0..dh {
+        acc.fill(0);
+        let sy0 = dy * scale;
+        for ky in 0..scale {
+            let y = sy0 + ky;
+            stream.read_row_into(&mut row_buf)?;
+            accumulate_scanline_box(color, scale, &row_buf, &mut acc);
+            while next_ty < th && y_samples[next_ty] == y {
+                let t_row = &mut thumb[next_ty * tw..(next_ty + 1) * tw];
+                sample_luma_row(color, &row_buf, wu, &x_samples, t_row)?;
+                next_ty += 1;
+            }
+        }
+        let dst_row = &mut out[dy * dw * 3..(dy + 1) * dw * 3];
+        flush_box_acc(scale, &acc, dst_row);
+    }
+
+    let img = image::RgbImage::from_raw(dst_w, dst_h, out).expect("dst_w * dst_h * 3 matches buffer");
+    Ok((img, thumb))
+}
+
+/// Streams a PNG directly into only the cropped `[cx..cx+cw, cy..cy+ch)` RGB8 buffer plus the
+/// full-screen motion thumbnail, avoiding a ~11 MB full-resolution allocation on region zoom.
+fn stream_crop_with_thumb(
+    mut stream: StreamingPng<'_>,
+    crop: (u32, u32, u32, u32),
+) -> Result<(image::RgbImage, Vec<u8>), String> {
+    let (wu, hu, color, bpp) = (stream.w as usize, stream.h as usize, stream.color, stream.bpp);
+    let (cx, cy, cw, ch) = (crop.0 as usize, crop.1 as usize, crop.2 as usize, crop.3 as usize);
+    let cy_end = cy + ch;
+    let (tw, th) = (THUMB_W as usize, THUMB_H as usize);
+    let x_samples: [usize; THUMB_W as usize] = std::array::from_fn(|tx| nearest_sample(tx, tw, wu));
+    let y_samples: [usize; THUMB_H as usize] = std::array::from_fn(|ty| nearest_sample(ty, th, hu));
+
+    let mut out = vec![0u8; cw * ch * 3];
+    let mut row_buf = vec![0u8; wu * bpp];
+    let mut thumb = vec![0u8; tw * th];
+    let mut next_ty = 0usize;
+
+    for y in 0..hu {
+        stream.read_row_into(&mut row_buf)?;
+        if y >= cy && y < cy_end {
+            let dy = y - cy;
+            let dst_row = &mut out[dy * cw * 3..(dy + 1) * cw * 3];
+            fill_rgb_row_slice(color, &row_buf, cx, cw, dst_row)?;
+        }
+        while next_ty < th && y_samples[next_ty] == y {
+            let t_row = &mut thumb[next_ty * tw..(next_ty + 1) * tw];
+            sample_luma_row(color, &row_buf, wu, &x_samples, t_row)?;
+            next_ty += 1;
+        }
+    }
+
+    let img = image::RgbImage::from_raw(crop.2, crop.3, out).expect("cw * ch * 3 matches buffer");
+    Ok((img, thumb))
+}
+
+fn decode_fallback(bytes: &[u8]) -> Result<DynamicImage, String> {
+    let img = image::load_from_memory(bytes).map_err(decode_err)?;
+    Ok(DynamicImage::ImageRgb8(img.into_rgb8()))
+}
+
+fn decode_with_thumb_fallback(bytes: &[u8]) -> Result<(DecodedImage, Vec<u8>), String> {
+    let img = decode_fallback(bytes)?;
+    let thumb = thumb_of(&img);
+    Ok((DecodedImage(img), thumb))
+}
+
 /// 解码后马上转成 8 位 RGB：设备截图是 16 位 RGBA（1290×2796 解出来约 29MB），流式 `STRIP_16` 直接解成
 /// RGB8（~10.8MB），避免峰值翻倍；JPEG 本来也不要 alpha
+#[cfg(test)]
 fn decode(png: &[u8]) -> Result<DynamicImage, String> {
     if let Some(res) = decode_png_streaming(png, false) {
         return res.map(|(img, _)| img);
     }
-    let img = image::load_from_memory(png).map_err(decode_err)?;
-    Ok(DynamicImage::ImageRgb8(img.into_rgb8()))
+    decode_fallback(png)
 }
 
-fn jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
-    let mut out = Cursor::new(Vec::new());
+/// Encodes any concrete RGB8 view (`&RgbImage` or `&SubImage<&RgbImage>`) directly into a
+/// pre-sized `Vec<u8>`, bypassing `DynamicImage::get_pixel` enum dispatch and `Cursor` reallocations.
+fn jpeg_rgb_view<I>(img: &I, quality: u8) -> Result<Vec<u8>, String>
+where
+    I: GenericImageView<Pixel = image::Rgb<u8>>,
+{
+    // Pre-size output buffer to avoid repeated Vec growth during bit-level writes.
+    let cap = ((img.width() as usize).saturating_mul(img.height() as usize) / 4).max(16 * 1024);
+    let mut out = Vec::with_capacity(cap);
     JpegEncoder::new_with_quality(&mut out, quality)
         .encode_image(img)
         .map_err(|e| ictl_l10n::trf!("JPEG 编码失败：{e}", "JPEG encoding failed: {e}"))?;
-    Ok(out.into_inner())
+    Ok(out)
 }
 
 /// 缩小用三角滤波（3:1 缩小足够清晰，比 Lanczos3 快几倍）；放大小区域用 CatmullRom 保住文字边缘
@@ -308,57 +582,44 @@ fn filter_for(from: (u32, u32), to: (u32, u32)) -> FilterType {
     if to.0 > from.0 || to.1 > from.1 { FilterType::CatmullRom } else { FilterType::Triangle }
 }
 
-/// Fast RGB8 resize: exact 2×/3×/4× integer downscales (every Retina iPhone @3x and iPad @2x full-screen screenshot)
-/// use an integer box-average loop that auto-vectorizes cleanly; fractional scales and upscales delegate to `image`.
-fn resize_rgb8_fast(src: &image::RgbImage, dst_w: u32, dst_h: u32) -> DynamicImage {
-    let (sw, sh) = src.dimensions();
-    if sw == dst_w && sh == dst_h {
-        return DynamicImage::ImageRgb8(src.clone());
-    }
-    if dst_w > 0 && dst_h > 0 {
-        for scale in 2u32..=4 {
-            if sw == dst_w.saturating_mul(scale) && sh == dst_h.saturating_mul(scale) {
-                let s = scale as usize;
-                let area = (s * s) as u32;
-                let half = area / 2;
-                let src_stride = sw as usize * 3;
-                let src_raw = src.as_raw();
-                let mut out = vec![0u8; dst_w as usize * dst_h as usize * 3];
-                for dy in 0..dst_h as usize {
-                    let sy0 = dy * s;
-                    let dst_row = &mut out[dy * dst_w as usize * 3..(dy + 1) * dst_w as usize * 3];
-                    for dx in 0..dst_w as usize {
-                        let sx0 = dx * s * 3;
-                        let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
-                        for ky in 0..s {
-                            let row = &src_raw[(sy0 + ky) * src_stride + sx0..];
-                            for kx in 0..s {
-                                let off = kx * 3;
-                                r += u32::from(row[off]);
-                                g += u32::from(row[off + 1]);
-                                b += u32::from(row[off + 2]);
-                            }
-                        }
-                        let doff = dx * 3;
-                        dst_row[doff] = ((r + half) / area) as u8;
-                        dst_row[doff + 1] = ((g + half) / area) as u8;
-                        dst_row[doff + 2] = ((b + half) / area) as u8;
-                    }
-                }
-                return DynamicImage::ImageRgb8(
-                    image::RgbImage::from_raw(dst_w, dst_h, out).expect("dst_w * dst_h * 3 matches buffer"),
-                );
-            }
+/// Exact 2×/3×/4× box-average downscale of an RGB8 buffer (or sub-rectangle starting at `(cx, cy)`).
+/// Shares the per-scanline accumulator with the streaming path; `scale` comes from [`exact_box_scale`].
+fn downscale_rgb8_box_subrect(
+    src_raw: &[u8],
+    src_stride: usize,
+    cx: u32,
+    cy: u32,
+    dst_w: u32,
+    dst_h: u32,
+    scale: usize,
+) -> image::RgbImage {
+    let (dw, dh) = (dst_w as usize, dst_h as usize);
+    let (x_off, y0) = (cx as usize * 3, cy as usize);
+    let row_bytes = dw * scale * 3;
+    let mut out = vec![0u8; dw * dh * 3];
+    let mut acc = vec![0u16; dw * 3];
+    for (dy, dst_row) in out.chunks_exact_mut(dw * 3).enumerate() {
+        acc.fill(0);
+        for sy in y0 + dy * scale..y0 + (dy + 1) * scale {
+            let start = sy * src_stride + x_off;
+            accumulate_scanline_box(png::ColorType::Rgb, scale, &src_raw[start..start + row_bytes], &mut acc);
         }
+        flush_box_acc(scale, &acc, dst_row);
     }
-    DynamicImage::ImageRgb8(image::imageops::resize(src, dst_w, dst_h, filter_for((sw, sh), (dst_w, dst_h))))
+    image::RgbImage::from_raw(dst_w, dst_h, out).expect("dst_w * dst_h * 3 matches buffer")
 }
 
-fn resize_fast(img: &DynamicImage, dst_w: u32, dst_h: u32) -> DynamicImage {
-    match img {
-        DynamicImage::ImageRgb8(rgb) => resize_rgb8_fast(rgb, dst_w, dst_h),
-        other => other.resize_exact(dst_w, dst_h, filter_for((other.width(), other.height()), (dst_w, dst_h))),
+/// Fast RGB8 resize: exact 2×/3×/4× integer downscales (every Retina iPhone @3x and iPad @2x full-screen screenshot)
+/// use the integer box-average accumulator; fractional scales and upscales delegate to `image`.
+fn resize_rgb8_fast(src: &image::RgbImage, dst_w: u32, dst_h: u32) -> image::RgbImage {
+    let (sw, sh) = src.dimensions();
+    if sw == dst_w && sh == dst_h {
+        return src.clone();
     }
+    if let Some(scale) = exact_box_scale(sw, sh, dst_w, dst_h) {
+        return downscale_rgb8_box_subrect(src.as_raw(), sw as usize * 3, 0, 0, dst_w, dst_h, scale);
+    }
+    image::imageops::resize(src, dst_w, dst_h, filter_for((sw, sh), (dst_w, dst_h)))
 }
 
 /// 画面「指纹」：缩成 THUMB_W×THUMB_H 的灰度图。用来判断没有元素树的界面（游戏、地图）动画是否停了
@@ -380,14 +641,89 @@ pub fn decode_with_thumb(png: &[u8]) -> Result<(DecodedImage, Vec<u8>), String> 
         let (img, thumb) = res?;
         return Ok((DecodedImage(img), thumb.expect("requested thumbnail")));
     }
-    let img = decode(png)?;
-    let thumb = thumb_of(&img);
-    Ok((DecodedImage(img), thumb))
+    decode_with_thumb_fallback(png)
 }
 
 fn thumb_of(img: &DynamicImage) -> Vec<u8> {
     // 最近邻足够：只比较前后两帧，不看画质；比三角滤波快一个数量级
     img.resize_exact(THUMB_W, THUMB_H, FilterType::Nearest).into_luma8().into_raw()
+}
+
+/// Encodes the final-size image. Requested guides are drawn on a copy, so callers can pass borrowed views and the
+/// default path stays copy-free and byte-identical.
+fn encode_answer<I>(
+    img: &I,
+    quality: u8,
+    mut caption: String,
+    geometry: ImageGeometry,
+    opts: OverlayOptions,
+) -> Result<(Vec<u8>, String, ImageGeometry), String>
+where
+    I: GenericImageView<Pixel = image::Rgb<u8>>,
+{
+    if opts.is_empty() {
+        return Ok((jpeg_rgb_view(img, quality)?, caption, geometry));
+    }
+    let mut drawn = image::RgbImage::from_fn(img.width(), img.height(), |x, y| img.get_pixel(x, y));
+    let applied = overlay::apply_overlays(&mut drawn, &geometry, opts);
+    if let Some(step) = applied.grid_step {
+        caption.push_str(&ictl_l10n::trf!(";网格步长 {} 点", "; {} pt grid", fmt_g(step)));
+    }
+    if let Some((tx, ty)) = applied.marked_tap {
+        caption.push_str(&ictl_l10n::trf!(";上次落点 ({},{})", "; last tap ({},{})", fmt_g(tx), fmt_g(ty)));
+    }
+    Ok((jpeg_rgb_view(&drawn, quality)?, caption, geometry))
+}
+
+/// `img` is already at its point size
+fn full_screen_answer<I>(img: &I, via: &str, opts: OverlayOptions) -> Result<(Vec<u8>, String, ImageGeometry), String>
+where
+    I: GenericImageView<Pixel = image::Rgb<u8>>,
+{
+    let (w, h) = img.dimensions();
+    let geometry = ImageGeometry {
+        width: w,
+        height: h,
+        point_width: f64::from(w),
+        point_height: f64::from(h),
+        region: ImageRegion { x: 0.0, y: 0.0, width: f64::from(w), height: f64::from(h) },
+        coordinate_scale: 1.0,
+    };
+    let caption = ictl_l10n::trf!(
+        "{w}x{h} 点,图像像素即点坐标(经 {via})",
+        "{w}x{h} points, image pixels are point coordinates (via {via})"
+    );
+    encode_answer(img, 80, caption, geometry, opts)
+}
+
+/// `img` is the crop, already at `p.out`; `points` is the whole screen's size
+fn region_answer<I>(
+    img: &I,
+    points: (u32, u32),
+    p: &ZoomPlan,
+    via: &str,
+    opts: OverlayOptions,
+) -> Result<(Vec<u8>, String, ImageGeometry), String>
+where
+    I: GenericImageView<Pixel = image::Rgb<u8>>,
+{
+    let (x1, y1, rw, rh) = p.region;
+    let (x, y, z) = (fmt_g(x1), fmt_g(y1), fmt_3g(p.zoom));
+    let caption = ictl_l10n::trf!(
+        "区域 ({x},{y}) 起 {}x{} 点,放大 {z} 倍;图中像素 (u,v) 对应屏幕点 ({x}+u/{z}, {y}+v/{z})(经 {via})",
+        "Region from ({x},{y}), {}x{} points, zoomed {z}x; image pixel (u,v) is screen point ({x}+u/{z}, {y}+v/{z}) (via {via})",
+        fmt_g(rw),
+        fmt_g(rh)
+    );
+    let geometry = ImageGeometry {
+        width: p.out.0,
+        height: p.out.1,
+        point_width: f64::from(points.0),
+        point_height: f64::from(points.1),
+        region: ImageRegion { x: x1, y: y1, width: rw, height: rh },
+        coordinate_scale: p.zoom,
+    };
+    encode_answer(img, 90, caption, geometry, opts)
 }
 
 /// 截图工具的回答（整屏缩放到点尺寸或区域放大）、结构化几何信息和整屏指纹，只解码一次。
@@ -410,7 +746,37 @@ pub fn answer_with_options(
     via: &str,
     opts: OverlayOptions,
 ) -> Result<(Vec<u8>, String, ImageGeometry, Vec<u8>), String> {
-    let (img, thumb) = decode_with_thumb(png)?;
+    if let Some(open) = open_streaming_png(png) {
+        let stream = open?;
+        match rect {
+            None => {
+                let (w, h) = oriented(stream.w, stream.h, screen);
+                if let Some(scale) = exact_box_scale(stream.w, stream.h, w, h)
+                    && matches!(stream.color, png::ColorType::Rgb | png::ColorType::Rgba)
+                {
+                    let (scaled, thumb) = stream_downscale_box_with_thumb(stream, w, h, scale)?;
+                    let (jpeg, caption, geometry) = full_screen_answer(&scaled, via, opts)?;
+                    return Ok((jpeg, caption, geometry, thumb));
+                }
+                let (img, thumb) = finish_streaming_rgb8(stream, true)?;
+                let (jpeg, caption, geometry) = full_screen_of(&img, screen, via, opts)?;
+                return Ok((jpeg, caption, geometry, thumb.expect("requested thumbnail")));
+            }
+            Some(r) => {
+                let (pw, ph) = oriented(stream.w, stream.h, screen);
+                let p = plan_zoom(stream.w, stream.h, screen, r.0, r.1, r.2, r.3)?;
+                let (crop, thumb) = stream_crop_with_thumb(stream, p.crop)?;
+                let (jpeg, caption, geometry) = if p.out == (p.crop.2, p.crop.3) {
+                    region_answer(&crop, (pw, ph), &p, via, opts)?
+                } else {
+                    let resized = resize_rgb8_fast(&crop, p.out.0, p.out.1);
+                    region_answer(&resized, (pw, ph), &p, via, opts)?
+                };
+                return Ok((jpeg, caption, geometry, thumb));
+            }
+        }
+    }
+    let (img, thumb) = decode_with_thumb_fallback(png)?;
     let (jpeg, caption, geometry) = answer_decoded_with_options(&img, screen, rect, via, opts)?;
     Ok((jpeg, caption, geometry, thumb))
 }
@@ -453,7 +819,8 @@ fn thumb_diff(a: &[u8], b: &[u8]) -> f64 {
     if a.len() != b.len() || a.is_empty() {
         return 255.0;
     }
-    a.iter().zip(b).map(|(x, y)| f64::from(x.abs_diff(*y))).sum::<f64>() / a.len() as f64
+    let sum: u64 = a.iter().zip(b).map(|(&x, &y)| u64::from(x.abs_diff(y))).sum();
+    sum as f64 / a.len() as f64
 }
 
 /// 两帧之间的变化：整体平均差，和变化最大的一小块（8×8 像素，约 70×70 点）的平均差。
@@ -482,25 +849,44 @@ pub fn mostly_blank(thumb: &[u8]) -> bool {
 }
 
 pub fn thumb_motion(a: &[u8], b: &[u8]) -> Motion {
-    let mean = thumb_diff(a, b);
-    if a.len() != b.len() || a.len() != (THUMB_W * THUMB_H) as usize {
+    const W: usize = THUMB_W as usize;
+    const H: usize = THUMB_H as usize;
+    const LEN: usize = W * H;
+    const TILES_X: usize = W / TILE;
+    const BAND_BYTES: usize = W * TILE;
+    const _: () = assert!(W.is_multiple_of(TILE) && H.is_multiple_of(TILE));
+
+    if a.len() != b.len() || a.len() != LEN {
+        let mean = thumb_diff(a, b);
         return Motion { mean, max_tile: mean };
     }
-    let (w, h) = (THUMB_W as usize, THUMB_H as usize);
-    let mut max_tile = 0f64;
-    for ty in (0..h).step_by(TILE) {
-        for tx in (0..w).step_by(TILE) {
-            let (mut sum, mut n) = (0u32, 0u32);
-            for y in ty..(ty + TILE).min(h) {
-                for x in tx..(tx + TILE).min(w) {
-                    sum += u32::from(a[y * w + x].abs_diff(b[y * w + x]));
-                    n += 1;
+    let mut total_sum = 0u32;
+    let mut max_tile_sum = 0u32;
+    let (a_bands, _) = a.as_chunks::<BAND_BYTES>();
+    let (b_bands, _) = b.as_chunks::<BAND_BYTES>();
+    for (ab, bb) in a_bands.iter().zip(b_bands) {
+        let mut tile_sums = [0u32; TILES_X];
+        let (a_rows, _) = ab.as_chunks::<W>();
+        let (b_rows, _) = bb.as_chunks::<W>();
+        for (ar, br) in a_rows.iter().zip(b_rows) {
+            let (ac, _) = ar.as_chunks::<TILE>();
+            let (bc, _) = br.as_chunks::<TILE>();
+            for ((ca, cb), sum) in ac.iter().zip(bc).zip(&mut tile_sums) {
+                let mut s = 0u32;
+                for i in 0..TILE {
+                    s += u32::from(ca[i].abs_diff(cb[i]));
                 }
+                *sum += s;
             }
-            max_tile = max_tile.max(f64::from(sum) / f64::from(n));
+        }
+        for s in tile_sums {
+            total_sum += s;
+            if s > max_tile_sum {
+                max_tile_sum = s;
+            }
         }
     }
-    Motion { mean, max_tile }
+    Motion { mean: f64::from(total_sum) / LEN as f64, max_tile: f64::from(max_tile_sum) / (TILE * TILE) as f64 }
 }
 
 /// 整屏缩放到点尺寸：图像像素即点坐标。返回 (jpeg, 说明文字)
@@ -510,33 +896,6 @@ fn full_screen(png: &[u8], screen: ScreenSize, via: &str) -> Result<(Vec<u8>, St
     Ok((jpeg, caption))
 }
 
-fn append_overlay_caption(caption: &mut String, applied: overlay::OverlayApplied) {
-    if let Some(step) = applied.grid_step {
-        caption.push_str(&ictl_l10n::trf!(";网格步长 {} 点", "; {} pt grid", fmt_g(step)));
-    }
-    if let Some((tx, ty)) = applied.marked_tap {
-        caption.push_str(&ictl_l10n::trf!(";上次落点 ({},{})", "; last tap ({},{})", fmt_g(tx), fmt_g(ty)));
-    }
-}
-
-fn apply_image_overlays(
-    img: &mut DynamicImage,
-    geometry: &ImageGeometry,
-    opts: OverlayOptions,
-) -> overlay::OverlayApplied {
-    if opts.is_empty() {
-        return overlay::OverlayApplied::default();
-    }
-    if let DynamicImage::ImageRgb8(rgb) = img {
-        overlay::apply_overlays(rgb, geometry, opts)
-    } else {
-        let mut rgb = img.to_rgb8();
-        let applied = overlay::apply_overlays(&mut rgb, geometry, opts);
-        *img = DynamicImage::ImageRgb8(rgb);
-        applied
-    }
-}
-
 fn full_screen_of(
     img: &DynamicImage,
     screen: ScreenSize,
@@ -544,23 +903,20 @@ fn full_screen_of(
     opts: OverlayOptions,
 ) -> Result<(Vec<u8>, String, ImageGeometry), String> {
     let (w, h) = oriented(img.width(), img.height(), screen);
-    let geometry = ImageGeometry {
-        width: w,
-        height: h,
-        point_width: f64::from(w),
-        point_height: f64::from(h),
-        region: ImageRegion { x: 0.0, y: 0.0, width: f64::from(w), height: f64::from(h) },
-        coordinate_scale: 1.0,
-    };
-    let mut resized = resize_fast(img, w, h);
-    let applied = apply_image_overlays(&mut resized, &geometry, opts);
-    let out = jpeg(&resized, 80)?;
-    let mut caption = ictl_l10n::trf!(
-        "{w}x{h} 点,图像像素即点坐标(经 {via})",
-        "{w}x{h} points, image pixels are point coordinates (via {via})"
-    );
-    append_overlay_caption(&mut caption, applied);
-    Ok((out, caption, geometry))
+    match img {
+        DynamicImage::ImageRgb8(rgb) => {
+            if rgb.dimensions() == (w, h) {
+                full_screen_answer(rgb, via, opts)
+            } else {
+                let resized = resize_rgb8_fast(rgb, w, h);
+                full_screen_answer(&resized, via, opts)
+            }
+        }
+        other => {
+            let rgb = other.resize_exact(w, h, filter_for((other.width(), other.height()), (w, h))).into_rgb8();
+            full_screen_answer(&rgb, via, opts)
+        }
+    }
 }
 
 /// 区域放大的几何计算（纯函数）：裁剪框（原图像素）、输出尺寸、放大倍数、裁剪后的点区域
@@ -635,32 +991,28 @@ fn region_of(
     let (pw, ph) = oriented(img.width(), img.height(), screen);
     let p = plan_zoom(img.width(), img.height(), screen, rect.0, rect.1, rect.2, rect.3)?;
     let (cx, cy, cw, ch) = p.crop;
-    let mut crop = img.crop_imm(cx, cy, cw, ch);
-    if !matches!(crop, DynamicImage::ImageRgb8(_)) {
-        crop = DynamicImage::ImageRgb8(crop.into_rgb8());
+    if let DynamicImage::ImageRgb8(rgb) = img {
+        if p.out == (cw, ch) {
+            let view = rgb.view(cx, cy, cw, ch);
+            region_answer(&*view, (pw, ph), &p, via, opts)
+        } else if let Some(scale) = exact_box_scale(cw, ch, p.out.0, p.out.1) {
+            let resized =
+                downscale_rgb8_box_subrect(rgb.as_raw(), rgb.width() as usize * 3, cx, cy, p.out.0, p.out.1, scale);
+            region_answer(&resized, (pw, ph), &p, via, opts)
+        } else {
+            let view = rgb.view(cx, cy, cw, ch);
+            let resized = image::imageops::resize(&*view, p.out.0, p.out.1, filter_for((cw, ch), p.out));
+            region_answer(&resized, (pw, ph), &p, via, opts)
+        }
+    } else {
+        let crop = img.crop_imm(cx, cy, cw, ch).into_rgb8();
+        if p.out == (cw, ch) {
+            region_answer(&crop, (pw, ph), &p, via, opts)
+        } else {
+            let resized = resize_rgb8_fast(&crop, p.out.0, p.out.1);
+            region_answer(&resized, (pw, ph), &p, via, opts)
+        }
     }
-    if p.out != (cw, ch) {
-        crop = resize_fast(&crop, p.out.0, p.out.1);
-    }
-    let (x1, y1, rw, rh) = p.region;
-    let (x, y, z) = (fmt_g(x1), fmt_g(y1), fmt_3g(p.zoom));
-    let mut caption = ictl_l10n::trf!(
-        "区域 ({x},{y}) 起 {}x{} 点,放大 {z} 倍;图中像素 (u,v) 对应屏幕点 ({x}+u/{z}, {y}+v/{z})(经 {via})",
-        "Region from ({x},{y}), {}x{} points, zoomed {z}x; image pixel (u,v) is screen point ({x}+u/{z}, {y}+v/{z}) (via {via})",
-        fmt_g(rw),
-        fmt_g(rh)
-    );
-    let geometry = ImageGeometry {
-        width: p.out.0,
-        height: p.out.1,
-        point_width: f64::from(pw),
-        point_height: f64::from(ph),
-        region: ImageRegion { x: x1, y: y1, width: rw, height: rh },
-        coordinate_scale: p.zoom,
-    };
-    let applied = apply_image_overlays(&mut crop, &geometry, opts);
-    append_overlay_caption(&mut caption, applied);
-    Ok((jpeg(&crop, 90)?, caption, geometry))
 }
 
 /// 读取 PNG 尺寸（只读文件头，不解码像素）
@@ -1181,5 +1533,357 @@ mod tests {
         });
         assert_eq!(nan_j, base_j);
         assert_eq!(nan_cap, base_cap);
+    }
+
+    fn encode_png_with(
+        w: u32,
+        h: u32,
+        color: png::ColorType,
+        depth: png::BitDepth,
+        data: &[u8],
+        palette: Option<&[u8]>,
+        trns: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(color);
+        enc.set_depth(depth);
+        if let Some(p) = palette {
+            enc.set_palette(p);
+        }
+        if let Some(t) = trns {
+            enc.set_trns(t);
+        }
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(data).unwrap();
+        drop(writer);
+        out
+    }
+
+    /// Reference box downscaler matching pre-optimization integer math for independent verification.
+    fn reference_box_downscale(src: &image::RgbImage, dst_w: u32, dst_h: u32, scale: usize) -> image::RgbImage {
+        let area = (scale * scale) as u32;
+        let half = area / 2;
+        image::RgbImage::from_fn(dst_w, dst_h, |dx, dy| {
+            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+            for ky in 0..scale as u32 {
+                for kx in 0..scale as u32 {
+                    let p = src.get_pixel(dx * scale as u32 + kx, dy * scale as u32 + ky).0;
+                    r += u32::from(p[0]);
+                    g += u32::from(p[1]);
+                    b += u32::from(p[2]);
+                }
+            }
+            image::Rgb([((r + half) / area) as u8, ((g + half) / area) as u8, ((b + half) / area) as u8])
+        })
+    }
+
+    #[test]
+    fn fused_streaming_answer_matches_decoded_across_color_types_depths_and_scales() {
+        // Test 1x, 2x, 3x, 4x, fractional, and landscape dimensions across all streaming color types.
+        let cases: &[(u32, u32, ScreenSize)] = &[
+            (24, 36, ScreenSize { width: 24.0, height: 36.0 }),  // 1x
+            (48, 72, ScreenSize { width: 24.0, height: 36.0 }),  // 2x
+            (72, 108, ScreenSize { width: 24.0, height: 36.0 }), // 3x
+            (96, 144, ScreenSize { width: 24.0, height: 36.0 }), // 4x
+            (60, 90, ScreenSize { width: 24.0, height: 36.0 }),  // 2.5x fractional
+            (108, 72, ScreenSize { width: 24.0, height: 36.0 }), // 3x landscape swap
+        ];
+
+        for &(w, h, screen) in cases {
+            let n = (w * h) as usize;
+            let rgb8: Vec<u8> = (0..n)
+                .flat_map(|i| {
+                    let x = (i % w as usize) as u8;
+                    let y = (i / w as usize) as u8;
+                    [x.wrapping_mul(11), y.wrapping_mul(7), x.wrapping_add(y).wrapping_mul(5)]
+                })
+                .collect();
+            let rgba8: Vec<u8> = rgb8.as_chunks::<3>().0.iter().flat_map(|c| [c[0], c[1], c[2], 200]).collect();
+            let gray8: Vec<u8> = (0..n).map(|i| ((i * 19 + 7) % 256) as u8).collect();
+            let graya8: Vec<u8> = gray8.iter().flat_map(|&g| [g, 180]).collect();
+
+            let to16 = |b: &[u8]| -> Vec<u8> { b.iter().flat_map(|&v| [v, v.wrapping_mul(3)]).collect() };
+            let palette: Vec<u8> = (0..=255u8).flat_map(|i| [i, 255 - i, i.wrapping_mul(3)]).collect();
+            let trns: Vec<u8> = (0..16u8).map(|i| i * 16).collect();
+            let indexed: Vec<u8> = (0..n).map(|i| (i * 13 % 256) as u8).collect();
+
+            let pngs: [(&str, Vec<u8>); 10] = [
+                ("rgb8", encode_png_with(w, h, png::ColorType::Rgb, png::BitDepth::Eight, &rgb8, None, None)),
+                ("rgba8", encode_png_with(w, h, png::ColorType::Rgba, png::BitDepth::Eight, &rgba8, None, None)),
+                ("gray8", encode_png_with(w, h, png::ColorType::Grayscale, png::BitDepth::Eight, &gray8, None, None)),
+                (
+                    "graya8",
+                    encode_png_with(w, h, png::ColorType::GrayscaleAlpha, png::BitDepth::Eight, &graya8, None, None),
+                ),
+                ("rgb16", encode_png_with(w, h, png::ColorType::Rgb, png::BitDepth::Sixteen, &to16(&rgb8), None, None)),
+                (
+                    "rgba16",
+                    encode_png_with(w, h, png::ColorType::Rgba, png::BitDepth::Sixteen, &to16(&rgba8), None, None),
+                ),
+                (
+                    "gray16",
+                    encode_png_with(w, h, png::ColorType::Grayscale, png::BitDepth::Sixteen, &to16(&gray8), None, None),
+                ),
+                (
+                    "graya16",
+                    encode_png_with(
+                        w,
+                        h,
+                        png::ColorType::GrayscaleAlpha,
+                        png::BitDepth::Sixteen,
+                        &to16(&graya8),
+                        None,
+                        None,
+                    ),
+                ),
+                (
+                    "indexed",
+                    encode_png_with(
+                        w,
+                        h,
+                        png::ColorType::Indexed,
+                        png::BitDepth::Eight,
+                        &indexed,
+                        Some(&palette),
+                        None,
+                    ),
+                ),
+                (
+                    "indexed_trns",
+                    encode_png_with(
+                        w,
+                        h,
+                        png::ColorType::Indexed,
+                        png::BitDepth::Eight,
+                        &indexed,
+                        Some(&palette),
+                        Some(&trns),
+                    ),
+                ),
+            ];
+
+            for (label, bytes) in &pngs {
+                let (decoded, dec_thumb) = decode_with_thumb(bytes).unwrap();
+                let standalone_thumb = thumbnail(bytes).unwrap();
+                assert_eq!(standalone_thumb, dec_thumb, "{label} {w}x{h} thumbnail mismatch");
+
+                // Full screen: fused streaming path must be byte-exact with decode_with_thumb + answer_decoded.
+                let (j_ans, c_ans, g_ans, t_ans) = answer(bytes, screen, None, "CoreDevice").unwrap();
+                let (j_dec, c_dec, g_dec) = answer_decoded(&decoded, screen, None, "CoreDevice").unwrap();
+                assert_eq!(j_ans, j_dec, "{label} {w}x{h} full jpeg mismatch");
+                assert_eq!(c_ans, c_dec, "{label} {w}x{h} full caption mismatch");
+                assert_eq!(g_ans, g_dec, "{label} {w}x{h} full geometry mismatch");
+                assert_eq!(t_ans, dec_thumb, "{label} {w}x{h} full thumb mismatch");
+
+                // Also cross-check specialized box downscaler against the naive reference for 2x/3x/4x.
+                let (dw, dh) = oriented(w, h, screen);
+                if let Some(scale) = exact_box_scale(w, h, dw, dh)
+                    && let DynamicImage::ImageRgb8(src_rgb) = &decoded.0
+                {
+                    let fast = resize_rgb8_fast(src_rgb, dw, dh);
+                    let expected = reference_box_downscale(src_rgb, dw, dh, scale);
+                    assert_eq!(fast.as_raw(), expected.as_raw(), "{label} {w}x{h} box{scale} pixel mismatch");
+                }
+
+                // Region streaming crop: compare raw cropped RGB pixels & thumbnail across all 60 combinations
+                // directly (avoiding 120 slow 600px debug CatmullRom+JPEG upscales), plus run full end-to-end
+                // region JPEG checks on representative color/depth combinations.
+                let rect = (4.0, 6.0, 12.0, 18.0);
+                let plan = plan_zoom(w, h, screen, rect.0, rect.1, rect.2, rect.3).unwrap();
+                let stream = open_streaming_png(bytes).unwrap().unwrap();
+                let (stream_crop, crop_thumb) = stream_crop_with_thumb(stream, plan.crop).unwrap();
+                let expected_crop = decoded.0.crop_imm(plan.crop.0, plan.crop.1, plan.crop.2, plan.crop.3).into_rgb8();
+                assert_eq!(stream_crop.as_raw(), expected_crop.as_raw(), "{label} {w}x{h} stream crop mismatch");
+                assert_eq!(crop_thumb, dec_thumb, "{label} {w}x{h} stream crop thumb mismatch");
+
+                if (w, h) == (72, 108) && matches!(*label, "rgb8" | "rgba16" | "gray16" | "indexed_trns") {
+                    let (rj_ans, rc_ans, rg_ans, rt_ans) = answer(bytes, screen, Some(rect), "CoreDevice").unwrap();
+                    let (rj_dec, rc_dec, rg_dec) = answer_decoded(&decoded, screen, Some(rect), "CoreDevice").unwrap();
+                    assert_eq!(rj_ans, rj_dec, "{label} {w}x{h} region jpeg mismatch");
+                    assert_eq!(rc_ans, rc_dec, "{label} {w}x{h} region caption mismatch");
+                    assert_eq!(rg_ans, rg_dec, "{label} {w}x{h} region geometry mismatch");
+                    assert_eq!(rt_ans, dec_thumb, "{label} {w}x{h} region thumb mismatch");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn region_zoom_zero_copy_subimage_and_box_subrect_match_reference() {
+        // 1200x1600 image on 400x533 screen (~3x) to exercise all three region_of branches:
+        // 1) 1x crop (p.out == (cw, ch), SubImage direct JPEG)
+        // 2) upscaled crop (long < 600, CatmullRom)
+        // 3) fractional downscale (long > 1200, Triangle)
+        let img = image::RgbImage::from_fn(1200, 1600, |x, y| {
+            image::Rgb([((x * 5 + y) % 256) as u8, ((y * 3) % 256) as u8, ((x ^ y) % 256) as u8])
+        });
+        let mut png_bytes = Vec::new();
+        DynamicImage::ImageRgb8(img.clone())
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let screen = ScreenSize { width: 400.0, height: 533.0 };
+        let (decoded, thumb_dec) = decode_with_thumb(&png_bytes).unwrap();
+
+        for rect in [
+            (40.0, 60.0, 220.0, 250.0), // cw=660, ch=750 -> p.out == (cw, ch), no resize
+            (10.0, 20.0, 40.0, 30.0),   // cw=120, ch=90 -> upscaled to long=600
+            (0.0, 0.0, 400.0, 500.0),   // cw=1200, ch=1501 -> downscaled to long=1200
+        ] {
+            let (j_ans, c_ans, g_ans, t_ans) = answer(&png_bytes, screen, Some(rect), "CoreDevice").unwrap();
+            let (j_dec, c_dec, g_dec) = answer_decoded(&decoded, screen, Some(rect), "CoreDevice").unwrap();
+            assert_eq!(j_ans, j_dec, "rect={rect:?} jpeg mismatch");
+            assert_eq!(c_ans, c_dec, "rect={rect:?} caption mismatch");
+            assert_eq!(g_ans, g_dec, "rect={rect:?} geometry mismatch");
+            assert_eq!(t_ans, thumb_dec, "rect={rect:?} thumb mismatch");
+        }
+
+        // Exact 2x integer box-downscale of a non-zero-offset sub-rectangle:
+        // 2600x2600 image on 650x650 screen (4 px/pt); region (25, 25, 600, 600) crops (100, 100, 2400, 2400)
+        // and plan_zoom caps long side at 1200 -> exact 2x sub-rect box downscale.
+        let big = image::RgbImage::from_fn(2600, 2600, |x, y| {
+            image::Rgb([((x * 7) % 256) as u8, ((y * 11) % 256) as u8, ((x + y * 3) % 256) as u8])
+        });
+        let big_decoded = DecodedImage(DynamicImage::ImageRgb8(big.clone()));
+        let big_screen = ScreenSize { width: 650.0, height: 650.0 };
+        let (j_sub, _, geo_sub) =
+            answer_decoded(&big_decoded, big_screen, Some((25.0, 25.0, 600.0, 600.0)), "CoreDevice").unwrap();
+        assert_eq!((geo_sub.width, geo_sub.height), (1200, 1200));
+
+        let ref_crop = image::imageops::crop_imm(&big, 100, 100, 2400, 2400).to_image();
+        let ref_scaled = reference_box_downscale(&ref_crop, 1200, 1200, 2);
+        let ref_jpeg = jpeg_rgb_view(&ref_scaled, 90).unwrap();
+        assert_eq!(j_sub, ref_jpeg, "2x sub-rect box downscale must match reference");
+
+        // Non-Rgb8 DecodedImage (Rgba8 via test hook) works for both full-screen and region paths.
+        let rgba_dec = solid_decoded_for_test(40, 80, [10, 20, 30, 255]);
+        let (jf, _, gf) = answer_decoded(&rgba_dec, ScreenSize { width: 20.0, height: 40.0 }, None, "WDA").unwrap();
+        assert_eq!((gf.width, gf.height), (20, 40));
+        assert_eq!(jpeg_size(&jf), (20, 40));
+        let (jr, _, gr) =
+            answer_decoded(&rgba_dec, ScreenSize { width: 20.0, height: 40.0 }, Some((0.0, 0.0, 10.0, 20.0)), "WDA")
+                .unwrap();
+        assert_eq!(jpeg_size(&jr), (gr.width, gr.height));
+    }
+
+    #[test]
+    fn fallback_paths_handle_jpeg_and_interlaced_png() {
+        // Non-PNG (JPEG) input falls back cleanly through `image`.
+        let src = image::RgbImage::from_fn(90, 180, |x, y| image::Rgb([(x * 2) as u8, y as u8, 120]));
+        let jpeg_in = jpeg_rgb_view(&src, 90).unwrap();
+        let screen = ScreenSize { width: 30.0, height: 60.0 };
+        let (j_ans, _, g_ans, t_ans) = answer(&jpeg_in, screen, None, "WDA").unwrap();
+        assert_eq!((g_ans.width, g_ans.height), (30, 60));
+        assert_eq!(jpeg_size(&j_ans), (30, 60));
+        assert_eq!(t_ans.len(), (THUMB_W * THUMB_H) as usize);
+        assert_eq!(thumbnail(&jpeg_in).unwrap(), t_ans);
+
+        // Interlaced 2x2 Adam7 RGB8 PNG falls back cleanly through `image`.
+        // Passes for 2x2: pass 1 (1x1 at (0,0)), pass 6 (1x1 at (1,0)), pass 7 (2x1 at y=1).
+        let raw_adam7: [u8; 15] = [
+            0, 10, 20, 30, // pass 1: (0,0)
+            0, 40, 50, 60, // pass 6: (1,0)
+            0, 70, 80, 90, 100, 110, 120, // pass 7: (0,1), (1,1)
+        ];
+        let mut s1 = 1u32;
+        let mut s2 = 0u32;
+        for &b in &raw_adam7 {
+            s1 = (s1 + u32::from(b)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        let adler = (s2 << 16) | s1;
+        let mut zlib = vec![0x78, 0x01, 0x01]; // zlib header + final stored block
+        let len = raw_adam7.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw_adam7);
+        zlib.extend_from_slice(&adler.to_be_bytes());
+        let mut interlaced = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 1]); // 8-bit RGB, Adam7 interlaced
+        png_chunk(&mut interlaced, b"IHDR", &ihdr);
+        png_chunk(&mut interlaced, b"IDAT", &zlib);
+        png_chunk(&mut interlaced, b"IEND", &[]);
+
+        assert!(open_streaming_png(&interlaced).is_none());
+        let (j_int, _, g_int, t_int) =
+            answer(&interlaced, ScreenSize { width: 2.0, height: 2.0 }, None, "WDA").unwrap();
+        assert_eq!((g_int.width, g_int.height), (2, 2));
+        assert_eq!(jpeg_size(&j_int), (2, 2));
+        assert_eq!(thumbnail(&interlaced).unwrap(), t_int);
+    }
+
+    #[test]
+    fn truncated_png_fails_closed_on_streaming_full_and_region_paths() {
+        let full_png = png(90, 180);
+        // Keep header + partial IDAT so `read_info` succeeds, then fail mid-stream.
+        let truncated = &full_png[..full_png.len().min(64)];
+        let screen = ScreenSize { width: 30.0, height: 60.0 };
+        assert!(answer(truncated, screen, None, "CoreDevice").is_err());
+        assert!(answer(truncated, screen, Some((0.0, 0.0, 10.0, 10.0)), "CoreDevice").is_err());
+        assert!(decode_with_thumb(truncated).is_err());
+        assert!(thumbnail(truncated).is_err());
+    }
+
+    #[test]
+    fn thumb_motion_matches_naive_reference_and_mostly_blank_breaks_ties_upwards() {
+        fn ref_thumb_motion(a: &[u8], b: &[u8]) -> Motion {
+            let mean = if a.len() != b.len() || a.is_empty() {
+                255.0
+            } else {
+                a.iter().zip(b).map(|(x, y)| f64::from(x.abs_diff(*y))).sum::<f64>() / a.len() as f64
+            };
+            if a.len() != b.len() || a.len() != (THUMB_W * THUMB_H) as usize {
+                return Motion { mean, max_tile: mean };
+            }
+            let (w, h) = (THUMB_W as usize, THUMB_H as usize);
+            let mut max_tile = 0f64;
+            for ty in (0..h).step_by(TILE) {
+                for tx in (0..w).step_by(TILE) {
+                    let (mut sum, mut n) = (0u32, 0u32);
+                    for y in ty..(ty + TILE).min(h) {
+                        for x in tx..(tx + TILE).min(w) {
+                            sum += u32::from(a[y * w + x].abs_diff(b[y * w + x]));
+                            n += 1;
+                        }
+                    }
+                    max_tile = max_tile.max(f64::from(sum) / f64::from(n));
+                }
+            }
+            Motion { mean, max_tile }
+        }
+
+        let len = (THUMB_W * THUMB_H) as usize;
+        let a: Vec<u8> = (0..len).map(|i| ((i * 73 + 11) % 256) as u8).collect();
+        let b: Vec<u8> = (0..len).map(|i| ((i * 37 + 91) % 256) as u8).collect();
+        let m_fast = thumb_motion(&a, &b);
+        let m_ref = ref_thumb_motion(&a, &b);
+        assert!((m_fast.mean - m_ref.mean).abs() < 1e-12, "fast={m_fast:?} ref={m_ref:?}");
+        assert!((m_fast.max_tile - m_ref.max_tile).abs() < 1e-12, "fast={m_fast:?} ref={m_ref:?}");
+
+        // Edge sizes for thumb_motion
+        assert_eq!(thumb_motion(&[], &[]), ref_thumb_motion(&[], &[]));
+        assert_eq!(thumb_motion(&[1, 2, 3], &[1, 2]), ref_thumb_motion(&[1, 2, 3], &[1, 2]));
+        assert_eq!(thumb_motion(&[10, 20, 30], &[15, 25, 45]), ref_thumb_motion(&[10, 20, 30], &[15, 25, 45]));
+
+        // Tie-breaking for mostly_blank:
+        // 50 occurrences of 10 and 50 occurrences of 200 plus 25 occurrences of 205 -> mode must pick 200 (higher
+        // index on equal count, matching `Iterator::max_by_key`), putting 200+205 at 75/125 = 60% (< 70%).
+        let mut tie = Vec::new();
+        tie.extend(std::iter::repeat_n(10u8, 50));
+        tie.extend(std::iter::repeat_n(200u8, 50));
+        tie.extend(std::iter::repeat_n(205u8, 25));
+        assert!(!mostly_blank(&tie));
+
+        // Flip so the higher tied value (200) has enough neighbors to cross 70% while lower (10) does not.
+        let mut tie_blank = Vec::new();
+        tie_blank.extend(std::iter::repeat_n(10u8, 40));
+        tie_blank.extend(std::iter::repeat_n(200u8, 40));
+        tie_blank.extend(std::iter::repeat_n(205u8, 35)); // 75 / 115 = 65.2%
+        tie_blank.extend(std::iter::repeat_n(206u8, 10)); // 85 / 125 = 68.0%
+        tie_blank.extend(std::iter::repeat_n(207u8, 10)); // 95 / 135 = 70.37% >= 70%
+        assert!(mostly_blank(&tie_blank));
     }
 }

@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use account::{login, passcode, read_line, read_secret};
-use anyhow::bail;
+use anyhow::{Context, bail};
 use bridge::wda_bridge;
 use clap::{Parser, Subcommand};
 use client::print_text;
@@ -154,6 +154,20 @@ enum Command {
     Select {
         #[arg(help = ictl_l10n::tr!("UDID、设备名或 auto", "UDID, device name or auto"))]
         device: String,
+    },
+    #[command(about = ictl_l10n::tr!("查询屏幕指定坐标 (x, y) 处最上层的界面元素（原生模式走单次 hit-test，无需整树遍历）", "Query the topmost UI element at screen point (x, y) in points (single native hit-test RPC on iOS 27+, no full tree walk)"))]
+    ElementAt {
+        #[arg(help = ictl_l10n::tr!("屏幕 X 坐标（点）", "Screen X coordinate in points"))]
+        x: f64,
+        #[arg(help = ictl_l10n::tr!("屏幕 Y 坐标（点）", "Screen Y coordinate in points"))]
+        y: f64,
+        #[arg(long, help = ictl_l10n::tr!("以 JSON 输出结构化元素信息", "Print structured element metadata as JSON"))]
+        json: bool,
+    },
+    #[command(about = ictl_l10n::tr!("安装已签名的 .ipa 或 .app 到当前控制的设备（仅安装、不负责签名，无需登录 Apple ID）", "Install an already-signed .ipa or .app onto the controlled device (installs only, does not sign; no Apple ID login needed)"))]
+    InstallApp {
+        #[arg(value_name = "PATH", help = ictl_l10n::tr!("已签名的 .ipa 文件或 .app 目录路径（相对路径按当前目录解析）", "Path to an already-signed .ipa file or .app bundle (relative paths resolve against the current directory)"))]
+        path: PathBuf,
     },
     #[command(about = ictl_l10n::tr!("显式把 WDA 桥接到 127.0.0.1 供外部工具使用（默认不监听任何端口）", "Explicitly expose WDA on 127.0.0.1 for other tools (by default no port is opened)"))]
     WdaBridge {
@@ -470,6 +484,8 @@ fn prints_and_exits(command: Option<&Command>) -> bool {
                 | Command::Wifi { .. }
                 | Command::McpConfig
                 | Command::Select { .. }
+                | Command::ElementAt { .. }
+                | Command::InstallApp { .. }
                 | Command::UnlockReset { .. }
                 | Command::NotifyTest { .. }
                 | Command::Update { action: Some(UpdateAction::Check { .. }), .. }
@@ -624,6 +640,33 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         Command::Select { device } => {
             print_text(&cli.socket, Request::SelectDevice { device, source: Some("cli".into()) }).await
         }
+        Command::ElementAt { x, y, json } => {
+            validate_element_at_coords(x, y)?;
+            let resp = client::ask(&cli.socket, Request::ElementAt { x, y }).await?;
+            match resp {
+                ictl_protocol::Response::Text { text, data, .. } => {
+                    if json {
+                        if let Some(d) = data {
+                            println!("{}", serde_json::to_string_pretty(&d)?);
+                        } else {
+                            println!("{}", serde_json::json!({ "type": "element", "element": null, "text": text }));
+                        }
+                    } else {
+                        println!("{text}");
+                    }
+                    Ok(())
+                }
+                ictl_protocol::Response::Error { message, .. } => bail!("{message}"),
+                ictl_protocol::Response::Image { caption, .. } => {
+                    println!("{caption}");
+                    Ok(())
+                }
+            }
+        }
+        Command::InstallApp { path } => {
+            let path = resolve_install_app_path(&path)?;
+            print_text(&cli.socket, Request::InstallApp { path }).await
+        }
         Command::WdaBridge { port } => wda_bridge(&cli.socket, &cli.data_dir, port).await,
         Command::Viewer { port, lan, lan_hosts, tls, tls_cert, tls_key, mcp, action } => {
             let tls = viewer::tls::Setting { mode: tls, cert: tls_cert, key: tls_key };
@@ -649,6 +692,29 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         }
         Command::NotifyTest { event } => notify_test(&cli.socket, &cli.data_dir, event.as_deref()).await,
     }
+}
+
+/// Rejects `NaN`/`inf` CLI coordinates before JSON serialization turns them into `null`.
+fn validate_element_at_coords(x: f64, y: f64) -> anyhow::Result<()> {
+    if !x.is_finite() || !y.is_finite() {
+        bail!("{}", ictl_l10n::tr!("x、y 要是有效的数", "x and y must be valid numbers"));
+    }
+    Ok(())
+}
+
+/// Resolves a CLI `.ipa`/`.app` path to an absolute UTF-8 string for [`Request::InstallApp`], because the daemon
+/// usually runs in a different working directory than the invoking shell.
+fn resolve_install_app_path(path: &Path) -> anyhow::Result<String> {
+    if path.as_os_str().is_empty() {
+        bail!("{}", ictl_l10n::tr!("包路径不能为空", "package path cannot be empty"));
+    }
+    let abs = std::path::absolute(path).with_context(|| {
+        ictl_l10n::trf!("解析包路径失败（{}）", "failed to resolve package path ({})", path.display())
+    })?;
+    let text = abs.to_str().ok_or_else(|| {
+        anyhow::anyhow!("{}", ictl_l10n::tr!("包路径包含非 UTF-8 字符", "package path contains invalid UTF-8"))
+    })?;
+    Ok(text.to_owned())
 }
 
 async fn update_command(action: UpdateAction, socket: &Path) -> anyhow::Result<()> {
@@ -846,6 +912,9 @@ mod tests {
             &["status"][..],
             &["doctor"],
             &["devices"],
+            &["element-at", "100", "200"],
+            &["element-at", "100", "200", "--json"],
+            &["install-app", "app.ipa"],
             &["mcp-config"],
             &["update", "check", "--json"],
             &["viewer", "token"],
@@ -871,6 +940,48 @@ mod tests {
         ] {
             assert!(!prints(args), "{args:?}");
         }
+        assert!(super::validate_element_at_coords(0.0, 200.5).is_ok());
+        for (x, y) in [(f64::NAN, 10.0), (10.0, f64::INFINITY), (f64::NEG_INFINITY, 0.0)] {
+            assert!(super::validate_element_at_coords(x, y).is_err(), "({x}, {y}) must fail");
+        }
+    }
+
+    #[test]
+    fn install_app_cli_parses_path_and_resolves_relative_paths() {
+        use super::{Cli, Command, resolve_install_app_path, takes_startup_maintenance_lock};
+        use clap::Parser;
+        use std::time::Duration;
+
+        let cli = Cli::try_parse_from(["iphone-control", "install-app", "./build/MyApp.ipa"]).unwrap();
+        assert!(takes_startup_maintenance_lock(cli.command.as_ref()));
+        let Some(Command::InstallApp { path }) = cli.command else {
+            panic!("expected install-app");
+        };
+        assert_eq!(path, Path::new("./build/MyApp.ipa"));
+
+        assert!(Cli::try_parse_from(["iphone-control", "install-app"]).is_err());
+        assert!(Cli::try_parse_from(["iphone-control", "install-app", "a.ipa", "b.ipa"]).is_err());
+
+        assert!(resolve_install_app_path(Path::new("")).is_err());
+
+        let resolved = resolve_install_app_path(&path).unwrap();
+        let expected = std::path::absolute(std::env::current_dir().unwrap().join("build/MyApp.ipa")).unwrap();
+        assert_eq!(Path::new(&resolved), expected.as_path());
+        assert!(Path::new(&resolved).is_absolute());
+
+        let abs_missing = std::env::temp_dir().join("ictl-nonexistent-signed-app.ipa");
+        assert_eq!(Path::new(&resolve_install_app_path(&abs_missing).unwrap()), abs_missing.as_path());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let bad = Path::new(OsStr::from_bytes(b"/tmp/bad-\xff.ipa"));
+            assert!(resolve_install_app_path(bad).is_err());
+        }
+
+        let req = crate::Request::InstallApp { path: resolved };
+        assert_eq!(req.client_timeout(Duration::from_secs(180)), Duration::from_secs(21 * 60));
     }
 
     #[test]

@@ -212,20 +212,32 @@ impl<T: Transport> WdaClient<T> {
     }
 
     pub async fn screenshot_png(&self) -> Result<Vec<u8>> {
-        // base64 约 11MB：从 JSON 里直接拿走字符串，原地去掉换行，不再另外复制
-        let Value::String(mut b64) = self.get("/screenshot").await? else {
-            return Err(WdaError::Unavailable(ictl_l10n::text!(
-                "截图响应不是字符串",
-                "screenshot response is not a string"
-            )));
+        // WDA's `/screenshot` returns a multi-megabyte JSON envelope containing a Base64-encoded PNG (verified
+        // `Content-Length` on iPad WDA). Read it as a zero-copy `ResponseBody` slice and offload borrowed JSON
+        // extraction + Base64 decoding onto `spawn_blocking` so the single-threaded runtime does not stall and no
+        // intermediate 12 MiB `serde_json::Value` / `String` copies are allocated.
+        self.gate()?;
+        let r: Result<Result<Vec<u8>>> = match self
+            .transport
+            .send_body("GET", "/screenshot", None, DEFAULT_TIMEOUT)
+            .await
+            .map_err(|e| Self::transport_error("GET", "/screenshot", e))
+        {
+            Ok((status, raw)) => {
+                match tokio::task::spawn_blocking(move || decode_screenshot_response(status, raw.as_bytes())).await {
+                    Ok(decoded) => decoded,
+                    Err(e) => Err(WdaError::Unavailable(ictl_l10n::textf!(
+                        "截图解码任务异常：{e}",
+                        "screenshot decode task failed: {e}"
+                    ))),
+                }
+            }
+            Err(e) => Err(e),
         };
-        b64.retain(|c| !c.is_whitespace());
-        base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| {
-            WdaError::Unavailable(ictl_l10n::textf!(
-                "截图不是有效的 base64：{e}",
-                "screenshot is not valid base64: {e}"
-            ))
-        })
+        let no_answer = r.as_ref().is_err_and(WdaError::no_answer);
+        let did_answer = answered(&r);
+        self.settle(no_answer, did_answer, DEFAULT_TIMEOUT, None, true).await;
+        r?
     }
 
     /// 元素树 XML，排除可见性等慢属性（完整树 7～8 秒，排除后约 0.3 秒）。读得慢就收紧快照上限（[`SnapshotLimits`]）
@@ -354,4 +366,198 @@ impl<T: Transport> WdaClient<T> {
         }
         Ok(None)
     }
+}
+
+/// Zero-copy borrowed JSON key so `ScreenshotEnvelope` / error object traversal allocates only if escaped.
+struct BorrowedKey<'a>(std::borrow::Cow<'a, str>);
+
+impl<'de> serde::Deserialize<'de> for BorrowedKey<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl<'de> serde::de::Visitor<'de> for KeyVisitor {
+            type Value = BorrowedKey<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object key")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedKey(std::borrow::Cow::Borrowed(v)))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedKey(std::borrow::Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedKey(std::borrow::Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+pub(super) enum ScreenshotValue<'a> {
+    String(std::borrow::Cow<'a, str>),
+    Error { kind: String, message: String },
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for ScreenshotValue<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Vis;
+        impl<'de> serde::de::Visitor<'de> for Vis {
+            type Value = ScreenshotValue<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a WDA screenshot value")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> std::result::Result<Self::Value, E> {
+                Ok(ScreenshotValue::String(std::borrow::Cow::Borrowed(v)))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(ScreenshotValue::String(std::borrow::Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(ScreenshotValue::String(std::borrow::Cow::Owned(v)))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(ScreenshotValue::Other)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ScreenshotValue::Other)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ScreenshotValue::Other)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ScreenshotValue::Other)
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ScreenshotValue::Other)
+            }
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ScreenshotValue::Other)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ScreenshotValue::Other)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+                let mut error = None;
+                let mut message = None;
+                while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+                    match key.0.as_ref() {
+                        // Error objects are tiny (never the 12 MiB Base64 string); `Value::as_str` matches `send()`.
+                        "error" => error = map.next_value::<Value>()?.as_str().map(str::to_owned),
+                        "message" => message = map.next_value::<Value>()?.as_str().map(str::to_owned),
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(match error {
+                    Some(kind) => ScreenshotValue::Error { kind, message: message.unwrap_or_default() },
+                    None => ScreenshotValue::Other,
+                })
+            }
+        }
+        deserializer.deserialize_any(Vis)
+    }
+}
+
+pub(super) struct ScreenshotEnvelope<'a> {
+    pub(super) value: ScreenshotValue<'a>,
+}
+
+impl<'de> serde::Deserialize<'de> for ScreenshotEnvelope<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Vis;
+        impl<'de> serde::de::Visitor<'de> for Vis {
+            type Value = ScreenshotEnvelope<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a WDA JSON response")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+                let mut value = ScreenshotValue::Other;
+                while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+                    if key.0.as_ref() == "value" {
+                        value = map.next_value::<ScreenshotValue<'de>>()?;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(ScreenshotEnvelope { value })
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(ScreenshotEnvelope { value: ScreenshotValue::Other })
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ScreenshotEnvelope { value: ScreenshotValue::Other })
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ScreenshotEnvelope { value: ScreenshotValue::Other })
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ScreenshotEnvelope { value: ScreenshotValue::Other })
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(ScreenshotEnvelope { value: ScreenshotValue::Other })
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ScreenshotEnvelope { value: ScreenshotValue::Other })
+            }
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ScreenshotEnvelope { value: ScreenshotValue::Other })
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ScreenshotEnvelope { value: ScreenshotValue::Other })
+            }
+        }
+        deserializer.deserialize_any(Vis)
+    }
+}
+
+fn decode_base64_allowing_whitespace(
+    b64: std::borrow::Cow<'_, str>,
+) -> std::result::Result<Vec<u8>, base64::DecodeError> {
+    // Fast path: standard WDA Base64 has no whitespace; decode directly from the borrowed JSON slice without copying.
+    match base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
+        Ok(png) => Ok(png),
+        Err(_) if b64.chars().any(char::is_whitespace) => {
+            let mut compact = b64.into_owned();
+            compact.retain(|c| !c.is_whitespace());
+            base64::engine::general_purpose::STANDARD.decode(compact.as_bytes())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Parses and decodes a `/screenshot` HTTP response without building an intermediate `serde_json::Value`.
+///
+/// The outer `Result` reflects transport/protocol validity (`Err(Remote | Interrupted)` participates in `WdaClient`'s
+/// `unanswered` tracking identically to `WdaClient::send`), while the inner `Result` validates the `"value"` string
+/// and Base64 payload after WDA is known to have answered.
+pub(super) fn decode_screenshot_response(status: u16, raw: &[u8]) -> Result<Result<Vec<u8>>> {
+    let env: ScreenshotEnvelope<'_> = match serde_json::from_slice(raw) {
+        Ok(env) => env,
+        Err(_) if status >= 400 => {
+            return Err(WdaError::Remote { kind: "http".into(), message: status.to_string() });
+        }
+        Err(e) => {
+            return Err(WdaError::Interrupted(ictl_l10n::textf!("响应不是 JSON：{e}", "response is not JSON: {e}")));
+        }
+    };
+    if let ScreenshotValue::Error { kind, message } = env.value {
+        return Err(WdaError::Remote { kind, message: message.lines().next().unwrap_or_default().to_owned() });
+    }
+    // Older runners may return a JSON 404 without a W3C value.error.
+    if status >= 400 {
+        return Err(WdaError::Remote { kind: "http".into(), message: status.to_string() });
+    }
+    let ScreenshotValue::String(b64) = env.value else {
+        return Ok(Err(WdaError::Unavailable(ictl_l10n::text!(
+            "截图响应不是字符串",
+            "screenshot response is not a string"
+        ))));
+    };
+    Ok(decode_base64_allowing_whitespace(b64).map_err(|e| {
+        WdaError::Unavailable(ictl_l10n::textf!("截图不是有效的 base64：{e}", "screenshot is not valid base64: {e}"))
+    }))
 }

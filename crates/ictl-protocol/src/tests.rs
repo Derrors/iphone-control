@@ -62,16 +62,34 @@ fn requests_round_trip_as_tagged_json() {
         index: 0,
         max_age_ms: 0,
         scroll: Some(ScrollSearch { down: true, max: 8 }),
-        selector: ElementSelector { kind: Some("Button".into()), id: Some("ok-btn".into()), mode: MatchMode::Exact },
+        selector: ElementSelector {
+            kind: Some("Button".into()),
+            id: Some("ok-btn".into()),
+            mode: MatchMode::Exact,
+            within: Some("Alice".into()),
+            within_kind: Some("Cell".into()),
+        },
     };
     assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
-    // empty text is allowed when kind or id is provided, and rejected when both are absent
+    // empty text is allowed when kind or id is provided, and rejected when only within/within_kind is given
     let id_only = Request::WaitFor {
         text: String::new(),
         timeout_ms: 5000,
-        selector: ElementSelector { id: Some("done".into()), ..Default::default() },
+        selector: ElementSelector { id: Some("done".into()), within: Some("Sheet".into()), ..Default::default() },
     };
     assert!(id_only.check_required_text().is_ok());
+    let within_only = Request::TapElement {
+        text: String::new(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: None,
+        selector: ElementSelector {
+            within: Some("Alice".into()),
+            within_kind: Some("Cell".into()),
+            ..Default::default()
+        },
+    };
+    assert!(within_only.check_required_text().is_err());
     let empty_wait = Request::WaitFor { text: String::new(), timeout_ms: 5000, selector: ElementSelector::default() };
     assert!(empty_wait.check_required_text().is_err());
     let r = Request::Swipe { from: (1.0, 2.0), to: (3.0, 4.0), seconds: 0.3, hold: 0.0 };
@@ -323,11 +341,20 @@ fn outcome_alert_checked_is_omitted_when_false_and_roundtrips() {
     assert_eq!(default_wire, "{}", "default Outcome must omit alert_checked for wire compatibility");
     let from_legacy: Outcome = serde_json::from_str(r#"{"alert_reported":false}"#).unwrap();
     assert!(!from_legacy.alert_checked);
+    assert!(!from_legacy.paste_prompt_unconfirmed);
 
     let checked = Outcome { alert_checked: true, ..Default::default() };
     let wire = serde_json::to_string(&checked).unwrap();
     assert_eq!(wire, r#"{"alert_checked":true}"#);
     assert_eq!(serde_json::from_str::<Outcome>(&wire).unwrap(), checked);
+
+    let unconfirmed = Outcome { paste_prompt_unconfirmed: true, ..Default::default() };
+    let unconfirmed_wire = serde_json::to_string(&unconfirmed).unwrap();
+    assert_eq!(unconfirmed_wire, r#"{"paste_prompt_unconfirmed":true}"#);
+    assert_eq!(serde_json::from_str::<Outcome>(&unconfirmed_wire).unwrap(), unconfirmed);
+    let resp = Response::text_with("Typed", unconfirmed);
+    assert!(resp.paste_prompt_unconfirmed());
+    assert!(!Response::text("Typed").paste_prompt_unconfirmed());
 }
 
 fn all_request_variant_samples() -> Vec<Request> {
@@ -337,6 +364,7 @@ fn all_request_variant_samples() -> Vec<Request> {
         Request::MjpegStream,
         Request::Screenshot { region: Some((1.0, 2.0, 30.0, 40.0)), max_age_ms: 500, grid: true, mark_last_tap: true },
         Request::ListElements { filter: "ok".into(), limit: 50, max_age_ms: 200, keep_locked: true },
+        Request::ElementAt { x: 120.5, y: 240.0 },
         Request::ScrollCollect(ScrollCollect {
             down: true,
             max_scrolls: 5,
@@ -352,7 +380,13 @@ fn all_request_variant_samples() -> Vec<Request> {
             index: 0,
             max_age_ms: 0,
             scroll: Some(ScrollSearch { down: true, max: 3 }),
-            selector: ElementSelector { kind: Some("Button".into()), id: None, mode: MatchMode::Exact },
+            selector: ElementSelector {
+                kind: Some("Button".into()),
+                id: None,
+                mode: MatchMode::Exact,
+                within: None,
+                within_kind: None,
+            },
         },
         Request::LongPress { x: 10.0, y: 20.0, seconds: 1.5 },
         Request::Swipe { from: (10.0, 200.0), to: (10.0, 50.0), seconds: 0.3, hold: 0.2 },
@@ -427,6 +461,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
             Request::MjpegStream => "mjpeg_stream",
             Request::Screenshot { .. } => "screenshot",
             Request::ListElements { .. } => "list_elements",
+            Request::ElementAt { .. } => "element_at",
             Request::ScrollCollect(_) => "scroll_collect",
             Request::Tap { .. } => "tap",
             Request::TapSequence { .. } => "tap_sequence",
@@ -503,6 +538,7 @@ fn all_data_variants_round_trip_and_never_fall_into_unknown() {
             Data::Status(_) => "status",
             Data::Devices { .. } => "devices",
             Data::Elements { .. } => "elements",
+            Data::Element { .. } => "element",
             Data::ScrollCollection { .. } => "scroll_collection",
             Data::Apps { .. } => "apps",
             Data::Alert { .. } => "alert",
@@ -537,6 +573,24 @@ fn all_data_variants_round_trip_and_never_fall_into_unknown() {
             truncated: Some(false),
             incomplete: Some(false),
             incomplete_reason: None,
+        },
+        Data::Element {
+            element: Some(Box::new(HitElementData {
+                element: ElementData {
+                    kind: "Button".into(),
+                    label: "Wi-Fi".into(),
+                    x: 16.0,
+                    y: 120.0,
+                    width: 358.0,
+                    height: 44.0,
+                },
+                name: "WIFI".into(),
+                value: "Home".into(),
+                pid: Some(42),
+                object_id: Some(7001),
+                traits: Some(1),
+                enabled: Some(true),
+            })),
         },
         Data::ScrollCollection {
             stop_reason: ScrollStop::Found,
@@ -574,7 +628,12 @@ fn all_data_variants_round_trip_and_never_fall_into_unknown() {
         assert!(!matches!(roundtrip, Data::Unknown(_)), "known Data variant {want_tag} fell into Data::Unknown");
         assert_eq!(&roundtrip, case, "round-trip mismatch for Data type={want_tag}");
     }
-    assert_eq!(tags.len(), 7, "update golden test list whenever Data variants change");
+    assert_eq!(tags.len(), 8, "update golden test list whenever Data variants change");
+    // Also verify empty hit-test round-trips cleanly.
+    let empty_hit = Data::Element { element: None };
+    let val = serde_json::to_value(&empty_hit).unwrap();
+    assert_eq!(val["type"], "element");
+    assert_eq!(serde_json::from_value::<Data>(val).unwrap(), empty_hit);
 }
 
 #[test]
@@ -962,7 +1021,7 @@ async fn capture_client_wire_cases() -> Vec<GoldenWireCase> {
 /// Frozen copy of the legacy daemon parser copied verbatim from `main` commit `d2e654e`,
 /// `crates/ictl-daemon/src/lib.rs:491-538` (excluding the daemon-side `core::checks_endpoint` check).
 /// Used to prove that wire lines emitted by the new strongly-typed `RequestEnvelope` client remain 100% readable
-/// by older daemons during rolling upgrades.
+/// by older daemons during rolling upgrades for operations that existed in the older protocol.
 fn legacy_main_parse_request(
     line: &[u8],
 ) -> serde_json::Result<(Request, Option<String>, RequestMeta, ictl_l10n::Lang)> {
@@ -1148,4 +1207,33 @@ fn keys_keep_their_wire_shape() {
     let chord = |key, modifiers: &[u64]| KeyChord { key, modifiers: modifiers.to_vec() };
     assert_eq!(req, Request::Keys { keys: vec![chord(4, &[225, 227]), chord(42, &[])] });
     assert_eq!(serde_json::to_string(&req).unwrap(), wire);
+}
+
+#[test]
+fn scoped_requests_refuse_legacy_daemons_and_preserve_endpoint() {
+    let selector = ElementSelector { within_kind: Some("Alert".into()), ..Default::default() };
+    let text = "Delete".to_owned();
+    for req in [
+        Request::TapElement { text: text.clone(), index: 0, max_age_ms: 0, scroll: None, selector: selector.clone() },
+        Request::WaitFor { text: text.clone(), timeout_ms: 10, selector: selector.clone() },
+        Request::WaitForDisappearance { text, timeout_ms: 10, selector },
+    ] {
+        for ep in [None, Some("phone".to_owned())] {
+            let env =
+                RequestEnvelope::on_endpoint(req.clone(), ep, RequestMeta { watched: true, ..Default::default() });
+            let wire = env.to_json_line().unwrap();
+            assert!(legacy_main_parse_request(wire.as_bytes()).is_err());
+            assert_eq!(RequestEnvelope::from_slice(wire.as_bytes()).unwrap(), env);
+        }
+    }
+    let blank = Request::WaitFor {
+        text: "Save".into(),
+        timeout_ms: 10,
+        selector: ElementSelector { within: Some("  ".into()), ..Default::default() },
+    };
+    assert!(blank.check_required_text().is_err());
+    for bad in [r#"{"within":null}"#, r#"{"within_kind":"  "}"#, r#"{"within":123}"#] {
+        assert!(serde_json::from_str::<ElementSelector>(bad).is_err());
+    }
+    assert!(RequestEnvelope::from_slice(br#"{"op":"scoped","request":{"op":"status"}}"#).is_err());
 }

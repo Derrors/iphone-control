@@ -185,6 +185,13 @@ async fn input_delivery_is_independent_of_field_and_screen_readback() {
             Some(Response::text_with("Typed", protocol::Outcome { field_verified: Some(false), ..Default::default() })),
         ),
         ("alert_check", Some(Response::text(""))),
+        (
+            "type_text",
+            Some(Response::text_with(
+                "Typed",
+                protocol::Outcome { field_verified: Some(false), paste_prompt_unconfirmed: true, ..Default::default() },
+            )),
+        ),
         ("type_text", Some(Response::error("field mismatch").with_failure(Delivery::Sent, FailureStage::Readback))),
         (
             "tap_element",
@@ -250,6 +257,18 @@ async fn input_delivery_is_independent_of_field_and_screen_readback() {
         let typed = call("iphone_type_text", text.clone()).await.structured_content.unwrap();
         assert_eq!(typed["delivery"], "sent");
         assert_eq!(typed["readback"]["field"], "unverified");
+        assert!(
+            typed.get("paste_prompt_unconfirmed").is_none(),
+            "normal typed output must omit paste_prompt_unconfirmed"
+        );
+        let unconfirmed = call("iphone_type_text", text.clone()).await.structured_content.unwrap();
+        assert_eq!(unconfirmed["delivery"], "sent");
+        assert_eq!(unconfirmed["readback"]["field"], "unverified");
+        assert!(
+            unconfirmed["readback"].get("alert").is_none(),
+            "unconfirmed blind paste must skip trailing alert_check: {unconfirmed}"
+        );
+        assert_eq!(unconfirmed["paste_prompt_unconfirmed"], true);
         let mismatch = call("iphone_type_text", text.clone()).await;
         assert_eq!(mismatch.is_error, Some(true));
         let data = mismatch.structured_content.unwrap();
@@ -334,7 +353,15 @@ fn tap_element_scroll_search_is_optional_and_checked() {
             selector: protocol::ElementSelector::default(),
         }
     );
-    let filtered = req(json!({"text": "搜索", "kind": "Button", "id": "search.go", "match": "exact"})).unwrap();
+    let filtered = req(json!({
+        "text": "搜索",
+        "kind": "Button",
+        "id": "search.go",
+        "match": "exact",
+        "within": " Alice ",
+        "within_kind": " Cell "
+    }))
+    .unwrap();
     assert_eq!(
         filtered,
         Request::TapElement {
@@ -346,9 +373,31 @@ fn tap_element_scroll_search_is_optional_and_checked() {
                 kind: Some("Button".into()),
                 id: Some("search.go".into()),
                 mode: protocol::MatchMode::Exact,
+                within: Some("Alice".into()),
+                within_kind: Some("Cell".into()),
             },
         }
     );
+    assert!(
+        check_args(
+            "iphone_tap_element",
+            &args(json!({"text": "Delete", "within": "Alice", "within_kind": "Cell"})),
+            &[],
+            true
+        )
+        .is_ok()
+    );
+    assert!(
+        check_args(
+            "iphone_wait_for",
+            &args(json!({"text": "Saved", "within": "Profile", "within_kind": "Sheet"})),
+            &[],
+            true
+        )
+        .is_ok()
+    );
+    assert!(req(json!({"text": "x", "within": 123})).is_err());
+    assert!(req(json!({"text": "x", "within_kind": true})).is_err());
     assert!(req(json!({"text": "x", "match": "regex"})).is_err());
     for bad in [
         json!({"text": "x", "scroll": "left"}),
@@ -691,6 +740,14 @@ fn batch_steps_are_checked_before_anything_runs() {
 
 #[test]
 fn reuse_elements_only_affects_tap_element_steps() {
+    let scoped = batch_steps(&args(json!({"reuse_elements": true, "steps": [
+        {"tool":"iphone_tap_element","text":"Delete","within":"Alice"},
+        {"tool":"iphone_tap_element","text":"Cancel","within_kind":"Alert"}
+    ]})))
+    .unwrap();
+    assert!(
+        scoped.iter().all(|step| matches!(step, Step::Request { req: Request::TapElement { max_age_ms: 0, .. }, .. }))
+    );
     let steps = |reuse: bool| {
         batch_steps(&args(json!({"reuse_elements": reuse, "steps": [
             {"tool": "iphone_tap_element", "text": "One"},
@@ -735,6 +792,22 @@ fn wait_for_timeout_is_bounded() {
             text: String::new(),
             timeout_ms: 5000,
             selector: protocol::ElementSelector { id: Some("spinner".into()), ..Default::default() },
+        }
+    );
+    assert_eq!(
+        to_request(
+            "iphone_wait_for",
+            &args(json!({"text": "Saved", "within": "Alice", "within_kind": "Sheet", "timeout": 3}))
+        )
+        .unwrap(),
+        Request::WaitFor {
+            text: "Saved".into(),
+            timeout_ms: 3000,
+            selector: protocol::ElementSelector {
+                within: Some("Alice".into()),
+                within_kind: Some("Sheet".into()),
+                ..Default::default()
+            },
         }
     );
     assert!(to_request("iphone_wait_for", &args(json!({"text": "x", "timeout": 60}))).is_err());
@@ -863,6 +936,42 @@ fn errors_become_tool_errors_with_text() {
     assert_eq!(sc["point_width"], 430.0);
     assert_eq!(sc["coordinate_scale"], 1.0);
     assert!(to_request("iphone_nope", &Map::new()).is_err());
+
+    assert!(!wants_alert_check(&Request::ElementAt { x: 10.0, y: 20.0 }));
+    let hit = to_result(Response::text_data(
+        "Button \"Wi-Fi\" @(195,142) 358x44 pid=42",
+        Default::default(),
+        Some(protocol::Data::Element {
+            element: Some(Box::new(protocol::HitElementData {
+                element: protocol::ElementData {
+                    kind: "Button".into(),
+                    label: "Wi-Fi".into(),
+                    x: 16.0,
+                    y: 120.0,
+                    width: 358.0,
+                    height: 44.0,
+                },
+                name: "WIFI".into(),
+                value: String::new(),
+                pid: Some(42),
+                object_id: Some(7),
+                traits: Some(1),
+                enabled: Some(true),
+            })),
+        }),
+    ));
+    let hit_sc = hit.structured_content.unwrap();
+    assert_eq!(hit_sc["type"], "element");
+    assert_eq!(hit_sc["element"]["type"], "Button");
+    assert_eq!(hit_sc["element"]["pid"], 42);
+    let empty_hit = to_result(Response::text_data(
+        "No element found at (10, 20)",
+        Default::default(),
+        Some(protocol::Data::Element { element: None }),
+    ));
+    let empty_sc = empty_hit.structured_content.unwrap();
+    assert_eq!(empty_sc["type"], "element");
+    assert!(empty_sc["element"].is_null());
 }
 
 #[tokio::test]
@@ -1053,6 +1162,8 @@ async fn alert_checked_outcome_skips_redundant_alert_check_in_single_and_batch_c
         }
     };
     let checked = protocol::Outcome { alert_checked: true, ..Default::default() };
+    let unconfirmed_paste =
+        protocol::Outcome { field_verified: Some(false), paste_prompt_unconfirmed: true, ..Default::default() };
     let unchecked = protocol::Outcome::default();
     let snap =
         || Response::text(json!({"device": {"udid": "PHONE-A", "name": "iPhone"}, "endpoint_id": "usb:1"}).to_string());
@@ -1063,19 +1174,22 @@ async fn alert_checked_outcome_skips_redundant_alert_check_in_single_and_batch_c
         // 3. iphone_open_url   (alert_checked=true)  -> NO trailing alert_check
         // 4. iphone_batch ending with launch_app (alert_checked=true)  -> NO trailing alert_check
         // 5. iphone_batch ending with launch_app (alert_checked=false) -> MUST send trailing alert_check
+        // 6. iphone_batch ending with type_text (paste_prompt_unconfirmed=true) -> NO trailing alert_check
         let exchanges = [
             ("daemon", snap()),
-            ("launch_app", Response::text_with("Launched A", checked)),
+            ("launch_app", Response::text_with("Launched A", checked.clone())),
             ("daemon", snap()),
-            ("launch_app", Response::text_with("Launched B", unchecked)),
+            ("launch_app", Response::text_with("Launched B", unchecked.clone())),
             ("alert_check", Response::text("")),
             ("daemon", snap()),
-            ("open_url", Response::text_with("Opened URL", checked)),
+            ("open_url", Response::text_with("Opened URL", checked.clone())),
             ("daemon", snap()),
             ("launch_app", Response::text_with("Batch launched A", checked)),
             ("daemon", snap()),
             ("launch_app", Response::text_with("Batch launched B", unchecked)),
             ("alert_check", Response::text("")),
+            ("daemon", snap()),
+            ("type_text", Response::text_with("Typed unconfirmed", unconfirmed_paste)),
         ];
         for (expected_op, reply) in exchanges {
             let (mut peer, _) = listener.accept().await.unwrap();
@@ -1102,6 +1216,8 @@ async fn alert_checked_outcome_skips_redundant_alert_check_in_single_and_batch_c
         assert_ne!(r4.is_error, Some(true));
         let r5 = call("iphone_batch", json!({"steps": [{"tool": "iphone_launch_app", "app": "com.example.b"}]})).await;
         assert_ne!(r5.is_error, Some(true));
+        let r6 = call("iphone_batch", json!({"steps": [{"tool": "iphone_type_text", "text": "x"}]})).await;
+        assert_ne!(r6.is_error, Some(true));
     };
     tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
 }
@@ -1607,4 +1723,16 @@ async fn batch_stop_on_app_change_stops_on_unconfirmed_switch_and_never_unlocks_
     };
 
     tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
+}
+
+#[test]
+fn explicit_invalid_scopes_never_become_global_searches() {
+    for key in ["within", "within_kind"] {
+        for v in [json!("  "), json!(null), json!(true), json!(123)] {
+            let a = args(json!({"text":"Delete", (key):v}));
+            for tool in ["iphone_tap_element", "iphone_wait_for"] {
+                assert!(to_request(tool, &a).is_err());
+            }
+        }
+    }
 }

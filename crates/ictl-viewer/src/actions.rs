@@ -196,47 +196,58 @@ pub(super) fn action(name: &str, b: &Value) -> Option<Request> {
         "launch_app" => Request::LaunchApp { app: text("app")?.trim().to_owned() },
         "terminate_app" => Request::TerminateApp { app: text("app")?.trim().to_owned() },
         "open_url" => Request::OpenUrl { url: text("url")?.trim().to_owned() },
-        "tap_element" => {
-            let selector = selector_of(b);
-            let t = match text("text") {
-                Some(t) => t,
-                None if selector.has_structure() => String::new(),
-                None => return None,
+        "tap_element" | "wait_for" => {
+            let selector = selector_of(b)?;
+            let text = match b.get("text") {
+                Some(v) => v.as_str()?.to_owned(),
+                None => String::new(),
             };
-            Request::TapElement {
-                text: t,
-                index: b.get("index").and_then(Value::as_u64).unwrap_or(0) as usize,
-                max_age_ms: 0,
-                scroll: None,
-                selector,
+            if text.is_empty() && !selector.has_structure() {
+                return None;
             }
-        }
-        "wait_for" => {
-            let selector = selector_of(b);
-            let t = match text("text") {
-                Some(t) => t,
-                None if selector.has_structure() => String::new(),
-                None => return None,
-            };
-            Request::WaitFor {
-                text: t,
-                timeout_ms: (num("timeout").unwrap_or(5.0).clamp(0.5, 30.0) * 1000.0) as u64,
-                selector,
+            if name == "tap_element" {
+                let index = match b.get("index") {
+                    Some(v) => usize::try_from(v.as_u64()?).ok()?,
+                    None => 0,
+                };
+                Request::TapElement { text, index, max_age_ms: 0, scroll: None, selector }
+            } else {
+                let timeout = if b.get("timeout").is_some() { num("timeout")? } else { 5.0 };
+                let timeout_ms = (timeout.clamp(0.5, 30.0) * 1000.0) as u64;
+                match b.get("state") {
+                    None => Request::WaitFor { text, timeout_ms, selector },
+                    Some(v) => match v.as_str()? {
+                        "appeared" => Request::WaitFor { text, timeout_ms, selector },
+                        "disappeared" => Request::WaitForDisappearance { text, timeout_ms, selector },
+                        _ => return None,
+                    },
+                }
             }
         }
         _ => return None,
     })
 }
 
-fn selector_of(b: &Value) -> protocol::ElementSelector {
-    let kind = b.get("kind").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-    let id = b.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-    let mode = match b.get("match").and_then(Value::as_str) {
-        Some("exact") => protocol::MatchMode::Exact,
-        Some("contains") => protocol::MatchMode::Contains,
-        _ => protocol::MatchMode::Auto,
+fn selector_of(b: &Value) -> Option<protocol::ElementSelector> {
+    let field = |key: &str| match b.get(key) {
+        None => Some(""),
+        Some(v) => v.as_str(),
     };
-    protocol::ElementSelector { kind, id, mode }
+    let kind = field("kind")?.trim();
+    let id = field("id")?;
+    let mode = match b.get("match").map_or(Some("auto"), Value::as_str)? {
+        "exact" => protocol::MatchMode::Exact,
+        "contains" => protocol::MatchMode::Contains,
+        "auto" => protocol::MatchMode::Auto,
+        _ => return None,
+    };
+    Some(protocol::ElementSelector {
+        kind: (!kind.is_empty()).then(|| kind.to_owned()),
+        id: (!id.is_empty()).then(|| id.to_owned()),
+        mode,
+        within: protocol::ElementSelector::scope_arg("within", b.get("within")).ok()?,
+        within_kind: protocol::ElementSelector::scope_arg("within_kind", b.get("within_kind")).ok()?,
+    })
 }
 
 /// Sends one action to the daemon; `udid` limits it to the viewer's device (see the module docs)

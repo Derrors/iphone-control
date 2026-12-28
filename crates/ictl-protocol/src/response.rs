@@ -144,6 +144,10 @@ pub struct Outcome {
     /// A replacement can verify the desired value without sending any input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<Delivery>,
+    /// Under `IPHONE_CONTROL_SKIP_KEYBOARD_CHECK`, HID `Cmd+V` paste was sent without confirming or tapping iOS's
+    /// “Allow Paste” prompt; the pasteboard stays preserved until `PASTE_RESTORE_AFTER` and Return was not pressed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paste_prompt_unconfirmed: bool,
 }
 
 /// What [`Request::Status`], [`Request::ListElements`], [`Request::ListApps`] and [`Request::AlertCheck`] report, as
@@ -164,6 +168,10 @@ pub enum Data {
         incomplete: Option<bool>,
         /// Machine-readable reason when `incomplete` is true (e.g. `element_limit`, `timeout`).
         incomplete_reason: Option<String>,
+    },
+    /// Single element on top at a screen point ([`Request::ElementAt`]), or `None` when nothing is there.
+    Element {
+        element: Option<Box<HitElementData>>,
     },
     ScrollCollection {
         stop_reason: ScrollStop,
@@ -202,6 +210,10 @@ enum KnownData {
         #[serde(default)]
         incomplete_reason: Option<String>,
     },
+    Element {
+        #[serde(default)]
+        element: Option<Box<HitElementData>>,
+    },
     ScrollCollection {
         stop_reason: ScrollStop,
         scrolls: u32,
@@ -235,6 +247,9 @@ enum KnownDataRef<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         incomplete_reason: &'a Option<String>,
     },
+    Element {
+        element: &'a Option<Box<HitElementData>>,
+    },
     ScrollCollection {
         stop_reason: &'a ScrollStop,
         scrolls: &'a u32,
@@ -259,6 +274,7 @@ impl Serialize for Data {
                 KnownDataRef::Elements { elements, matched_count, truncated, incomplete, incomplete_reason }
                     .serialize(serializer)
             }
+            Self::Element { element } => KnownDataRef::Element { element }.serialize(serializer),
             Self::ScrollCollection { stop_reason, scrolls, rows, matched } => {
                 KnownDataRef::ScrollCollection { stop_reason, scrolls, rows, matched }.serialize(serializer)
             }
@@ -277,7 +293,7 @@ impl<'de> Deserialize<'de> for Data {
             return Err(serde::de::Error::missing_field("type"));
         };
         match tag {
-            "status" | "devices" | "elements" | "scroll_collection" | "apps" | "alert" | "busy" => {
+            "status" | "devices" | "elements" | "element" | "scroll_collection" | "apps" | "alert" | "busy" => {
                 let known = KnownData::deserialize(raw).map_err(serde::de::Error::custom)?;
                 Ok(match known {
                     KnownData::Status(s) => Self::Status(s),
@@ -285,6 +301,7 @@ impl<'de> Deserialize<'de> for Data {
                     KnownData::Elements { elements, matched_count, truncated, incomplete, incomplete_reason } => {
                         Self::Elements { elements, matched_count, truncated, incomplete, incomplete_reason }
                     }
+                    KnownData::Element { element } => Self::Element { element },
                     KnownData::ScrollCollection { stop_reason, scrolls, rows, matched } => {
                         Self::ScrollCollection { stop_reason, scrolls, rows, matched }
                     }
@@ -332,6 +349,25 @@ pub struct ElementData {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+}
+
+/// Detailed metadata for a single hit-tested element ([`Request::ElementAt`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HitElementData {
+    #[serde(flatten)]
+    pub element: ElementData,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traits: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
 }
 
 /// The names are stable across daemon and MCP languages.
@@ -427,6 +463,10 @@ impl Response {
             Self::Error { failure: Some(f), .. } if f.stage == FailureStage::Readback => Some("failed"),
             _ => None,
         }
+    }
+
+    pub fn paste_prompt_unconfirmed(&self) -> bool {
+        matches!(self, Self::Text { outcome: Some(o), .. } if o.paste_prompt_unconfirmed)
     }
 
     /// For callers reporting a device action. Older daemons have no error classification.

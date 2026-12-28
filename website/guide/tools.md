@@ -13,7 +13,7 @@ MCP 服务提供 18 个工具，开启[开发者工具](#开发者工具-显式�
 | `iphone_status` | 是否就绪、控制方式（原生或 WDA）、是否锁屏、前台 App、屏幕尺寸 |
 | `iphone_screenshot` | 截图；给出 `x`、`y`、`width`、`height` 时只返回这块区域的放大图，看清小字和小图标 |
 | `iphone_list_elements` | 列出屏幕上带文字的元素：类型、文字、中心点、尺寸；`filter` 可按文字或类型筛选。结构化输出含 `matched_count`（本次读到且匹配的元素数）和 `truncated`（是否受 `limit` 截断）；原生读树提前截断时还会返回 `incomplete: true` 与 `incomplete_reason`（`element_limit` / `timeout` / `depth_limit` / `unreadable` / `overlays_incomplete`）。操作和批量的 `then: "elements"` 也返回这些字段 |
-| `iphone_wait_for` | 默认等文字出现，支持 `kind`（元素类型）、`id`（精确 accessibility identifier）与 `match`（`auto` / `exact` / `contains`）；传入 `kind` 或 `id` 时 `text` 可为空字符串。`state: "disappeared"` 等当前界面不再匹配。输入框里正在编辑的字不计入匹配。`timeout` 默认 5 秒，最多 30 秒 |
+| `iphone_wait_for` | 默认等文字出现，支持 `kind`（元素类型）、`id`（精确 accessibility identifier）、`match`（`auto` / `exact` / `contains`）以及 `within` / `within_kind`（限定在包含指定文字或类型的行/弹窗/容器内）；传入 `kind` 或 `id` 时 `text` 可为空字符串。`state: "disappeared"` 等当前界面不再匹配。输入框里正在编辑的字不计入匹配。`timeout` 默认 5 秒，最多 30 秒 |
 | `iphone_list_apps` | 已安装的 App；只读，没有 `then` |
 
 开启[自动解锁](./auto-unlock)时，手机锁着的话，`iphone_screenshot`、`iphone_list_elements`、`iphone_wait_for` 也会先解锁。这些工具标为「只读」，指的是不改界面内容。`iphone_status`、`iphone_list_apps` 不会解锁。
@@ -24,7 +24,7 @@ MCP 服务提供 18 个工具，开启[开发者工具](#开发者工具-显式�
 |---|---|
 | `iphone_tap` | 按坐标点击；`count` 在同一点连点（双击、要短时间内连点几下的入口） |
 | `iphone_scroll_collect` | 逐屏滚动收集列表行，支持按文字过滤和看到目标就停止。默认在屏幕正中滑动；iPad 分栏界面（设置、邮件）用 `x` 指定滚动哪一栏，比如左栏。操作被暂停或接管时，仍连接的客户端会收到已读到的行和停止原因 `interrupted`。手机停留在最后一屏。 |
-| `iphone_tap_element` | 按文字点击，支持 `kind`（元素类型）、`id`（精确 accessibility identifier）与 `match`（`auto` / `exact` / `contains`；传入 `kind` 或 `id` 时 `text` 可为空字符串）；中心被悬浮栏、键盘挡住时改点露出来的部分，整个被挡住就不点。带 `scroll`（`down` / `up`）时，屏幕上没有就慢慢边滑边找，找到就点，滑到底或滑满 `max_scrolls`（默认 8）次为止 |
+| `iphone_tap_element` | 按文字点击，支持 `kind`（元素类型）、`id`（精确 accessibility identifier）、`match`（`auto` / `exact` / `contains`；传入 `kind` 或 `id` 时 `text` 可为空字符串）以及 `within` / `within_kind`（把匹配限定在某一行、表格或弹窗容器内，例如只点 Alice 那一行的 Delete）；中心被悬浮栏、键盘挡住时改点露出来的部分，整个被挡住就不点。带 `scroll`（`down` / `up`）时，屏幕上没有就慢慢边滑边找，找到就点，滑到底或滑满 `max_scrolls`（默认 8）次为止 |
 | `iphone_long_press` | 长按；`seconds` 默认 1，最多 10 |
 | `iphone_swipe` | 滑动；列表停稳后才返回。`seconds` 默认 0.3，最多 10。`hold` 先在起点按住几秒再移动，用来拖动要先长按才拿得起来的东西（主屏幕图标、可排序的列表项），0.6 左右即可；`seconds + hold` 总计不超过 10 秒 |
 | `iphone_type_text` | 在当前输入框输入文字（支持中文），输完读回核对，丢字会补上；`submit` 时按回车。输入密码、验证码等敏感内容时传 `secret: true`：手机端照常输入，但在 AI 任务日志和控制台里只显示 `••••••`。`replace: true` 替换当前普通输入框的全文（`text` 为空时清空），核对全文后才会按回车；原生控制下先选中原文再粘贴覆盖，失败时原文还在（开启 `IPHONE_CONTROL_TYPE_KEYS` 后若按键已发出才失败，原文可能已被改写）；经 WDA 时先清空输入框，清空后失败原文就没了 |
@@ -40,6 +40,12 @@ MCP 服务提供 18 个工具，开启[开发者工具](#开发者工具-显式�
 | `sent` | 输入已成功发送给设备 | 继续下一步或看 `readback` 确认界面变化 |
 | `not_sent` | 发送前即失败（如设备锁屏、超时未排队、参数拒绝） | 动作确定未执行，可安全重试或换策略 |
 | `unknown` | 请求已发出但中途断连/超时 | **切勿盲目重试**，先截图或读元素确认是否已生效 |
+
+### 限定行或弹窗
+
+要点 Alice 那一行的 Delete，可传 `{"text":"Delete","within":"Alice","match":"exact"}`。要点弹窗里的 Cancel，可传 `{"text":"Cancel","within_kind":"Alert"}`。两个作用域参数可组合，填非空字符串。仍须传 `text`，无文字的目标用 `""` 配合 `kind` 或 `id`。多行都满足条件时会合并结果，容器自身和用来定位的锚点不算目标；例外是控件自己就带着这个标题（例如原生设置页里整行就是一个开关「VPN」），而同行又没有别的匹配时，`{"text":"","kind":"Switch","within":"VPN"}` 会找到它。
+
+两个工具都优先精确匹配作用域。未指定 `match: "exact"` 时，找不到 Alice 也可能匹配 Alice Chen。滚动查找会继续寻找精确匹配的作用域。带作用域的点击即使开启 `reuse_elements` 也会重读界面。扁平无障碍树可以根据同行相邻控件推断范围：按钮归最近的那个标题。分不清归谁时（一行有几组内容又没法按位置区分、宽屏缺少容器边界）不会点击，等消失也不算完成，并说明原因，这时请改用 `id` 或 `within_kind`。使用前请先更新守护进程。
 
 ## 接着多台设备
 

@@ -1,6 +1,6 @@
 //! WDA HTTP 客户端。会话失效（WDA 重启后）自动重建一次。
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -238,7 +238,7 @@ pub struct FocusedField {
 }
 
 /// 正常响应和远端错误都证明请求获得了回答；连接失败则不算。
-fn answered(reply: &Result<Value>) -> bool {
+fn answered<R>(reply: &Result<R>) -> bool {
     matches!(reply, Ok(_) | Err(WdaError::Remote { .. }))
 }
 
@@ -332,9 +332,19 @@ pub struct WdaClient<T> {
     idle_mode: IdleMode,
     /// See [`Self::fast_stream`]
     fast_stream: bool,
+    /// Whether the current session has finished applying [`Self::fast_stream`] MJPEG settings. Left `false` if the
+    /// settings POST is cancelled mid-flight (e.g. a background display sample yielding to a foreground action) or
+    /// fails transiently, so the next [`Self::session_id`] retries applying them instead of dropping them for the
+    /// rest of the session.
+    fast_stream_applied: bool,
     /// 低位为连续无应答数；高位记录长请求后的短探测也未应答，详见 [`Self::stall_reason`]。
     /// 工具调用和守护进程的探测都算；获得正常回答或远端错误才清零。
     unanswered: AtomicU32,
+    /// Monotonic origin for [`Self::last_xctest_ms`].
+    created_at: Instant,
+    /// Milliseconds since [`Self::created_at`] (+ 1; `0` = never answered) of the last completed XCTest request
+    /// (`Ok` or `WdaError::Remote`). Never updated by `/status` or `/wda/apps/launchUnattached` (which bypass XCTest).
+    last_xctest_ms: AtomicU64,
     /// 下次读元素树用的上限，[`SNAPSHOT_LEVELS`] 的下标
     snapshot_level: usize,
     /// WDA 现在用的上限。None = 不知道：这个客户端还没开过会话、也没设过；开会话时 WDA 重置成不限（0）。

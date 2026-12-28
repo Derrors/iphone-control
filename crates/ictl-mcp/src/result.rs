@@ -5,6 +5,13 @@ pub fn tap_missed(outcome: Option<&protocol::Outcome>) -> bool {
     outcome.is_some_and(|o| o.tapped_nothing)
 }
 
+/// [`wants_alert_check`], unless the answer already settles it: it reports the alert itself, the daemon looked and found
+/// none, or a blind paste told the caller to check (`paste_prompt_unconfirmed`)
+pub(crate) fn needs_alert_check(req: &Request, outcome: Option<&protocol::Outcome>) -> bool {
+    wants_alert_check(req)
+        && !outcome.is_some_and(|o| o.alert_reported || o.alert_checked || o.paste_prompt_unconfirmed)
+}
+
 /// 不带 then 的操作做完后要不要查系统弹窗（弹窗挡着时操作都落在弹窗上，WDA 照样报成功）。
 /// 按键自己处理（经 WDA 按 Home：前台是 SpringBoard 时按前查弹窗，按了没回到主屏再查；原生的 Home 按前查；锁屏后不用查），
 /// 结束 App 后前台是主屏，不会冒出新弹窗
@@ -37,6 +44,7 @@ pub fn wants_alert_check(req: &Request) -> bool {
         | Request::Screenshot { .. }
         | Request::ScrollCollect(_)
         | Request::ListElements { .. }
+        | Request::ElementAt { .. }
         | Request::ListApps { .. }
         | Request::Settle { .. }
         | Request::AlertCheck
@@ -103,6 +111,7 @@ pub(crate) fn with_element_data(mut result: CallToolResult, data: Option<protoco
     if let Some(
         data @ (protocol::Data::Devices { .. }
         | protocol::Data::Elements { .. }
+        | protocol::Data::Element { .. }
         | protocol::Data::ScrollCollection { .. }),
     ) = data
     {
@@ -190,4 +199,5 @@ pub(crate) struct InputResult {
     pub(crate) delivery: Delivery,
     pub(crate) stage: Option<FailureStage>,
     pub(crate) field: Option<&'static str>,
+    pub(crate) paste_prompt_unconfirmed: bool,
 }

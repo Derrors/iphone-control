@@ -14,6 +14,7 @@ Scenarios (the numbers are regression cases):
            selecting the device already selected, an enlarged region (#16), then=screenshot
   typing   typing with no keyboard up is refused and types nothing (#32); the same text typed twice into
            Spotlight counts as typed the second time too (#143)
+  scope    Clock tabs inside and outside the requested scope, waiting for both states and checking selection (#407)
   delivery one Clock tab tap reports delivery and returns its selected state; a missing target leaves it selected
   collect  find a Clock tab without tapping it, then collect Settings rows from two different viewports
   editing  replace and empty focused text, natively (#159) and through WDA (#162), read element-limit metadata (#160),
@@ -269,6 +270,52 @@ async def editing(p: Phone):
     err, answer, dt, _ = await p.call("iphone_wait_for", target)
     check("#161", f"Clock tab is gone after leaving the app ({dt:.2f}s)",
           not err and says(answer, dev.T("已消失", "Disappeared")), answer)
+
+
+async def scope(p: Phone):
+    """A visible Clock tab outside the requested container must never be tapped."""
+    c = "scope"
+    await p.home(c)
+    try:
+        await p.ok(c, "iphone_launch_app", {"app": dev.CLOCK})
+        tabs = await p.clock_tabs(c)
+        if not tabs:
+            return
+        was = next(t for t in tabs if t.value == "1")
+        target = min((t for t in tabs if t.value != "1"), key=lambda t: abs(t.x - was.x))
+        query = {"text": target.label, "kind": "Button", "match": "exact"}
+        for guard in [{"within": MISSING}, {"within_kind": "Alert"}]:
+            res, text = await p.result("iphone_tap_element", {**query, **guard})
+            now = await p.clock_tabs(c)
+            data = res.structured_content or {}
+            check(c, f"{guard} excludes a visible tab without changing the selection",
+                  not res.is_error and says(text, dev.NOT_FOUND) and data.get("delivery") == "not_sent"
+                  and any(t.label == was.label and t.value == "1" for t in now), text)
+            text = await p.ok(c, "iphone_wait_for", {**query, **guard, "state": "disappeared", "timeout": 2})
+            check(c, f"the visible tab counts as absent under {guard}", says(text, dev.T("已消失", "Disappeared")), text)
+        # Native Clock can expose only sibling buttons. Wide, ungrouped views deliberately
+        # disable row inference, so only exercise the negative assertions in that case.
+        if p.d.native and p.d.w >= 600:
+            print("NOTE [scope] positive flat-row check needs a narrow native screen", flush=True)
+            return
+        guard = {"within": was.label}
+        if not p.d.native:
+            guard["within_kind"] = "TabBar"
+        text = await p.ok(c, "iphone_wait_for", {**query, **guard, "state": "appeared", "timeout": 2})
+        if not check(c, "the adjacent tab appears inside the selected tab's row", says(text, dev.APPEARED), text):
+            return
+        try:
+            res, text = await p.result("iphone_tap_element", {**query, **guard, "then": "elements"})
+            check(c, "the scoped tap selects the requested Clock tab",
+                  not res.is_error and selected(text, target.label), text)
+        finally:
+            now = await p.clock_tabs(c)
+            if any(t.label == target.label and t.value == "1" for t in now):
+                await p.ok(c, "iphone_tap_element", {**query, **guard, "text": was.label, "within": target.label})
+                restored = await p.clock_tabs(c)
+                check(c, "the original tab is restored", any(t.label == was.label and t.value == "1" for t in restored))
+    finally:
+        await p.home(c)
 
 
 async def delivery(p: Phone):
@@ -543,7 +590,7 @@ async def lock(p: Phone):
 
 SCENARIOS = {
     "tools": tools, "typing": typing, "editing": editing, "fresh": fresh, "batch": batch,
-    "delivery": delivery, "collect": collect, "menu": menu, "idle": idle, "url": url, "lock": lock
+    "scope": scope, "delivery": delivery, "collect": collect, "menu": menu, "idle": idle, "url": url, "lock": lock
 }
 OPT_IN = {"lock": "--lock", "url": "--url"}
 

@@ -891,6 +891,7 @@ impl McpServer {
             delivery: resp.delivery(&req),
             stage: resp.failure_stage(),
             field: resp.field_readback(&req),
+            paste_prompt_unconfirmed: resp.paste_prompt_unconfirmed(),
         });
         if matches!(req, Request::ScrollCollect(_)) {
             return Ok(to_result(resp).into());
@@ -901,9 +902,9 @@ impl McpServer {
                 self.finish(Err(message), then, false, false, Some(input), target).await
             }
             (Response::Text { text, outcome, .. }, input) if req.is_device_action() => {
-                // 结果里已经说了有弹窗（启动 App 被挡），或守护进程已完成完整弹窗核对且确认无弹窗，就不再查
-                let check =
-                    wants_alert_check(&req) && !outcome.as_ref().is_some_and(|o| o.alert_reported || o.alert_checked);
+                // 结果里已经说了有弹窗（启动 App 被挡）、守护进程已完成完整弹窗核对且确认无弹窗，或盲贴已通过
+                // `paste_prompt_unconfirmed` 告知调用方自行确认，就不再追加阻塞式弹窗检查
+                let check = needs_alert_check(&req, outcome.as_ref());
                 // 按名字没点到东西：界面没动过，不用等它稳定，直接给界面（按名字点击刚读过的树）
                 let settle = !tap_missed(outcome.as_ref());
                 self.finish(Ok(text), then, check, settle, input, target).await
@@ -1065,6 +1066,9 @@ impl McpServer {
             data["readback"] = readback;
             if let Some(field) = input.field {
                 data["readback"]["field"] = field.into();
+            }
+            if input.paste_prompt_unconfirmed {
+                data["paste_prompt_unconfirmed"] = json!(true);
             }
             if let Some(stage) = input.stage.or_else(|| (read_failed && !failed).then_some(FailureStage::Readback)) {
                 data["stage"] = json!(stage);
@@ -1309,8 +1313,7 @@ impl McpServer {
                             return self.finish(Err(lines.join("\n")), then, false, true, None, Some(&target)).await;
                         }
                         Response::Text { text, outcome, .. } => {
-                            check = wants_alert_check(&req)
-                                && !outcome.as_ref().is_some_and(|o| o.alert_reported || o.alert_checked);
+                            check = needs_alert_check(&req, outcome.as_ref());
                             lines.push(format!("{n}. {tool} → {text}"));
                             if stop_on_app_change {
                                 if batch::is_lock_button(&req) {
@@ -1418,6 +1421,7 @@ fn observes_controlled_device(req: &Request) -> bool {
             | Request::ListDevices { .. }
             | Request::Screenshot { .. }
             | Request::ListElements { .. }
+            | Request::ElementAt { .. }
             | Request::WaitFor { .. }
             | Request::WaitForDisappearance { .. }
             | Request::ListApps { .. }

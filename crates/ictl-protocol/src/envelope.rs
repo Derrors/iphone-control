@@ -1,6 +1,8 @@
 //! Strongly-typed flat IPC request envelope shared by client encoders (`client`) and daemon parsing (`ictl-daemon`).
 //!
-//! Wire format invariants (byte-for-byte compatible with legacy clients/daemons):
+//! Wire format invariants for legacy operations remain byte-for-byte compatible.
+//! Scoped selectors use a new `scoped` operation with an inner request and optional endpoint.
+//! This lets older daemons reject the whole action before interpreting the target.
 //! - All 9 call-level metadata keys sit flat at the top-level JSON object alongside `"op"` (and either the `Request`
 //!   fields or the `on_endpoint` wrapper's `"endpoint"` + `"request"`).
 //! - Default metadata values (`false` booleans and `None` options) are omitted from the wire.
@@ -12,6 +14,10 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{ON_ENDPOINT, Request};
+
+// An older daemon understands TapElement but would silently discard new selector fields.
+// An unknown operation is refused even if the daemon is replaced between batch steps.
+const SCOPED: &str = "scoped";
 
 /// Mutually exclusive scheduling hint carried on single-shot control calls (`"background"` or `"watched"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,19 +108,28 @@ pub struct RequestEnvelope {
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum WireGuardedRef<'a> {
-    OnEndpoint { endpoint: &'a str, request: &'a Request },
+    OnEndpoint {
+        endpoint: &'a str,
+        request: &'a Request,
+    },
+    Scoped {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        endpoint: Option<&'a str>,
+        request: &'a Request,
+    },
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum WireGuardedOwned {
     OnEndpoint { endpoint: String, request: Request },
+    Scoped { endpoint: Option<String>, request: Request },
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
 enum WireBodyRef<'a> {
-    OnEndpoint(WireGuardedRef<'a>),
+    Guarded(WireGuardedRef<'a>),
     Direct(&'a Request),
 }
 
@@ -158,9 +173,12 @@ impl RequestEnvelope {
         endpoint: Option<&str>,
         meta: &RequestMeta,
     ) -> serde_json::Result<serde_json::Value> {
-        let body = match endpoint {
-            Some(ep) => WireBodyRef::OnEndpoint(WireGuardedRef::OnEndpoint { endpoint: ep, request }),
-            None => WireBodyRef::Direct(request),
+        let body = if request.element_selector().is_some_and(|s| s.has_scope()) {
+            WireBodyRef::Guarded(WireGuardedRef::Scoped { endpoint, request })
+        } else if let Some(endpoint) = endpoint {
+            WireBodyRef::Guarded(WireGuardedRef::OnEndpoint { endpoint, request })
+        } else {
+            WireBodyRef::Direct(request)
         };
         serde_json::to_value(RawWireRef { body, meta })
     }
@@ -213,12 +231,19 @@ impl Serialize for RequestEnvelope {
 impl<'de> Deserialize<'de> for RequestEnvelope {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = RawEnvelope::deserialize(deserializer)?;
-        let is_guarded = raw.body.get("op").and_then(serde_json::Value::as_str) == Some(ON_ENDPOINT);
+        let is_guarded = matches!(raw.body.get("op").and_then(serde_json::Value::as_str), Some(ON_ENDPOINT | SCOPED));
         let value = serde_json::Value::Object(raw.body);
         if is_guarded {
-            let WireGuardedOwned::OnEndpoint { endpoint, request } =
-                serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-            Ok(Self { request, endpoint: Some(endpoint), meta: raw.meta })
+            let (request, endpoint) = match serde_json::from_value(value).map_err(serde::de::Error::custom)? {
+                WireGuardedOwned::OnEndpoint { endpoint, request } => (request, Some(endpoint)),
+                WireGuardedOwned::Scoped { endpoint, request } => {
+                    if !request.element_selector().is_some_and(|s| s.has_scope()) {
+                        return Err(serde::de::Error::custom("scoped request requires a scope"));
+                    }
+                    (request, endpoint)
+                }
+            };
+            Ok(Self { request, endpoint, meta: raw.meta })
         } else {
             let request: Request = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
             Ok(Self { request, endpoint: None, meta: raw.meta })

@@ -102,6 +102,17 @@ def spotlight_queries(text: str) -> list[str]:
             if e.kind in ("SearchField", "TextField")]
 
 
+def spotlight_has_test_query(text: str, word: str) -> bool:
+    """Only clear our own query from an unambiguous Spotlight field."""
+    fields = [e for e in elements(text) if e.kind in ("SearchField", "TextField")]
+    if len(fields) != 1:
+        return False
+    field = fields[0]
+    return field.value == word and (
+        field.label == "SpotlightSearchField" or 'id="SpotlightSearchField"' in field.rest
+    )
+
+
 def tabs(text: str) -> list[Element]:
     """找水平相邻的一组标签按钮，不按文字或顶部/底部位置判断。
 

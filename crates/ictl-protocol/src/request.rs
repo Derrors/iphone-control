@@ -48,8 +48,9 @@ impl MatchMode {
     }
 }
 
-/// Optional structural and matching constraints for [`Request::TapElement`], [`Request::WaitFor`], and
-/// [`Request::WaitForDisappearance`]. Omitted from JSON when empty so older daemons accept plain requests unchanged
+/// Optional structural, matching, and container-scoping constraints for [`Request::TapElement`],
+/// [`Request::WaitFor`], and [`Request::WaitForDisappearance`]. Omitted from JSON when empty so
+/// older daemons accept plain requests unchanged
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElementSelector {
     /// Element type (e.g. `Button`, `TextField`, `SearchField`), case-insensitive
@@ -61,11 +62,42 @@ pub struct ElementSelector {
     /// How `text` is matched (`auto`, `exact`, or `contains`)
     #[serde(default, skip_serializing_if = "MatchMode::is_auto")]
     pub mode: MatchMode,
+    /// Restrict matches to elements inside a container or row matching this text/identifier
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "scope_text")]
+    pub within: Option<String>,
+    /// Restrict matches to elements inside a container of this type (e.g. `Alert`, `Cell`, `TabBar`)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "scope_text")]
+    pub within_kind: Option<String>,
+}
+
+fn scope_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let raw = String::deserialize(d)?;
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(serde::de::Error::custom("scope must be non-empty"));
+    }
+    Ok(Some(s.to_owned()))
 }
 
 impl ElementSelector {
+    pub fn has_scope(&self) -> bool {
+        self.within.is_some() || self.within_kind.is_some()
+    }
+
+    /// An explicitly supplied scope must never turn into a global search.
+    pub fn scope_arg(key: &str, raw: Option<&serde_json::Value>) -> Result<Option<String>, String> {
+        raw.map(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| ictl_l10n::trf!("参数 {key} 要是非空文字", "parameter {key} must be non-empty text"))
+        })
+        .transpose()
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.kind.is_none() && self.id.is_none() && self.mode.is_auto()
+        self.kind.is_none() && self.id.is_none() && self.mode.is_auto() && !self.has_scope()
     }
 
     pub fn has_structure(&self) -> bool {
@@ -193,6 +225,12 @@ pub enum Request {
         /// 手机锁着时不自动解锁，直接报错（控制台的只读令牌：只能看，不能让守护进程输入锁屏密码）
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_locked: bool,
+    },
+    /// Element on top at screen point `(x, y)` in points: a single native hit-test RPC on iOS 27+ (no full tree walk),
+    /// or bounding-box lookup on the current element tree under WDA.
+    ElementAt {
+        x: f64,
+        y: f64,
     },
     /// Inspect successive visible viewports, leaving a matching element on screen.
     ScrollCollect(ScrollCollect),
@@ -533,8 +571,22 @@ impl Request {
         )
     }
 
+    pub(crate) fn element_selector(&self) -> Option<&ElementSelector> {
+        match self {
+            Self::TapElement { selector, .. }
+            | Self::WaitFor { selector, .. }
+            | Self::WaitForDisappearance { selector, .. } => Some(selector),
+            _ => None,
+        }
+    }
+
     /// Shared by the daemon and the MCP batch preflight, before any earlier steps run.
     pub fn check_required_text(&self) -> Result<(), String> {
+        if let Some(sel) = self.element_selector()
+            && [sel.within.as_deref(), sel.within_kind.as_deref()].into_iter().flatten().any(|v| v.trim().is_empty())
+        {
+            return Err(ictl_l10n::tr!("作用域不能为空", "scope must be non-empty").into());
+        }
         match self {
             // an empty ReplaceText empties the field
             Self::WaitFor { text, selector, .. } | Self::WaitForDisappearance { text, selector, .. }
@@ -580,6 +632,7 @@ impl Request {
             | Self::MjpegStream
             | Self::Screenshot { .. }
             | Self::ListElements { .. }
+            | Self::ElementAt { .. }
             | Self::ListApps { .. }
             | Self::Settle { .. }
             | Self::AlertCheck

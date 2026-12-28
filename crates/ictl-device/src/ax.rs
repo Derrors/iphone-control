@@ -507,6 +507,83 @@ impl Tunnel {
         })
     }
 
+    /// Single-shot bounded system-alert read sharing one `budget` deadline across SpringBoard PID lookup, AX session
+    /// connect, frontmost-app lookup, and overlay / SpringBoard walk (used by blind paste prompt checks so a stalled
+    /// `remoteAXService` or crowded SpringBoard cannot exceed `budget`).
+    ///
+    /// Unlike [`Self::ax_system_alert`], does not run a second reconnect walk when SpringBoard reads empty, and
+    /// callers should pair it with `rebuild_on_timeout = false` when `budget < PORT_WAIT` so a tight probe budget
+    /// never triggers a CoreDevice tunnel teardown.
+    pub async fn ax_system_alert_bounded(&mut self, budget: Duration) -> Result<AxScreen> {
+        let deadline = Instant::now() + budget;
+        let mut sb = if let Some(pid) = self.ax_cache.fresh_pid(Instant::now()) {
+            Some(pid)
+        } else if let Some(rem) = remaining_budget(deadline, Instant::now()) {
+            match tokio::time::timeout(rem, self.processes()).await {
+                Ok(Ok(procs)) => self.ax_cache.observe_processes(&procs, Instant::now()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let app = {
+            let s = self.ax_within(deadline).await?;
+            frontmost_until(s, tokio::time::Instant::from_std(deadline)).await?
+        };
+        if sb != Some(app.pid) {
+            let ov = self.ax_overlays_report_until(app.pid, deadline).await;
+            sb = ov.springboard_pid;
+            if !is_springboard_front(sb, app.pid) {
+                let mut screen = AxScreen {
+                    app: Vec::new(),
+                    app_complete: true,
+                    app_cutoff: None,
+                    overlays: Vec::new(),
+                    overlays_complete: true,
+                    overlays_cutoff: None,
+                    app_pid: app.pid,
+                    springboard_front: false,
+                    at: Instant::now(),
+                };
+                screen.apply_overlays(ov);
+                return Ok(screen);
+            }
+        }
+        let Some(walk_rem) = remaining_budget(deadline, Instant::now()) else {
+            return Err(DeviceError::AxUnanswered {
+                why: ictl_l10n::text!("检查粘贴弹窗超时", "timed out checking for paste prompt"),
+                handshake: false,
+            });
+        };
+        let prune = ictl_ax::tree::trait_bit::STATUS_BAR;
+        let (elements, app_cutoff) = {
+            let s = self.ax_within(deadline).await?;
+            s.walk_report(app, WALK_LIMIT, walk_rem, prune).await?
+        };
+        if elements.is_empty() {
+            return Err(if app_cutoff == Some(ictl_ax::WalkCutoff::Timeout) {
+                DeviceError::AxUnanswered {
+                    why: ictl_l10n::text!("检查粘贴弹窗超时", "timed out checking for paste prompt"),
+                    handshake: false,
+                }
+            } else {
+                nothing_read()
+            });
+        }
+        let springboard_front = is_springboard_front(sb, app.pid);
+        Ok(AxScreen {
+            app: elements,
+            app_complete: app_cutoff.is_none(),
+            app_cutoff,
+            overlays: Vec::new(),
+            overlays_complete: true,
+            overlays_cutoff: None,
+            app_pid: app.pid,
+            springboard_front,
+            at: Instant::now(),
+        })
+    }
+
     /// One element as it is now: its attributes asked again in a single request (about 10 ms), nothing under it.
     /// None: the element is gone
     pub async fn ax_element(&mut self, object: ObjectRef, wait: Duration) -> Result<Option<Element>> {
@@ -537,6 +614,43 @@ impl Tunnel {
         let display = self.target_display().await.map(|d| d.id);
         let s = self.ax().await?;
         Ok(s.element_at_within(x, y, display, wait).await?)
+    }
+
+    /// Hit-tests screen point `(x, y)` on the active display and fetches the hit element's attributes within a single
+    /// shared `wait` budget. Returns `Ok(None)` when nothing is at `(x, y)` or the hit element disappears before its
+    /// attributes can be read; returns [`DeviceError::AxUnanswered`] if the attribute fetch times out.
+    pub async fn ax_hit_element(&mut self, x: f64, y: f64, wait: Duration) -> Result<Option<Element>> {
+        self.ax_hit_element_with_connect(x, y, wait, self.ax_connect_wait()).await
+    }
+
+    /// Like [`Self::ax_hit_element`], bounding opening a fresh AX session to `connect_wait`.
+    pub async fn ax_hit_element_with_connect(
+        &mut self,
+        x: f64,
+        y: f64,
+        wait: Duration,
+        connect_wait: Duration,
+    ) -> Result<Option<Element>> {
+        let display = self.target_display().await.map(|d| d.id);
+        let s = self.ax_within(Instant::now() + connect_wait).await?;
+        let deadline = Instant::now() + wait;
+        let Some(obj) = s.element_at_within(x, y, display, wait).await? else {
+            return Ok(None);
+        };
+        let Some(rem) = remaining_budget(deadline, Instant::now()) else {
+            return Err(DeviceError::AxUnanswered {
+                why: ictl_l10n::text!("读取坐标元素属性超时", "timed out reading attributes of hit-tested element"),
+                handshake: false,
+            });
+        };
+        let (mut elements, cutoff) = s.walk_report(obj, 1, rem, 0).await?;
+        if elements.is_empty() && cutoff == Some(ictl_ax::WalkCutoff::Timeout) {
+            return Err(DeviceError::AxUnanswered {
+                why: ictl_l10n::text!("读取坐标元素属性超时", "timed out reading attributes of hit-tested element"),
+                handshake: false,
+            });
+        }
+        Ok((!elements.is_empty()).then(|| elements.swap_remove(0)))
     }
 
     /// What SpringBoard shows over the app of process `app_pid` (alerts, banners, its status bar); empty when
@@ -946,6 +1060,248 @@ async fn frontmost_until<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
             }
             Err(e) => return Err(e.into()),
         }
+    }
+}
+
+/// Test-only scripted element returned by an in-memory mock `remoteAXService` peer.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct TestAxNode {
+    pub object: ObjectRef,
+    pub label: String,
+    pub identifier: String,
+    pub value: String,
+    pub xc_type: u64,
+    pub frame: Option<(f64, f64, f64, f64)>,
+    pub children: Vec<ObjectRef>,
+}
+
+/// Test-only scripted reply for `FRONTMOST_APP` on an in-memory mock `remoteAXService` peer.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub enum TestAxFrontmost {
+    Ok(ObjectRef),
+    /// Closes the mock DTX peer immediately so subsequent AX calls fail cleanly without waiting on protocol retries.
+    Close,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Tunnel {
+    /// Test-only helper to connect this tunnel's `remoteAXService` session to an in-memory DTX duplex peer serving
+    /// scripted `FRONTMOST_APP`, `APP_OBJECT`, and `ATTRIBUTES` responses, with optional pre-seeded SpringBoard PID.
+    #[doc(hidden)]
+    pub async fn attach_test_ax<F, A>(
+        &mut self,
+        springboard_pid: Option<i64>,
+        mut frontmost: F,
+        mut attrs: A,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: FnMut() -> TestAxFrontmost + Send + 'static,
+        A: FnMut(ObjectRef) -> Option<TestAxNode> + Send + 'static,
+    {
+        use ictl_ax::{Obj, archive, dtx, session::request, tree::attr};
+        use plist::{Dictionary, Uid, Value};
+        use tokio::io::AsyncWriteExt;
+
+        struct PlWriter {
+            objects: Vec<Value>,
+        }
+        impl PlWriter {
+            fn new() -> Self {
+                Self { objects: vec![Value::String("$null".into())] }
+            }
+            fn add(&mut self, v: Value) -> Uid {
+                self.objects.push(v);
+                Uid::new(self.objects.len() as u64 - 1)
+            }
+            fn class(&mut self, name: &str) -> Uid {
+                let mut d = Dictionary::new();
+                d.insert("$classname".into(), Value::String(name.into()));
+                d.insert(
+                    "$classes".into(),
+                    Value::Array(vec![Value::String(name.into()), Value::String("NSObject".into())]),
+                );
+                self.add(Value::Dictionary(d))
+            }
+            fn obj_ref(&mut self, o: ObjectRef) -> Uid {
+                let id = self.add(Value::Integer(o.id.into()));
+                let cls = self.class("AXPTranslationObject");
+                let mut t = Dictionary::new();
+                t.insert("$class".into(), Value::Uid(cls));
+                t.insert("isApplicationElement".into(), Value::Boolean(o.is_app));
+                t.insert("objectID".into(), Value::Uid(id));
+                t.insert("pid".into(), Value::Integer(o.pid.into()));
+                self.add(Value::Dictionary(t))
+            }
+            fn finish(self, root: Uid) -> Vec<u8> {
+                let mut top = Dictionary::new();
+                top.insert("root".into(), Value::Uid(root));
+                let mut d = Dictionary::new();
+                d.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+                d.insert("$version".into(), Value::Integer(100_000u64.into()));
+                d.insert("$top".into(), Value::Dictionary(top));
+                d.insert("$objects".into(), Value::Array(self.objects));
+                let mut out = Vec::new();
+                Value::Dictionary(d).to_writer_binary(&mut out).unwrap();
+                out
+            }
+        }
+
+        fn encode_obj_reply(req_type: i64, obj: ObjectRef) -> Vec<u8> {
+            let mut w = PlWriter::new();
+            let root = w.add(Value::Boolean(false));
+            let res = w.obj_ref(obj);
+            let cls = w.class("AXPTranslatorResponse");
+            let mut resp = Dictionary::new();
+            resp.insert("$class".into(), Value::Uid(cls));
+            resp.insert("associatedRequestType".into(), Value::Integer(req_type.into()));
+            resp.insert("notification".into(), Value::Integer(0i64.into()));
+            resp.insert("error".into(), Value::Integer(0i64.into()));
+            resp.insert("resultData".into(), Value::Uid(res));
+            w.objects[root.get() as usize] = Value::Dictionary(resp);
+            w.finish(root)
+        }
+
+        fn encode_attrs_reply(requested: ObjectRef, node: Option<TestAxNode>) -> Vec<u8> {
+            let mut w = PlWriter::new();
+            let root = w.add(Value::Boolean(false));
+            let (assoc, result_uid, err_code) = match node {
+                None => (w.obj_ref(requested), Uid::new(0), 1i64),
+                Some(n) => {
+                    let assoc = w.obj_ref(n.object);
+                    let mut keys = Vec::new();
+                    let mut vals = Vec::new();
+                    let mut push = |w: &mut PlWriter, k: i128, v: Uid| {
+                        keys.push(Value::Uid(w.add(Value::Integer((k as i64).into()))));
+                        vals.push(Value::Uid(v));
+                    };
+                    if !n.label.is_empty() {
+                        let v = w.add(Value::String(n.label));
+                        push(&mut w, attr::LABEL, v);
+                    }
+                    if !n.identifier.is_empty() {
+                        let v = w.add(Value::String(n.identifier));
+                        push(&mut w, attr::IDENTIFIER, v);
+                    }
+                    if !n.value.is_empty() {
+                        let v = w.add(Value::String(n.value));
+                        push(&mut w, attr::VALUE, v);
+                    }
+                    let xc = w.add(Value::Integer(n.xc_type.into()));
+                    push(&mut w, attr::AUTOMATION_TYPE, xc);
+                    let yes_en = w.add(Value::Boolean(true));
+                    push(&mut w, attr::ENABLED, yes_en);
+                    let yes_vis = w.add(Value::Boolean(true));
+                    push(&mut w, attr::VISIBLE, yes_vis);
+                    if let Some((x, y, ww, h)) = n.frame {
+                        let rect_str = w.add(Value::String(format!("{{{{{x}, {y}}}, {{{ww}, {h}}}}}")));
+                        let nv_cls = w.class("NSValue");
+                        let mut nv = Dictionary::new();
+                        nv.insert("$class".into(), Value::Uid(nv_cls));
+                        nv.insert("NS.rectval".into(), Value::Uid(rect_str));
+                        let nv_uid = w.add(Value::Dictionary(nv));
+                        push(&mut w, attr::FRAME, nv_uid);
+                    }
+                    if !n.children.is_empty() {
+                        let kids: Vec<Value> = n.children.iter().map(|c| Value::Uid(w.obj_ref(*c))).collect();
+                        let arr_cls = w.class("NSArray");
+                        let mut arr = Dictionary::new();
+                        arr.insert("$class".into(), Value::Uid(arr_cls));
+                        arr.insert("NS.objects".into(), Value::Array(kids));
+                        let arr_uid = w.add(Value::Dictionary(arr));
+                        push(&mut w, attr::CHILDREN, arr_uid);
+                    }
+                    let dict_cls = w.class("NSDictionary");
+                    let mut dict = Dictionary::new();
+                    dict.insert("$class".into(), Value::Uid(dict_cls));
+                    dict.insert("NS.keys".into(), Value::Array(keys));
+                    dict.insert("NS.objects".into(), Value::Array(vals));
+                    let dict_uid = w.add(Value::Dictionary(dict));
+                    (assoc, dict_uid, 0i64)
+                }
+            };
+            let cls = w.class("AXPTranslatorResponse");
+            let mut resp = Dictionary::new();
+            resp.insert("$class".into(), Value::Uid(cls));
+            resp.insert("associatedRequestType".into(), Value::Integer(request::ATTRIBUTES.into()));
+            resp.insert("notification".into(), Value::Integer(0i64.into()));
+            resp.insert("error".into(), Value::Integer(err_code.into()));
+            resp.insert("associatedTranslationObject".into(), Value::Uid(assoc));
+            resp.insert("resultData".into(), Value::Uid(result_uid));
+            w.objects[root.get() as usize] = Value::Dictionary(resp);
+            w.finish(root)
+        }
+
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let rep = dtx::reply(&f, Some(Value::Integer(7u64.into())));
+                        if w.write_all(&rep).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some("processDataFromHost:") => {
+                        let Some(Obj::Data(inner)) = f.first_arg() else { continue };
+                        let Ok(req) = archive::decode(&inner) else { continue };
+                        let req_type = req.field("requestType").and_then(Obj::as_int).unwrap_or(0) as i64;
+                        let body = match req_type {
+                            request::FRONTMOST_APP => match frontmost() {
+                                TestAxFrontmost::Ok(obj) => encode_obj_reply(request::FRONTMOST_APP, obj),
+                                TestAxFrontmost::Close => return,
+                            },
+                            request::APP_OBJECT => {
+                                let pid = req
+                                    .field("parameters")
+                                    .and_then(|p| p.field("pid"))
+                                    .and_then(Obj::as_int)
+                                    .unwrap_or(0) as i64;
+                                encode_obj_reply(request::APP_OBJECT, ObjectRef { pid, id: 1, is_app: true })
+                            }
+                            request::ATTRIBUTES => {
+                                let Some(tr) = req.field("translation") else { continue };
+                                let obj = ObjectRef {
+                                    pid: tr.field("pid").and_then(Obj::as_int).unwrap_or(0) as i64,
+                                    id: tr.field("objectID").and_then(Obj::as_int).unwrap_or(0) as u64,
+                                    is_app: tr.field("isApplicationElement").and_then(Obj::as_bool).unwrap_or(false),
+                                };
+                                encode_attrs_reply(obj, attrs(obj))
+                            }
+                            _ => continue,
+                        };
+                        let msg = dtx::invocation(
+                            next_id,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&body)],
+                            false,
+                        );
+                        next_id += 1;
+                        if w.write_all(&msg).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let session = ictl_ax::Session::connect(Box::new(ours) as Box<dyn idevice::ReadWrite>, Duration::from_secs(2))
+            .await
+            .expect("test AX duplex handshake");
+        self.ax = Some(session);
+        if let Some(pid) = springboard_pid {
+            self.ax_cache.observe_processes(
+                &[(pid as u64, "/System/Library/CoreServices/SpringBoard.app/SpringBoard".into())],
+                Instant::now(),
+            );
+        }
+        server
     }
 }
 
@@ -1669,7 +2025,12 @@ mod wedge_tests {
     }
 
     /// Encodes a synthetic `AXPTranslatorResponse` for `request::ATTRIBUTES` (`error != 0` or label + children).
-    fn encode_attr_response(object: ObjectRef, error: i64, label: Option<&str>, children: &[ObjectRef]) -> Vec<u8> {
+    pub(super) fn encode_attr_response(
+        object: ObjectRef,
+        error: i64,
+        label: Option<&str>,
+        children: &[ObjectRef],
+    ) -> Vec<u8> {
         use plist::{Dictionary, Uid, Value};
 
         let mut objects: Vec<Value> = vec![Value::String("$null".into())];
@@ -2359,6 +2720,131 @@ mod wedge_tests {
         assert_eq!(tunnel.ax_connect_wait(), Duration::from_secs(10));
     }
 
+    #[tokio::test]
+    async fn ax_system_alert_bounded_caps_connect_and_walk_to_single_budget() {
+        use ictl_ax::{Obj, archive, dtx, session::request};
+        use plist::{Dictionary, Uid, Value};
+        use tokio::io::AsyncWriteExt;
+
+        fn encode_frontmost_reply(obj: ObjectRef) -> Vec<u8> {
+            let mut cls_obj = Dictionary::new();
+            cls_obj.insert("$classname".into(), Value::String("AXPTranslationObject".into()));
+            cls_obj.insert("$classes".into(), Value::Array(vec![Value::String("AXPTranslationObject".into())]));
+            let mut cls_resp = Dictionary::new();
+            cls_resp.insert("$classname".into(), Value::String("AXPTranslatorResponse".into()));
+            cls_resp.insert("$classes".into(), Value::Array(vec![Value::String("AXPTranslatorResponse".into())]));
+
+            let mut trans = Dictionary::new();
+            trans.insert("$class".into(), Value::Uid(Uid::new(4)));
+            trans.insert("isApplicationElement".into(), Value::Boolean(obj.is_app));
+            trans.insert("objectID".into(), Value::Uid(Uid::new(3)));
+            trans.insert("pid".into(), Value::Integer(obj.pid.into()));
+
+            let mut resp = Dictionary::new();
+            resp.insert("$class".into(), Value::Uid(Uid::new(5)));
+            resp.insert("associatedRequestType".into(), Value::Integer(request::FRONTMOST_APP.into()));
+            resp.insert("notification".into(), Value::Integer(0i64.into()));
+            resp.insert("error".into(), Value::Integer(0i64.into()));
+            resp.insert("resultData".into(), Value::Uid(Uid::new(2)));
+
+            let mut top = Dictionary::new();
+            top.insert("root".into(), Value::Uid(Uid::new(1)));
+            let mut arch = Dictionary::new();
+            arch.insert("$version".into(), Value::Integer(100_000u64.into()));
+            arch.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+            arch.insert("$top".into(), Value::Dictionary(top));
+            arch.insert(
+                "$objects".into(),
+                Value::Array(vec![
+                    Value::String("$null".into()),
+                    Value::Dictionary(resp),
+                    Value::Dictionary(trans),
+                    Value::Integer(obj.id.into()),
+                    Value::Dictionary(cls_obj),
+                    Value::Dictionary(cls_resp),
+                ]),
+            );
+            let mut out = Vec::new();
+            Value::Dictionary(arch).to_writer_binary(&mut out).unwrap();
+            out
+        }
+
+        // Helper: AX server that answers handshake + FRONTMOST_APP(pid), then stalls on subsequent requests.
+        async fn tunnel_with_frontmost_then_stall(
+            front_pid: i64,
+            sb_pid: u64,
+        ) -> (Tunnel, tokio::task::JoinHandle<()>) {
+            let (ours, theirs) = tokio::io::duplex(1 << 20);
+            let server = tokio::spawn(async move {
+                let (mut r, mut w) = tokio::io::split(theirs);
+                let mut next_id = 100u32;
+                while let Ok(f) = dtx::read_frame(&mut r).await {
+                    match f.selector().as_deref() {
+                        Some("deviceAPIVersion") => {
+                            let rep = dtx::reply(&f, Some(Value::Integer(7u64.into())));
+                            if w.write_all(&rep).await.is_err() {
+                                return;
+                            }
+                        }
+                        Some("processDataFromHost:") => {
+                            let Some(Obj::Data(inner)) = f.first_arg() else { continue };
+                            let Ok(req) = archive::decode(&inner) else { continue };
+                            if req.field("requestType").and_then(Obj::as_int) == Some(request::FRONTMOST_APP as i128) {
+                                let body = encode_frontmost_reply(ObjectRef { pid: front_pid, id: 1, is_app: true });
+                                let msg = dtx::invocation(
+                                    next_id,
+                                    "processDataFromRemoteDevice:",
+                                    vec![archive::encode_data(&body)],
+                                    false,
+                                );
+                                next_id += 1;
+                                if w.write_all(&msg).await.is_err() {
+                                    return;
+                                }
+                            }
+                            // Deliberately stall all ATTRIBUTES / APP_OBJECT requests.
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let session =
+                ictl_ax::Session::connect(Box::new(ours) as Box<dyn idevice::ReadWrite>, Duration::from_secs(2))
+                    .await
+                    .unwrap();
+            let (mut tunnel, _peer) = Tunnel::for_test_duplex();
+            tunnel.ax = Some(session);
+            let sb = tunnel.ax_cache.observe_processes(
+                &[(sb_pid, "/System/Library/CoreServices/SpringBoard.app/SpringBoard".into())],
+                Instant::now(),
+            );
+            assert_eq!(sb, Some(sb_pid as i64));
+            (tunnel, server)
+        }
+
+        let budget = Duration::from_millis(180);
+
+        // 1. Stalled SpringBoard walk must exit within `budget` (not 4-6 s `WALK_BUDGET`) with `AxUnanswered`.
+        let (mut tunnel, server) = tunnel_with_frontmost_then_stall(99, 99).await;
+        let t0 = Instant::now();
+        let err = tunnel.ax_system_alert_bounded(budget).await.unwrap_err();
+        let took = t0.elapsed();
+        assert!(matches!(err, DeviceError::AxUnanswered { handshake: false, .. }), "{err:?}");
+        assert!(took < Duration::from_millis(900), "bounded SpringBoard walk overran budget: {took:?}");
+        server.abort();
+
+        // 2. Stalled overlay walk (regular app frontmost) must exit within `budget` (not 2 s `OVERLAY_BUDGET`)
+        //    with `overlays_complete == false`.
+        let (mut tunnel, server) = tunnel_with_frontmost_then_stall(42, 99).await;
+        let t0 = Instant::now();
+        let screen = tunnel.ax_system_alert_bounded(budget).await.unwrap();
+        let took = t0.elapsed();
+        assert!(!screen.springboard_front);
+        assert!(!screen.overlays_complete, "timed-out bounded overlay walk must mark overlays incomplete");
+        assert!(took < Duration::from_millis(900), "bounded overlay walk overran budget: {took:?}");
+        server.abort();
+    }
+
     /// B1: `Tunnel::ax_element_at` forwards `target_display().await.map(|d| d.id)` to `remoteAXService` `HIT_TEST`
     /// (`displayId` = active display on foldables, omitted/`None` on single-display phones, respected on explicit wish).
     #[tokio::test]
@@ -2507,6 +2993,155 @@ mod wedge_tests {
         assert_eq!(obj.pid, 100);
 
         assert_eq!(*seen_displays.lock().unwrap(), [Some(2), Some(1), Some(2), None]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ax_hit_element_handles_hit_miss_vanished_and_timeout() {
+        use ictl_ax::{Obj, archive, dtx, session::request};
+        use plist::{Dictionary, Uid, Value};
+        use tokio::io::AsyncWriteExt;
+
+        fn encode_hit_reply(obj: Option<ObjectRef>, err_code: i64) -> Vec<u8> {
+            let mut objects: Vec<Value> = vec![Value::String("$null".into())];
+            let mut push = |v: Value| -> Uid {
+                objects.push(v);
+                Uid::new((objects.len() - 1) as u64)
+            };
+            let mut cls_resp = Dictionary::new();
+            cls_resp.insert("$classname".into(), Value::String("AXPTranslatorResponse".into()));
+            cls_resp.insert("$classes".into(), Value::Array(vec![Value::String("AXPTranslatorResponse".into())]));
+            let resp_cls = push(Value::Dictionary(cls_resp));
+
+            let result_uid = match obj {
+                Some(o) => {
+                    let mut cls_obj = Dictionary::new();
+                    cls_obj.insert("$classname".into(), Value::String("AXPTranslationObject".into()));
+                    cls_obj.insert("$classes".into(), Value::Array(vec![Value::String("AXPTranslationObject".into())]));
+                    let obj_cls = push(Value::Dictionary(cls_obj));
+                    let id_uid = push(Value::Integer(o.id.into()));
+                    let mut trans = Dictionary::new();
+                    trans.insert("$class".into(), Value::Uid(obj_cls));
+                    trans.insert("isApplicationElement".into(), Value::Boolean(o.is_app));
+                    trans.insert("objectID".into(), Value::Uid(id_uid));
+                    trans.insert("pid".into(), Value::Integer(o.pid.into()));
+                    push(Value::Dictionary(trans))
+                }
+                None => Uid::new(0),
+            };
+
+            let mut resp = Dictionary::new();
+            resp.insert("$class".into(), Value::Uid(resp_cls));
+            resp.insert("associatedRequestType".into(), Value::Integer(request::HIT_TEST.into()));
+            resp.insert("notification".into(), Value::Integer(0i64.into()));
+            resp.insert("error".into(), Value::Integer(err_code.into()));
+            resp.insert("resultData".into(), Value::Uid(result_uid));
+            let root_uid = push(Value::Dictionary(resp));
+
+            let mut top = Dictionary::new();
+            top.insert("root".into(), Value::Uid(root_uid));
+            let mut archive = Dictionary::new();
+            archive.insert("$version".into(), Value::Integer(100_000u64.into()));
+            archive.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+            archive.insert("$top".into(), Value::Dictionary(top));
+            archive.insert("$objects".into(), Value::Array(objects));
+            let mut out = Vec::new();
+            Value::Dictionary(archive).to_writer_binary(&mut out).unwrap();
+            out
+        }
+
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let rep = dtx::reply(&f, Some(Value::Integer(7u64.into())));
+                        if w.write_all(&rep).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some("processDataFromHost:") => {
+                        let Some(Obj::Data(inner)) = f.first_arg() else { continue };
+                        let Ok(req) = archive::decode(&inner) else { continue };
+                        let req_type = req.field("requestType").and_then(Obj::as_int);
+                        let body = match req_type {
+                            Some(t) if t == request::HIT_TEST as i128 => {
+                                let x = match req.field("parameters").and_then(|p| p.field("point")) {
+                                    Some(Obj::Point(x, _)) => *x as i64,
+                                    _ => 0,
+                                };
+                                match x {
+                                    10 => encode_hit_reply(Some(ObjectRef { pid: 50, id: 1, is_app: false }), 0),
+                                    20 => encode_hit_reply(None, -25204),
+                                    30 => encode_hit_reply(Some(ObjectRef { pid: 50, id: 2, is_app: false }), 0),
+                                    40 => encode_hit_reply(Some(ObjectRef { pid: 50, id: 3, is_app: false }), 0),
+                                    _ => encode_hit_reply(None, -25204),
+                                }
+                            }
+                            Some(t) if t == request::ATTRIBUTES as i128 => {
+                                let Some(o) = req.field("translation").and_then(|v| {
+                                    Some(ObjectRef {
+                                        pid: v.field("pid").and_then(Obj::as_int)? as i64,
+                                        id: v.field("objectID").and_then(Obj::as_int)? as u64,
+                                        is_app: v.field("isApplicationElement").and_then(Obj::as_bool).unwrap_or(false),
+                                    })
+                                }) else {
+                                    continue;
+                                };
+                                match o.id {
+                                    1 => super::wedge_tests::encode_attr_response(o, 0, Some("Wi-Fi"), &[]),
+                                    2 => super::wedge_tests::encode_attr_response(o, -25212, None, &[]),
+                                    3 => {
+                                        // Stall longer than the test's shared budget so walk_report hits Timeout.
+                                        tokio::time::sleep(Duration::from_millis(250)).await;
+                                        super::wedge_tests::encode_attr_response(o, 0, Some("Late"), &[])
+                                    }
+                                    _ => super::wedge_tests::encode_attr_response(o, -25212, None, &[]),
+                                }
+                            }
+                            _ => continue,
+                        };
+                        let msg = dtx::invocation(
+                            next_id,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&body)],
+                            false,
+                        );
+                        next_id += 1;
+                        if w.write_all(&msg).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let session = ictl_ax::Session::connect(Box::new(ours) as Box<dyn idevice::ReadWrite>, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let (mut tunnel, _peer) = Tunnel::for_test_duplex();
+        tunnel.ax = Some(session);
+
+        // 1. Hit + attributes succeed.
+        let el = tunnel.ax_hit_element(10.0, 10.0, Duration::from_secs(1)).await.unwrap().unwrap();
+        assert_eq!(el.label, "Wi-Fi");
+        assert_eq!(el.object, Some(ObjectRef { pid: 50, id: 1, is_app: false }));
+
+        // 2. HIT_TEST error (nothing at coordinate) -> Ok(None).
+        assert!(tunnel.ax_hit_element(20.0, 10.0, Duration::from_secs(1)).await.unwrap().is_none());
+
+        // 3. Element disappears between HIT_TEST and ATTRIBUTES -> Ok(None), never a fabricated default element.
+        assert!(tunnel.ax_hit_element(30.0, 10.0, Duration::from_secs(1)).await.unwrap().is_none());
+
+        // 4. ATTRIBUTES stalls past the shared wait budget -> Err(DeviceError::AxUnanswered), not Ok(None).
+        let err = tunnel
+            .ax_hit_element_with_connect(40.0, 10.0, Duration::from_millis(80), Duration::from_millis(200))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DeviceError::AxUnanswered { handshake: false, .. }), "expected AxUnanswered: {err:?}");
         server.abort();
     }
 }

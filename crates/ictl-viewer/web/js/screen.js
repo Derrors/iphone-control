@@ -19,21 +19,30 @@ function applyDemoGeometry() {
   requestAnimationFrame(() => demoEl.style.setProperty('--k', String(stage.clientWidth / DW())));
 }
 function syncMarksBox() { const d = dims(); if (d) marks.setAttribute('viewBox', `0 0 ${d.W} ${d.H}`); }
-function pictureRect() {
-  const r = stage.getBoundingClientRect();
+let cachedStageRect = null;
+function invalidateStageRect() {
+  cachedStageRect = null;
+  if (typeof down !== 'undefined' && down) down.rect = null;
+  if (typeof W !== 'undefined' && W.rect) W.rect = null;
+}
+function measureStageRect() { cachedStageRect = stage.getBoundingClientRect(); return cachedStageRect; }
+function pictureRect(rect = null) {
+  const r = rect || measureStageRect();
   if (S.mode !== 'live') return r;
   const k = Math.min(r.width / picW(), r.height / picH());
   const width = k * picW(), height = k * picH();
   return { left: r.left + (r.width - width) / 2, top: r.top + (r.height - height) / 2, width, height };
 }
-function toPoints(cx, cy, clamp = false) {
+function toPoints(cx, cy, clamp = false, rect = null) {
   const d = dims(); if (!d) return null;
-  const r = pictureRect(); if (!r.width || !r.height) return null;
+  const r = pictureRect(rect); if (!r.width || !r.height) return null;
   const x = (cx - r.left) / r.width, y = (cy - r.top) / r.height;
   if (!clamp && (x < 0 || x > 1 || y < 0 || y > 1)) return null;
   return { x: round1(Math.min(1, Math.max(0, x)) * d.W), y: round1(Math.min(1, Math.max(0, y)) * d.H) };
 }
-new ResizeObserver(() => { demoEl.style.setProperty('--k', String(stage.clientWidth / DW())); }).observe(stage);
+new ResizeObserver(() => { invalidateStageRect(); demoEl.style.setProperty('--k', String(stage.clientWidth / DW())); }).observe(stage);
+window.addEventListener('resize', invalidateStageRect, { passive: true });
+window.addEventListener('scroll', invalidateStageRect, { passive: true, capture: true });
 
 const SVGNS = 'http://www.w3.org/2000/svg';
 function svgEl(tag, attrs) { const el = document.createElementNS(SVGNS, tag); for (const k in attrs) el.setAttribute(k, attrs[k]); return el; }
@@ -119,9 +128,9 @@ function nudgeGuard() {
   show(t && t.status === 'waiting' ? tr('AI 在等你确认一步操作。要自己操作，先点「接管」。') : tr('AI 正在操作这台设备。要自己操作，先点「接管」。'), 'warn');
 }
 /* 画面外的点夹到屏幕边上（拖动时手指不会离开屏幕） */
-function pointsPerPx() {
+function pointsPerPx(rect = null) {
   const d = dims();
-  return d ? d.W / pictureRect().width : 1;
+  return d ? d.W / pictureRect(rect).width : 1;
 }
 
 /* ---------- 实时手指（iOS 27 起，经 CoreDevice HID）：按下、移动、抬起各发一次，设备跟着鼠标动 ----------
@@ -157,7 +166,7 @@ async function touchPump() {
       if (v.retry_as_gesture !== true) {
         if (down?.gesture === e.gesture) { down = null; hideHoverDot(); }
         if (W.on && W.gesture === e.gesture) {
-          W.on = false; W.pend = { x: 0, y: 0 };
+          W.on = false; W.rect = null; W.pend = { x: 0, y: 0 };
           clearTimeout(W.idle); cancelAnimationFrame(W.raf);
         }
         loadInfo();
@@ -190,7 +199,7 @@ function fingerDown(p) {
 }
 function fingerMove(p) { if (!T.on) return; T.last = p; touchSend('move', p); }
 function fingerUp(p) { if (!T.on) return; T.on = false; clearInterval(T.keep); touchSend('up', p || T.last); T.last = null; }
-stage.addEventListener('pointerenter', touchWarm);
+stage.addEventListener('pointerenter', () => { measureStageRect(); touchWarm(); });
 // 画在画面上的系统弹窗：按下、移动、滚轮都不交给画面（否则会在卡片所在的位置再点一下手机），点击照常冒泡到事件委托
 for (const t of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'wheel']) $('#sys-alert').addEventListener(t, ev => ev.stopPropagation());
 
@@ -198,7 +207,9 @@ stage.addEventListener('pointerdown', ev => {
   if (ev.button !== 0 || S.mode === 'detecting' || ev.target.closest('button, a, code')) return;
   if (viewOnly()) return;
   if (guarded()) { nudgeGuard(); return; }
-  const p = toPoints(ev.clientX, ev.clientY);
+  // 触摸起点必须重新测量 stage.getBoundingClientRect()（侧栏开合/外层滚动会位移 stage 而不触发 ResizeObserver）
+  const rect = measureStageRect();
+  const p = toPoints(ev.clientX, ev.clientY, false, rect);
   if (!p || down) return;
   if (canActivateKeyCapture()) {
     stage.focus({ preventScroll: true });
@@ -207,13 +218,15 @@ stage.addEventListener('pointerdown', ev => {
   stage.setPointerCapture(ev.pointerId);
   wheelEnd(true);
   const liveFinger = S.mode === 'live' && S.liveTouch && !!p;
-  down = { p, pointerId: ev.pointerId, t: performance.now(), cx: ev.clientX, cy: ev.clientY, live: liveFinger, legacy: false };
+  down = { p, pointerId: ev.pointerId, t: performance.now(), cx: ev.clientX, cy: ev.clientY, live: liveFinger, legacy: false, rect };
   if (liveFinger) down.gesture = fingerDown(p);
 });
-/* 鼠标悬停时跟随光标的小圆点，标出将要点到的位置；触屏、画面外、AI 操作时不显示 */
-let hoverDot = null;
-function moveHoverDot(p, ev) {
-  if (!p || ev.pointerType === 'touch' || guarded() || S.readOnly) { hideHoverDot(); return; }
+/* 鼠标悬停时跟随光标的小圆点，标出将要点到的位置；触屏、画面外、AI 操作时不显示（rAF 合批 + CSS transform 移动） */
+let hoverDot = null, hoverPending = null, hoverRaf = 0;
+function applyHoverDot() {
+  hoverRaf = 0;
+  const next = hoverPending; hoverPending = null;
+  if (!next || !dims()) { hideHoverDot(); return; }
   if (!hoverDot) {
     hoverDot = svgEl('g', { class: 'hover-dot' });
     const scale = svgEl('g', { class: 'dot-scale' });
@@ -222,19 +235,30 @@ function moveHoverDot(p, ev) {
   }
   if (!hoverDot.isConnected) marks.append(hoverDot);
   hoverDot.removeAttribute('hidden');
-  hoverDot.setAttribute('transform', `translate(${p.x} ${p.y})`);
+  hoverDot.style.transform = `translate(${next.x}px, ${next.y}px)`;
   hoverDot.classList.toggle('pressed', !!down);
 }
-function hideHoverDot() { hoverDot?.setAttribute('hidden', ''); }
+function moveHoverDot(p, ev) {
+  if (!p || ev.pointerType === 'touch' || guarded() || S.readOnly) { hideHoverDot(); return; }
+  hoverPending = { x: p.x, y: p.y };
+  if (!hoverRaf) hoverRaf = requestAnimationFrame(applyHoverDot);
+}
+function hideHoverDot() {
+  hoverPending = null;
+  if (hoverRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(hoverRaf);
+  hoverRaf = 0;
+  hoverDot?.setAttribute('hidden', '');
+}
 stage.addEventListener('pointerleave', hideHoverDot);
 stage.addEventListener('pointermove', ev => {
   if (down && ev.pointerId !== down.pointerId) return;
-  const p = toPoints(ev.clientX, ev.clientY);
+  const rect = down ? (down.rect || measureStageRect()) : (cachedStageRect || measureStageRect());
+  const p = toPoints(ev.clientX, ev.clientY, false, rect);
   moveHoverDot(p, ev);
   // 鼠标停在画面上移动时也保持 HID 会话打开（空闲 30 秒会被关，按下时重开要约 0.5 秒）；touchWarm 自己限频到 20 秒一次
   if (!down) touchWarm();
   if (down && down.live && !down.legacy) {
-    const pos = p || toPoints(ev.clientX, ev.clientY, true);
+    const pos = p || toPoints(ev.clientX, ev.clientY, true, rect);
     if (pos) fingerMove(pos); else cancelGestures();
   }
 });
@@ -243,9 +267,9 @@ function endPointer(ev, cancelled) {
   const start = down; down = null;
   if (!dims()) { cancelGestures(); return; }
   hoverDot?.classList.remove('pressed');
-  if (start.live && !start.legacy) { fingerUp(toPoints(ev.clientX, ev.clientY, true)); return; }
+  if (start.live && !start.legacy) { fingerUp(toPoints(ev.clientX, ev.clientY, true, start.rect || null)); return; }
   if (cancelled) return;
-  const end = toPoints(ev.clientX, ev.clientY), held = (performance.now() - start.t) / 1000;
+  const end = toPoints(ev.clientX, ev.clientY, false, start.rect || null), held = (performance.now() - start.t) / 1000;
   if (!start.p) { show(dims() ? tr('这个位置在画面外面') : tr('还不知道屏幕尺寸，稍后再试'), 'err'); return; }
   if (Math.hypot(ev.clientX - start.cx, ev.clientY - start.cy) < 8) userGesture(held < 0.5 ? 'tap' : 'long_press', start.p, null, held, start.cx, start.cy);
   else if (end) userGesture('swipe', start.p, end, held);
@@ -258,20 +282,22 @@ stage.addEventListener('pointercancel', ev => { endPointer(ev, true); hideHoverD
  * 停下 160 毫秒后抬起；抬起前已经停住，不会再甩一段。触控板松手后的惯性滚动由浏览器继续发滚轮事件。
  * 手指走到屏幕边上就抬起、回到起点重新按下（按下会停住上一段的惯性）。
  * 没有实时手指时（iOS 27 以下）攒起滚动量，停下后发一次滑动。按住 Ctrl（触控板捏合）时不处理：捏合不缩放画面，也不滑手机（blockZoomWheel）。 */
-const W = { on: false, start: null, cur: null, pend: { x: 0, y: 0 }, idle: 0, raf: 0 };
+const W = { on: false, start: null, cur: null, rect: null, pend: { x: 0, y: 0 }, idle: 0, raf: 0 };
 const EDGE = 90;
 function wheelSafe(p) { const d = dims(); return { x: Math.min(d.W - 30, Math.max(30, p.x)), y: Math.min(d.H - EDGE, Math.max(EDGE, p.y)) }; }
 stage.addEventListener('wheel', ev => {
   // read-only: the page scrolls as any page, nothing goes to the phone
   if (S.mode !== 'live' || S.readOnly || ev.ctrlKey || ev.metaKey || down) return;
-  const p = toPoints(ev.clientX, ev.clientY);
+  // 滚轮手势起点必须重新测量 stage.getBoundingClientRect()，同一连续滚动手势内复用该次测量
+  const rect = !W.on ? measureStageRect() : (W.rect || measureStageRect());
+  const p = toPoints(ev.clientX, ev.clientY, false, rect);
   if (!p) return;
   ev.preventDefault();
   if (guarded()) { nudgeGuard(); return; }
-  const d = dims(), k = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? d.H * 0.8 / pointsPerPx() : 1;
-  W.pend.x += ev.deltaX * k * pointsPerPx(); W.pend.y += ev.deltaY * k * pointsPerPx();
+  const d = dims(), ppp = pointsPerPx(rect), k = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? d.H * 0.8 / ppp : 1;
+  W.pend.x += ev.deltaX * k * ppp; W.pend.y += ev.deltaY * k * ppp;
   if (!W.on) {
-    W.on = true; W.start = wheelSafe(p); W.cur = { ...W.start };
+    W.on = true; W.rect = rect; W.start = wheelSafe(p); W.cur = { ...W.start };
     if (S.liveTouch) { W.gesture = fingerDown(W.cur); W.raf = requestAnimationFrame(wheelStep); }
   }
   clearTimeout(W.idle); W.idle = setTimeout(() => wheelEnd(false), 160);
@@ -296,7 +322,7 @@ function wheelEnd(now) {
   if (!dims()) { cancelGestures(); return; }
   // 边移动边滑动时等手指把剩下的滚动量走完；整段手势（iOS 27 以下）没人消耗它，等下去就永远发不出滑动
   if (!now && S.liveTouch && (Math.abs(W.pend.x) > 1 || Math.abs(W.pend.y) > 1)) { W.idle = setTimeout(() => wheelEnd(false), 60); return; }
-  clearTimeout(W.idle); cancelAnimationFrame(W.raf); W.on = false;
+  clearTimeout(W.idle); cancelAnimationFrame(W.raf); W.on = false; W.rect = null;
   if (S.liveTouch) { fingerUp(W.cur); }
   else {
     // 整段滑动：从光标处往滚动的反方向拖，最长 70% 屏高
@@ -618,7 +644,7 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) setKe
  * 实时画面
  * ================================================================ */
 function cancelGestures(release = true) {
-  down = null; W.on = false; W.pend = { x:0, y:0 };
+  down = null; W.on = false; W.rect = null; W.pend = { x:0, y:0 };
   clearTimeout(W.idle); cancelAnimationFrame(W.raf);
   if (typeof clearKeyQueue === 'function') clearKeyQueue();
   if (release) {

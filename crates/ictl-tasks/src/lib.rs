@@ -442,7 +442,9 @@ fn ended_message() -> &'static str {
     )
 }
 
-/// Requests that show the agent the screen: after one, it may act again (`TaskState::recheck`)
+/// Requests that show the agent the screen: after one, it may act again (`TaskState::recheck`).
+/// Single-point queries (`Request::ElementAt`) are intentionally excluded: probing one coordinate (which may hit
+/// nothing) does not show the current screen after a human takeover.
 pub fn observes(req: &Request) -> bool {
     matches!(
         req,

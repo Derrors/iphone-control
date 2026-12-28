@@ -549,7 +549,7 @@ impl Daemon {
         }
         // The native stream can observe rotation between supervisor ticks. Publish the new view
         // and release any old contact before sending that rotation with the video.
-        let (rotation, changed) = self.sample_display(&mut g, false).await;
+        let (_, rotation, changed) = self.sample_display_with(&mut g, false, true, true).await;
         if changed {
             self.publish(&g);
         }

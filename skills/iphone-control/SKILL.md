@@ -13,7 +13,7 @@ description: Control a real iPhone or iPad over USB or Wi-Fi through the iphone-
 2. **Choose the right observation tool:**
    - Standard iOS UI (Settings, lists, forms, dialogs): `iphone_list_elements` — faster and uses far fewer tokens than screenshots.
    - Games, maps, video, custom canvases, icons without text, or whenever `iphone_list_elements` reports an **incomplete** tree: `iphone_screenshot` (and zoom into small targets with `x`, `y`, `width`, `height`).
-3. **Prefer semantic targeting over coordinates.** Use `iphone_tap_element` with `text`, and disambiguate duplicate labels with `kind`, `id`, or `match` (`exact` / `contains`). Fall back to `iphone_tap` only for textless icons or canvas views.
+3. **Prefer semantic targeting over coordinates.** Use `iphone_tap_element` with `text`, and disambiguate duplicate labels with `kind`, `id`, `match` (`exact` / `contains`), `within`, or `within_kind`. Use `match: "exact"` for a specific row such as Alice when Alice Chen also exists. If a scoped tap fails, read the screen again before acting. Fall back to `iphone_tap` only for textless icons or canvas views.
 4. **Combine readback with `then`.** Pass `then: "elements"` or `then: "screenshot"` on action tools so the daemon waits for the screen to settle and returns the post-action state in one round trip.
 5. **Wait instead of polling.** Use `iphone_wait_for` (`state: "appeared"` or `"disappeared"`) instead of looping on `iphone_screenshot`.
 6. **Batch predictable sequences.** Use `iphone_batch` for multi-step menu drills, keypad sequences (`one_gesture: true`), or form fills.

@@ -21,7 +21,7 @@ pub(super) fn target_place(tree: &Tree, sel: elements::Selector<'_>, index: usiz
 /// 这时点下去只让列表停住，点不到要点的那个，却照样报「已点击」（真机 iOS 27.2.1，设置里带 scroll 点「隐私与安全」：
 /// 6 次只进去 1 次；先停 2 秒再点 4 次进去 3 次）。所以点之前再读（`read`，隔 `gap`，用的是 [`TARGET_REST_GAP`]），
 /// 直到它连着两次在同一个地方，最多 `max`（[`TARGET_REST_MAX`]）；返回最后读到的树。读失败了、它不见了就不再等，
-/// 普通定位用手上最新的那棵。限定容器时，必须复核同一作用域，读失败或仍在移动则放弃。
+/// 普通定位用手上最新的那棵。限定容器时，必须复核到同一作用域：对不上就在 `max` 内再读，读失败、一直对不上或仍在移动则放弃。
 pub(super) async fn target_at_rest(
     mut tree: Tree,
     (sel, index): (elements::Selector<'_>, usize),
@@ -39,10 +39,9 @@ pub(super) async fn target_at_rest(
         tokio::time::sleep(gap).await;
         let Some(next) = read().await else { return (!sel.has_scope()).then_some(tree) };
         let now = target_place(&next, sel, index);
-        if sel.has_scope() && now.is_some() && (expected.is_none() || scope(&next) != expected) {
-            return None;
-        }
-        if now == Some(was) || now.is_none() {
+        // another row, or this one read while it was changing: only a read that shows the same row again will do
+        let same_row = !sel.has_scope() || (expected.is_some() && scope(&next) == expected);
+        if (now == Some(was) && same_row) || now.is_none() {
             return Some(next);
         }
         tree = next;
@@ -421,7 +420,12 @@ impl Daemon {
         let mut back = 0;
         let mut at_end = false;
         let mut last_screen: Option<ictl_device::ax::AxScreen> = None;
-        if let Some(s) = scroll {
+        // The user just approved a target this search had stopped at. If it is still on this fresh read, searching for
+        // a better match again would scroll it away and ask about it once more; the approval check below still
+        // compares it with what was approved.
+        let approved_here =
+            matches!(&sensitive_guard, TapSensitive::Check { approved: Some(_), .. }) && reachable(&tree, sel, index);
+        if let Some(s) = scroll.filter(|_| !approved_here) {
             let failed_scroll = |e: Error, completed: u32| {
                 let message = ictl_l10n::trf!(
                     "查找目标时滚动失败（此前已完成 {completed} 次滑动），尚未点击目标；请查看屏幕：{e}",
@@ -532,7 +536,13 @@ impl Daemon {
         let matches = tree.find_matching(sel);
         if matches.is_empty() {
             let limited = self.snapshot_note(g, &tree);
-            let hint = if scroll.is_some() {
+            let hint = if tree.scope_unsure(sel, false) {
+                ictl_l10n::tr!(
+                    ";同一行有匹配的元素,但分不清它属不属于指定的容器,没有点击;请改用 id 或 within_kind 限定,或截图后按坐标点",
+                    "; a matching element is on the same line, but whether it belongs to that container is unclear, so nothing was tapped: narrow it with id or within_kind, or tap by coordinates from a screenshot"
+                )
+                .to_owned()
+            } else if scroll.is_some() {
                 String::new()
             } else {
                 ictl_l10n::tr!(

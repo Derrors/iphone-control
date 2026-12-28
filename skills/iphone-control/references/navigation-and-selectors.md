@@ -18,7 +18,7 @@ Many iOS screens repeat the same visible word across a title, a text field, and 
   {"text": "删除", "within_kind": "Alert"}
   {"text": "", "kind": "Switch", "within": "飞行模式"}
   ```
-  Use nonempty strings for both scope options. A named row or a title inside a container can identify it. Multiple matching scopes contribute matches in screen-tree order. The scope itself and its identifying anchor are excluded. On flattened screens the daemon can infer nearby controls on the same row. Without a clear row or container on a wide screen, prefer an accessibility id.
+  Use nonempty strings for both scope options. A named row or a title inside a container can identify it. Multiple matching scopes contribute matches in screen-tree order. The scope itself and its identifying anchor are excluded, except when a control carries that title itself (a native Settings row is one `Switch "VPN"`) and nothing else in the row matches. On flattened screens the daemon can infer nearby controls on the same row; a control goes with the title next to it. When that is ambiguous (several items on a line that positions do not separate, a wide screen without containers), nothing is tapped, a wait for `disappeared` does not succeed, and the message says so: use an accessibility `id` or `within_kind`.
 - Control text matching with `match`:
   - `"auto"` (default): exact label/name first, then case-insensitive substring.
   - `"exact"`: exact label or name only (useful when `"App"` must not match `"Apple Account"`).

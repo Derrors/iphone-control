@@ -4426,3 +4426,57 @@ async fn sensitive_action_guard_confirms_in_task_and_respects_rejection_and_togg
         })
         .await;
 }
+
+/// A scroll search that settled for a partial match asks once: after the approval the target still on screen is tapped,
+/// not searched for again (the list would scroll away and come back a few points off, and be asked about again)
+#[tokio::test]
+async fn an_approved_partial_match_is_not_scrolled_for_again() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let tree = || {
+                ictl_ui::parse_tree(
+                    r#"<Application x="0" y="0" width="400" height="800">
+                        <Button label="永久删除这张照片" x="100" y="600" width="200" height="50"/>
+                    </Application>"#,
+                    ictl_ui::ScreenSize { width: 400.0, height: 800.0 },
+                )
+            };
+            let (d, _ops, _ipa) = simulated_phone_daemon("sensitive-approved-scroll");
+            {
+                let mut g = d.inner.lock().await;
+                g.cache.unlocked_at = Some(Instant::now());
+                g.cache.elements = Some((Instant::now(), tree()));
+            }
+            // the first search swipes once, sees nothing new and settles for the partial match
+            d.test_search_scroll.lock().unwrap().push_back(Ok((tree(), None)));
+            let (task, token) = d.tasks.open("批准后不再滚动", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
+            let req = Request::TapElement {
+                text: "永久删除".into(),
+                index: 0,
+                max_age_ms: 5000,
+                scroll: Some(crate::protocol::ScrollSearch { down: true, max: 3 }),
+                selector: Default::default(),
+            };
+            let d2 = d.clone();
+            let call = tokio::task::spawn_local(async move {
+                let ctx = CallCtx { task: Some(token), ..Default::default() };
+                d2.handle(req, Instant::now(), ctx).await
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while task_state_of(&d, task.id()) != "waiting" {
+                assert!(Instant::now() < deadline, "never asked");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(d.test_search_scroll.lock().unwrap().is_empty(), "the first search scrolls");
+            d.inner.lock().await.cache.elements = Some((Instant::now(), tree()));
+            d.test_search_scroll.lock().unwrap().push_back(Ok((tree(), None)));
+            answer_pending_confirm(&d, task.id(), true).await;
+            // no phone behind it: the tap itself fails, which is past the point checked here
+            let _ = tokio::time::timeout(Duration::from_secs(5), call).await.expect("must not ask again").unwrap();
+            assert_eq!(d.test_search_scroll.lock().unwrap().len(), 1, "scrolled again after the approval");
+            let events = task.subscribe().await.events;
+            assert_eq!(events.iter().filter(|(_, e)| e.event == "confirm").count(), 1);
+        })
+        .await;
+}

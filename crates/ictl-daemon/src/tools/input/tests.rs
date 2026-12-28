@@ -1254,26 +1254,28 @@ async fn a_scoped_target_never_settles_without_a_fresh_read_of_its_row() {
     assert!(single_rest_target(&tree, &screen, sel, 0).is_none(), "the button alone doesn't tell whose row it is");
 
     let by_kind = elements::Selector { within: None, within_kind: Some("Cell"), ..sel };
-    for (sel, next, ready) in [
-        (sel, Some("Alice"), true),
-        (sel, None, false),
-        (by_kind, Some("Alice"), true),
-        (by_kind, Some("Bob"), false),
-        (by_kind, None, false),
+    for (sel, reads, ready) in [
+        (sel, &[Some("Alice")][..], true),
+        (sel, &[None], false),
+        (by_kind, &[Some("Alice")], true),
+        // read while the row was changing, then as it was
+        (by_kind, &[Some("Bob"), Some("Alice")], true),
+        (by_kind, &[Some("Bob"), Some("Bob"), None], false),
+        (by_kind, &[None], false),
     ] {
         let mut ops = MockScrollSettleOps {
             probe_result: SingleProbe::AtRest,
             overlay_result: None,
-            full_reads: [next.map(|t| scoped_delete_tree("Cell", t))].into(),
+            full_reads: reads.iter().map(|t| t.map(|t| scoped_delete_tree("Cell", t))).collect(),
             events: Vec::new(),
         };
         let out =
             settle_scrolled_target(scoped_delete_tree("Cell", "Alice"), false, false, (sel, 0), pace, &mut ops).await;
         match out {
-            ScrollSettleOutcome::Ready { verify_foreground, .. } => assert!(ready && !verify_foreground, "{next:?}"),
-            ScrollSettleOutcome::ScopeUnverified => assert!(!ready, "{next:?}"),
-            other => panic!("{next:?}: {other:?}"),
+            ScrollSettleOutcome::Ready { verify_foreground, .. } => assert!(ready && !verify_foreground, "{reads:?}"),
+            ScrollSettleOutcome::ScopeUnverified => assert!(!ready, "{reads:?}"),
+            other => panic!("{reads:?}: {other:?}"),
         }
-        assert_eq!(ops.events, ["read_full_tree"], "{next:?}");
+        assert_eq!(ops.events, vec!["read_full_tree"; reads.len()], "{reads:?}");
     }
 }

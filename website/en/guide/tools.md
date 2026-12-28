@@ -43,9 +43,9 @@ Taps, long presses, swipes and text input report the delivery status of the requ
 
 ### Choosing a row or dialog
 
-For a specific row, try `{"text":"Delete","within":"Alice","match":"exact"}`. To target a dialog, use `{"text":"Cancel","within_kind":"Alert"}`. You can combine both scope options. Supply nonempty scope strings. Always provide `text`, using `""` with `kind` or `id` for a target without text. A scope can match several rows. The scope and its identifying anchor are excluded from the targets.
+For a specific row, try `{"text":"Delete","within":"Alice","match":"exact"}`. To target a dialog, use `{"text":"Cancel","within_kind":"Alert"}`. You can combine both scope options. Supply nonempty scope strings. Always provide `text`, using `""` with `kind` or `id` for a target without text. A scope can match several rows. The scope and its identifying anchor are excluded from the targets. One exception: a control that carries the title itself (a native Settings row is a single switch named “VPN”) is found by `{"text":"","kind":"Switch","within":"VPN"}` when nothing else in the row matches.
 
-Both tools prefer an exact scope. Without `match: "exact"`, a substring such as “Alice” in “Alice Chen” can also match. Scrolling looks for an exact scope first. Scoped taps read a fresh screen even with `reuse_elements`. On a flat accessibility tree the daemon can infer a row from nearby controls. If a wide screen lacks container boundaries, use a unique identifier. Update the daemon before using scopes.
+Both tools prefer an exact scope. Without `match: "exact"`, a substring such as “Alice” in “Alice Chen” can also match. Scrolling looks for an exact scope first. Scoped taps read a fresh screen even with `reuse_elements`. On a flat accessibility tree the daemon can infer a row from nearby controls: a button goes with the title next to it. When that is ambiguous (several items on one line that positions do not separate, or a wide screen without container boundaries), nothing is tapped, a wait for `disappeared` does not succeed, and the message says why. Use `id` or `within_kind` then. Update the daemon before using scopes.
 
 ## Several devices
 

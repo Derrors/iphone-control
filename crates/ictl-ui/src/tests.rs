@@ -1207,3 +1207,213 @@ fn flat_scope_uses_only_following_siblings_and_never_crosses_an_overlay() {
     );
     assert!(nested.find_matching(Selector { text: "Delete", within: Some("Search"), ..Default::default() }).is_empty());
 }
+
+fn flat(body: &str, screen: ScreenSize) -> Tree {
+    parse_tree(
+        &format!(
+            r#"<Application x="0" y="0" width="{}" height="{}">{body}</Application>"#,
+            screen.width, screen.height
+        ),
+        screen,
+    )
+}
+
+fn centers(found: Vec<&Element>) -> Vec<i64> {
+    found.iter().map(|e| e.center.0).collect()
+}
+
+fn within<'a>(text: &'a str, title: &'a str) -> Selector<'a> {
+    Selector { text, within: Some(title), ..Default::default() }
+}
+
+/// `Alice [Follow]  Bob [Follow]` on one line: each button goes with the title next to it, or with none
+#[test]
+fn a_flat_row_with_two_titles_gives_each_its_own_button() {
+    let row = |a: &str, b: &str| {
+        flat(
+            &format!(
+                r#"<StaticText label="Alice" x="16" y="300" width="50" height="30"/>
+                <Button label="{a}" x="75" y="300" width="70" height="30"/>
+                <StaticText label="Bob" x="215" y="300" width="50" height="30"/>
+                <Button label="{b}" x="275" y="300" width="70" height="30"/>"#
+            ),
+            SCREEN,
+        )
+    };
+    let tree = row("Follow", "Follow");
+    assert_eq!(centers(tree.find_matching(within("Follow", "Alice"))), [110]);
+    assert_eq!(centers(tree.find_matching(within("Follow", "Bob"))), [310]);
+    // only the other one's button is left: not taken, and not reported as gone either
+    let tree = row("Following", "Follow");
+    let exact = Selector { mode: MatchMode::Exact, ..within("Follow", "Alice") };
+    assert!(tree.find_matching(exact).is_empty());
+    assert!(tree.scope_unsure(exact, false) && tree.scope_unsure(exact, true));
+    // a status between the title and the button is part of the row, also with two such items on the line
+    let tree = flat(
+        r#"<StaticText label="Alice" x="10" y="300" width="40" height="30"/><StaticText label="Online" x="55" y="300" width="50" height="30"/>
+        <Button label="Follow" x="110" y="300" width="60" height="30"/><StaticText label="Bob" x="220" y="300" width="40" height="30"/>
+        <StaticText label="Away" x="265" y="300" width="50" height="30"/><Button label="Follow" x="320" y="300" width="60" height="30"/>"#,
+        SCREEN,
+    );
+    assert_eq!(centers(tree.find_matching(within("Follow", "Alice"))), [140]);
+    assert_eq!(centers(tree.find_matching(within("Follow", "Bob"))), [350]);
+    // titles that are buttons themselves tell nothing: refused rather than guessed
+    let tree = flat(
+        r#"<Button label="Alice" x="16" y="300" width="50" height="30"/><Button label="Follow" x="75" y="300" width="70" height="30"/>
+        <Button label="Bob" x="215" y="300" width="50" height="30"/><Button label="Follow" x="275" y="300" width="70" height="30"/>"#,
+        SCREEN,
+    );
+    assert!(tree.find_matching(within("Follow", "Bob")).is_empty());
+    assert!(tree.scope_unsure(within("Follow", "Bob"), false));
+    // still there for a wait
+    assert!(!tree.find_shown_matching(within("Follow", "Bob")).is_empty());
+}
+
+#[test]
+fn a_wide_flat_row_is_unsure_not_absent() {
+    let body = r#"<StaticText label="Alice" x="60" y="200" width="80" height="30"/>
+        <StaticText label="Uploading" x="200" y="200" width="90" height="30"/>
+        <StaticText label="Done" x="200" y="300" width="90" height="30"/>"#;
+    let sel = within("Uploading", "Alice");
+    let narrow = flat(body, SCREEN);
+    assert_eq!(narrow.find_shown_matching(sel).len(), 1);
+    let wide = flat(body, ScreenSize { width: 932.0, height: 430.0 });
+    assert!(wide.find_shown_matching(sel).is_empty() && wide.scope_unsure(sel, true));
+    // on another line, or without the row: absent for sure
+    for sel in [within("Done", "Alice"), within("Uploading", "Bob")] {
+        assert!(!wide.scope_unsure(sel, true), "{sel:?}");
+    }
+}
+
+/// A field's placeholder comes as its value, and again as a text inside it
+#[test]
+fn a_placeholder_inside_a_field_still_counts_without_a_scope() {
+    let tree = flat(
+        r#"<Sheet x="0" y="200" width="430" height="400"><TextField value="Email" x="20" y="300" width="390" height="44">
+            <StaticText label="Email" x="30" y="305" width="100" height="30"/></TextField></Sheet>"#,
+        SCREEN,
+    );
+    assert_eq!(tree.find_shown_matching(Selector::text("Email")).len(), 1);
+    let scoped = Selector { text: "Email", within_kind: Some("Sheet"), ..Default::default() };
+    assert!(tree.find_shown_matching(scoped).is_empty() && tree.scope_unsure(scoped, true));
+}
+
+#[test]
+fn a_control_that_carries_the_title_itself_is_found() {
+    let native = parse_tree(include_str!("../tests/fixtures/settings-floating-search-native-ios27.xml"), SCREEN);
+    let vpn = Selector { kind: Some("Switch"), ..within("", "VPN") };
+    let found = native.find_matching(vpn);
+    assert_eq!(found.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["VPN"]);
+    assert!(native.matched_scope(vpn, found[0]).is_some(), "the tap rechecks the scope");
+    assert_eq!(native.find_shown_matching(vpn).len(), 1);
+
+    let cell = flat(
+        r#"<Table x="0" y="100" width="430" height="700"><Cell x="0" y="300" width="430" height="52">
+            <StaticText label="Wi-Fi" x="20" y="310" width="100" height="30"/>
+            <Switch label="Wi-Fi" value="0" x="350" y="310" width="60" height="30"/></Cell></Table>"#,
+        SCREEN,
+    );
+    assert_eq!(centers(cell.find_matching(Selector { kind: Some("Switch"), ..within("", "Wi-Fi") })), [380]);
+    // the title itself is still no target
+    assert!(cell.find_matching(within("Wi-Fi", "Wi-Fi")).is_empty());
+    assert!(cell.find_matching(Selector { kind: Some("StaticText"), ..within("", "Wi-Fi") }).is_empty());
+
+    let named = flat(
+        r#"<StaticText label="Alice Chen" x="20" y="300" width="100" height="30"/>
+        <Button label="Delete Alice Chen" x="250" y="300" width="150" height="30"/>"#,
+        SCREEN,
+    );
+    assert_eq!(centers(named.find_matching(within("Delete", "Alice"))), [325]);
+    // another control in the row is preferred, and one that may be in it isn't replaced by the title's own button
+    let body = r#"<Button label="Alice" x="20" y="300" width="100" height="30"/><Button label="More" x="300" y="300" width="60" height="30"/>"#;
+    let button = Selector { kind: Some("Button"), ..within("", "Alice") };
+    assert_eq!(centers(flat(body, SCREEN).find_matching(button)), [330]);
+    assert!(flat(body, IPAD_LAND).find_matching(button).is_empty());
+}
+
+#[test]
+fn a_name_typed_into_a_search_field_does_not_hide_the_result_row() {
+    for label in ["Search", "Alice"] {
+        let tree = flat(
+            &format!(
+                r#"<SearchField label="{label}" value="Alice" x="16" y="60" width="398" height="40">
+                    <StaticText label="Alice" x="30" y="65" width="80" height="30"/>
+                    <Button label="Clear text" x="380" y="65" width="30" height="30"/></SearchField>
+                <Table x="0" y="110" width="430" height="700"><Cell x="0" y="120" width="430" height="60">
+                    <StaticText label="Alice Chen" x="20" y="130" width="150" height="30"/>
+                    <Button label="Delete" x="340" y="130" width="70" height="40"/></Cell></Table>"#
+            ),
+            SCREEN,
+        );
+        let sel = within("Delete", "Alice");
+        assert_eq!(centers(tree.find_matching(sel)), [375], "{label}");
+        assert_eq!(tree.find_shown_matching(sel).len(), 1, "{label}");
+        assert!(tree.find_matching(within("Clear text", "Alice")).is_empty(), "{label}");
+    }
+}
+
+#[test]
+fn a_title_inside_a_button_stands_for_that_buttons_row() {
+    let body = r#"<Button label="Alice, Online" x="16" y="300" width="250" height="44">
+            <StaticText label="Alice" x="20" y="305" width="60" height="30"/></Button>
+        <Button label="Delete" x="330" y="300" width="80" height="44"/>
+        <Button label="Alice Chen, Online" x="16" y="400" width="250" height="44">
+            <StaticText label="Alice Chen" x="20" y="405" width="60" height="30"/></Button>
+        <Button label="Delete" x="331" y="400" width="80" height="44"/>"#;
+    let tree = flat(body, SCREEN);
+    assert_eq!(centers(tree.find_matching(within("Delete", "Alice"))), [370]);
+    assert_eq!(centers(tree.find_matching(within("Delete", "Alice Chen"))), [371]);
+    // Alice's own row has no such button: another Alice's is not taken for it
+    let tree = flat(&body.replacen("Delete", "Edit", 1), SCREEN);
+    assert!(tree.find_matching(within("Delete", "Alice")).is_empty());
+}
+
+/// What a scope is told apart by: its title and the target's own row, not running seconds or other rows
+#[test]
+fn a_scopes_identity_ignores_running_seconds_and_other_rows_only() {
+    let alert = |title: &str, text: &str| {
+        let tree = flat(
+            &format!(
+                r#"<Alert x="50" y="300" width="330" height="200"><StaticText label="{title}" x="60" y="310" width="200" height="30"/>
+                <StaticText label="{text}" x="60" y="350" width="200" height="30"/>
+                <Button label="Delete" x="60" y="430" width="200" height="44"/></Alert>"#
+            ),
+            SCREEN,
+        );
+        let sel = Selector { text: "Delete", within_kind: Some("Alert"), ..Default::default() };
+        tree.matched_scope(sel, tree.find_matching(sel)[0]).unwrap().identity
+    };
+    for (a, b) in [("59 s", "58 s"), ("还剩 59 秒", "还剩 8 秒"), ("2 分钟前", "3 分钟前"), ("2 min ago", "3 min ago")]
+    {
+        assert_eq!(alert("Sure?", a), alert("Sure?", b), "{a} {b}");
+    }
+    // read between two of its values, the running time is missing altogether
+    assert_eq!(alert("Sure?", "59 s"), alert("Sure?", ""));
+    for (a, b) in [("¥10", "¥100"), ("Alice", "Bob"), ("7:00", "8:00"), ("iPhone 5s", "iPhone 6s"), ("10%", "20%")] {
+        assert_ne!(alert("Sure?", a), alert("Sure?", b), "{a} {b}");
+    }
+    assert_ne!(alert("Alice", ""), alert("Bob", ""));
+
+    let table = |titles: &[&str], cells: bool| {
+        let rows: String = titles
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let y = 200 + 60 * i;
+                let row = format!(
+                    r#"<StaticText label="{t}" x="20" y="{y}" width="100" height="30"/><Button label="Delete" x="250" y="{y}" width="80" height="30"/>"#
+                );
+                if cells { format!(r#"<Cell x="0" y="{y}" width="430" height="50">{row}</Cell>"#) } else { row }
+            })
+            .collect();
+        let tree = flat(&format!(r#"<Table x="0" y="100" width="430" height="700">{rows}</Table>"#), SCREEN);
+        let sel = Selector { text: "Delete", within_kind: Some("Table"), ..Default::default() };
+        let scope = tree.matched_scope(sel, tree.find_matching(sel)[1]).unwrap();
+        assert_eq!(scope.description, titles[1]);
+        scope.identity
+    };
+    for cells in [true, false] {
+        assert_eq!(table(&["A", "Alice"], cells), table(&["B", "Alice", "C"], cells), "cells: {cells}");
+        assert_ne!(table(&["A", "Alice"], cells), table(&["A", "Bob"], cells), "cells: {cells}");
+    }
+}

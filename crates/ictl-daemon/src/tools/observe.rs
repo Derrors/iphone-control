@@ -440,7 +440,7 @@ pub(super) fn wait_match(
     let matches = tree.find_shown_matching(sel);
     let elapsed = elapsed.as_secs_f64();
     if disappeared {
-        if matches.is_empty() && !tree.incomplete && !tree.elements.is_empty() {
+        if matches.is_empty() && !tree.incomplete && !tree.elements.is_empty() && !tree.scope_unsure(sel, true) {
             return Some(ictl_l10n::trf!(
                 "已消失「{desc}」({elapsed:.1} 秒)",
                 "Disappeared: \"{desc}\" ({elapsed:.1} s)"
@@ -465,12 +465,16 @@ pub(super) enum Waited {
     /// Not seen, but something is over the screen (notification center, control center, a lock screen not known
     /// by its marks), or whether the phone is locked couldn't be found out
     Covered,
+    /// Something matches, but whether it is in the wanted row or container can't be told ([`Tree::scope_unsure`])
+    ScopeUnsure,
 }
 
 impl Waited {
     /// A read where the text didn't count as appeared, or as gone ([`wait_match`] gave nothing)
     pub(super) fn after(tree: &Tree, sel: elements::Selector<'_>, disappeared: bool) -> Self {
-        if !disappeared {
+        if tree.scope_unsure(sel, true) && tree.find_shown_matching(sel).is_empty() {
+            Self::ScopeUnsure
+        } else if !disappeared {
             Self::NotAppeared
         } else if tree.find_shown_matching(sel).is_empty() {
             Self::Unread
@@ -496,6 +500,13 @@ pub(super) fn wait_timeout(text: &str, composite: bool, timeout: Duration, why: 
             return ictl_l10n::trf!(
                 "{seconds:.1} 秒内无法确认「{text}」已消失:界面没读到或没读全(元素太多、读得太慢),截图看看屏幕",
                 "Couldn't confirm within {seconds:.1} s that {target_en} disappeared: the screen wasn't read, or not in full (too many elements, a slow read); take a screenshot"
+            )
+            .into();
+        }
+        Waited::ScopeUnsure => {
+            return ictl_l10n::trf!(
+                "{seconds:.1} 秒内无法确认「{text}」:有匹配的元素,但分不清它属不属于指定的容器;改用 id 或 within_kind 限定,或截图看看屏幕",
+                "Couldn't confirm {target_en} within {seconds:.1} s: something matches, but whether it belongs to that container is unclear; narrow it with id or within_kind, or take a screenshot"
             )
             .into();
         }
@@ -594,6 +605,26 @@ mod wait_tests {
             assert!(wait_match(&tree, sel, "Save", false, Duration::ZERO).is_none());
             assert!(wait_match(&tree, sel, "Save", true, Duration::ZERO).is_some());
         }
+    }
+
+    /// On a wide flat screen a row can't be told from another pane: the text on that line is not gone
+    #[test]
+    fn a_wait_for_disappearance_is_not_done_while_the_row_is_unsure() {
+        let sel = elements::Selector { text: "Uploading", within: Some("Alice"), ..Default::default() };
+        let read = |status: &str| {
+            let xml = format!(
+                r#"<Application x="0" y="0" width="932" height="430">
+                <StaticText label="Alice" x="60" y="200" width="80" height="30"/>
+                <StaticText label="{status}" x="200" y="200" width="90" height="30"/></Application>"#
+            );
+            elements::parse_tree(&xml, ScreenSize { width: 932.0, height: 430.0 })
+        };
+        let tree = read("Uploading");
+        assert!(wait_match(&tree, sel, "Uploading", true, Duration::ZERO).is_none());
+        for disappeared in [true, false] {
+            assert_eq!(Waited::after(&tree, sel, disappeared), Waited::ScopeUnsure);
+        }
+        assert!(wait_match(&read("Done"), sel, "Uploading", true, Duration::ZERO).is_some());
     }
 
     #[test]

@@ -41,5 +41,5 @@ python3 serve.py 8232
 
 ## 内容与事实
 
-所有命令、版本（v0.5.5，与仓库 `Cargo.toml` / `README` 同步）、工具名、对比结论均与仓库实际一致，
+所有命令、版本（v0.6.0，与仓库 `Cargo.toml` / `README` 同步）、工具名、对比结论均与仓库实际一致，
 未使用任何编造的 star / 用户数。品牌素材 `assets/crab*` 来自 `icon/Mechanical-Crab.zip`。

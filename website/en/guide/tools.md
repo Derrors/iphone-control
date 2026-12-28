@@ -11,7 +11,7 @@ The MCP server provides 18 tools, 24 with the [developer tools](#developer-tools
 | Tool | What it does |
 |---|---|
 | `iphone_status` | Ready or not, native or WDA, locked or not, foreground app, screen size |
-| `iphone_screenshot` | Screenshot; with `x`, `y`, `width`, `height` it returns an enlarged region for small text and icons |
+| `iphone_screenshot` | Screenshot; with `x`, `y`, `width`, `height` it returns an enlarged region for small text and icons. `grid` overlays a point-coordinate grid; `mark_last_tap` marks the last tap or long press with a red cross |
 | `iphone_list_elements` | Elements with text: type, text, center, size; `filter` by text or type. Structured output includes `matched_count` in the observed tree and `truncated` when `limit` omitted matches; when a native accessibility read stops early, it also sets `incomplete: true` and `incomplete_reason` (`element_limit` / `timeout` / `depth_limit` / `unreadable` / `overlays_incomplete`). These fields are also returned with action and batch `then: "elements"`. |
 | `iphone_wait_for` | Wait for text to appear by default, with optional `kind` (element type), `id` (exact accessibility identifier), `match` (`auto` / `exact` / `contains`), and `within` / `within_kind` (scope matches to a row, dialog, or container); `text` may be `""` when `kind` or `id` is given. With `state: "disappeared"`, wait for a screen without a match. Edited values in input fields do not count. `timeout` defaults to 5 seconds, max 30 |
 | `iphone_list_apps` | Installed apps; read-only, no `then` |
@@ -31,7 +31,7 @@ With [auto-unlock](./auto-unlock) on, `iphone_screenshot`, `iphone_list_elements
 | `iphone_press_button` | `home`, `volume_up`, `volume_down`, `lock` |
 | `iphone_launch_app` / `iphone_terminate_app` | Launch / quit an app by name (e.g. `Settings`) or bundle id. Name lookup checks exact display names first, then 32 built-in Apple system app aliases across English, Simplified Chinese, and Traditional Chinese (e.g. `Settings`/`设置`/`設定`, `Photos`/`相册`, `Messages`/`信息`), then case-insensitive substring match (ignoring hidden system services). If the target app is already in the foreground (except SpringBoard), `iphone_launch_app` checks for blocking alerts and short-circuits without relaunching |
 | `iphone_open_url` | Open a link or URL scheme |
-| `iphone_batch` | Run up to 20 steps in one call, stopping at the first error. When every step is a coordinate tap, `one_gesture` taps them in turn within one gesture, for pressing keys on one keyboard. If the MCP client cancels the call, the remaining steps don't run; with no device selected, it also stops with an error if the controlled device changes |
+| `iphone_batch` | Run up to 20 steps in one call, stopping at the first error. When every step is a coordinate tap, `one_gesture` taps them in turn within one gesture, for pressing keys on one keyboard. `stop_on_app_change` stops it when another app unexpectedly comes to the front (a tapped ad, a crash). If the MCP client cancels the call, the remaining steps don't run; with no device selected, it also stops with an error if the controlled device changes |
 
 Taps, long presses, swipes and text input report the delivery status of the requested input in `structuredContent.delivery` (when using `then`, check `readback` separately):
 

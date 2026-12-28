@@ -61,11 +61,10 @@ impl Daemon {
         // Task action confirmation witness (`A6-a`): `PendingAdmission` must pass through `GateStep` inside
         // `ictl-tasks` (app scope, unconditional destructive `UninstallApp`, or `PendingPageEvalGate` for AI-task
         // `WebEval`) before entering any lane (docs/task-control.md §5.5).
-        let (verified, asked) =
-            match self.complete_gate(pending, ctx.task_step, ctx.expect_endpoint.as_deref(), &mut ctx.gone).await {
-                Ok(a) => a,
-                Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
-            };
+        let (verified, asked) = match self.complete_gate(pending, &mut ctx).await {
+            Ok(a) => a,
+            Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+        };
         if reset {
             return self.unlock_reset_now(&req, ctx.expect_udid.as_deref()).await;
         }
@@ -165,24 +164,34 @@ impl Daemon {
     /// ask unconditionally even in unscoped tasks, and AI-task `WebEval` stays in [`ictl_tasks::PendingPageEvalGate`]
     /// (never minting a regular `TaskPermit`) so it can only execute inside `Lane::Web` after human confirmation and
     /// page-identity re-verification (`D31`).
+    ///
+    /// With [`CallCtx::expect_app`], an action whose app is no longer in front is refused before the user is asked:
+    /// it wouldn't be done whatever they answer, and saying yes would let the task into the app that got in the way.
     async fn complete_gate(
         &self,
         pending: ictl_tasks::PendingAdmission,
-        step: Option<u64>,
-        endpoint: Option<&str>,
-        gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+        ctx: &mut CallCtx,
     ) -> Result<(VerifiedAdmission, bool), Response> {
         use ictl_tasks::{GateStep, ScopeGate};
+        let CallCtx { task_step, expect_endpoint, expect_app, gone, .. } = ctx;
+        let (step, endpoint, expected) = (*task_step, expect_endpoint.as_deref(), expect_app.as_deref());
         match pending.next_gate() {
             GateStep::Admitted(permit) => Ok((VerifiedAdmission::Permit(permit), false)),
             GateStep::DeferPageEval(page_gate) => Ok((VerifiedAdmission::PageEval(page_gate), false)),
             GateStep::Confirm(gate) => {
                 let (permit, asked) = match gate {
                     ScopeGate::Always(g) | ScopeGate::AlwaysWhenScoped(g) => g.confirm(step, gone).await?,
-                    ScopeGate::Url(g) => g.confirm(step, gone).await?,
+                    ScopeGate::Url(g) => {
+                        if expected.is_some() {
+                            let mut inner = self.lock_counted(gone, endpoint).await?;
+                            self.check_expected_app(&mut inner, expected).await?;
+                        }
+                        g.confirm(step, gone).await?
+                    }
                     ScopeGate::Launch(g) => {
                         let resolved = {
                             let mut inner = self.lock_counted(gone, endpoint).await?;
+                            self.check_expected_app(&mut inner, expected).await?;
                             self.resolve_app(&mut inner, g.app()).await.map_err(Response::error)?
                         };
                         g.confirm(resolved, step, gone).await?
@@ -192,6 +201,9 @@ impl Daemon {
                             let mut inner = self.lock_counted(gone, endpoint).await?;
                             self.front_app(&mut inner).await?
                         };
+                        if let Some(expected) = expected {
+                            same_app(&front, expected)?;
+                        }
                         g.confirm(front, step, gone).await?
                     }
                 };
@@ -350,6 +362,18 @@ impl Daemon {
         }
     }
 
+    /// Refuses a request whose [`CallCtx::expect_app`] isn't the app in front; nothing is read without one
+    async fn check_expected_app(&self, g: &mut Inner, expected: Option<&str>) -> Result<(), Response> {
+        let Some(expected) = expected else { return Ok(()) };
+        let current = self.foreground_app_now(g).await.map_err(|e| {
+            Response::error(ictl_l10n::trf!(
+                "检查前台 App 失败({e}),操作未执行",
+                "Failed to check foreground app ({e}); action not sent"
+            ))
+        })?;
+        same_app(&current, expected)
+    }
+
     /// A scoped task's action on the app in front, checked again once it holds the device lock: the app may have
     /// changed since [`Self::complete_gate`] looked (it lets the lock go, and a request of the agent's or the user may
     /// come in between). Nobody is asked now (that would hold the lock): out of scope by now, it is refused.
@@ -367,6 +391,31 @@ impl Daemon {
         }
         let app = self.front_app(g).await?;
         recheck_front(t, &app, permit.unknown_foreground_approved())
+    }
+}
+
+/// [`CallCtx::expect_app`]'s verdict on the app now in front (`""`: not known)
+fn same_app(current: &str, expected: &str) -> Result<(), Response> {
+    if current.eq_ignore_ascii_case(expected) {
+        return Ok(());
+    }
+    let current = if current.is_empty() { ictl_l10n::tr!("未知 App", "an unknown app") } else { current };
+    Err(Response::error(ictl_l10n::trf!(
+        "前台 App 已变为 {current}(原为 {expected}),操作未执行",
+        "Foreground app changed to {current} (was {expected}); action not sent"
+    )))
+}
+
+/// Whether the screen the last tap was made on is still there after this action, so [`SessionCaches::last_tap`] still
+/// marks the right spot: typing without submitting, and the volume keys
+pub(super) fn leaves_last_tap(req: &Request) -> bool {
+    match req {
+        Request::TypeText { submit, .. } | Request::ReplaceText { submit, .. } => !submit,
+        Request::PressButton { button } => {
+            use ictl_device::Button;
+            matches!(Button::parse(button), Some(Button::VolumeUp | Button::VolumeDown))
+        }
+        _ => false,
     }
 }
 
@@ -865,26 +914,10 @@ impl Daemon {
             if let Err(r) = self.scope_recheck(g, &req, admission).await {
                 return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
             }
-            // Under-lock foreground guard for `iphone_batch(stop_on_app_change=true)`: verifies the foreground app
-            // right before executing the step (preventing TOCTOU drift between a separate check and action dispatch).
-            if let Some(expected) = ctx.expect_app.as_deref() {
-                let current = match self.foreground_app_now(g).await {
-                    Ok(app) => app,
-                    Err(e) => {
-                        return Response::error(ictl_l10n::trf!(
-                            "检查前台 App 失败({e}),操作未执行",
-                            "Failed to check foreground app ({e}); action not sent"
-                        ))
-                        .with_failure(Delivery::NotSent, FailureStage::Preflight);
-                    }
-                };
-                if !current.eq_ignore_ascii_case(expected) {
-                    return Response::error(ictl_l10n::trf!(
-                        "前台 App 已变为 {current}(原为 {expected}),操作未执行",
-                        "Foreground app changed to {current} (was {expected}); action not sent"
-                    ))
-                    .with_failure(Delivery::NotSent, FailureStage::Preflight);
-                }
+            // `iphone_batch(stop_on_app_change=true)`: checked with the lock the action then runs under, so the app can't
+            // change in between
+            if let Err(r) = self.check_expected_app(g, ctx.expect_app.as_deref()).await {
+                return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
             }
             // Execution-time sensitive guard witness (`A6-a`): coordinate actions (`Tap`, `LongPress`, `Touch::Down`,
             // `Swipe`, `TapSequence`) clear against the live element tree (or verify a human-approved fingerprint)
@@ -956,6 +989,7 @@ impl Daemon {
                             g,
                             req.clone(),
                             view,
+                            ctx.expect_app.as_deref(),
                             ctx.watched,
                             &mut may_continue,
                             admission,
@@ -983,6 +1017,10 @@ impl Daemon {
                     g.cache.swiped_tree = None;
                     g.cache.swiped_snap = None;
                     g.cache.screenshot = None;
+                    // a tap that succeeds sets it again
+                    if !leaves_last_tap(&req) {
+                        g.cache.last_tap = None;
+                    }
                     // typing keeps the field it types into; a tap by text sets it again
                     if !matches!(req, Request::TypeText { .. } | Request::ReplaceText { .. }) {
                         g.cache.typing_into = None;
@@ -1007,6 +1045,7 @@ impl Daemon {
                     g,
                     req.clone(),
                     view,
+                    ctx.expect_app.as_deref(),
                     ctx.watched,
                     &mut may_continue,
                     admission,
@@ -1069,6 +1108,7 @@ impl Daemon {
         g: &mut Inner,
         req: Request,
         view: Option<&str>,
+        expect_app: Option<&str>,
         watched: bool,
         may_continue: &mut dyn FnMut(&Request) -> bool,
         _permit: &ictl_tasks::TaskPermit,
@@ -1207,9 +1247,6 @@ impl Daemon {
                     Request::OpenUrl { url } => self.open_url(g, &url).await,
                     _ => unreachable!(),
                 };
-                if res.is_ok() {
-                    g.cache.last_tap = None;
-                }
                 res.map(|(t, flags)| {
                     outcome.alert_reported = flags.alert_reported;
                     outcome.alert_checked = flags.alert_checked;
@@ -1218,24 +1255,32 @@ impl Daemon {
                     t
                 })
             }
-            Request::TerminateApp { app } => {
-                let res = self.terminate_app(g, &app).await;
-                if res.is_ok() {
-                    g.cache.last_tap = None;
+            Request::TerminateApp { app } => match self.terminate_app(g, &app).await {
+                Ok((text, bundle_id)) => {
+                    // only a guarded batch needs to know what came to the front, and pays for looking
+                    if let Some(expected) = expect_app {
+                        outcome.foreground_app = if bundle_id.eq_ignore_ascii_case(expected) {
+                            self.foreground_after_quitting(g, &bundle_id).await
+                        } else {
+                            // it ran in the background: the app checked just before is still in front
+                            Some(expected.to_owned())
+                        };
+                        outcome.app_switch_unconfirmed = outcome.foreground_app.is_none();
+                    }
+                    Ok(text)
                 }
-                res
-            }
+                Err(e) => Err(e),
+            },
             Request::Settle { max_ms } => self.settle(g, Duration::from_millis(max_ms)).await,
             Request::AlertCheck => self.alert_check(g).await.map(|(text, alert)| {
                 data = Some(crate::protocol::Data::Alert { text: alert });
                 text
             }),
-            // Machine-readable bundle ID: never decorate with `with_unlock_note` so callers can compare it verbatim.
-            Request::ForegroundApp => {
-                let res = self.foreground_app(g).await;
-                let _ = g.dev.unlocked.take();
-                return res.map(|t| Response::text_with(t, outcome)).unwrap_or_else(crate::error::Error::response);
-            }
+            Request::ForegroundApp { keep_locked } => self.foreground_app(g, keep_locked).await.map(|app| {
+                let text = ictl_l10n::trf!("前台 App:{app}", "Foreground app: {app}");
+                outcome.foreground_app = Some(app);
+                text
+            }),
             Request::WaitFor { ref text, timeout_ms, ref selector } => {
                 self.wait_for(g, text, selector, Duration::from_millis(timeout_ms), false, &mut || may_continue(&req))
                     .await
@@ -1355,7 +1400,7 @@ pub(super) fn lane(req: &Request) -> Lane {
         | Request::OpenUrl { .. }
         | Request::Settle { .. }
         | Request::AlertCheck
-        | Request::ForegroundApp
+        | Request::ForegroundApp { .. }
         | Request::WaitFor { .. }
         | Request::WaitForDisappearance { .. }
         | Request::UnlockReset

@@ -516,6 +516,10 @@ fn parse_request(line: &[u8]) -> serde_json::Result<(protocol::Request, bool, co
     if env.endpoint.is_some() && !core::checks_endpoint(&env.request) {
         return Err(<serde_json::Error as serde::de::Error>::custom("this request does not support on_endpoint"));
     }
+    // checked with the device lock held; a request that never takes it would go on unchecked
+    if env.meta.expect_app.is_some() && !core::checks_endpoint(&env.request) {
+        return Err(<serde_json::Error as serde::de::Error>::custom("this request does not support expect_app"));
+    }
     let lang = env.meta.resolved_lang();
     Ok((
         env.request,
@@ -1052,6 +1056,20 @@ mod tests {
         assert!(
             parse_request(br#"{"op":"on_endpoint","endpoint":"boot:5","request":{"op":"screen_stream"}}"#).is_err()
         );
+    }
+
+    #[test]
+    fn an_expected_app_is_refused_where_nothing_would_check_it() {
+        let (_, _, ctx, _) =
+            parse_request(br#"{"op":"tap","x":1,"y":1,"expect_app":"com.apple.Preferences"}"#).unwrap();
+        assert_eq!(ctx.expect_app.as_deref(), Some("com.apple.Preferences"));
+        for op in
+            [r#""op":"doctor""#, r#""op":"uninstall_app","app":"x""#, r#""op":"daemon""#, r#""op":"screen_stream""#]
+        {
+            assert!(parse_request(format!("{{{op}}}").as_bytes()).is_ok(), "{op}");
+            let guarded = format!(r#"{{{op},"expect_app":"com.apple.Preferences"}}"#);
+            assert!(parse_request(guarded.as_bytes()).is_err(), "{op}");
+        }
     }
 
     /// `Resign` names its device with the top-level `expect_udid` every request has (taken off before the request is

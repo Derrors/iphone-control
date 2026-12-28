@@ -92,7 +92,7 @@ pub fn scope_check(req: &Request) -> Option<Check> {
         | Request::ListApps { .. }
         | Request::Settle { .. }
         | Request::AlertCheck
-        | Request::ForegroundApp
+        | Request::ForegroundApp { .. }
         | Request::WaitFor { .. }
         | Request::WaitForDisappearance { .. }
         | Request::Daemon
@@ -295,7 +295,7 @@ pub fn sensitive_check(req: &Request) -> Option<SensitiveCheck> {
         | Request::ListApps { .. }
         | Request::Settle { .. }
         | Request::AlertCheck
-        | Request::ForegroundApp
+        | Request::ForegroundApp { .. }
         | Request::WaitFor { .. }
         | Request::WaitForDisappearance { .. }
         | Request::Daemon

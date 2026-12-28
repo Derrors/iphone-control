@@ -12,8 +12,8 @@
 
 ### 新功能
 
-- `iphone_screenshot` 新增可选参数 `grid` 和 `mark_last_tap`（默认均关闭），可在截图画幅内部叠加点坐标网格与边缘刻度，以及标注最近一次坐标点击/长按落点的空心红十字，不改变图像像素尺寸与坐标换算公式。
-- `iphone_batch` 新增可选参数 `stop_on_app_change`（默认关闭），步骤间若检测到前台 App 意外切换会立刻中止剩余步骤并按 `then` 返回当前界面；步骤中显式切换 App 成功后会自动刷新基线。
+- `iphone_screenshot` 新增可选参数 `grid` 和 `mark_last_tap`（默认均关闭），可在截图画幅内部叠加点坐标网格与边缘刻度，以及用空心红十字标出最近一次点击或长按的落点，不改变图像像素尺寸与坐标换算公式。使用前请先更新守护进程（#478）。
+- `iphone_batch` 新增可选参数 `stop_on_app_change`（默认关闭），步骤间若检测到前台 App 意外切换会立刻中止剩余步骤并按 `then` 返回当前界面；步骤中主动切换 App 后会以新的前台 App 为准继续。使用前请先更新守护进程（#478）。
 - 新增 `iphone-control install-app <路径>` 命令行子命令，经守护进程直接安装已签名的 `.ipa` 或 `.app`（仅安装、不负责签名，无需登录 Apple ID，也无需开启 `IPHONE_CONTROL_DEV_TOOLS`）（#485）。
 - 可选开关 `IPHONE_CONTROL_SKIP_KEYBOARD_CHECK` 支持在自绘输入弹窗或外接键盘隐藏软键盘时直接粘贴与替换文本（iOS 27 及以上）（#492）。
 - `iphone_tap_element` 和 `iphone_wait_for` 可用 `within` 和 `within_kind` 把目标限定在某一行、弹窗或其他容器内。使用前请先更新守护进程（#476）。

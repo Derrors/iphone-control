@@ -70,8 +70,8 @@ pub struct CallCtx {
     pub expect_endpoint: Option<String>,
     /// Identity of the measured display used for this coordinate.
     pub expect_view: Option<String>,
-    /// Expected foreground app bundle ID verified under the device lock before dispatching (`iphone_batch`
-    /// with `stop_on_app_change=true`).
+    /// Expected foreground app bundle ID (`iphone_batch` with `stop_on_app_change=true`): checked before the user is
+    /// asked about a scoped task's action, and again under the device lock before dispatching.
     pub expect_app: Option<String>,
     /// The token of the task this request belongs to ([`ictl_protocol::TASK`])
     pub task: Option<String>,
@@ -98,6 +98,14 @@ pub(crate) enum RotationSource {
     SpringBoard,
     /// WebDriverAgent `GET /rotation` (or `WdaClient::display_sample`)
     Wda,
+}
+
+/// Records an observed rotation. The coordinates of a tap made in another one no longer say where it landed
+fn note_rotation(g: &mut Inner, rotation: Rotation) {
+    if g.dev.last_rotation().is_some_and(|(_, old)| old != rotation) {
+        g.cache.last_tap = None;
+    }
+    g.dev.set_last_rotation(rotation);
 }
 
 pub(crate) fn update_display_geometry(
@@ -563,8 +571,9 @@ pub(crate) struct SessionCaches {
     pub elements: Option<(Instant, ictl_ui::Tree)>,
     /// 最近一次等稳定时拉回来的原始 PNG 截图。只在调用方允许（max_age_ms）时复用；操作开始或会话重置时清掉
     pub screenshot: Option<CachedShot>,
-    /// 本会话最近一次成功的坐标操作落点（`Tap` / `LongPress`，单位：点），供 `iphone_screenshot(mark_last_tap=true)` 标注；
-    /// `LaunchApp` / `TerminateApp` / `OpenUrl` / 锁屏或切设备时清除
+    /// 最近一次成功点击、长按的落点（单位：点，含按名字点击），供 `iphone_screenshot(mark_last_tap=true)` 标注。只对落点
+    /// 所在的界面有意义：下一个会改变界面的操作开始时（[`dispatch::leaves_last_tap`] 除外）、界面旋转、锁屏、解锁、
+    /// 换设备时清除
     pub last_tap: Option<(f64, f64)>,
     /// 滑动等列表停下时最后读到的树（[`crate::tools`] 的 `settle` 拿来当比较的起点）
     pub swiped_tree: Option<Swiped<ictl_ui::Tree>>,
@@ -1386,7 +1395,7 @@ impl Daemon {
     /// rotation sampler so stale `expect_view` tokens cannot act on the rotated screen.
     /// Returns `true` if `display` was invalidated.
     pub(crate) async fn observe_rotation(&self, g: &mut Inner, rotation: Rotation, source: RotationSource) -> bool {
-        g.dev.set_last_rotation(rotation);
+        note_rotation(g, rotation);
         if let Some(prev) = g.dev.display.as_ref().map(|v| v.rotation)
             && prev != rotation.degrees()
         {
@@ -1435,7 +1444,7 @@ impl Daemon {
             }
         }
         if let Some((size, r)) = size.zip(rotation) {
-            g.dev.set_last_rotation(r);
+            note_rotation(g, r);
             return self.update_display(g, Some((size, r))).await;
         }
         if let Some(r) = rotation

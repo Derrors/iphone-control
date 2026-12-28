@@ -683,8 +683,7 @@ impl Daemon {
         }
     }
 
-    /// Single-RTT foreground app bundle ID query without auto-unlocking (used under the device lock for
-    /// `expect_app` re-verification right before executing a guarded batch step).
+    /// The bundle ID of the app in front, without unlocking the phone; not knowing it is an error
     pub(crate) async fn foreground_app_now(&self, g: &mut Inner) -> crate::error::Result<String> {
         let app = match self.route(g) {
             Route::Wda { client: w, .. } => w.active_app().await?,
@@ -698,11 +697,25 @@ impl Daemon {
         Ok(app.to_owned())
     }
 
-    /// Single-RTT foreground app bundle ID query (unlocking first if configured), used to establish or refresh
-    /// the `iphone_batch(stop_on_app_change=true)` baseline.
-    pub(crate) async fn foreground_app(&self, g: &mut Inner) -> crate::error::Result<String> {
-        self.ensure_unlocked(g).await?;
+    /// [`crate::protocol::Request::ForegroundApp`]
+    pub(crate) async fn foreground_app(&self, g: &mut Inner, keep_locked: bool) -> crate::error::Result<String> {
+        if !keep_locked {
+            self.ensure_unlocked(g).await?;
+        }
         self.foreground_app_now(g).await
+    }
+
+    /// The point to mark for `mark_last_tap`. Called once the picture's size is known: reading that through WDA also
+    /// reads the rotation, natively it doesn't and is done here. Not known: nothing is marked, rather than a wrong spot
+    async fn tap_to_mark(&self, g: &mut Inner, mark_last_tap: bool) -> Option<(f64, f64)> {
+        if !mark_last_tap || g.cache.last_tap.is_none() {
+            return None;
+        }
+        if !matches!(self.route(g), Route::Wda { .. }) {
+            let rotation = self.native_rotation(g).await?;
+            self.observe_rotation(g, rotation, crate::core::RotationSource::SpringBoard).await;
+        }
+        g.cache.last_tap
     }
 
     #[cfg(test)]
@@ -724,7 +737,6 @@ impl Daemon {
         mark_last_tap: bool,
     ) -> crate::error::Result<Response> {
         self.ensure_unlocked(g).await?;
-        let overlays = imaging::OverlayOptions { grid, last_tap: mark_last_tap.then_some(g.cache.last_tap).flatten() };
         if let Some((shot, age)) = reusable_shot(&g.cache.screenshot, max_age, g.dev.unlocked.is_some()) {
             let (img, thumb, png_len, via) = (Arc::clone(&shot.img), shot.thumb.clone(), shot.png_len, shot.via);
             let screen = if via == "WDA" {
@@ -735,6 +747,7 @@ impl Daemon {
             } else {
                 self.screen(g).await?
             };
+            let overlays = imaging::OverlayOptions { grid, last_tap: self.tap_to_mark(g, mark_last_tap).await };
             let lang = ictl_l10n::lang();
             let processed = Instant::now();
             let (jpeg, caption, geometry) = tokio::task::spawn_blocking(move || {
@@ -784,6 +797,7 @@ impl Daemon {
                 (png, if after == After::Native { "CoreDevice" } else { "HID" }, screen)
             }
         };
+        let overlays = imaging::OverlayOptions { grid, last_tap: self.tap_to_mark(g, mark_last_tap).await };
         // 解码、缩放、JPEG 编码是 CPU 活（1290×2796），放到阻塞线程，不卡住主循环
         // 说明文字在阻塞线程里生成：带上这个请求的语言
         let lang = ictl_l10n::lang();
@@ -1061,6 +1075,8 @@ pub(crate) fn video_bitrate(g: &Inner) -> u32 {
     if g.session.low_bandwidth_viewers > 0 { ictl_device::LOW_BANDWIDTH_BITRATE } else { ictl_device::FULL_BITRATE }
 }
 
+#[cfg(test)]
+mod guard_tests;
 #[cfg(test)]
 mod tests {
     use super::input::*;
@@ -2294,229 +2310,6 @@ mod tests {
             "gesture-start sample_display(true) must never trigger stale /wda/screen refresh: {:?}",
             seen_paths.lock().unwrap()
         );
-
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn last_tap_lifecycle_screenshot_overlays_and_foreground_app_via_dispatch() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let png = imaging::solid_png_for_test(430, 932, [40, 80, 120, 255]);
-        let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png);
-        let active_bundle = Arc::new(std::sync::Mutex::new("com.apple.Preferences".to_owned()));
-        let active_bundle_srv = Arc::clone(&active_bundle);
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok((mut s, _)) = listener.accept().await else { break };
-                let png_b64 = png_b64.clone();
-                let active_bundle_srv = Arc::clone(&active_bundle_srv);
-                tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let mut tmp = [0u8; 4096];
-                    loop {
-                        let header_end = loop {
-                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                                break pos + 4;
-                            }
-                            match s.read(&mut tmp).await {
-                                Ok(0) | Err(_) => return,
-                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                            }
-                        };
-                        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-                        let first = head.lines().next().unwrap_or("");
-                        let mut parts = first.split_whitespace();
-                        let method = parts.next().unwrap_or("");
-                        let path = parts.next().unwrap_or("");
-                        let content_len: usize = head
-                            .lines()
-                            .find_map(|l| {
-                                let (k, v) = l.split_once(':')?;
-                                k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
-                            })
-                            .unwrap_or(0);
-                        while buf.len() < header_end + content_len {
-                            match s.read(&mut tmp).await {
-                                Ok(0) | Err(_) => return,
-                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                            }
-                        }
-                        buf.drain(..header_end + content_len);
-                        let body = if path == "/status" {
-                            r#"{"value":{"ready":true},"sessionId":"sid-1"}"#.to_owned()
-                        } else if path == "/session" && method == "POST" {
-                            r#"{"value":{"sessionId":"sid-1"}}"#.to_owned()
-                        } else if path.ends_with("/wda/locked") {
-                            r#"{"value":false}"#.to_owned()
-                        } else if path.ends_with("/wda/screen") {
-                            r#"{"value":{"screenSize":{"width":430,"height":932}}}"#.to_owned()
-                        } else if path.ends_with("/rotation") {
-                            r#"{"value":{"z":0.0}}"#.to_owned()
-                        } else if path.ends_with("/orientation") {
-                            r#"{"value":"PORTRAIT"}"#.to_owned()
-                        } else if path.ends_with("/screenshot") {
-                            format!(r#"{{"value":"{png_b64}"}}"#)
-                        } else if path.ends_with("/wda/activeAppInfo") {
-                            let bid = active_bundle_srv.lock().unwrap().clone();
-                            format!(r#"{{"value":{{"bundleId":"{bid}","pid":100}}}}"#)
-                        } else if path.ends_with("/alert/text") {
-                            r#"{"value":{"error":"no such alert","message":"no alert"}}"#.to_owned()
-                        } else {
-                            r#"{"value":null}"#.to_owned()
-                        };
-                        let status = if path.ends_with("/alert/text") { "404 Not Found" } else { "200 OK" };
-                        let resp = format!(
-                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                            body.len()
-                        );
-                        if s.write_all(resp.as_bytes()).await.is_err() || s.flush().await.is_err() {
-                            return;
-                        }
-                    }
-                });
-            }
-        });
-
-        let d = crate::core::tests::test_daemon("last-tap-overlay-fg");
-        let (runner, wda, _) =
-            ictl_wda::WdaRunner::attach(DeviceTransport::for_test_tcp(addr), Duration::from_secs(2), None)
-                .await
-                .unwrap();
-        {
-            let mut g = d.inner.lock().await;
-            let ep = ictl_device::Endpoint {
-                udid: "00008020-00CC00CC00CC00CC".into(),
-                device_id: 9,
-                link: ictl_device::Link::Usb,
-                network_address: None,
-            };
-            g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
-            g.conn.state = crate::protocol::DeviceState::Ready;
-            g.session.runner = Some(runner);
-            g.session.wda = Some(wda);
-            g.cache.unlocked_at = Some(Instant::now());
-        }
-
-        // 1. ForegroundApp returns current active bundle ID; empty bundle fails closed.
-        let resp =
-            d.handle(crate::protocol::Request::ForegroundApp, Instant::now(), crate::core::CallCtx::default()).await;
-        assert!(matches!(&resp, Response::Text { text, .. } if text == "com.apple.Preferences"), "{resp:?}");
-        *active_bundle.lock().unwrap() = String::new();
-        let err =
-            d.handle(crate::protocol::Request::ForegroundApp, Instant::now(), crate::core::CallCtx::default()).await;
-        assert!(matches!(err, Response::Error { .. }), "empty foreground must error: {err:?}");
-        *active_bundle.lock().unwrap() = "com.apple.Preferences".to_owned();
-
-        // 2. Tap records last_tap; Screenshot with mark_last_tap + grid notes both in caption and preserves geometry.
-        let tap_resp = d
-            .handle(
-                crate::protocol::Request::Tap { x: 120.0, y: 340.0, count: 1 },
-                Instant::now(),
-                crate::core::CallCtx::default(),
-            )
-            .await;
-        assert!(matches!(tap_resp, Response::Text { .. }), "{tap_resp:?}");
-        assert_eq!(d.inner.lock().await.cache.last_tap, Some((120.0, 340.0)));
-
-        let shot = ictl_l10n::scope(
-            ictl_l10n::Lang::En,
-            d.handle(
-                crate::protocol::Request::Screenshot { region: None, max_age_ms: 0, grid: true, mark_last_tap: true },
-                Instant::now(),
-                crate::core::CallCtx::default(),
-            ),
-        )
-        .await;
-        let Response::Image { caption, geometry: Some(geo), .. } = shot else { panic!("expected image: {shot:?}") };
-        assert_eq!((geo.width, geo.height), (430, 932));
-        assert!(caption.contains("50 pt grid"), "{caption}");
-        assert!(caption.contains("last tap (120,340)"), "{caption}");
-
-        // Default screenshot (grid=false, mark_last_tap=false) omits overlay notes.
-        let plain = ictl_l10n::scope(
-            ictl_l10n::Lang::En,
-            d.handle(
-                crate::protocol::Request::Screenshot { region: None, max_age_ms: 0, grid: false, mark_last_tap: false },
-                Instant::now(),
-                crate::core::CallCtx::default(),
-            ),
-        )
-        .await;
-        let Response::Image { caption: plain_cap, .. } = plain else { panic!("expected image: {plain:?}") };
-        assert!(!plain_cap.contains("grid") && !plain_cap.contains("last tap"), "{plain_cap}");
-
-        // 3. LongPress and TapSequence update last_tap; expect_app rejects mismatched foreground under lock;
-        //    TerminateApp, locked_now, and cache reset clear last_tap.
-        let lp = d
-            .handle(
-                crate::protocol::Request::LongPress { x: 200.0, y: 500.0, seconds: 0.5 },
-                Instant::now(),
-                crate::core::CallCtx::default(),
-            )
-            .await;
-        assert!(matches!(lp, Response::Text { .. }), "{lp:?}");
-        assert_eq!(d.inner.lock().await.cache.last_tap, Some((200.0, 500.0)));
-
-        let seq = d
-            .handle(
-                crate::protocol::Request::TapSequence { points: vec![(10.0, 20.0), (88.0, 99.0)] },
-                Instant::now(),
-                crate::core::CallCtx::default(),
-            )
-            .await;
-        assert!(matches!(seq, Response::Text { .. }), "{seq:?}");
-        assert_eq!(d.inner.lock().await.cache.last_tap, Some((88.0, 99.0)), "TapSequence must record final point");
-
-        // Under-lock expect_app mismatch rejects tap with Delivery::NotSent and preserves last_tap.
-        *active_bundle.lock().unwrap() = "com.apple.mobilesafari".to_owned();
-        let rejected = d
-            .handle(
-                crate::protocol::Request::Tap { x: 300.0, y: 400.0, count: 1 },
-                Instant::now(),
-                crate::core::CallCtx { expect_app: Some("com.apple.Preferences".into()), ..Default::default() },
-            )
-            .await;
-        assert!(
-            matches!(
-                &rejected,
-                Response::Error {
-                    message,
-                    failure: Some(crate::protocol::ActionFailure {
-                        delivery: Delivery::NotSent,
-                        stage: FailureStage::Preflight,
-                    }),
-                    ..
-                } if message.contains("com.apple.mobilesafari") && message.contains("com.apple.Preferences")
-            ),
-            "expect_app mismatch must reject preflight under lock: {rejected:?}"
-        );
-        assert_eq!(d.inner.lock().await.cache.last_tap, Some((88.0, 99.0)), "rejected tap must not overwrite last_tap");
-        *active_bundle.lock().unwrap() = "com.apple.Preferences".to_owned();
-
-        let term = d
-            .handle(
-                crate::protocol::Request::TerminateApp { app: "com.apple.Preferences".into() },
-                Instant::now(),
-                crate::core::CallCtx::default(),
-            )
-            .await;
-        assert!(matches!(term, Response::Text { .. }), "{term:?}");
-        assert_eq!(d.inner.lock().await.cache.last_tap, None, "TerminateApp must clear last_tap");
-
-        // Re-record and verify locked_now clears last_tap.
-        {
-            let mut g = d.inner.lock().await;
-            g.cache.last_tap = Some((50.0, 60.0));
-            d.locked_now(&mut g).unwrap();
-            assert_eq!(g.cache.last_tap, None, "lock screen must clear last_tap");
-            g.cache.last_tap = Some((50.0, 60.0));
-            g.cache.reset();
-            assert_eq!(g.cache.last_tap, None, "cache reset / device switch must clear last_tap");
-        }
 
         server.abort();
     }

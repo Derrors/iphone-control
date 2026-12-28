@@ -274,7 +274,7 @@ pub(crate) fn standard_tools() -> Vec<Tool> {
             "iphone_screenshot",
             ictl_l10n::tr!("截取当前屏幕,返回 JPEG 图像和一行说明。图像已缩放到点尺寸,图中像素坐标可直接用于 iphone_tap、iphone_swipe。\n\n\
 看不清小图标、小字时,传 x/y/width/height(点,四个要一起给)放大这块区域:从原始高清截图裁剪,小区域再额外放大。\
-返回文字里有放大倍数,图中坐标换算回屏幕点:x + 像素/倍数。需要更准地读坐标或核对上次点击位置时,可传 grid=true(叠加点坐标网格与边缘刻度,不改变图像尺寸与换算式)或 mark_last_tap=true(用空心红十字标出上次坐标点击/长按落点,不遮挡中心像素)。\n\n\
+返回文字里有放大倍数,图中坐标换算回屏幕点:x + 像素/倍数。需要更准地读坐标或核对上次点击位置时,可传 grid=true(叠加点坐标网格与边缘刻度,不改变图像尺寸与换算式)或 mark_last_tap=true(用空心红十字标出上次点击/长按落点,不遮挡中心像素)。\n\n\
 何时用:游戏、地图、图片等没有元素树的界面,或要确认画面效果时。只想知道有哪些按钮、文字,iphone_list_elements 更快更省上下文。\
 操作后要看结果时,优先给操作工具带 then=screenshot。WDA 不可用时改用 CoreDevice 截图(iOS 27 起,说明里注明「HID」)。\
 只读:不改变界面,但配置了锁屏密码时会先解锁。", "Capture the current screen and return a JPEG image plus a line of explanation. The image is scaled to points, so its pixel coordinates can be used directly with iphone_tap and iphone_swipe.\n\nTo read small icons or text, pass x/y/width/height (points, all four together) to zoom into that region: it is cropped from the full-resolution capture, and small regions are enlarged further. The text gives the zoom factor; convert image coordinates back to screen points with x + pixel / factor. For easier coordinate reading or checking where the last tap landed, pass grid=true (draws a point-coordinate grid with edge ticks without changing image size or coordinate math) or mark_last_tap=true (draws a hollow red crosshair at the last tap/long-press point without covering its center pixel).\n\nWhen to use: screens without an element tree (games, maps, images), or to check how something looks. To find out which buttons and texts are there, iphone_list_elements is faster and uses less context. To see the result of an action, prefer then=screenshot on the action tool. If WDA is unavailable it uses a CoreDevice screenshot instead (iOS 27+, marked “HID”). Read-only: doesn't change the screen, but unlocks the phone first if a passcode is configured.")
@@ -288,7 +288,7 @@ pub(crate) fn standard_tools() -> Vec<Tool> {
                     "grid": {"type": "boolean", "default": false,
                         "description": ictl_l10n::tr!("在画幅内部叠加半透明点坐标网格线和边缘 pt 刻度数字(整屏和区域放大都支持,不改变输出尺寸与坐标换算式)", "Draw semi-transparent point-coordinate grid lines and edge pt tick labels inside the image (works for both full-screen and region zoom without changing output dimensions or coordinate math)")},
                     "mark_last_tap": {"type": "boolean", "default": false,
-                        "description": ictl_l10n::tr!("若本会话有最近一次成功的坐标点击/长按且落点在当前画幅内,用空心红十字标出(中心像素保持原色)并在说明里附注坐标", "When a recent tap or long-press point in this session falls within the rendered screen or region, mark it with a hollow red crosshair (center pixel preserved) and note its coordinates in the caption")}
+                        "description": ictl_l10n::tr!("若上次点击/长按之后界面没有再被操作改变,且落点在当前画幅内,用空心红十字标出(中心像素保持原色)并在说明里附注坐标", "When no later action has changed the screen since the last tap or long press and its point falls within the rendered screen or region, mark it with a hollow red crosshair (center pixel preserved) and note its coordinates in the caption")}
                 }),
                 &[],
             ),

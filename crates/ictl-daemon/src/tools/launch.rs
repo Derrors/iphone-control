@@ -23,7 +23,7 @@ impl LaunchFlags {
         Self {
             alert_reported,
             alert_checked: !alert_reported && outcome.alert_checked,
-            app_switch_unconfirmed: !confirmed,
+            app_switch_unconfirmed: foreground_app.is_none(),
             foreground_app,
         }
     }
@@ -174,19 +174,37 @@ impl Daemon {
         Ok((text, flags))
     }
 
-    pub(crate) async fn terminate_app(&self, g: &mut Inner, app: &str) -> crate::error::Result<String> {
+    /// Returns the answer and the bundle ID `app` stands for
+    pub(crate) async fn terminate_app(&self, g: &mut Inner, app: &str) -> crate::error::Result<(String, String)> {
         let bid = self.resolve_app(g, app).await?;
         self.ensure_unlocked(g).await?;
         match self.route(g) {
             Route::Wda { client: w, .. } => w.terminate_app(&bid).await?,
             Route::Native => {
                 if !Box::pin(self.native_terminate(g, &bid)).await? {
-                    return Ok(ictl_l10n::trf!("{bid} 没在运行", "{bid} wasn't running"));
+                    return Ok((ictl_l10n::trf!("{bid} 没在运行", "{bid} wasn't running"), bid));
                 }
             }
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
         }
-        Ok(ictl_l10n::trf!("已结束 {bid}", "Terminated {bid}"))
+        Ok((ictl_l10n::trf!("已结束 {bid}", "Terminated {bid}"), bid))
+    }
+
+    /// The app that comes to the front once `quit`, which was there, has ended. For a moment after that the phone still
+    /// names `quit`, or natively a process that is gone; `None` when nothing else shows up within [`HOME_SETTLE`]
+    pub(crate) async fn foreground_after_quitting(&self, g: &mut Inner, quit: &str) -> Option<String> {
+        let deadline = Instant::now() + HOME_SETTLE;
+        loop {
+            if let Ok(app) = self.foreground_app_now(g).await
+                && !app.eq_ignore_ascii_case(quit)
+            {
+                return Some(app);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
     }
 
     pub(crate) async fn open_url(&self, g: &mut Inner, url: &str) -> crate::error::Result<(String, LaunchFlags)> {

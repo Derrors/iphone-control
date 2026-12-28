@@ -164,20 +164,20 @@ fn draw_number_label(img: &mut RgbImage, x0: i32, y0: i32, text: &str) -> Option
     Some((box_w, box_h))
 }
 
-fn draw_grid(img: &mut RgbImage, geometry: &ImageGeometry) -> f64 {
-    let step = choose_grid_step(geometry);
+/// Returns the step in points, or `None` when no line fits in the image
+fn draw_grid(img: &mut RgbImage, geometry: &ImageGeometry) -> Option<f64> {
     let (w, h) = (img.width() as i32, img.height() as i32);
+    let r = geometry.region;
     if w <= 2
         || h <= 2
-        || !geometry.region.width.is_finite()
-        || !geometry.region.height.is_finite()
-        || geometry.region.width <= 0.0
-        || geometry.region.height <= 0.0
+        || ![r.x, r.y, r.width, r.height].into_iter().all(f64::is_finite)
+        || r.width <= 0.0
+        || r.height <= 0.0
     {
-        return step;
+        return None;
     }
-    let rx = geometry.region.x;
-    let ry = geometry.region.y;
+    let step = choose_grid_step(geometry);
+    let (rx, ry) = (r.x, r.y);
     let scale_x = f64::from(geometry.width) / geometry.region.width;
     let scale_y = f64::from(geometry.height) / geometry.region.height;
 
@@ -202,6 +202,10 @@ fn draw_grid(img: &mut RgbImage, geometry: &ImageGeometry) -> f64 {
         if v > 0 && v < h - 1 && ys.last().is_none_or(|&(prev, _)| prev != v) {
             ys.push((v, pt.round() as i64));
         }
+    }
+
+    if xs.is_empty() && ys.is_empty() {
+        return None;
     }
 
     for &(u, _) in &xs {
@@ -258,7 +262,7 @@ fn draw_grid(img: &mut RgbImage, geometry: &ImageGeometry) -> f64 {
         }
     }
 
-    step
+    Some(step)
 }
 
 /// Maps `(tx, ty)` in screen points to output pixel coordinates when it lies within `geometry.region`.
@@ -318,7 +322,7 @@ pub(crate) fn apply_overlays(img: &mut RgbImage, geometry: &ImageGeometry, opts:
     let saved_center = tap_px.map(|(_, _, (cx, cy))| (cx as u32, cy as u32, *img.get_pixel(cx as u32, cy as u32)));
 
     if opts.grid {
-        applied.grid_step = Some(draw_grid(img, geometry));
+        applied.grid_step = draw_grid(img, geometry);
     }
     if let Some((tx, ty, (cx, cy))) = tap_px {
         draw_crosshair(img, cx, cy);

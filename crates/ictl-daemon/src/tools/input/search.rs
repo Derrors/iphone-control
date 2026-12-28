@@ -646,6 +646,7 @@ impl Daemon {
             }
         };
         self.tap_at_with_rotation(g, x, y, measured_rot, permit).await?;
+        g.cache.last_tap = Some((x, y));
         // `IPHONE_CONTROL_TYPE_KEYS`: typing that follows asks this field alone whether it is being edited yet.
         // Password fields (`SecureTextField`) are skipped here so typing doesn't spin for `EDITING_WAIT` before
         // falling back to paste.

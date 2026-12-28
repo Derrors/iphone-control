@@ -1421,6 +1421,30 @@ mod tests {
     }
 
     #[test]
+    fn a_grid_without_room_for_a_line_is_not_announced() {
+        let geometry = |x, y, side: u32| ImageGeometry {
+            width: side,
+            height: side,
+            point_width: 430.0,
+            point_height: 932.0,
+            region: ImageRegion { x, y, width: f64::from(side), height: f64::from(side) },
+            coordinate_scale: 1.0,
+        };
+        for (what, geo) in [
+            ("between two lines", geometry(101.0, 101.0, 10)),
+            ("two pixels", geometry(0.0, 0.0, 2)),
+            ("x not a number", geometry(f64::NAN, 0.0, 200)),
+            ("y infinite", geometry(0.0, f64::NEG_INFINITY, 200)),
+        ] {
+            let plain = image::RgbImage::from_pixel(geo.width, geo.height, image::Rgb([30, 120, 210]));
+            let mut img = plain.clone();
+            let applied = overlay::apply_overlays(&mut img, &geo, OverlayOptions { grid: true, last_tap: None });
+            assert_eq!(applied.grid_step, None, "{what}");
+            assert_eq!(img, plain, "{what}");
+        }
+    }
+
+    #[test]
     fn hollow_red_crosshair_preserves_center_pixel_and_respects_region_bounds() {
         let orig = image::Rgb([30, 120, 210]);
         let mut rgb = image::RgbImage::from_pixel(430, 932, orig);

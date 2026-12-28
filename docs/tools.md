@@ -9,7 +9,7 @@ Coordinates are in **points**, the same unit as the pixels of a full-screen `iph
 | Tool | Parameters | Notes |
 |---|---|---|
 | `iphone_status` | — | Ready (native control or WDA), locked or not, foreground app, screen size, daemon state |
-| `iphone_screenshot` | `x`, `y`, `width`, `height` (all optional, points) | Full screen scaled to points. With a region: cropped from the full-resolution capture and enlarged; the result includes the zoom factor, conversion formula, and structured `width`/`height`/`point_width`/`point_height`/`region`/`coordinate_scale` metadata |
+| `iphone_screenshot` | `x`, `y`, `width`, `height` (all optional, points), `grid` (optional, default false), `mark_last_tap` (optional, default false) | Full screen scaled to points. With a region: cropped from the full-resolution capture and enlarged; the result includes the zoom factor, conversion formula, and structured `width`/`height`/`point_width`/`point_height`/`region`/`coordinate_scale` metadata. `grid` and `mark_last_tap` draw guides on the picture, see [Screenshot guides](#screenshot-guides) |
 | `iphone_list_elements` | `filter` (default `""`), `limit` (default 150) | Elements that carry text: type, label, id, value, center point and size. `filter` matches type, label, name or value, case-insensitive (for example `SearchField`). Visibility is judged by position, so something hidden behind a dialog can still be listed. When a native accessibility read stops early (element limit, timeout, depth limit, overlays incomplete), the result notes the cutoff and sets `incomplete`/`incomplete_reason` in `structuredContent` |
 | `iphone_wait_for` | `text`, `kind` (optional), `id` (optional), `match` (`auto`/`exact`/`contains`, default `auto`), `state` (`appeared` by default, or `disappeared`), `timeout` (seconds, default 5, max 30) | Returns as soon as a matching element appears, or with `state: "disappeared"` as soon as none remains on screen; text typed into input fields does not count. `text` may be `""` when `kind` or `id` is given. Use this instead of polling with screenshots |
 | `iphone_list_apps` | `include_system` (default false) | Name and bundle id of installed apps |
@@ -95,6 +95,13 @@ If the screen was looked at before the action (a screenshot, the element list, o
 
 Without `then`, the result still warns when a system alert covers the screen, because taps and swipes would land on the alert.
 
+## Screenshot guides
+
+Both are off by default, work on the full screen and on a region, and change neither the image size nor the coordinate conversion.
+
+- `grid: true` draws a point-coordinate grid with the numbers along the top and left edges. The text says how far apart the lines are (`50 pt grid`). A region too small for a line gets none, and the text doesn't mention a grid.
+- `mark_last_tap: true` draws a hollow red cross where the last tap or long press landed, by coordinates or by text, and adds `last tap (x,y)` to the text. The pixel in the middle keeps its color. The mark belongs to the screen the tap was made on: it is gone after the next action that may change the screen (a swipe, Home, launching or quitting an app, submitting text), when the phone is locked or unlocked, and when the screen rotates. Typing without submitting and the volume keys keep it. Nothing is drawn when the point is outside the region.
+
 ## Batches: `iphone_batch`
 
 `steps` is a list of up to 20 objects, each `{"tool": <name>, ...parameters}`. Allowed tools: `iphone_tap`, `iphone_tap_element`, `iphone_long_press`, `iphone_swipe`, `iphone_type_text`, `iphone_press_button`, `iphone_launch_app`, `iphone_terminate_app`, `iphone_open_url`, `iphone_wait_for`, and `{"tool": "wait", "seconds": n}` (n ≤ 5).
@@ -102,6 +109,8 @@ Without `then`, the result still warns when a system alert covers the screen, be
 Steps run in order. The batch stops at the first error or the first `iphone_tap_element` that finds nothing, and reports which step it stopped at. `then` applies once, after the last step. `reuse_elements: true` lets `iphone_tap_element` reuse the element tree from the last 10 seconds; use it only when the steps don't change the layout (for example pressing keys on the same keypad).
 
 `one_gesture: true` is for a batch made only of `iphone_tap` steps: the points are tapped one after another in a single WDA gesture, one finger per point, about 0.04 s apart, with no wait for the interface in between. Use it to press keys on one keyboard when a field doesn't take `iphone_type_text` (some in-app web views only take key taps): on an iPhone 12 mini, 7 digit keys took 1.9 s instead of 3.6 s, 20 took 4.6 s instead of 9.6 s. Nothing is checked between the taps, so check the result afterwards with `then` or a screenshot. Any other kind of step in the batch is an error and nothing runs. Without WDA it falls back to tapping the points one by one.
+
+`stop_on_app_change: true` stops the batch when another app comes to the front that no step asked for, for example after tapping an ad or when the app crashes. The app in front at the start is noted (the phone is unlocked first if needed) and named on the first line of the result; the daemon then checks it before each step, under the same device lock the step runs under. After `iphone_launch_app`, `iphone_open_url`, `iphone_terminate_app` or Home the batch goes on in the app that came to the front, and stops if that can't be confirmed. After a step that locks the phone, only `wait`, another lock, `iphone_launch_app` and `iphone_open_url` are accepted. It can't be combined with `one_gesture`.
 
 If the MCP client cancels the call, the remaining steps don't run; a request still queued for the device is dropped too. If no device was selected and the controlled device changes during a batch (for example it was unplugged and another one took over), the batch stops with an error.
 

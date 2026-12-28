@@ -524,7 +524,7 @@ pub(super) fn paste_allow(tree: &Tree) -> Option<(f64, f64)> {
     named.copied().or_else(first).map(|e| (e.center.0 as f64, e.center.1 as f64))
 }
 
-/// Injectable operations for [`run_native_home`] so tests pin every ordering invariant (`close_ax` before Home and
+/// Injectable operations for [`run_native_home_outcome`] so tests pin every ordering invariant (`close_ax` before Home and
 /// before the swipe-up fallback, waiting [`HOME_ANIMATION`] after the leave action returns before any AX poll, and
 /// leaving `HOME_SETTLE` intact).
 pub(super) trait NativeHomeOps: super::LeaveOps {
@@ -536,15 +536,7 @@ pub(super) trait NativeHomeOps: super::LeaveOps {
     fn foreground(&mut self) -> impl std::future::Future<Output = String>;
 }
 
-/// Core state machine for [`Daemon::native_home`]:
-/// 1. Check blocking system alerts first when `!watched` (so Home isn't pressed under an alert).
-/// 2. Open the HID session first (case #157: opening an idle HID session takes ~0.6 s and must not consume
-///    `HOME_ANIMATION`).
-/// 3. Via [`super::close_ax_and_leave`], close `remoteAXService`, press Home, and wait out [`HOME_ANIMATION`]
-///    (600 ms after Home returns) without sending any AX request — cancelling any in-flight tap-triggered `treeDump`
-///    and avoiding a fresh outgoing-app dump while iOS suspends the app, while also leaving `HOME_SETTLE` untouched.
-/// 4. If Home didn't reach SpringBoard, repeat the same `close_ax_and_leave(HOME_ANIMATION)` sequence for the
-///    bottom-edge swipe-up fallback.
+/// [`run_native_home_outcome`] without its `app_switch_unconfirmed`, for the tests that pin the order of steps.
 #[cfg(test)]
 pub(super) async fn run_native_home<Ops: NativeHomeOps>(
     watched: bool,
@@ -554,7 +546,17 @@ pub(super) async fn run_native_home<Ops: NativeHomeOps>(
     Ok((text, alert_reported))
 }
 
-/// Core state machine for [`Daemon::native_home`], returning `(text, alert_reported, app_switch_unconfirmed)`.
+/// Core state machine for [`Daemon::native_home`]:
+/// 1. Check blocking system alerts first when `!watched` (so Home isn't pressed under an alert).
+/// 2. Open the HID session first (case #157: opening an idle HID session takes ~0.6 s and must not consume
+///    `HOME_ANIMATION`).
+/// 3. Via [`super::close_ax_and_leave`], close `remoteAXService`, press Home, and wait out [`HOME_ANIMATION`]
+///    (600 ms after Home returns) without sending any AX request — cancelling any in-flight tap-triggered `treeDump`
+///    and avoiding a fresh outgoing-app dump while iOS suspends the app, while also leaving `HOME_SETTLE` untouched.
+/// 4. If Home didn't reach SpringBoard, repeat the same `close_ax_and_leave(HOME_ANIMATION)` sequence for the
+///    bottom-edge swipe-up fallback.
+///
+/// Returns `(text, alert_reported, app_switch_unconfirmed)`.
 pub(super) async fn run_native_home_outcome<Ops: NativeHomeOps>(
     watched: bool,
     mut ops: Ops,

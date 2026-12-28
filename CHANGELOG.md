@@ -12,8 +12,8 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### New
 
-- `iphone_screenshot` accepts optional `grid` and `mark_last_tap` flags to overlay a point-coordinate grid with edge ticks and a hollow red crosshair at the last tap or long-press point (both off by default, keeping image dimensions and coordinate math unchanged).
-- `iphone_batch` accepts an optional `stop_on_app_change` flag (off by default) that stops remaining steps and returns the current screen if the foreground app changes unexpectedly between steps, while refreshing the baseline after explicit app-switching steps.
+- `iphone_screenshot` accepts optional `grid` and `mark_last_tap` flags to overlay a point-coordinate grid with edge ticks and a hollow red crosshair where the last tap or long press landed (both off by default, keeping image dimensions and coordinate math unchanged). Update the daemon before using these options (#478).
+- `iphone_batch` accepts an optional `stop_on_app_change` flag (off by default) that stops remaining steps and returns the current screen if the foreground app changes unexpectedly between steps, and goes on in the new app after steps that switch apps on purpose. Update the daemon before using it (#478).
 - `iphone-control install-app <path>` installs an already-signed `.ipa` or `.app` bundle directly from the CLI via the daemon without requiring Apple ID login or enabling `IPHONE_CONTROL_DEV_TOOLS` (#485).
 - Opt-in `IPHONE_CONTROL_SKIP_KEYBOARD_CHECK` lets typing and replacing work in custom-rendered input modals or when an external keyboard hides the soft keyboard (iOS 27 and later) (#492).
 - Limit `iphone_tap_element` and `iphone_wait_for` to a row, dialog or other container with `within` and `within_kind`. Update the daemon before using these options (#476).

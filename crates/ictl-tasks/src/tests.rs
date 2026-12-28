@@ -718,8 +718,8 @@ fn what_each_request_checks_against_the_scope() {
         scope_check(&Request::Screenshot { region: None, max_age_ms: 0, grid: false, mark_last_tap: false }),
         None
     );
-    assert_eq!(scope_check(&Request::ForegroundApp), None);
-    assert_eq!(sensitive_check(&Request::ForegroundApp), None);
+    assert_eq!(scope_check(&Request::ForegroundApp { keep_locked: true }), None);
+    assert_eq!(sensitive_check(&Request::ForegroundApp { keep_locked: true }), None);
     assert_eq!(scope_check(&Request::Touch { phase: TouchPhase::Up, x: 0.0, y: 0.0 }), None);
 }
 

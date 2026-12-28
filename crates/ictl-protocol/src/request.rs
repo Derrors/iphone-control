@@ -316,8 +316,12 @@ pub enum Request {
     },
     /// 查屏幕上有没有挡着的系统弹窗：有就返回提醒文字，没有返回空文字。不带 then 的操作做完后调
     AlertCheck,
-    /// 单 RTT 查当前前台 App 的 Bundle ID（复用原生 `native_foreground` / WDA `active_app`），供批量防漂移护栏使用
-    ForegroundApp,
+    /// 查当前前台 App 的 Bundle ID（在 [`crate::Outcome::foreground_app`] 里），供批量防漂移护栏使用。
+    /// `keep_locked`：手机锁着也不解锁（批量中途核对用）；为 false 时不写进请求
+    ForegroundApp {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_locked: bool,
+    },
     /// 等包含 `text`（或满足 `selector`）的元素出现，最多等 `timeout_ms`（代替 agent 反复截图轮询）
     WaitFor {
         text: String,
@@ -636,7 +640,7 @@ impl Request {
             | Self::ListApps { .. }
             | Self::Settle { .. }
             | Self::AlertCheck
-            | Self::ForegroundApp
+            | Self::ForegroundApp { .. }
             | Self::WaitFor { .. }
             | Self::WaitForDisappearance { .. }
             | Self::Daemon

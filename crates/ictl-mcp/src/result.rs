@@ -48,7 +48,7 @@ pub fn wants_alert_check(req: &Request) -> bool {
         | Request::ListApps { .. }
         | Request::Settle { .. }
         | Request::AlertCheck
-        | Request::ForegroundApp
+        | Request::ForegroundApp { .. }
         | Request::WaitFor { .. }
         | Request::WaitForDisappearance { .. }
         | Request::Daemon

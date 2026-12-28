@@ -1511,6 +1511,122 @@ fn batch_rejects_one_gesture_combined_with_stop_on_app_change() {
     assert!(err.contains("one_gesture") && err.contains("stop_on_app_change"), "{err}");
 }
 
+fn in_front(app: &str) -> Response {
+    Response::text_with(
+        format!("Foreground app: {app}"),
+        protocol::Outcome { foreground_app: Some(app.into()), ..Default::default() },
+    )
+}
+
+/// Runs one guarded batch against a daemon that expects exactly these requests, in order: the operation, the
+/// `expect_app` it carries, and the answer. Returns whether it failed, its text, and the requests as sent
+async fn guarded_batch(steps: Value, script: Vec<(&str, Option<&str>, Response)>) -> (bool, String, Vec<Value>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = dir.path().join("guard.sock");
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+    let server = McpServer::new(socket, false, None);
+    let daemon = async {
+        let device = Response::text(json!({"device": {"udid": "A"}, "endpoint_id": "usb:1"}).to_string());
+        let mut sent = Vec::new();
+        for (op, expect_app, reply) in std::iter::once(("daemon", None, device)).chain(script) {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let inner = if req["op"] == protocol::ON_ENDPOINT { req["request"].clone() } else { req.clone() };
+            assert_eq!(inner["op"], op, "{req}");
+            assert_eq!(req.get(protocol::EXPECT_APP).and_then(Value::as_str), expect_app, "{req}");
+            sent.push(inner);
+            peer.write_all(format!("{}\n", json!(reply)).as_bytes()).await.unwrap();
+        }
+        sent
+    };
+    let client = async {
+        let params = CallToolRequestParams::new("iphone_batch")
+            .with_arguments(args(json!({"stop_on_app_change": true, "steps": steps})));
+        let CallToolResponse::Complete(res) = server.call_tool_inner(params).await.unwrap() else { panic!() };
+        (res.is_error == Some(true), res.content[0].as_text().unwrap().text.clone())
+    };
+    let (sent, (failed, text)) =
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
+    (failed, text, sent)
+}
+
+/// The app is looked at before a wait too, without unlocking a phone that locked itself meanwhile; and the answer
+/// keeps the daemon's word that it unlocked the phone at the start
+#[tokio::test]
+async fn a_guarded_wait_looks_without_unlocking_and_stops_when_the_app_changed() {
+    let unlocked = Response::text_with(
+        "Foreground app: A (the phone was locked and was unlocked first, which took 7.1 s)",
+        protocol::Outcome { foreground_app: Some("A".into()), ..Default::default() },
+    );
+    let (failed, text, sent) = guarded_batch(
+        json!([
+            {"tool": "iphone_tap", "x": 1, "y": 1},
+            {"tool": "wait", "seconds": 0.01},
+            {"tool": "wait", "seconds": 0.01},
+            {"tool": "iphone_tap", "x": 2, "y": 2}
+        ]),
+        vec![
+            ("foreground_app", None, unlocked),
+            ("tap", Some("A"), Response::text("Tapped")),
+            ("foreground_app", None, in_front("A")),
+            ("foreground_app", None, in_front("B")),
+            ("alert_check", None, Response::text("")),
+        ],
+    )
+    .await;
+    assert!(failed, "{text}");
+    assert!(text.contains("7.1 s") && text.contains("2. wait") && !text.contains("3. wait"), "{text}");
+    assert!(sent[1].get("keep_locked").is_none(), "the start may unlock: {}", sent[1]);
+    assert!([3, 4].iter().all(|&i| sent[i]["keep_locked"] == true), "{sent:?}");
+}
+
+/// After ending an app the batch goes on in the one the daemon saw come to the front; it doesn't look by itself, when
+/// the phone may still name the app that ended
+#[tokio::test]
+async fn a_guarded_batch_goes_on_in_the_app_left_after_quitting_one() {
+    let quit = Response::text_with(
+        "Terminated A",
+        protocol::Outcome { foreground_app: Some("com.apple.springboard".into()), ..Default::default() },
+    );
+    let (failed, text, _) = guarded_batch(
+        json!([
+            {"tool": "iphone_terminate_app", "app": "A"},
+            {"tool": "wait", "seconds": 0.01},
+            {"tool": "iphone_tap", "x": 1, "y": 1}
+        ]),
+        vec![
+            ("foreground_app", None, in_front("A")),
+            ("terminate_app", Some("A"), quit),
+            ("tap", Some("com.apple.springboard"), Response::text("Tapped")),
+            ("alert_check", None, Response::text("")),
+        ],
+    )
+    .await;
+    assert!(!failed, "{text}");
+}
+
+/// Stopped at a launch that never came to the front: an alert may be why, and nobody has looked for one yet
+#[tokio::test]
+async fn a_guarded_batch_stopped_at_a_slow_launch_still_reports_an_alert() {
+    let slow = Response::text_with(
+        "Launched A, but it didn't come to the foreground",
+        protocol::Outcome { app_switch_unconfirmed: true, ..Default::default() },
+    );
+    let (failed, text, _) = guarded_batch(
+        json!([{"tool": "iphone_launch_app", "app": "A"}, {"tool": "iphone_tap", "x": 1, "y": 1}]),
+        vec![
+            ("foreground_app", None, in_front("com.apple.springboard")),
+            ("launch_app", None, slow),
+            ("alert_check", None, Response::text("\nAn alert is in the way")),
+        ],
+    )
+    .await;
+    assert!(failed && text.contains("An alert is in the way"), "{text}");
+}
+
 #[tokio::test]
 async fn batch_stop_on_app_change_aborts_on_unexpected_switch_and_attaches_then() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1526,7 +1642,7 @@ async fn batch_stop_on_app_change_aborts_on_unexpected_switch_and_attaches_then(
         // settle -> screenshot (step 3 NEVER sent!)
         let script: [(&str, Option<&str>, Response); 6] = [
             ("daemon", None, Response::text(json!({"device":{"udid":"A"},"endpoint_id":"usb:1"}).to_string())),
-            ("foreground_app", None, Response::text("com.apple.Preferences")),
+            ("foreground_app", None, in_front("com.apple.Preferences")),
             ("tap", Some("com.apple.Preferences"), Response::text("Tapped (100,200)")),
             (
                 "tap",
@@ -1605,7 +1721,7 @@ async fn batch_stop_on_app_change_refreshes_baseline_after_explicit_app_switch()
         );
         let script: [(&str, Option<&str>, Response); 7] = [
             ("daemon", None, Response::text(json!({"device":{"udid":"A"},"endpoint_id":"usb:1"}).to_string())),
-            ("foreground_app", None, Response::text("com.apple.springboard")),
+            ("foreground_app", None, in_front("com.apple.springboard")),
             ("launch_app", None, launched),
             ("tap", Some("com.apple.Preferences"), Response::text("Tapped (100,200)")),
             ("press_button", Some("com.apple.Preferences"), homed),
@@ -1664,7 +1780,7 @@ async fn batch_stop_on_app_change_stops_on_unconfirmed_switch_and_never_unlocks_
         let script = [
             // Batch 1: unconfirmed launch aborts before tap
             ("daemon", Response::text(json!({"device":{"udid":"A"},"endpoint_id":"usb:1"}).to_string())),
-            ("foreground_app", Response::text("com.apple.springboard")),
+            ("foreground_app", in_front("com.apple.springboard")),
             ("launch_app", blocked),
             // Batch 2: [press_button("lock"), wait(0.01)] must make ZERO foreground_app calls (never unlocks!)
             ("daemon", Response::text(json!({"device":{"udid":"A"},"endpoint_id":"usb:1"}).to_string())),

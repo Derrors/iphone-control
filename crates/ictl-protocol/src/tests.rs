@@ -357,6 +357,23 @@ fn outcome_alert_checked_is_omitted_when_false_and_roundtrips() {
     assert!(!Response::text("Typed").paste_prompt_unconfirmed());
 }
 
+#[test]
+fn foreground_app_keep_locked_is_omitted_when_false() {
+    for (keep_locked, wire) in
+        [(false, r#"{"op":"foreground_app"}"#), (true, r#"{"op":"foreground_app","keep_locked":true}"#)]
+    {
+        let req = Request::ForegroundApp { keep_locked };
+        assert_eq!(serde_json::to_string(&req).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<Request>(wire).unwrap(), req);
+    }
+}
+
+/// It is the `Err` of many functions: clippy's `result_large_err` starts at 128 bytes
+#[test]
+fn response_stays_small() {
+    assert!(std::mem::size_of::<Response>() < 128, "{}", std::mem::size_of::<Response>());
+}
+
 fn all_request_variant_samples() -> Vec<Request> {
     vec![
         Request::Status,
@@ -403,7 +420,7 @@ fn all_request_variant_samples() -> Vec<Request> {
         Request::OpenUrl { url: "https://example.com".into() },
         Request::Settle { max_ms: 1500 },
         Request::AlertCheck,
-        Request::ForegroundApp,
+        Request::ForegroundApp { keep_locked: true },
         Request::WaitFor { text: "Ready".into(), timeout_ms: 3000, selector: ElementSelector::default() },
         Request::WaitForDisappearance {
             text: "Loading".into(),
@@ -479,7 +496,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
             Request::OpenUrl { .. } => "open_url",
             Request::Settle { .. } => "settle",
             Request::AlertCheck => "alert_check",
-            Request::ForegroundApp => "foreground_app",
+            Request::ForegroundApp { .. } => "foreground_app",
             Request::WaitFor { .. } => "wait_for",
             Request::WaitForDisappearance { .. } => "wait_for_disappearance",
             Request::Daemon => "daemon",
@@ -526,7 +543,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
         let roundtrip: Request = serde_json::from_str(&wire).unwrap();
         assert_eq!(&roundtrip, req, "round-trip mismatch for op={want_op}");
     }
-    assert_eq!(ops.len(), 54, "update golden test list whenever Request variants change");
+    assert_eq!(ops.len(), 55, "update golden test list whenever Request variants change");
 }
 
 #[test]
@@ -1185,7 +1202,7 @@ fn all_request_variants_round_trip_through_envelope_with_all_meta_fields() {
     };
 
     let cases = all_request_variant_samples();
-    assert_eq!(cases.len(), 54);
+    assert_eq!(cases.len(), 55);
 
     for req in cases {
         let env = RequestEnvelope::new(req.clone(), full_meta.clone());

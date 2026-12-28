@@ -650,6 +650,23 @@ async fn launch_app_polls_fast_early_ramps_to_500ms_throttles_alerts_and_keeps_s
     assert_eq!(alert_calls, 2, "alert_text must be throttled to once per second on SpringBoard");
 }
 
+/// Kills the mutation that drops `cur == prev` in `settle_launched` (breaking on the first tree read instead of
+/// requiring two consecutive matching `/source` snapshots).
+#[tokio::test(start_paused = true)]
+async fn settle_launched_requires_two_matching_trees() {
+    let m = Mock::with(&[
+        (200, r#"{"value":"<frame1/>"}"#),
+        (200, r#"{"value":"<frame2/>"}"#),
+        (200, r#"{"value":"<frame2/>"}"#),
+        (200, r#"{"value":"<unexpected/>"}"#),
+    ]);
+    let mut c = WdaClient::new(&m);
+    let started = tokio::time::Instant::now() - LAUNCH_MIN;
+    c.settle_launched(started).await;
+    let sources: Vec<_> = m.seen.lock().unwrap().iter().filter(|(_, p, _)| p.starts_with("/source")).cloned().collect();
+    assert_eq!(sources.len(), 3, "must read <frame1/>, <frame2/>, <frame2/> before settling: {sources:?}");
+}
+
 /// Cancelling a background `display_sample` mid-`/session/{id}/appium/settings` (e.g. when a supervisor tick yields
 /// to a queued foreground action) must NOT silently drop `fast_stream` MJPEG settings for the remainder of the session:
 /// the next `in_session` call reuses session `S` and retries the MJPEG settings POST, then skips it once applied.

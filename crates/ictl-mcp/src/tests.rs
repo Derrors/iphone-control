@@ -893,6 +893,42 @@ fn errors_become_tool_errors_with_text() {
     assert_eq!(sc["point_width"], 430.0);
     assert_eq!(sc["coordinate_scale"], 1.0);
     assert!(to_request("iphone_nope", &Map::new()).is_err());
+
+    assert!(!wants_alert_check(&Request::ElementAt { x: 10.0, y: 20.0 }));
+    let hit = to_result(Response::text_data(
+        "Button \"Wi-Fi\" @(195,142) 358x44 pid=42",
+        Default::default(),
+        Some(protocol::Data::Element {
+            element: Some(Box::new(protocol::HitElementData {
+                element: protocol::ElementData {
+                    kind: "Button".into(),
+                    label: "Wi-Fi".into(),
+                    x: 16.0,
+                    y: 120.0,
+                    width: 358.0,
+                    height: 44.0,
+                },
+                name: "WIFI".into(),
+                value: String::new(),
+                pid: Some(42),
+                object_id: Some(7),
+                traits: Some(1),
+                enabled: Some(true),
+            })),
+        }),
+    ));
+    let hit_sc = hit.structured_content.unwrap();
+    assert_eq!(hit_sc["type"], "element");
+    assert_eq!(hit_sc["element"]["type"], "Button");
+    assert_eq!(hit_sc["element"]["pid"], 42);
+    let empty_hit = to_result(Response::text_data(
+        "No element found at (10, 20)",
+        Default::default(),
+        Some(protocol::Data::Element { element: None }),
+    ));
+    let empty_sc = empty_hit.structured_content.unwrap();
+    assert_eq!(empty_sc["type"], "element");
+    assert!(empty_sc["element"].is_null());
 }
 
 #[tokio::test]

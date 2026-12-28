@@ -218,6 +218,12 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_locked: bool,
     },
+    /// Element on top at screen point `(x, y)` in points: a single native hit-test RPC on iOS 27+ (no full tree walk),
+    /// or bounding-box lookup on the current element tree under WDA.
+    ElementAt {
+        x: f64,
+        y: f64,
+    },
     /// Inspect successive visible viewports, leaving a matching element on screen.
     ScrollCollect(ScrollCollect),
     Tap {
@@ -616,6 +622,7 @@ impl Request {
             | Self::MjpegStream
             | Self::Screenshot { .. }
             | Self::ListElements { .. }
+            | Self::ElementAt { .. }
             | Self::ListApps { .. }
             | Self::Settle { .. }
             | Self::AlertCheck

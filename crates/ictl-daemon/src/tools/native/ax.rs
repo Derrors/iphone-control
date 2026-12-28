@@ -256,6 +256,29 @@ impl AxCall for AxFrontmostPidCall {
     }
 }
 
+struct AxElementAtCall {
+    x: f64,
+    y: f64,
+    wait: Duration,
+}
+
+impl AxCall for AxElementAtCall {
+    type Out = Option<ictl_ax::Element>;
+    fn run<'t>(
+        &mut self,
+        t: &'t mut Tunnel,
+        connect_wait: Option<Duration>,
+    ) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't {
+        let (x, y, wait) = (self.x, self.y, self.wait);
+        async move {
+            match connect_wait {
+                Some(cw) => t.ax_hit_element_with_connect(x, y, wait, cw).await,
+                None => t.ax_hit_element(x, y, wait).await,
+            }
+        }
+    }
+}
+
 /// How [`Daemon::ax_render_with_rotation`] obtains SpringBoard's rotation when turning SpringBoard elements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SpringBoardRotation {
@@ -834,6 +857,19 @@ impl Daemon {
         let o = t.ax_element_at(x, y, Duration::from_millis(600)).await.ok().flatten();
         g.session.ax_used = Some(Instant::now());
         o
+    }
+
+    /// Single-point native accessibility hit-test (`request::HIT_TEST` / Type-6 + single-element attribute fetch)
+    /// with unified tunnel/axauditd retry recovery. Avoids walking the full accessibility tree.
+    pub(crate) async fn native_element_at(
+        &self,
+        g: &mut Inner,
+        x: f64,
+        y: f64,
+    ) -> crate::error::Result<Option<ictl_ax::Element>> {
+        self.with_ax_retry(g, true, AxElementAtCall { x, y, wait: self.ax_wait() })
+            .await
+            .map_err(AxRetryErr::into_read_error)
     }
 
     /// `s`, a read of the app alone, with what SpringBoard shows over it, as a tree

@@ -37,6 +37,7 @@ pub fn wants_alert_check(req: &Request) -> bool {
         | Request::Screenshot { .. }
         | Request::ScrollCollect(_)
         | Request::ListElements { .. }
+        | Request::ElementAt { .. }
         | Request::ListApps { .. }
         | Request::Settle { .. }
         | Request::AlertCheck
@@ -102,6 +103,7 @@ pub(crate) fn with_element_data(mut result: CallToolResult, data: Option<protoco
     if let Some(
         data @ (protocol::Data::Devices { .. }
         | protocol::Data::Elements { .. }
+        | protocol::Data::Element { .. }
         | protocol::Data::ScrollCollection { .. }),
     ) = data
     {

@@ -88,6 +88,7 @@ pub fn scope_check(req: &Request) -> Option<Check> {
         | Request::MjpegStream
         | Request::Screenshot { .. }
         | Request::ListElements { .. }
+        | Request::ElementAt { .. }
         | Request::ListApps { .. }
         | Request::Settle { .. }
         | Request::AlertCheck
@@ -289,6 +290,7 @@ pub fn sensitive_check(req: &Request) -> Option<SensitiveCheck> {
         | Request::MjpegStream
         | Request::Screenshot { .. }
         | Request::ListElements { .. }
+        | Request::ElementAt { .. }
         | Request::ListApps { .. }
         | Request::Settle { .. }
         | Request::AlertCheck

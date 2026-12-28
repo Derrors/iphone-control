@@ -42,7 +42,9 @@ impl Daemon {
             .with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
         if ctx.task.is_some()
-            && (req.is_device_action() || ictl_tasks::observes(&req) || matches!(req, Request::Resign { .. }))
+            && (req.is_device_action()
+                || ictl_tasks::observes(&req)
+                || matches!(req, Request::ElementAt { .. } | Request::Resign { .. }))
             && ctx.expect_endpoint.is_none()
         {
             ctx.expect_endpoint = Some(self.endpoint_id());
@@ -1080,6 +1082,10 @@ impl Daemon {
                     data = Some(elements);
                     text
                 }),
+            Request::ElementAt { x, y } => self.element_at(g, x, y).await.map(|(text, hit)| {
+                data = Some(hit);
+                text
+            }),
             Request::ScrollCollect(ref scan) => {
                 self.scroll_collect(g, scan, || may_continue(&req)).await.map(|(text, collection)| {
                     data = Some(collection);
@@ -1269,6 +1275,7 @@ pub(super) fn lane(req: &Request) -> Lane {
         | Request::MjpegStream
         | Request::Screenshot { .. }
         | Request::ListElements { .. }
+        | Request::ElementAt { .. }
         | Request::Tap { .. }
         | Request::TapSequence { .. }
         | Request::ScrollCollect(_)
@@ -1591,7 +1598,10 @@ pub(super) fn check_request(req: &Request) -> Result<(), String> {
                 MAX_WAIT_MS / 1000
             ));
         }
-        Request::Touch { x, y, .. } | Request::Tap { x, y, .. } | Request::LongPress { x, y, .. }
+        Request::Touch { x, y, .. }
+        | Request::Tap { x, y, .. }
+        | Request::LongPress { x, y, .. }
+        | Request::ElementAt { x, y }
             if !x.is_finite() || !y.is_finite() =>
         {
             return Err(ictl_l10n::tr!("x、y 要是有效的数", "x and y must be valid numbers").into());

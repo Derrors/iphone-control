@@ -324,6 +324,7 @@ fn all_request_variant_samples() -> Vec<Request> {
         Request::MjpegStream,
         Request::Screenshot { region: Some((1.0, 2.0, 30.0, 40.0)), max_age_ms: 500 },
         Request::ListElements { filter: "ok".into(), limit: 50, max_age_ms: 200, keep_locked: true },
+        Request::ElementAt { x: 120.5, y: 240.0 },
         Request::ScrollCollect(ScrollCollect {
             down: true,
             max_scrolls: 5,
@@ -419,6 +420,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
             Request::MjpegStream => "mjpeg_stream",
             Request::Screenshot { .. } => "screenshot",
             Request::ListElements { .. } => "list_elements",
+            Request::ElementAt { .. } => "element_at",
             Request::ScrollCollect(_) => "scroll_collect",
             Request::Tap { .. } => "tap",
             Request::TapSequence { .. } => "tap_sequence",
@@ -482,7 +484,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
         let roundtrip: Request = serde_json::from_str(&wire).unwrap();
         assert_eq!(&roundtrip, req, "round-trip mismatch for op={want_op}");
     }
-    assert_eq!(ops.len(), 53, "update golden test list whenever Request variants change");
+    assert_eq!(ops.len(), 54, "update golden test list whenever Request variants change");
 }
 
 #[test]
@@ -494,6 +496,7 @@ fn all_data_variants_round_trip_and_never_fall_into_unknown() {
             Data::Status(_) => "status",
             Data::Devices { .. } => "devices",
             Data::Elements { .. } => "elements",
+            Data::Element { .. } => "element",
             Data::ScrollCollection { .. } => "scroll_collection",
             Data::Apps { .. } => "apps",
             Data::Alert { .. } => "alert",
@@ -528,6 +531,24 @@ fn all_data_variants_round_trip_and_never_fall_into_unknown() {
             truncated: Some(false),
             incomplete: Some(false),
             incomplete_reason: None,
+        },
+        Data::Element {
+            element: Some(Box::new(HitElementData {
+                element: ElementData {
+                    kind: "Button".into(),
+                    label: "Wi-Fi".into(),
+                    x: 16.0,
+                    y: 120.0,
+                    width: 358.0,
+                    height: 44.0,
+                },
+                name: "WIFI".into(),
+                value: "Home".into(),
+                pid: Some(42),
+                object_id: Some(7001),
+                traits: Some(1),
+                enabled: Some(true),
+            })),
         },
         Data::ScrollCollection {
             stop_reason: ScrollStop::Found,
@@ -565,7 +586,12 @@ fn all_data_variants_round_trip_and_never_fall_into_unknown() {
         assert!(!matches!(roundtrip, Data::Unknown(_)), "known Data variant {want_tag} fell into Data::Unknown");
         assert_eq!(&roundtrip, case, "round-trip mismatch for Data type={want_tag}");
     }
-    assert_eq!(tags.len(), 7, "update golden test list whenever Data variants change");
+    assert_eq!(tags.len(), 8, "update golden test list whenever Data variants change");
+    // Also verify empty hit-test round-trips cleanly.
+    let empty_hit = Data::Element { element: None };
+    let val = serde_json::to_value(&empty_hit).unwrap();
+    assert_eq!(val["type"], "element");
+    assert_eq!(serde_json::from_value::<Data>(val).unwrap(), empty_hit);
 }
 
 #[test]
@@ -1109,7 +1135,7 @@ fn all_request_variants_round_trip_through_envelope_with_all_meta_fields() {
     };
 
     let cases = all_request_variant_samples();
-    assert_eq!(cases.len(), 53);
+    assert_eq!(cases.len(), 54);
 
     for req in cases {
         let env = RequestEnvelope::new(req.clone(), full_meta.clone());

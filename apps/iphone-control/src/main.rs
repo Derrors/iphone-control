@@ -155,6 +155,15 @@ enum Command {
         #[arg(help = ictl_l10n::tr!("UDID、设备名或 auto", "UDID, device name or auto"))]
         device: String,
     },
+    #[command(about = ictl_l10n::tr!("查询屏幕指定坐标 (x, y) 处最上层的界面元素（原生模式走单次 hit-test，无需整树遍历）", "Query the topmost UI element at screen point (x, y) in points (single native hit-test RPC on iOS 27+, no full tree walk)"))]
+    ElementAt {
+        #[arg(help = ictl_l10n::tr!("屏幕 X 坐标（点）", "Screen X coordinate in points"))]
+        x: f64,
+        #[arg(help = ictl_l10n::tr!("屏幕 Y 坐标（点）", "Screen Y coordinate in points"))]
+        y: f64,
+        #[arg(long, help = ictl_l10n::tr!("以 JSON 输出结构化元素信息", "Print structured element metadata as JSON"))]
+        json: bool,
+    },
     #[command(about = ictl_l10n::tr!("显式把 WDA 桥接到 127.0.0.1 供外部工具使用（默认不监听任何端口）", "Explicitly expose WDA on 127.0.0.1 for other tools (by default no port is opened)"))]
     WdaBridge {
         #[arg(long, default_value_t = 8100)]
@@ -470,6 +479,7 @@ fn prints_and_exits(command: Option<&Command>) -> bool {
                 | Command::Wifi { .. }
                 | Command::McpConfig
                 | Command::Select { .. }
+                | Command::ElementAt { .. }
                 | Command::UnlockReset { .. }
                 | Command::NotifyTest { .. }
                 | Command::Update { action: Some(UpdateAction::Check { .. }), .. }
@@ -624,6 +634,29 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         Command::Select { device } => {
             print_text(&cli.socket, Request::SelectDevice { device, source: Some("cli".into()) }).await
         }
+        Command::ElementAt { x, y, json } => {
+            validate_element_at_coords(x, y)?;
+            let resp = client::ask(&cli.socket, Request::ElementAt { x, y }).await?;
+            match resp {
+                ictl_protocol::Response::Text { text, data, .. } => {
+                    if json {
+                        if let Some(d) = data {
+                            println!("{}", serde_json::to_string_pretty(&d)?);
+                        } else {
+                            println!("{}", serde_json::json!({ "type": "element", "element": null, "text": text }));
+                        }
+                    } else {
+                        println!("{text}");
+                    }
+                    Ok(())
+                }
+                ictl_protocol::Response::Error { message, .. } => bail!("{message}"),
+                ictl_protocol::Response::Image { caption, .. } => {
+                    println!("{caption}");
+                    Ok(())
+                }
+            }
+        }
         Command::WdaBridge { port } => wda_bridge(&cli.socket, &cli.data_dir, port).await,
         Command::Viewer { port, lan, lan_hosts, tls, tls_cert, tls_key, mcp, action } => {
             let tls = viewer::tls::Setting { mode: tls, cert: tls_cert, key: tls_key };
@@ -649,6 +682,14 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         }
         Command::NotifyTest { event } => notify_test(&cli.socket, &cli.data_dir, event.as_deref()).await,
     }
+}
+
+/// Rejects `NaN`/`inf` CLI coordinates before JSON serialization turns them into `null`.
+fn validate_element_at_coords(x: f64, y: f64) -> anyhow::Result<()> {
+    if !x.is_finite() || !y.is_finite() {
+        bail!("{}", ictl_l10n::tr!("x、y 要是有效的数", "x and y must be valid numbers"));
+    }
+    Ok(())
 }
 
 async fn update_command(action: UpdateAction, socket: &Path) -> anyhow::Result<()> {
@@ -846,6 +887,8 @@ mod tests {
             &["status"][..],
             &["doctor"],
             &["devices"],
+            &["element-at", "100", "200"],
+            &["element-at", "100", "200", "--json"],
             &["mcp-config"],
             &["update", "check", "--json"],
             &["viewer", "token"],
@@ -870,6 +913,10 @@ mod tests {
             &[],
         ] {
             assert!(!prints(args), "{args:?}");
+        }
+        assert!(super::validate_element_at_coords(0.0, 200.5).is_ok());
+        for (x, y) in [(f64::NAN, 10.0), (10.0, f64::INFINITY), (f64::NEG_INFINITY, 0.0)] {
+            assert!(super::validate_element_at_coords(x, y).is_err(), "({x}, {y}) must fail");
         }
     }
 

@@ -1263,6 +1263,7 @@ fn observes_controlled_device(req: &Request) -> bool {
             | Request::ListDevices { .. }
             | Request::Screenshot { .. }
             | Request::ListElements { .. }
+            | Request::ElementAt { .. }
             | Request::WaitFor { .. }
             | Request::WaitForDisappearance { .. }
             | Request::ListApps { .. }

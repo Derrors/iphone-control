@@ -376,8 +376,9 @@ fn sum_rgb4(p: &[u8; 12]) -> [u16; 3] {
     ]
 }
 
-/// Accumulates one decoded PNG scanline into an L1-resident `dst_w * 3` `u16` box-filter accumulator.
+/// Accumulates one RGB8 or RGBA8 scanline into an L1-resident `dst_w * 3` `u16` box-filter accumulator.
 /// Max per-channel sum for `4×4` is `16 * 255 = 4080`, safely within `u16`.
+/// Device screenshots are only ever RGB or RGBA; grayscale PNGs take the full-frame decode path instead.
 #[inline]
 fn accumulate_scanline_box(color: png::ColorType, scale: usize, src: &[u8], acc: &mut [u16]) {
     let (acc_px, _) = acc.as_chunks_mut::<3>();
@@ -433,61 +434,7 @@ fn accumulate_scanline_box(color: png::ColorType, scale: usize, src: &[u8], acc:
                 a[2] += rgb[2];
             }
         }
-        (png::ColorType::Grayscale, 3) => {
-            let (src_px, _) = src.as_chunks::<3>();
-            for (s, a) in src_px.iter().zip(acc_px) {
-                let g = u16::from(s[0]) + u16::from(s[1]) + u16::from(s[2]);
-                a[0] += g;
-                a[1] += g;
-                a[2] += g;
-            }
-        }
-        (png::ColorType::Grayscale, 2) => {
-            let (src_px, _) = src.as_chunks::<2>();
-            for (s, a) in src_px.iter().zip(acc_px) {
-                let g = u16::from(s[0]) + u16::from(s[1]);
-                a[0] += g;
-                a[1] += g;
-                a[2] += g;
-            }
-        }
-        (png::ColorType::Grayscale, 4) => {
-            let (src_px, _) = src.as_chunks::<4>();
-            for (s, a) in src_px.iter().zip(acc_px) {
-                let g = u16::from(s[0]) + u16::from(s[1]) + u16::from(s[2]) + u16::from(s[3]);
-                a[0] += g;
-                a[1] += g;
-                a[2] += g;
-            }
-        }
-        (png::ColorType::GrayscaleAlpha, 3) => {
-            let (src_px, _) = src.as_chunks::<6>();
-            for (s, a) in src_px.iter().zip(acc_px) {
-                let g = u16::from(s[0]) + u16::from(s[2]) + u16::from(s[4]);
-                a[0] += g;
-                a[1] += g;
-                a[2] += g;
-            }
-        }
-        (png::ColorType::GrayscaleAlpha, 2) => {
-            let (src_px, _) = src.as_chunks::<4>();
-            for (s, a) in src_px.iter().zip(acc_px) {
-                let g = u16::from(s[0]) + u16::from(s[2]);
-                a[0] += g;
-                a[1] += g;
-                a[2] += g;
-            }
-        }
-        (png::ColorType::GrayscaleAlpha, 4) => {
-            let (src_px, _) = src.as_chunks::<8>();
-            for (s, a) in src_px.iter().zip(acc_px) {
-                let g = u16::from(s[0]) + u16::from(s[2]) + u16::from(s[4]) + u16::from(s[6]);
-                a[0] += g;
-                a[1] += g;
-                a[2] += g;
-            }
-        }
-        _ => unreachable!("exact_box_scale only returns 2, 3, or 4 for validated PNG color types"),
+        _ => unreachable!("callers pass RGB/RGBA rows and a scale of 2, 3, or 4 from exact_box_scale"),
     }
 }
 
@@ -633,8 +580,7 @@ fn filter_for(from: (u32, u32), to: (u32, u32)) -> FilterType {
 }
 
 /// Exact 2×/3×/4× box-average downscale of an RGB8 buffer (or sub-rectangle starting at `(cx, cy)`).
-/// Specialized per scale using fixed-width `as_chunks` slices so LLVM eliminates bounds checks,
-/// converts `/ 9` to multiply-shift, and auto-vectorizes cleanly.
+/// Shares the per-scanline accumulator with the streaming path; `scale` comes from [`exact_box_scale`].
 fn downscale_rgb8_box_subrect(
     src_raw: &[u8],
     src_stride: usize,
@@ -645,77 +591,23 @@ fn downscale_rgb8_box_subrect(
     scale: usize,
 ) -> image::RgbImage {
     let (dw, dh) = (dst_w as usize, dst_h as usize);
-    let x_off = cx as usize * 3;
-    let y0 = cy as usize;
+    let (x_off, y0) = (cx as usize * 3, cy as usize);
     let row_bytes = dw * scale * 3;
     let mut out = vec![0u8; dw * dh * 3];
-
-    match scale {
-        3 => {
-            for dy in 0..dh {
-                let sy = y0 + dy * 3;
-                let r0 = &src_raw[sy * src_stride + x_off..sy * src_stride + x_off + row_bytes];
-                let r1 = &src_raw[(sy + 1) * src_stride + x_off..(sy + 1) * src_stride + x_off + row_bytes];
-                let r2 = &src_raw[(sy + 2) * src_stride + x_off..(sy + 2) * src_stride + x_off + row_bytes];
-                let dst_row = &mut out[dy * dw * 3..(dy + 1) * dw * 3];
-                let (c0, _) = r0.as_chunks::<9>();
-                let (c1, _) = r1.as_chunks::<9>();
-                let (c2, _) = r2.as_chunks::<9>();
-                let (dst_px, _) = dst_row.as_chunks_mut::<3>();
-                for (((p0, p1), p2), d) in c0.iter().zip(c1).zip(c2).zip(dst_px) {
-                    let (s0, s1, s2) = (sum_rgb3(p0), sum_rgb3(p1), sum_rgb3(p2));
-                    d[0] = ((u32::from(s0[0] + s1[0] + s2[0]) + 4) / 9) as u8;
-                    d[1] = ((u32::from(s0[1] + s1[1] + s2[1]) + 4) / 9) as u8;
-                    d[2] = ((u32::from(s0[2] + s1[2] + s2[2]) + 4) / 9) as u8;
-                }
-            }
+    let mut acc = vec![0u16; dw * 3];
+    for (dy, dst_row) in out.chunks_exact_mut(dw * 3).enumerate() {
+        acc.fill(0);
+        for sy in y0 + dy * scale..y0 + (dy + 1) * scale {
+            let start = sy * src_stride + x_off;
+            accumulate_scanline_box(png::ColorType::Rgb, scale, &src_raw[start..start + row_bytes], &mut acc);
         }
-        2 => {
-            for dy in 0..dh {
-                let sy = y0 + dy * 2;
-                let r0 = &src_raw[sy * src_stride + x_off..sy * src_stride + x_off + row_bytes];
-                let r1 = &src_raw[(sy + 1) * src_stride + x_off..(sy + 1) * src_stride + x_off + row_bytes];
-                let dst_row = &mut out[dy * dw * 3..(dy + 1) * dw * 3];
-                let (c0, _) = r0.as_chunks::<6>();
-                let (c1, _) = r1.as_chunks::<6>();
-                let (dst_px, _) = dst_row.as_chunks_mut::<3>();
-                for ((p0, p1), d) in c0.iter().zip(c1).zip(dst_px) {
-                    let (s0, s1) = (sum_rgb2(p0), sum_rgb2(p1));
-                    d[0] = ((s0[0] + s1[0] + 2) >> 2) as u8;
-                    d[1] = ((s0[1] + s1[1] + 2) >> 2) as u8;
-                    d[2] = ((s0[2] + s1[2] + 2) >> 2) as u8;
-                }
-            }
-        }
-        4 => {
-            for dy in 0..dh {
-                let sy = y0 + dy * 4;
-                let r0 = &src_raw[sy * src_stride + x_off..sy * src_stride + x_off + row_bytes];
-                let r1 = &src_raw[(sy + 1) * src_stride + x_off..(sy + 1) * src_stride + x_off + row_bytes];
-                let r2 = &src_raw[(sy + 2) * src_stride + x_off..(sy + 2) * src_stride + x_off + row_bytes];
-                let r3 = &src_raw[(sy + 3) * src_stride + x_off..(sy + 3) * src_stride + x_off + row_bytes];
-                let dst_row = &mut out[dy * dw * 3..(dy + 1) * dw * 3];
-                let (c0, _) = r0.as_chunks::<12>();
-                let (c1, _) = r1.as_chunks::<12>();
-                let (c2, _) = r2.as_chunks::<12>();
-                let (c3, _) = r3.as_chunks::<12>();
-                let (dst_px, _) = dst_row.as_chunks_mut::<3>();
-                for ((((p0, p1), p2), p3), d) in c0.iter().zip(c1).zip(c2).zip(c3).zip(dst_px) {
-                    let (s0, s1, s2, s3) = (sum_rgb4(p0), sum_rgb4(p1), sum_rgb4(p2), sum_rgb4(p3));
-                    d[0] = ((s0[0] + s1[0] + s2[0] + s3[0] + 8) >> 4) as u8;
-                    d[1] = ((s0[1] + s1[1] + s2[1] + s3[1] + 8) >> 4) as u8;
-                    d[2] = ((s0[2] + s1[2] + s2[2] + s3[2] + 8) >> 4) as u8;
-                }
-            }
-        }
-        _ => unreachable!("exact_box_scale only returns 2, 3, or 4"),
+        flush_box_acc(scale, &acc, dst_row);
     }
-
     image::RgbImage::from_raw(dst_w, dst_h, out).expect("dst_w * dst_h * 3 matches buffer")
 }
 
 /// Fast RGB8 resize: exact 2×/3×/4× integer downscales (every Retina iPhone @3x and iPad @2x full-screen screenshot)
-/// use specialized fixed-chunk integer box-average loops; fractional scales and upscales delegate to `image`.
+/// use the integer box-average accumulator; fractional scales and upscales delegate to `image`.
 fn resize_rgb8_fast(src: &image::RgbImage, dst_w: u32, dst_h: u32) -> image::RgbImage {
     let (sw, sh) = src.dimensions();
     if sw == dst_w && sh == dst_h {
@@ -803,7 +695,9 @@ pub fn answer(
         match rect {
             None => {
                 let (w, h) = oriented(stream.w, stream.h, screen);
-                if let Some(scale) = exact_box_scale(stream.w, stream.h, w, h) {
+                if let Some(scale) = exact_box_scale(stream.w, stream.h, w, h)
+                    && matches!(stream.color, png::ColorType::Rgb | png::ColorType::Rgba)
+                {
                     let (scaled, thumb) = stream_downscale_box_with_thumb(stream, w, h, scale)?;
                     let (jpeg, caption, geometry) = format_full_screen_result(jpeg_rgb_view(&scaled, 80)?, w, h, via);
                     return Ok((jpeg, caption, geometry, thumb));
@@ -879,39 +773,12 @@ pub fn mostly_blank(thumb: &[u8]) -> bool {
     if thumb.is_empty() {
         return false;
     }
-    if thumb.len() > u32::MAX as usize {
-        let mut hist = [0usize; 256];
-        for &p in thumb {
-            hist[p as usize] += 1;
-        }
-        let mode = (0..256).max_by_key(|&v| hist[v]).unwrap_or(0);
-        let near: usize = hist[mode.saturating_sub(12)..=(mode + 12).min(255)].iter().sum();
-        return near as f64 >= thumb.len() as f64 * 0.7;
+    let mut hist = [0usize; 256];
+    for &p in thumb {
+        hist[p as usize] += 1;
     }
-    // Four independent u32 histograms break store-to-load forwarding stalls on runs of identical
-    // background pixels (common on blank/loading screens).
-    let (mut h0, mut h1, mut h2, mut h3) = ([0u32; 256], [0u32; 256], [0u32; 256], [0u32; 256]);
-    let (quads, rem) = thumb.as_chunks::<4>();
-    for &[a, b, c, d] in quads {
-        h0[a as usize] += 1;
-        h1[b as usize] += 1;
-        h2[c as usize] += 1;
-        h3[d as usize] += 1;
-    }
-    for &p in rem {
-        h0[p as usize] += 1;
-    }
-    let mut mode = 0usize;
-    let mut mode_count = 0u32;
-    for i in 0..256 {
-        let c = h0[i] + h1[i] + h2[i] + h3[i];
-        h0[i] = c;
-        if c >= mode_count {
-            mode_count = c;
-            mode = i;
-        }
-    }
-    let near: usize = h0[mode.saturating_sub(12)..=(mode + 12).min(255)].iter().map(|&c| c as usize).sum();
+    let mode = (0..256).max_by_key(|&v| hist[v]).unwrap_or(0);
+    let near: usize = hist[mode.saturating_sub(12)..=(mode + 12).min(255)].iter().sum();
     near as f64 >= thumb.len() as f64 * 0.7
 }
 
@@ -1747,7 +1614,7 @@ mod tests {
     }
 
     #[test]
-    fn thumb_motion_and_mostly_blank_match_naive_reference() {
+    fn thumb_motion_matches_naive_reference_and_mostly_blank_breaks_ties_upwards() {
         fn ref_thumb_motion(a: &[u8], b: &[u8]) -> Motion {
             let mean = if a.len() != b.len() || a.is_empty() {
                 255.0
@@ -1774,19 +1641,6 @@ mod tests {
             Motion { mean, max_tile }
         }
 
-        fn ref_mostly_blank(thumb: &[u8]) -> bool {
-            if thumb.is_empty() {
-                return false;
-            }
-            let mut hist = [0usize; 256];
-            for &p in thumb {
-                hist[p as usize] += 1;
-            }
-            let mode = (0..256).max_by_key(|&v| hist[v]).unwrap_or(0);
-            let near: usize = hist[mode.saturating_sub(12)..=(mode + 12).min(255)].iter().sum();
-            near as f64 >= thumb.len() as f64 * 0.7
-        }
-
         let len = (THUMB_W * THUMB_H) as usize;
         let a: Vec<u8> = (0..len).map(|i| ((i * 73 + 11) % 256) as u8).collect();
         let b: Vec<u8> = (0..len).map(|i| ((i * 37 + 91) % 256) as u8).collect();
@@ -1800,14 +1654,14 @@ mod tests {
         assert_eq!(thumb_motion(&[1, 2, 3], &[1, 2]), ref_thumb_motion(&[1, 2, 3], &[1, 2]));
         assert_eq!(thumb_motion(&[10, 20, 30], &[15, 25, 45]), ref_thumb_motion(&[10, 20, 30], &[15, 25, 45]));
 
-        // Tie-breaking & odd-length coverage for mostly_blank:
+        // Tie-breaking for mostly_blank:
         // 50 occurrences of 10 and 50 occurrences of 200 plus 25 occurrences of 205 -> mode must pick 200 (higher
         // index on equal count, matching `Iterator::max_by_key`), putting 200+205 at 75/125 = 60% (< 70%).
         let mut tie = Vec::new();
         tie.extend(std::iter::repeat_n(10u8, 50));
         tie.extend(std::iter::repeat_n(200u8, 50));
         tie.extend(std::iter::repeat_n(205u8, 25));
-        assert_eq!(mostly_blank(&tie), ref_mostly_blank(&tie));
+        assert!(!mostly_blank(&tie));
 
         // Flip so the higher tied value (200) has enough neighbors to cross 70% while lower (10) does not.
         let mut tie_blank = Vec::new();
@@ -1816,12 +1670,6 @@ mod tests {
         tie_blank.extend(std::iter::repeat_n(205u8, 35)); // 75 / 115 = 65.2%
         tie_blank.extend(std::iter::repeat_n(206u8, 10)); // 85 / 125 = 68.0%
         tie_blank.extend(std::iter::repeat_n(207u8, 10)); // 95 / 135 = 70.37% >= 70%
-        assert!(ref_mostly_blank(&tie_blank));
-        assert_eq!(mostly_blank(&tie_blank), ref_mostly_blank(&tie_blank));
-
-        for odd_len in [0usize, 1, 2, 3, 5, 7, 15, 101] {
-            let sample: Vec<u8> = (0..odd_len).map(|i| if i % 5 == 0 { 10 } else { 240 }).collect();
-            assert_eq!(mostly_blank(&sample), ref_mostly_blank(&sample), "odd_len={odd_len}");
-        }
+        assert!(mostly_blank(&tie_blank));
     }
 }

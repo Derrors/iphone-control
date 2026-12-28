@@ -12,6 +12,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### New
 
+- `iphone-control install-app <path>` installs an already-signed `.ipa` or `.app` bundle directly from the CLI via the daemon without requiring Apple ID login or enabling `IPHONE_CONTROL_DEV_TOOLS` (#485).
 - Opt-in `IPHONE_CONTROL_SKIP_KEYBOARD_CHECK` lets typing and replacing work in custom-rendered input modals or when an external keyboard hides the soft keyboard (iOS 27 and later) (#492).
 - Limit `iphone_tap_element` and `iphone_wait_for` to a row, dialog or other container with `within` and `within_kind`. Update the daemon before using these options (#476).
 - Programs that show the phone in a window can now pass on what you type key by key, shortcuts included, through the control socket's new `keys` request (iOS 27 and later) (#433).

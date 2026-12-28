@@ -12,6 +12,7 @@
 
 ### 新功能
 
+- 新增 `iphone-control install-app <路径>` 命令行子命令，经守护进程直接安装已签名的 `.ipa` 或 `.app`（仅安装、不负责签名，无需登录 Apple ID，也无需开启 `IPHONE_CONTROL_DEV_TOOLS`）（#485）。
 - 可选开关 `IPHONE_CONTROL_SKIP_KEYBOARD_CHECK` 支持在自绘输入弹窗或外接键盘隐藏软键盘时直接粘贴与替换文本（iOS 27 及以上）（#492）。
 - `iphone_tap_element` 和 `iphone_wait_for` 可用 `within` 和 `within_kind` 把目标限定在某一行、弹窗或其他容器内。使用前请先更新守护进程（#476）。
 - 在窗口里显示手机画面的程序现在可以通过控制接口新增的 `keys` 请求，把你在键盘上按的键（包括快捷键）逐个传给手机（iOS 27 及以上）（#433）。

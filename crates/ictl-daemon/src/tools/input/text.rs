@@ -8,11 +8,11 @@ impl Daemon {
         g: &mut Inner,
         text: &str,
         submit: bool,
-        field_verified: &mut Option<bool>,
+        outcome: &mut crate::protocol::Outcome,
     ) -> crate::error::Result<String> {
         self.ensure_unlocked(g).await.map_err(Error::preflight)?;
         let n = text.chars().count();
-        *field_verified = (!text.is_empty()).then_some(false);
+        outcome.field_verified = (!text.is_empty()).then_some(false);
         let fallback = match self.route(g) {
             Route::Wda { client: w, then } => {
                 // /wda/keys 没有输入框获得焦点时也返回成功，其实什么都没输：先看屏幕上有没有键盘
@@ -36,7 +36,7 @@ impl Daemon {
                 };
                 match typed {
                     Ok(()) => {
-                        return finish_wda_type(w, before.as_ref(), text, submit, field_verified).await;
+                        return finish_wda_type(w, before.as_ref(), text, submit, &mut outcome.field_verified).await;
                     }
                     Err(WdaError::Unavailable(_)) if then.has_hid() => then,
                     Err(e) => return Err(Error::wda_input(e)),
@@ -47,7 +47,7 @@ impl Daemon {
             Route::Unavailable => After::None,
         };
         match fallback {
-            After::Native => return Box::pin(self.native_type(g, text, submit, field_verified)).await,
+            After::Native => return Box::pin(self.native_type(g, text, submit, outcome)).await,
             After::None => {
                 return Err(Error::action(
                     Delivery::NotSent,
@@ -73,11 +73,15 @@ impl Daemon {
         g: &mut Inner,
         text: &str,
         submit: bool,
+        outcome: &mut crate::protocol::Outcome,
     ) -> crate::error::Result<(String, Delivery)> {
         self.ensure_unlocked(g).await.map_err(Error::preflight)?;
         match self.route(g) {
             Route::Wda { client: w, then } => match wda_replace(w, text, submit).await {
-                Ok(m) => return Ok(m),
+                Ok(m) => {
+                    outcome.field_verified = Some(true);
+                    return Ok(m);
+                }
                 Err(WdaReplace::Failed(e)) => return Err(e),
                 // WDA went away before anything was changed
                 Err(WdaReplace::Untouched(_)) if then == After::Native => {}
@@ -89,7 +93,7 @@ impl Daemon {
                 return Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref())));
             }
         }
-        Box::pin(self.native_replace(g, text, submit)).await
+        Box::pin(self.native_replace(g, text, submit, outcome)).await
     }
 
     /// HID 输入中文等按不出来的文字：经剪贴板粘贴（[`ictl_device::Tunnel::paste_text`]）。

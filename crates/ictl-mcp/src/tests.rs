@@ -185,6 +185,13 @@ async fn input_delivery_is_independent_of_field_and_screen_readback() {
             Some(Response::text_with("Typed", protocol::Outcome { field_verified: Some(false), ..Default::default() })),
         ),
         ("alert_check", Some(Response::text(""))),
+        (
+            "type_text",
+            Some(Response::text_with(
+                "Typed",
+                protocol::Outcome { field_verified: Some(false), paste_prompt_unconfirmed: true, ..Default::default() },
+            )),
+        ),
         ("type_text", Some(Response::error("field mismatch").with_failure(Delivery::Sent, FailureStage::Readback))),
         (
             "tap_element",
@@ -250,6 +257,18 @@ async fn input_delivery_is_independent_of_field_and_screen_readback() {
         let typed = call("iphone_type_text", text.clone()).await.structured_content.unwrap();
         assert_eq!(typed["delivery"], "sent");
         assert_eq!(typed["readback"]["field"], "unverified");
+        assert!(
+            typed.get("paste_prompt_unconfirmed").is_none(),
+            "normal typed output must omit paste_prompt_unconfirmed"
+        );
+        let unconfirmed = call("iphone_type_text", text.clone()).await.structured_content.unwrap();
+        assert_eq!(unconfirmed["delivery"], "sent");
+        assert_eq!(unconfirmed["readback"]["field"], "unverified");
+        assert!(
+            unconfirmed["readback"].get("alert").is_none(),
+            "unconfirmed blind paste must skip trailing alert_check: {unconfirmed}"
+        );
+        assert_eq!(unconfirmed["paste_prompt_unconfirmed"], true);
         let mismatch = call("iphone_type_text", text.clone()).await;
         assert_eq!(mismatch.is_error, Some(true));
         let data = mismatch.structured_content.unwrap();
@@ -1119,6 +1138,8 @@ async fn alert_checked_outcome_skips_redundant_alert_check_in_single_and_batch_c
         }
     };
     let checked = protocol::Outcome { alert_checked: true, ..Default::default() };
+    let unconfirmed_paste =
+        protocol::Outcome { field_verified: Some(false), paste_prompt_unconfirmed: true, ..Default::default() };
     let unchecked = protocol::Outcome::default();
     let snap =
         || Response::text(json!({"device": {"udid": "PHONE-A", "name": "iPhone"}, "endpoint_id": "usb:1"}).to_string());
@@ -1129,6 +1150,7 @@ async fn alert_checked_outcome_skips_redundant_alert_check_in_single_and_batch_c
         // 3. iphone_open_url   (alert_checked=true)  -> NO trailing alert_check
         // 4. iphone_batch ending with launch_app (alert_checked=true)  -> NO trailing alert_check
         // 5. iphone_batch ending with launch_app (alert_checked=false) -> MUST send trailing alert_check
+        // 6. iphone_batch ending with type_text (paste_prompt_unconfirmed=true) -> NO trailing alert_check
         let exchanges = [
             ("daemon", snap()),
             ("launch_app", Response::text_with("Launched A", checked)),
@@ -1142,6 +1164,8 @@ async fn alert_checked_outcome_skips_redundant_alert_check_in_single_and_batch_c
             ("daemon", snap()),
             ("launch_app", Response::text_with("Batch launched B", unchecked)),
             ("alert_check", Response::text("")),
+            ("daemon", snap()),
+            ("type_text", Response::text_with("Typed unconfirmed", unconfirmed_paste)),
         ];
         for (expected_op, reply) in exchanges {
             let (mut peer, _) = listener.accept().await.unwrap();
@@ -1168,6 +1192,8 @@ async fn alert_checked_outcome_skips_redundant_alert_check_in_single_and_batch_c
         assert_ne!(r4.is_error, Some(true));
         let r5 = call("iphone_batch", json!({"steps": [{"tool": "iphone_launch_app", "app": "com.example.b"}]})).await;
         assert_ne!(r5.is_error, Some(true));
+        let r6 = call("iphone_batch", json!({"steps": [{"tool": "iphone_type_text", "text": "x"}]})).await;
+        assert_ne!(r6.is_error, Some(true));
     };
     tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
 }

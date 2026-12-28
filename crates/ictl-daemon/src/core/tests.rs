@@ -608,8 +608,8 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
             "touch Down on Unavailable must set retry_as_gesture: {touch_err:?}"
         );
 
-        let mut verified = None;
-        let type_err = d.type_text(&mut g, "hi", false, &mut verified).await.unwrap_err();
+        let mut outcome = crate::protocol::Outcome::default();
+        let type_err = d.type_text(&mut g, "hi", false, &mut outcome).await.unwrap_err();
         assert!(
             matches!(
                 &type_err,
@@ -622,7 +622,8 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
             "type_text on Unavailable: {type_err:?}"
         );
 
-        let rep_err = d.replace_text(&mut g, "hi", false).await.unwrap_err();
+        let mut outcome = crate::protocol::Outcome::default();
+        let rep_err = d.replace_text(&mut g, "hi", false, &mut outcome).await.unwrap_err();
         assert!(
             matches!(
                 &rep_err,
@@ -647,7 +648,8 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
         // Switch to iOS 27 WDA-mode (Route::Hid): replace_text still refuses because HID cannot read back fields.
         g.conn.info.as_mut().unwrap().product_version = "27.2.1".into();
         assert_eq!(d.after_wda(&g), After::Hid);
-        let rep_hid = d.replace_text(&mut g, "hi", false).await.unwrap_err();
+        let mut outcome = crate::protocol::Outcome::default();
+        let rep_hid = d.replace_text(&mut g, "hi", false, &mut outcome).await.unwrap_err();
         assert!(
             matches!(
                 &rep_hid,

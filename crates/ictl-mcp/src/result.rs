@@ -191,4 +191,5 @@ pub(crate) struct InputResult {
     pub(crate) delivery: Delivery,
     pub(crate) stage: Option<FailureStage>,
     pub(crate) field: Option<&'static str>,
+    pub(crate) paste_prompt_unconfirmed: bool,
 }

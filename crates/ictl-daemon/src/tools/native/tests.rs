@@ -3506,3 +3506,459 @@ async fn native_screen_check_lock_queries_lockdown_only_without_closing_hid_or_r
 
     lockdown_task.abort();
 }
+
+#[tokio::test]
+async fn skip_keyboard_check_skips_pre_paste_ax_and_goes_straight_to_blind_paste() {
+    fn empty_screen(overlays_complete: bool) -> ictl_device::ax::AxScreen {
+        ictl_device::ax::AxScreen {
+            app: Vec::new(),
+            app_complete: true,
+            app_cutoff: None,
+            overlays: Vec::new(),
+            overlays_complete,
+            overlays_cutoff: (!overlays_complete).then_some(ictl_ax::WalkCutoff::Unreadable),
+            app_pid: 99,
+            springboard_front: false,
+            at: Instant::now(),
+        }
+    }
+
+    struct FakeSkipOps {
+        base: Instant,
+        elapsed: Duration,
+        preflight: Option<crate::error::Result<(ictl_device::ax::AxScreen, Tree)>>,
+        blind_prompt_fn: Box<dyn FnMut(Duration) -> std::result::Result<PastePromptCheck, AxRetryErr>>,
+        send_paste_err: Option<&'static str>,
+        preflight_calls: usize,
+        pasted_texts: Vec<String>,
+        snapshot_calls: usize,
+        unstick_calls: usize,
+        prompt_taps: usize,
+        return_pressed: usize,
+        restores: usize,
+        select_all_calls: usize,
+        delete_backward_calls: usize,
+    }
+
+    impl NativePasteOps for &mut FakeSkipOps {
+        async fn restore_pasteboard(&mut self) {
+            self.restores += 1;
+        }
+
+        async fn send_paste(&mut self, text: &str) -> crate::error::Result<()> {
+            self.pasted_texts.push(text.to_owned());
+            if let Some(msg) = self.send_paste_err {
+                return Err(Error::action(Delivery::Unknown, FailureStage::Send, msg));
+            }
+            Ok(())
+        }
+
+        async fn paste_prompt(
+            &mut self,
+            _before: &ictl_device::ax::AxScreen,
+        ) -> std::result::Result<PastePromptCheck, AxRetryErr> {
+            Ok(PastePromptCheck { allow: None, checked: true, overlays_complete: false })
+        }
+
+        async fn paste_prompt_blind(&mut self) -> std::result::Result<PastePromptCheck, AxRetryErr> {
+            (self.blind_prompt_fn)(self.elapsed)
+        }
+
+        async fn snapshot_screen(
+            &mut self,
+            _overlays: bool,
+        ) -> crate::error::Result<std::result::Result<(ictl_device::ax::AxScreen, Tree), AxRetryErr>> {
+            self.snapshot_calls += 1;
+            Ok(Err(AxRetryErr::Op(ictl_device::DeviceError::AxUnanswered {
+                why: "stalled custom-rendered tree".into(),
+                handshake: false,
+            })))
+        }
+
+        async fn unstick_ax(&mut self, _renewed: &mut bool, _err: &AxRetryErr) -> bool {
+            self.unstick_calls += 1;
+            false
+        }
+
+        async fn tap_prompt(&mut self, _x: f64, _y: f64) -> crate::error::Result<()> {
+            self.prompt_taps += 1;
+            Ok(())
+        }
+
+        fn now(&self) -> Instant {
+            self.base + self.elapsed
+        }
+
+        async fn sleep(&mut self, dur: Duration) {
+            self.elapsed += dur;
+        }
+    }
+
+    impl NativeTypeOps for &mut FakeSkipOps {
+        async fn preflight_screen(&mut self) -> crate::error::Result<(ictl_device::ax::AxScreen, Tree)> {
+            self.preflight_calls += 1;
+            self.preflight.take().expect("preflight called once")
+        }
+
+        async fn press_return(&mut self) -> crate::error::Result<()> {
+            self.return_pressed += 1;
+            Ok(())
+        }
+    }
+
+    impl NativeReplaceBlindOps for &mut FakeSkipOps {
+        async fn select_all(&mut self) -> crate::error::Result<()> {
+            self.select_all_calls += 1;
+            Ok(())
+        }
+
+        async fn delete_backward(&mut self) -> crate::error::Result<()> {
+            self.delete_backward_calls += 1;
+            Ok(())
+        }
+
+        async fn press_return(&mut self) -> crate::error::Result<()> {
+            self.return_pressed += 1;
+            Ok(())
+        }
+    }
+
+    let make_ops = |preflight| FakeSkipOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        preflight: Some(preflight),
+        blind_prompt_fn: Box::new(|_| Ok(PastePromptCheck { allow: None, checked: true, overlays_complete: false })),
+        send_paste_err: None,
+        preflight_calls: 0,
+        pasted_texts: Vec::new(),
+        snapshot_calls: 0,
+        unstick_calls: 0,
+        prompt_taps: 0,
+        return_pressed: 0,
+        restores: 0,
+        select_all_calls: 0,
+        delete_backward_calls: 0,
+    };
+
+    // 1. Default (`skip_keyboard_check = false`) STILL calls preflight_screen and rejects missing keyboard or preflight
+    //    failures (upstream behavior unchanged).
+    let mut ops = make_ops(Ok((empty_screen(true), Tree::default())));
+    let mut outcome = crate::protocol::Outcome::default();
+    let err = run_native_type_with("测试", true, false, &mut outcome, &mut ops).await.unwrap_err();
+    assert_eq!(ops.preflight_calls, 1);
+    assert_eq!(err.response().failure_stage(), Some(FailureStage::Preflight));
+    assert!(!outcome.paste_prompt_unconfirmed);
+    assert!(ops.pasted_texts.is_empty());
+    assert_eq!(ops.return_pressed, 0);
+
+    let mut ops = make_ops(Err(Error::preflight("axauditd timeout")));
+    let mut outcome = crate::protocol::Outcome::default();
+    let err = run_native_type_with("测试", true, false, &mut outcome, &mut ops).await.unwrap_err();
+    assert_eq!(ops.preflight_calls, 1);
+    assert_eq!(err.response().failure_stage(), Some(FailureStage::Preflight));
+    assert!(!outcome.paste_prompt_unconfirmed);
+    assert!(ops.pasted_texts.is_empty());
+
+    // 2. Opt-in (`skip_keyboard_check = true`): ZERO `preflight_screen()` calls even when preflight would succeed,
+    //    goes straight to `run_native_paste_blind`.
+    //    2a. SpringBoard alert check sees & taps "Allow Paste" -> restores pasteboard and presses Return.
+    let mut ops = make_ops(Ok((empty_screen(true), Tree::default())));
+    ops.blind_prompt_fn = Box::new(|t| {
+        if t < Duration::from_secs(1) {
+            Ok(PastePromptCheck { allow: Some((140.0, 520.0)), checked: true, overlays_complete: true })
+        } else {
+            Ok(PastePromptCheck { allow: None, checked: true, overlays_complete: true })
+        }
+    });
+    let mut outcome = crate::protocol::Outcome::default();
+    let ok = run_native_type_with("心愿单A", true, true, &mut outcome, &mut ops).await.unwrap();
+    assert_eq!(ops.preflight_calls, 0, "skip_keyboard_check must make ZERO pre-paste AX preflight calls");
+    assert_eq!(ops.pasted_texts, vec!["心愿单A"]);
+    assert_eq!(ops.prompt_taps, 1);
+    assert_eq!(ops.snapshot_calls, 0);
+    assert_eq!(ops.unstick_calls, 0);
+    assert_eq!(ops.restores, 2, "must restore pasteboard before and after confirmed paste");
+    assert_eq!(ops.return_pressed, 1);
+    assert_eq!(outcome.field_verified, Some(false));
+    assert!(!outcome.paste_prompt_unconfirmed, "confirmed paste must not set paste_prompt_unconfirmed");
+    assert!(ok.contains("Allow Paste") || ok.contains("允许粘贴"), "{ok}");
+    assert!(!ok.contains("[paste_prompt_unconfirmed]"), "human text must not embed raw tag: {ok}");
+
+    //    2b. AX alert check fails / stalls -> ZERO preflight calls, finishes fast at `BLIND_PROMPT_WAIT`, preserves
+    //        clipboard (`restores == 1`, pre-paste only), omits Return, and sets `outcome.paste_prompt_unconfirmed`.
+    let mut ops = make_ops(Ok((empty_screen(true), Tree::default())));
+    ops.blind_prompt_fn = Box::new(|_| {
+        Err(AxRetryErr::Op(ictl_device::DeviceError::AxUnanswered { why: "axauditd dead".into(), handshake: true }))
+    });
+    let mut outcome = crate::protocol::Outcome::default();
+    let ok = run_native_type_with("心愿单A", true, true, &mut outcome, &mut ops).await.unwrap();
+    assert_eq!(ops.preflight_calls, 0);
+    assert_eq!(ops.pasted_texts, vec!["心愿单A"]);
+    assert_eq!(ops.elapsed, BLIND_PROMPT_WAIT);
+    assert_eq!(ops.unstick_calls, 0);
+    assert_eq!(ops.snapshot_calls, 0);
+    assert_eq!(ops.prompt_taps, 0);
+    assert_eq!(ops.restores, 1, "unconfirmed blind paste must NOT restore/wipe pending_paste");
+    assert_eq!(ops.return_pressed, 0, "unconfirmed blind paste must NOT press Return");
+    assert_eq!(outcome.field_verified, Some(false));
+    assert!(outcome.paste_prompt_unconfirmed, "unconfirmed blind paste must set Outcome::paste_prompt_unconfirmed");
+    assert!(!ok.contains("[paste_prompt_unconfirmed]"), "human text must not embed raw tag: {ok}");
+    assert!(!ok.contains("pressed Return") && !ok.contains("并按了回车"), "{ok}");
+    assert!(ok.contains("could not be verified") || ok.contains("无法核对"), "{ok}");
+
+    //    2c. AX alert check returns no alert (`allow: None`) -> ZERO preflight calls, finishes at `BLIND_PROMPT_WAIT`,
+    //        preserves clipboard, omits Return, and sets `outcome.paste_prompt_unconfirmed`.
+    let mut ops = make_ops(Ok((empty_screen(true), Tree::default())));
+    ops.blind_prompt_fn = Box::new(|_| Ok(PastePromptCheck { allow: None, checked: true, overlays_complete: false }));
+    let mut outcome = crate::protocol::Outcome { field_verified: Some(false), ..Default::default() };
+    let ok = run_native_type_with("心愿单A", true, true, &mut outcome, &mut ops).await.unwrap();
+    assert_eq!(ops.preflight_calls, 0);
+    assert_eq!(ops.elapsed, BLIND_PROMPT_WAIT);
+    assert_eq!(ops.snapshot_calls, 0);
+    assert_eq!(ops.restores, 1);
+    assert_eq!(ops.return_pressed, 0);
+    assert!(outcome.paste_prompt_unconfirmed);
+    assert!(!ok.contains("[paste_prompt_unconfirmed]"), "{ok}");
+
+    //    2d. Late-arriving "Allow Paste" (at 1.4 s, near `BLIND_PROMPT_WAIT`) -> extends deadline to satisfy
+    //        `PROMPT_SHOWN`, taps once, observes complete cleared overlays, restores pasteboard, and presses Return.
+    let mut ops = make_ops(Ok((empty_screen(true), Tree::default())));
+    ops.blind_prompt_fn = Box::new(|t| {
+        if t >= Duration::from_millis(1400) && t <= Duration::from_millis(2300) {
+            Ok(PastePromptCheck { allow: Some((140.0, 520.0)), checked: true, overlays_complete: true })
+        } else {
+            Ok(PastePromptCheck { allow: None, checked: true, overlays_complete: true })
+        }
+    });
+    let mut outcome = crate::protocol::Outcome { field_verified: Some(false), ..Default::default() };
+    let ok = run_native_type_with("晚到弹窗", true, true, &mut outcome, &mut ops).await.unwrap();
+    assert_eq!(ops.preflight_calls, 0);
+    assert_eq!(ops.prompt_taps, 1);
+    assert_eq!(ops.restores, 2);
+    assert_eq!(ops.return_pressed, 1);
+    assert!(!outcome.paste_prompt_unconfirmed);
+    assert!(!ok.contains("[paste_prompt_unconfirmed]"), "{ok}");
+
+    //    2e. Empty text with `submit = true` under `skip_keyboard_check = true` -> ZERO pre-paste AX, presses Return
+    //        directly without touching pasteboard.
+    let mut ops = make_ops(Ok((empty_screen(true), Tree::default())));
+    let mut outcome = crate::protocol::Outcome::default();
+    let ok = run_native_type_with("", true, true, &mut outcome, &mut ops).await.unwrap();
+    assert_eq!(ops.preflight_calls, 0);
+    assert!(ops.pasted_texts.is_empty());
+    assert_eq!(ops.restores, 0);
+    assert_eq!(ops.return_pressed, 1);
+    assert_eq!(outcome.field_verified, None);
+    assert!(!outcome.paste_prompt_unconfirmed);
+    assert!(ok.contains("pressed Return") || ok.contains("并按了回车"), "{ok}");
+
+    //    2f. HID `send_paste` failure is still propagated (never swallowed).
+    let mut ops = make_ops(Ok((empty_screen(true), Tree::default())));
+    ops.send_paste_err = Some("HID paste failed");
+    let mut outcome = crate::protocol::Outcome { field_verified: Some(false), ..Default::default() };
+    let err = run_native_type_with("音乐", true, true, &mut outcome, &mut ops).await.unwrap_err();
+    assert_eq!(ops.preflight_calls, 0);
+    assert!(err.to_string().contains("HID paste failed"), "{err}");
+    assert_eq!(ops.return_pressed, 0);
+
+    //    2g. Persistent "Allow Paste" prompt that never clears despite taps stops at the hard cap rather than looping
+    //        forever, preserving the clipboard and marking `outcome.paste_prompt_unconfirmed`.
+    let mut ops = make_ops(Ok((empty_screen(true), Tree::default())));
+    ops.blind_prompt_fn =
+        Box::new(|_| Ok(PastePromptCheck { allow: Some((140.0, 520.0)), checked: true, overlays_complete: true }));
+    let mut outcome = crate::protocol::Outcome::default();
+    let ok = run_native_type_with("卡住弹窗", true, true, &mut outcome, &mut ops).await.unwrap();
+    assert!(ops.prompt_taps >= 1);
+    assert!(ops.elapsed >= PASTE_WAIT + PASTE_AFTER_ANSWER);
+    assert_eq!(ops.restores, 1, "unconfirmed stuck prompt must keep clipboard intact");
+    assert_eq!(ops.return_pressed, 0);
+    assert!(outcome.paste_prompt_unconfirmed);
+    assert!(!ok.contains("[paste_prompt_unconfirmed]"), "{ok}");
+
+    //    2h. After tapping "Allow Paste", AX fails (`Err`) before confirming the prompt cleared -> must NOT treat the
+    //        tap as confirmed (keep clipboard intact, omit Return, set `paste_prompt_unconfirmed`).
+    let mut ops = make_ops(Ok((empty_screen(true), Tree::default())));
+    ops.blind_prompt_fn = Box::new(|t| {
+        if t <= PROMPT_SHOWN {
+            Ok(PastePromptCheck { allow: Some((140.0, 520.0)), checked: true, overlays_complete: true })
+        } else {
+            Err(AxRetryErr::Op(ictl_device::DeviceError::AxUnanswered {
+                why: "axauditd stalled after tap".into(),
+                handshake: false,
+            }))
+        }
+    });
+    let mut outcome = crate::protocol::Outcome::default();
+    let ok = run_native_type_with("点后失联", true, true, &mut outcome, &mut ops).await.unwrap();
+    assert_eq!(ops.prompt_taps, 1);
+    assert_eq!(ops.restores, 1, "post-tap AX error must not restore/wipe clipboard");
+    assert_eq!(ops.return_pressed, 0, "post-tap AX error must not press Return");
+    assert!(outcome.paste_prompt_unconfirmed, "post-tap AX error must report paste_prompt_unconfirmed");
+    assert!(!ok.contains("pressed Return") && !ok.contains("并按了回车"), "{ok}");
+
+    //    2i. After tapping "Allow Paste", overlays read incomplete (`overlays_complete: false`, `allow: None`) -> must
+    //        NOT treat the tap as confirmed (an unseen prompt may still be up).
+    let mut ops = make_ops(Ok((empty_screen(true), Tree::default())));
+    ops.blind_prompt_fn = Box::new(|t| {
+        if t <= PROMPT_SHOWN {
+            Ok(PastePromptCheck { allow: Some((140.0, 520.0)), checked: true, overlays_complete: true })
+        } else {
+            Ok(PastePromptCheck { allow: None, checked: true, overlays_complete: false })
+        }
+    });
+    let mut outcome = crate::protocol::Outcome::default();
+    let ok = run_native_type_with("覆盖层不全", true, true, &mut outcome, &mut ops).await.unwrap();
+    assert_eq!(ops.prompt_taps, 1);
+    assert_eq!(ops.restores, 1, "post-tap incomplete overlays must not restore/wipe clipboard");
+    assert_eq!(ops.return_pressed, 0, "post-tap incomplete overlays must not press Return");
+    assert!(outcome.paste_prompt_unconfirmed, "post-tap incomplete overlays must report paste_prompt_unconfirmed");
+    assert!(!ok.contains("pressed Return") && !ok.contains("并按了回车"), "{ok}");
+
+    //    2j. Persistent prompt up to `latest` followed by a late AX error at `latest` -> still unconfirmed.
+    let mut ops = make_ops(Ok((empty_screen(true), Tree::default())));
+    ops.blind_prompt_fn = Box::new(|t| {
+        if t < PASTE_WAIT + PASTE_AFTER_ANSWER {
+            Ok(PastePromptCheck { allow: Some((140.0, 520.0)), checked: true, overlays_complete: true })
+        } else {
+            Err(AxRetryErr::Op(ictl_device::DeviceError::Timeout("blind probe timed out".into())))
+        }
+    });
+    let mut outcome = crate::protocol::Outcome::default();
+    let _ = run_native_type_with("上限失联", true, true, &mut outcome, &mut ops).await.unwrap();
+    assert!(ops.prompt_taps >= 1);
+    assert_eq!(ops.restores, 1, "late AX error on stuck prompt must not restore/wipe clipboard");
+    assert_eq!(ops.return_pressed, 0);
+    assert!(outcome.paste_prompt_unconfirmed);
+
+    // 3. `Daemon::native_type_keys` skips key-typing and pre-paste AX immediately when `skip_keyboard_check = true`
+    //    even if `IPHONE_CONTROL_TYPE_KEYS` is configured and text is pure ASCII.
+    let dir = tempfile::Builder::new().prefix("ic-").tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let mut cfg = crate::config::Config::for_test(dir.path());
+    cfg.skip_keyboard_check = true;
+    cfg.type_keys = Some(crate::config::KeyLayout::Us);
+    let daemon = Daemon::new(cfg);
+    let mut g = daemon.inner.lock().await;
+    let mut verified = Some(false);
+    let key_out = daemon.native_type_keys(&mut g, None, "hello", true, &mut verified).await;
+    assert!(
+        matches!(key_out, KeyTypeOutcome::Paste(None)),
+        "skip_keyboard_check must short-circuit native_type_keys with zero AX"
+    );
+    drop(g);
+    daemon.shutdown().await;
+
+    // 4. Blind replace fallback (`run_native_replace_blind`):
+    //    4a. Empty replacement -> Cmd+A + HID Backspace (0x2A), no paste, optional Return, field_verified = Some(false).
+    let mut ops = make_ops(Err(Error::preflight("unused")));
+    let mut outcome = crate::protocol::Outcome::default();
+    let (msg, delivery) = run_native_replace_blind("", false, &mut outcome, &mut ops).await.unwrap();
+    assert_eq!(delivery, Delivery::Sent);
+    assert_eq!(outcome.field_verified, Some(false));
+    assert!(!outcome.paste_prompt_unconfirmed);
+    assert_eq!(ops.preflight_calls, 0);
+    assert_eq!(ops.select_all_calls, 1);
+    assert_eq!(ops.delete_backward_calls, 1);
+    assert!(ops.pasted_texts.is_empty());
+    assert_eq!(ops.return_pressed, 0);
+    assert!(msg.contains("Emptied") || msg.contains("清空"), "{msg}");
+
+    //    4b. Non-empty blind replacement -> Cmd+A + blind paste ("Allow Paste" tapped) + Return.
+    let mut ops = make_ops(Err(Error::preflight("unused")));
+    ops.blind_prompt_fn = Box::new(|t| {
+        if t < Duration::from_secs(1) {
+            Ok(PastePromptCheck { allow: Some((140.0, 520.0)), checked: true, overlays_complete: true })
+        } else {
+            Ok(PastePromptCheck { allow: None, checked: true, overlays_complete: true })
+        }
+    });
+    let mut outcome = crate::protocol::Outcome::default();
+    let (msg, delivery) = run_native_replace_blind("新关键词", true, &mut outcome, &mut ops).await.unwrap();
+    assert_eq!(delivery, Delivery::Sent);
+    assert_eq!(outcome.field_verified, Some(false));
+    assert!(!outcome.paste_prompt_unconfirmed);
+    assert_eq!(ops.preflight_calls, 0);
+    assert_eq!(ops.select_all_calls, 1);
+    assert_eq!(ops.delete_backward_calls, 0);
+    assert_eq!(ops.pasted_texts, vec!["新关键词"]);
+    assert_eq!(ops.prompt_taps, 1);
+    assert_eq!(ops.restores, 2);
+    assert_eq!(ops.return_pressed, 1);
+    assert!(msg.contains("Allow Paste") || msg.contains("允许粘贴"), "{msg}");
+
+    //    4c. Non-empty blind replacement when AX fails -> preserves clipboard, omits Return, sets
+    //        `outcome.paste_prompt_unconfirmed`.
+    let mut ops = make_ops(Err(Error::preflight("unused")));
+    ops.blind_prompt_fn = Box::new(|_| {
+        Err(AxRetryErr::Op(ictl_device::DeviceError::AxUnanswered { why: "axauditd dead".into(), handshake: true }))
+    });
+    let mut outcome = crate::protocol::Outcome::default();
+    let (msg, delivery) = run_native_replace_blind("替换词", true, &mut outcome, &mut ops).await.unwrap();
+    assert_eq!(delivery, Delivery::Sent);
+    assert_eq!(outcome.field_verified, Some(false));
+    assert!(outcome.paste_prompt_unconfirmed);
+    assert_eq!(ops.preflight_calls, 0);
+    assert_eq!(ops.select_all_calls, 1);
+    assert_eq!(ops.elapsed, BLIND_PROMPT_WAIT);
+    assert_eq!(ops.restores, 1);
+    assert_eq!(ops.return_pressed, 0);
+    assert!(!msg.contains("[paste_prompt_unconfirmed]"), "{msg}");
+    assert!(!msg.contains("pressed Return") && !msg.contains("并按了回车"), "{msg}");
+
+    // 5. Localized human note stays clean (no bracket tag) in both Chinese and English.
+    let zh = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || unconfirmed_paste_note(true));
+    assert!(zh.contains("允许粘贴") && zh.contains("未按回车") && !zh.contains('['), "{zh}");
+    let en = ictl_l10n::with_lang(ictl_l10n::Lang::En, || unconfirmed_paste_note(true));
+    assert!(en.contains("Allow Paste") && en.contains("Return not pressed") && !en.contains('['), "{en}");
+}
+
+#[tokio::test]
+async fn run_ax_retry_with_skips_timeout_tunnel_rebuild_when_disabled() {
+    use std::collections::VecDeque;
+
+    struct FakeOps {
+        outcomes: VecDeque<std::result::Result<ictl_device::Result<u32>, ictl_device::DeviceError>>,
+        drops: usize,
+        restarts: usize,
+    }
+
+    impl AxRetryOps<u32> for &mut FakeOps {
+        async fn attempt(
+            &mut self,
+            _confirming: bool,
+        ) -> std::result::Result<ictl_device::Result<u32>, ictl_device::DeviceError> {
+            self.outcomes.pop_front().expect("unexpected extra attempt")
+        }
+
+        fn record_ax_success(&mut self) {}
+
+        async fn drop_tunnel(&mut self) {
+            self.drops += 1;
+        }
+
+        async fn restart_stuck_ax(&mut self, _kind: ictl_device::AxStuckKind, _why: &str) -> bool {
+            self.restarts += 1;
+            true
+        }
+    }
+
+    // 1. Short blind-probe `DeviceError::Timeout` with `rebuild_on_timeout = false` must NOT drop the healthy tunnel.
+    let mut ops = FakeOps {
+        outcomes: VecDeque::from([Ok(Err(ictl_device::DeviceError::Timeout("800ms probe".into())))]),
+        drops: 0,
+        restarts: 0,
+    };
+    let err = run_ax_retry_with(false, false, &mut ops).await.unwrap_err();
+    assert!(matches!(err, AxRetryErr::Op(ictl_device::DeviceError::Timeout(_))), "{err:?}");
+    assert_eq!(ops.drops, 0, "bounded blind probe timeout must never tear down a healthy CoreDevice tunnel");
+    assert_eq!(ops.restarts, 0);
+
+    // 2. Genuine `DeviceError::TunnelClosed` still rebuilds the dead tunnel once even when `rebuild_on_timeout = false`.
+    let mut ops = FakeOps {
+        outcomes: VecDeque::from([Ok(Err(ictl_device::DeviceError::TunnelClosed("dead tunnel".into()))), Ok(Ok(99))]),
+        drops: 0,
+        restarts: 0,
+    };
+    assert_eq!(run_ax_retry_with(false, false, &mut ops).await.unwrap(), 99);
+    assert_eq!(ops.drops, 1, "genuine TunnelClosed must still rebuild once");
+    assert_eq!(ops.restarts, 0);
+}

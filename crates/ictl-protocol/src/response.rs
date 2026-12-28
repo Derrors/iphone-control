@@ -136,6 +136,10 @@ pub struct Outcome {
     /// A replacement can verify the desired value without sending any input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<Delivery>,
+    /// Under `IPHONE_CONTROL_SKIP_KEYBOARD_CHECK`, HID `Cmd+V` paste was sent without confirming or tapping iOS's
+    /// “Allow Paste” prompt; the pasteboard stays preserved until `PASTE_RESTORE_AFTER` and Return was not pressed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paste_prompt_unconfirmed: bool,
 }
 
 /// What [`Request::Status`], [`Request::ListElements`], [`Request::ListApps`] and [`Request::AlertCheck`] report, as
@@ -451,6 +455,10 @@ impl Response {
             Self::Error { failure: Some(f), .. } if f.stage == FailureStage::Readback => Some("failed"),
             _ => None,
         }
+    }
+
+    pub fn paste_prompt_unconfirmed(&self) -> bool {
+        matches!(self, Self::Text { outcome: Some(o), .. } if o.paste_prompt_unconfirmed)
     }
 
     /// For callers reporting a device action. Older daemons have no error classification.

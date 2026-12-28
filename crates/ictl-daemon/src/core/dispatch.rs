@@ -1127,11 +1127,10 @@ impl Daemon {
                 self.swipe(g, crate::tools::Stroke { from, to, seconds, hold }, view, watched, sensitive.into_cleared())
                     .await
             }
-            Request::TypeText { text, submit } => self.type_text(g, &text, submit, &mut outcome.field_verified).await,
+            Request::TypeText { text, submit } => self.type_text(g, &text, submit, &mut outcome).await,
             Request::ReplaceText { text, submit } => {
-                Box::pin(self.replace_text(g, &text, submit)).await.map(|(message, delivery)| {
+                Box::pin(self.replace_text(g, &text, submit, &mut outcome)).await.map(|(message, delivery)| {
                     outcome.delivery = Some(delivery);
-                    outcome.field_verified = Some(true);
                     message
                 })
             }

@@ -81,8 +81,21 @@ pub(super) trait AxRetryOps<Out> {
 ///   [`ictl_device::AxStuckKind`] for cooldown policy.
 /// - All other errors (including single-stream peer resets) return immediately without dropping the tunnel or
 ///   restarting `axauditd`.
+#[cfg(test)]
 pub(super) async fn run_ax_retry<Out, Ops: AxRetryOps<Out>>(
     restart_stuck: bool,
+    ops: Ops,
+) -> std::result::Result<Out, AxRetryErr> {
+    run_ax_retry_with(restart_stuck, true, ops).await
+}
+
+/// Like `run_ax_retry`, controlling whether [`ictl_device::DeviceError::Timeout`] triggers a CoreDevice tunnel
+/// teardown/rebuild (`rebuild_on_timeout`). Tight single-shot probes (such as blind paste prompt polling with a
+/// sub-`PORT_WAIT` budget) pass `false` so a short timeout never tears down a healthy tunnel, while genuine
+/// `TunnelClosed` errors still rebuild once.
+pub(super) async fn run_ax_retry_with<Out, Ops: AxRetryOps<Out>>(
+    restart_stuck: bool,
+    rebuild_on_timeout: bool,
     mut ops: Ops,
 ) -> std::result::Result<Out, AxRetryErr> {
     let (mut restarted, mut rebuilt, mut confirmed_unanswered) = (false, false, false);
@@ -93,7 +106,7 @@ pub(super) async fn run_ax_retry<Out, Ops: AxRetryOps<Out>>(
             Ok(r) => r,
             Err(e) => return Err(AxRetryErr::Tunnel(e)),
         };
-        if super::tunnel_needs_rebuild(&r, true) {
+        if super::tunnel_needs_rebuild(&r, rebuild_on_timeout) {
             ops.drop_tunnel().await;
             if !std::mem::replace(&mut rebuilt, true) {
                 // the action goes on and succeeds, only later: without this line nothing says why it took long
@@ -237,6 +250,20 @@ impl AxCall for AxAlertCall {
     }
 }
 
+struct AxAlertBoundedCall(Duration);
+
+impl AxCall for AxAlertBoundedCall {
+    type Out = ictl_device::ax::AxScreen;
+    fn run<'t>(
+        &mut self,
+        t: &'t mut Tunnel,
+        _connect_wait: Option<Duration>,
+    ) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't {
+        let budget = self.0;
+        async move { t.ax_system_alert_bounded(budget).await }
+    }
+}
+
 struct AxFrontmostPidCall(Duration);
 
 impl AxCall for AxFrontmostPidCall {
@@ -306,10 +333,20 @@ impl Daemon {
         restart_stuck: bool,
         call: C,
     ) -> std::result::Result<C::Out, AxRetryErr> {
+        self.with_ax_retry_opts(g, restart_stuck, true, call).await
+    }
+
+    async fn with_ax_retry_opts<C: AxCall>(
+        &self,
+        g: &mut Inner,
+        restart_stuck: bool,
+        rebuild_on_timeout: bool,
+        call: C,
+    ) -> std::result::Result<C::Out, AxRetryErr> {
         let Some(device) = g.conn.device().cloned() else {
             return Err(AxRetryErr::NotConnected);
         };
-        run_ax_retry(restart_stuck, DaemonAxRetryOps { daemon: self, g, device, call }).await
+        run_ax_retry_with(restart_stuck, rebuild_on_timeout, DaemonAxRetryOps { daemon: self, g, device, call }).await
     }
 
     /// One read of the screen through remoteAXService, as an element tree like WDA's `/source`: the frontmost app's
@@ -389,6 +426,18 @@ impl Daemon {
         wait: Duration,
     ) -> crate::error::Result<ictl_device::ax::AxScreen> {
         self.with_ax_retry(g, true, AxAlertCall(wait)).await.map_err(AxRetryErr::into_read_error)
+    }
+
+    /// Bounded single-shot system-alert snapshot preserving [`AxRetryErr`] (used by blind paste prompt polling):
+    /// shares one `budget` across connect, frontmost lookup, and overlay / SpringBoard walk, never restarts
+    /// `axauditd`, and does not tear down a healthy tunnel on a short probe timeout (`rebuild_on_timeout = false`;
+    /// genuine `TunnelClosed` errors still rebuild once).
+    pub(super) async fn ax_alert_snapshot_bounded(
+        &self,
+        g: &mut Inner,
+        budget: Duration,
+    ) -> std::result::Result<ictl_device::ax::AxScreen, AxRetryErr> {
+        self.with_ax_retry_opts(g, false, false, AxAlertBoundedCall(budget)).await
     }
 
     /// remoteAXService didn't answer or returned an empty tree: unless blocked by [`crate::core::AxRestartCooldown`]

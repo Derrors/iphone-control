@@ -92,6 +92,13 @@ pub trait Screen {
     fn reads_cheaply(&self) -> bool {
         false
     }
+    /// Whether middle digits (`d2..d(len-1)`) may be tapped together in one batch with a single confirmation read
+    /// afterward before tapping the final digit individually (Batch 2b / E-1). Enabled only on iOS 27+ native control
+    /// (unless disabled via `IPHONE_CONTROL_UNLOCK_MERGE_DIGITS=0`), where every confirmation read must close and
+    /// reopen the HID media stream; WDA never enables this.
+    fn merges_leading_digits(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -134,6 +141,10 @@ pub struct Timing {
     pub key_confirm: Duration,
     pub unlock_confirm: Duration,
     pub poll: Duration,
+    /// Pause between consecutive distinct digits inside a merged native prefix batch (`d2..d(len-1)`).
+    pub merged_key_gap: Duration,
+    /// Wider pause when two consecutive digits inside a merged native prefix batch press the same key (e.g. `1-1`).
+    pub merged_same_key_gap: Duration,
 }
 
 impl Default for Timing {
@@ -145,6 +156,8 @@ impl Default for Timing {
             key_confirm: Duration::from_millis(1500),
             unlock_confirm: Duration::from_secs(5),
             poll: Duration::from_millis(300),
+            merged_key_gap: Duration::from_millis(150),
+            merged_same_key_gap: Duration::from_millis(240),
         }
     }
 }
@@ -579,30 +592,83 @@ async fn enter_rest<D: Screen>(
     let len = code.len() as u32;
     let retried = attempt > 0;
     let key = |i: usize| pad[(code[i] - b'0') as usize];
+    let merge_prefix = !retried && wda.merges_leading_digits() && len >= 4;
     let mut last_pressed = true;
-    for n in 2..len {
-        let got = tap_key(wda, key(n as usize - 1), n as i64 - 1, t, "digit", n, len, retried).await?;
-        if got == n as i64 {
-            continue;
+    if merge_prefix {
+        // Batch 2b (E-1): tap middle digits `d2..d(len-1)` in one HID session (each `wda.tap` still validates live
+        // rotation via `live_rotation + pin.for_tap`), then confirm once that the passcode field reached `len - 1`.
+        let batch_t0 = Instant::now();
+        let batch_count = len - 2;
+        let expected_after = (len - 1) as i64;
+        for idx in 1..(code.len() - 1) {
+            if idx > 1 {
+                let gap = if code[idx] == code[idx - 1] { t.merged_same_key_gap } else { t.merged_key_gap };
+                tokio::time::sleep(gap).await;
+            }
+            press(wda, key(idx), t).await?;
         }
-        // 被吞（明确停在 n-1 位）：确定没提交，可清残留后重试一次
-        if got == n as i64 - 1 {
-            return Ok(Verdict::Swallowed(n));
-        }
-        // 多记一下但没满：确定没提交，但不重试（再按一次若再多记可能凑满算输错）
-        if got > n as i64 && got < len as i64 {
-            return Ok(Verdict::NotSubmitted(n));
-        }
-        // 归零、密码栏消失等：可能已经凑满提交了，按提交处理去确认
-        tracing::warn!(
-            "{}",
-            ictl_l10n::log_trf!(
-                "第 {n} 位按后密码栏变成 {got} 位，可能已提交，确认结果",
-                "After digit {n} the passcode field shows {got} digits; it may have been submitted, checking the result"
-            )
+        let batch_press_ms = batch_t0.elapsed().as_millis();
+        let confirm_t0 = Instant::now();
+        let deadline = tokio::time::Instant::now() + t.key_confirm;
+        let mut polls = 0u32;
+        let got = loop {
+            polls += 1;
+            let got = wda.passcode_field().await?.map(|f| f.1 as i64).unwrap_or(-1);
+            if got == expected_after || tokio::time::Instant::now() >= deadline {
+                break got;
+            }
+            tokio::time::sleep(t.poll.min(Duration::from_millis(150))).await;
+        };
+        tracing::debug!(
+            "unlock step=merged_prefix count={batch_count} total={len} retried={retried} before=1 expected={expected_after} got={got} press_ms={batch_press_ms} confirm_ms={} polls={polls} total_ms={}",
+            confirm_t0.elapsed().as_millis(),
+            batch_t0.elapsed().as_millis()
         );
-        last_pressed = false;
-        break;
+        if got == expected_after {
+            // All middle digits registered cleanly; tap final digit individually below.
+        } else if got == expected_after - 1 {
+            // Under <= 2 registrations per tap across `m = len - 2` keys from `before = 1`, any submission consumes
+            // `len` digits and leaves at most `1 + 2m - len = m - 1 = expected_after - 2` digits. Only
+            // `got == expected_after - 1` mathematically proves no submission occurred: clear disabled marker, clear
+            // residual digits, and retry strictly digit-by-digit (`retried = true`).
+            return Ok(Verdict::Swallowed(len - 1));
+        } else {
+            // Every other outcome (`got <= expected_after - 2`, `got >= len`, or unreadable `-1`) cannot rule out an
+            // earlier submission: skip the final digit, confirm strictly, and keep `DisableStore` disabled if locked.
+            tracing::warn!(
+                "{}",
+                ictl_l10n::log_trf!(
+                    "合并输入前 {expected_after} 位后密码栏显示 {got} 位，可能已提交，确认结果",
+                    "After entering the first {expected_after} digits together the passcode field shows {got} digits; it may have been submitted, checking the result"
+                )
+            );
+            last_pressed = false;
+        }
+    } else {
+        for n in 2..len {
+            let got = tap_key(wda, key(n as usize - 1), n as i64 - 1, t, "digit", n, len, retried).await?;
+            if got == n as i64 {
+                continue;
+            }
+            // 被吞（明确停在 n-1 位）：确定没提交，可清残留后重试一次
+            if got == n as i64 - 1 {
+                return Ok(Verdict::Swallowed(n));
+            }
+            // 多记一下但没满：确定没提交，但不重试（再按一次若再多记可能凑满算输错）
+            if got > n as i64 && got < len as i64 {
+                return Ok(Verdict::NotSubmitted(n));
+            }
+            // 归零、密码栏消失等：可能已经凑满提交了，按提交处理去确认
+            tracing::warn!(
+                "{}",
+                ictl_l10n::log_trf!(
+                    "第 {n} 位按后密码栏变成 {got} 位，可能已提交，确认结果",
+                    "After digit {n} the passcode field shows {got} digits; it may have been submitted, checking the result"
+                )
+            );
+            last_pressed = false;
+            break;
+        }
     }
     let last_t0 = Instant::now();
     if last_pressed {

@@ -21,6 +21,7 @@ ictl-unlock.workspace = true
 idevice.workspace = true
 plist.workspace = true
 tokio.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -28,4 +29,5 @@ base64.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 uuid.workspace = true

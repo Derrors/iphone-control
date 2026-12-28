@@ -589,6 +589,236 @@ async fn open_url_waits_for_the_opening_app() {
     assert!(paths[6].starts_with("/source"), "{paths:?}");
 }
 
+/// Verifies `launch_app`'s foreground polling ramp (`200 ms` while `< 1 s`, then `500 ms` once `>= 1 s`),
+/// `alert_text()` 1 s throttling on SpringBoard, and that `settle_launched` keeps WDA's default animation cool-off
+/// (no `/appium/settings` toggle during launch settle).
+#[tokio::test(start_paused = true)]
+async fn launch_app_polls_fast_early_ramps_to_500ms_throttles_alerts_and_keeps_settle_cool_off() {
+    // 1. Fast early poll (< 1 s uses 200 ms step) + `settle_launched` never toggles `/appium/settings`.
+    let m = Mock::with(&[
+        (200, r#"{"value":null}"#),                                 // POST /wda/apps/launchUnattached
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // t=0 ms
+        (200, r#"{"value":{"bundleId":"com.example.app"}}"#),       // t=200 ms
+        (200, r#"{"value":"<ui/>"}"#),                              // settle_launched /source #1
+        (200, r#"{"value":"<ui/>"}"#),                              // settle_launched /source #2
+    ]);
+    let mut c = WdaClient::new(&m);
+    let t0 = tokio::time::Instant::now();
+    assert_eq!(c.launch_app("com.example.app").await.unwrap(), Launch::Foreground);
+    assert_eq!(t0.elapsed(), LAUNCH_MIN, "settle_launched enforces LAUNCH_MIN");
+    let seen = m.seen.lock().unwrap().clone();
+    assert!(
+        seen.iter().all(|(_, p, _)| !p.ends_with("/appium/settings")),
+        "settle_launched must preserve WDA's default animation cool-off without /appium/settings: {seen:?}"
+    );
+
+    // 2. Privacy sheet appearing on the 2nd activeAppInfo returns at t=200 ms (not 500 ms).
+    let m2 = Mock::with(&[
+        (200, r#"{"value":null}"#),
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#),
+        (200, r#"{"value":{"bundleId":"com.apple.PDUIApp"}}"#),
+    ]);
+    let mut c2 = WdaClient::new(&m2);
+    let t2 = tokio::time::Instant::now();
+    assert!(matches!(c2.launch_app("com.apple.mobilenotes").await.unwrap(), Launch::Blocked(_)));
+    assert_eq!(t2.elapsed(), Duration::from_millis(200));
+
+    // 3. Slow launch staying on SpringBoard:
+    //    - 0, 200, 400, 600, 800 ms: 200 ms steps, 0 alert checks
+    //    - 1000 ms: 1st alert_text() (returns no alert -> 404), then step ramps to 500 ms
+    //    - 1500 ms: within 1 s throttle -> skipped alert_text(), next step is 500 ms
+    //    - 2000 ms: 1 s elapsed since last alert_text() -> 2nd alert_text() sees system prompt and returns Blocked
+    let m3 = Mock::with(&[
+        (200, r#"{"value":null}"#),                                 // launchUnattached
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // t=0 ms
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // t=200 ms
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // t=400 ms
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // t=600 ms
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // t=800 ms
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // t=1000 ms -> triggers alert #1
+        (200, r#"{"sessionId":"S"}"#),                              // session for alert_text
+        (404, r#"{"value":{"error":"no such alert","message":""}}"#),
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // t=1500 ms -> throttled (no alert)
+        (200, r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // t=2000 ms -> triggers alert #2
+        (200, r#"{"value":"Allow Notifications?"}"#),
+    ]);
+    let mut c3 = WdaClient::new(&m3);
+    let t3 = tokio::time::Instant::now();
+    assert_eq!(c3.launch_app("com.example.slow").await.unwrap(), Launch::Blocked("Allow Notifications?".into()));
+    assert_eq!(t3.elapsed(), Duration::from_millis(2000), "expected 5x200 ms (<1 s) + 2x500 ms (>=1 s) = 2000 ms");
+    let alert_calls = m3.seen.lock().unwrap().iter().filter(|(_, p, _)| p.ends_with("/alert/text")).count();
+    assert_eq!(alert_calls, 2, "alert_text must be throttled to once per second on SpringBoard");
+}
+
+/// Kills the mutation that drops `cur == prev` in `settle_launched` (breaking on the first tree read instead of
+/// requiring two consecutive matching `/source` snapshots).
+#[tokio::test(start_paused = true)]
+async fn settle_launched_requires_two_matching_trees() {
+    let m = Mock::with(&[
+        (200, r#"{"value":"<frame1/>"}"#),
+        (200, r#"{"value":"<frame2/>"}"#),
+        (200, r#"{"value":"<frame2/>"}"#),
+        (200, r#"{"value":"<unexpected/>"}"#),
+    ]);
+    let mut c = WdaClient::new(&m);
+    let started = tokio::time::Instant::now() - LAUNCH_MIN;
+    c.settle_launched(started).await;
+    let sources: Vec<_> = m.seen.lock().unwrap().iter().filter(|(_, p, _)| p.starts_with("/source")).cloned().collect();
+    assert_eq!(sources.len(), 3, "must read <frame1/>, <frame2/>, <frame2/> before settling: {sources:?}");
+}
+
+/// Cancelling a background `display_sample` mid-`/session/{id}/appium/settings` (e.g. when a supervisor tick yields
+/// to a queued foreground action) must NOT silently drop `fast_stream` MJPEG settings for the remainder of the session:
+/// the next `in_session` call reuses session `S` and retries the MJPEG settings POST, then skips it once applied.
+#[tokio::test]
+async fn fast_stream_mjpeg_settings_retry_after_mid_flight_cancellation() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct HoldSettings {
+        hold_settings: Arc<AtomicBool>,
+        settings_entered: Arc<tokio::sync::Notify>,
+        seen: Mutex<Vec<(String, String, Option<Value>)>>,
+    }
+
+    impl Transport for &HoldSettings {
+        async fn send(
+            &self,
+            method: &str,
+            path: &str,
+            body: Option<Vec<u8>>,
+            _: Duration,
+        ) -> std::io::Result<(u16, Vec<u8>)> {
+            let parsed = body.map(|b| serde_json::from_slice::<Value>(&b).unwrap());
+            self.seen.lock().unwrap().push((method.into(), path.into(), parsed));
+            if path.ends_with("/appium/settings") && self.hold_settings.load(Ordering::SeqCst) {
+                self.settings_entered.notify_waiters();
+                std::future::pending::<()>().await;
+            }
+            let reply = match path {
+                "/session" => r#"{"sessionId":"S"}"#,
+                p if p.ends_with("/appium/settings") => r#"{"value":null}"#,
+                p if p.ends_with("/rotation") => r#"{"value":{"x":0,"y":0,"z":0}}"#,
+                "/wda/screen" => r#"{"value":{"screenSize":{"width":393,"height":852}}}"#,
+                other => panic!("unexpected path: {other}"),
+            };
+            Ok((200, reply.as_bytes().to_vec()))
+        }
+    }
+
+    let hold = Arc::new(AtomicBool::new(true));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let t =
+        HoldSettings { hold_settings: hold.clone(), settings_entered: entered.clone(), seen: Mutex::new(Vec::new()) };
+    let mut c = WdaClient::new(&t);
+    c.fast_stream();
+
+    // 1. First `display_sample` creates session `S`, enters `POST /session/S/appium/settings`, and gets cancelled!
+    let wait_entered = entered.notified();
+    tokio::pin!(wait_entered);
+    wait_entered.as_mut().enable();
+    {
+        let sample = c.display_sample(None, true, async { None });
+        tokio::pin!(sample);
+        tokio::select! {
+            biased;
+            _ = &mut wait_entered => {}
+            _ = &mut sample => panic!("sample should stay parked on /appium/settings"),
+        }
+    }
+    assert_eq!(c.session.as_deref(), Some("S"));
+    assert!(!c.fast_stream_applied, "cancelled settings POST must leave fast_stream_applied = false");
+    assert_eq!(c.unanswered(), 0);
+
+    // 2. Release `/appium/settings` and sample again: must reuse session `S`, RE-SEND MJPEG settings, then sample.
+    hold.store(false, Ordering::SeqCst);
+    let (size, rot) = c.display_sample(None, true, async { None }).await;
+    assert_eq!(size, Some(ScreenSize { width: 393.0, height: 852.0 }));
+    assert_eq!(rot, Some(Rotation::Portrait));
+    assert!(c.fast_stream_applied);
+
+    // 3. Third sample: settings already applied -> must NOT re-send `/appium/settings`.
+    let (size2, rot2) = c.display_sample(Some(0), false, async { None }).await;
+    assert_eq!(size2, Some(ScreenSize { width: 393.0, height: 852.0 }));
+    assert_eq!(rot2, Some(Rotation::Portrait));
+
+    let seen = t.seen.lock().unwrap().clone();
+    let reqs: Vec<String> = seen.iter().map(|(m, p, _)| format!("{m} {p}")).collect();
+    assert_eq!(
+        reqs,
+        [
+            "POST /session",
+            "POST /session/S/appium/settings", // cancelled mid-flight
+            "POST /session/S/appium/settings", // retried cleanly on next call
+            "GET /session/S/rotation",
+            "GET /wda/screen",
+            "GET /session/S/rotation", // no duplicate settings POST once applied
+        ]
+    );
+    let settings_body = seen[2].2.as_ref().expect("settings body");
+    assert_eq!(settings_body["settings"]["mjpegServerFramerate"], MJPEG_FPS);
+    assert_eq!(settings_body["settings"]["mjpegScalingFactor"], MJPEG_SCALE);
+    assert_eq!(settings_body["settings"]["mjpegFixOrientation"], false);
+
+    // 4. Forgetting the session clears `fast_stream_applied` so the next session re-applies MJPEG settings.
+    c.forget_session();
+    assert!(!c.fast_stream_applied);
+}
+
+/// P0-5: `WdaClient::xctest_answered_within` records only real XCTest answers (never `/status` or
+/// `/wda/apps/launchUnattached`, and never transport failures), and expires cleanly at the exact `window` boundary.
+#[tokio::test]
+async fn xctest_last_answer_tracks_only_xctest_requests_and_never_status_or_unattached() {
+    let t = Script::new(vec![
+        ok(r#"{"value":{"ready":true}}"#), // GET /status (must NOT update)
+        Ok((500, br#"{"value":{"error":"bad","message":"no"}}"#.to_vec())), // POST /wda/apps/launchUnattached (must NOT update)
+        Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "offline")), // GET /wda/activeAppInfo fail (must NOT update)
+        ok(r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // GET /wda/activeAppInfo ok (MUST update)
+        timed_out(),                                             // short xctest_responsive timeout (unanswered=1)
+        Ok((500, br#"{"value":{"error":"unknown error","message":"busy"}}"#.to_vec())), // XCTest Remote error (MUST update & clear unanswered)
+    ]);
+    let mut c = WdaClient::new(&t);
+    let win = Duration::from_secs(10);
+    assert!(!c.xctest_answered_within(win), "fresh client has no XCTest answer yet");
+
+    // 1. `/status` NEVER updates last_xctest_ms.
+    assert!(c.ready().await.unwrap());
+    assert!(!c.xctest_answered_within(win), "/status must never update last_xctest_ms");
+
+    // 2. `/wda/apps/launchUnattached` (non-XCTest) NEVER updates last_xctest_ms.
+    assert!(matches!(c.launch_app("com.example.bad").await, Err(WdaError::Remote { .. })));
+    assert!(!c.xctest_answered_within(win), "launchUnattached must never update last_xctest_ms");
+
+    // 3. Transport error (NotConnected) NEVER updates last_xctest_ms.
+    assert!(matches!(c.xctest_responsive().await, Err(WdaError::Unavailable(_))));
+    assert!(!c.xctest_answered_within(win), "NotConnected must never update last_xctest_ms");
+
+    // 4. Real XCTest answer updates last_xctest_ms and expires at exact `window` boundary.
+    assert!(c.xctest_responsive().await.is_ok());
+    let answered_at = Instant::now();
+    assert!(c.xctest_answered_within_at(win, answered_at));
+    assert!(c.xctest_answered_within_at(win, answered_at + Duration::from_millis(9_900)));
+    assert!(!c.xctest_answered_within_at(win, answered_at + win + Duration::from_millis(10)));
+
+    // 5. After timeout (`unanswered == 1`), a Remote error from XCTest proves WDA answered -> updates timestamp & clears unanswered.
+    assert!(c.xctest_responsive().await.unwrap_err().no_answer());
+    assert_eq!(c.unanswered(), 1);
+    assert!(matches!(c.xctest_responsive().await, Err(WdaError::Remote { .. })));
+    assert_eq!(c.unanswered(), 0);
+    assert!(c.xctest_answered_within(win));
+
+    // 6. Long request timeout followed by an answered short `/wda/activeAppInfo` probe ALSO updates `last_xctest_ms`.
+    let t2 = Script::new(vec![
+        timed_out(),                                             // long wda_reports_locked (10s > 5s)
+        ok(r#"{"value":{"bundleId":"com.apple.springboard"}}"#), // short probe answers
+    ]);
+    let c2 = WdaClient::new(&t2);
+    assert!(!c2.xctest_answered_within(win));
+    assert!(c2.wda_reports_locked().await.unwrap_err().no_answer());
+    assert_eq!(c2.unanswered(), 0);
+    assert!(c2.xctest_answered_within(win), "answered short probe must record XCTest timestamp");
+}
+
 #[tokio::test]
 async fn source_request_excludes_slow_attributes() {
     let m = Mock::with(&[(200, r#"{"value":"<x/>"}"#)]);
@@ -977,4 +1207,188 @@ async fn the_first_tree_read_moves_the_detection_point_once() {
     assert_eq!(t.body(3)["settings"], json!({"activeAppDetectionPoint": "215,215"}));
     assert_eq!(sent.len(), 7, "{sent:?}");
     assert!(sent[6].starts_with("GET /source?"));
+}
+
+#[test]
+fn screenshot_envelope_borrows_unescaped_base64_and_handles_json_escapes() {
+    let raw = br#"{"sessionId":"S","extra":[1,{"k":true}],"value":"iVBORw0KGgo="}"#;
+    let env: screen::ScreenshotEnvelope<'_> = serde_json::from_slice(raw).unwrap();
+    match env.value {
+        screen::ScreenshotValue::String(std::borrow::Cow::Borrowed(s)) => {
+            assert_eq!(s, "iVBORw0KGgo=");
+            assert!(
+                raw.as_ptr_range().contains(&s.as_ptr()),
+                "unescaped screenshot base64 must borrow directly from raw HTTP buffer"
+            );
+        }
+        _ => panic!("expected Cow::Borrowed string"),
+    }
+
+    // Older NSJSONSerialization escapes `/` as `\/`; must decode seamlessly via Cow::Owned.
+    let escaped = br#"{"value":"\/\/\/\/\r\n"}"#;
+    let env_esc: screen::ScreenshotEnvelope<'_> = serde_json::from_slice(escaped).unwrap();
+    match env_esc.value {
+        screen::ScreenshotValue::String(s) => assert_eq!(s.as_ref(), "////\r\n"),
+        _ => panic!("expected decoded string for escaped JSON"),
+    }
+
+    // Duplicate `value` keys follow `serde_json::Value` (last wins).
+    let dup = br#"{"value":"ignored","value":"AAAA"}"#;
+    let env_dup: screen::ScreenshotEnvelope<'_> = serde_json::from_slice(dup).unwrap();
+    match env_dup.value {
+        screen::ScreenshotValue::String(s) => assert_eq!(s.as_ref(), "AAAA"),
+        _ => panic!("expected last value to win for duplicate keys"),
+    }
+}
+
+#[tokio::test]
+async fn screenshot_png_preserves_protocol_error_and_unanswered_contracts() {
+    let sample_png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xff, 0xff];
+    let sample_b64 = base64::engine::general_purpose::STANDARD.encode(&sample_png);
+    assert!(sample_b64.contains('/'), "sample must include `/` to test escaped-slash JSON");
+
+    // 1. Happy path (unescaped + extra fields) and escaped/whitespace Base64 both decode to exact PNG bytes
+    //    and reset any prior `unanswered` count back to 0.
+    {
+        let escaped_with_ws =
+            format!("{}\\r\\n{}", sample_b64[..8].replace('/', "\\/"), sample_b64[8..].replace('/', "\\/"));
+        let t = Script::new(vec![
+            timed_out(), // short xctest_responsive probe -> unanswered = 1
+            ok(&format!(r#"{{"sessionId":"S","value":"{sample_b64}"}}"#)),
+            timed_out(), // unanswered = 1 again
+            ok(&format!(r#"{{"value":"{escaped_with_ws}  \n"}}"#)),
+        ]);
+        let c = WdaClient::new(&t);
+        assert!(c.xctest_responsive().await.unwrap_err().no_answer());
+        assert_eq!(c.unanswered(), 1);
+        assert_eq!(c.screenshot_png().await.unwrap(), sample_png);
+        assert_eq!(c.unanswered(), 0, "successful screenshot must reset unanswered");
+
+        assert!(c.xctest_responsive().await.unwrap_err().no_answer());
+        assert_eq!(c.unanswered(), 1);
+        assert_eq!(c.screenshot_png().await.unwrap(), sample_png);
+        assert_eq!(c.unanswered(), 0);
+    }
+
+    // 2. W3C `value.error` (both HTTP 500 and HTTP 200, multi-line message and non-string message) maps to
+    //    `WdaError::Remote` with first line only, and resets `unanswered`.
+    for (status, body, want_kind, want_msg) in [
+        (
+            500,
+            r#"{"value":{"error":"unknown error","message":"line 1\nline 2","stacktrace":"..."}}"#,
+            "unknown error",
+            "line 1",
+        ),
+        (200, r#"{"value":{"error":"session not created","message":"boom\ndetails"}}"#, "session not created", "boom"),
+        (500, r#"{"value":{"error":"weird","message":123}}"#, "weird", ""),
+    ] {
+        let t = Script::new(vec![timed_out(), Ok((status, body.as_bytes().to_vec()))]);
+        let c = WdaClient::new(&t);
+        assert!(c.xctest_responsive().await.unwrap_err().no_answer());
+        assert_eq!(c.unanswered(), 1);
+        match c.screenshot_png().await {
+            Err(WdaError::Remote { kind, message }) => {
+                assert_eq!((kind.as_str(), message.as_str()), (want_kind, want_msg));
+            }
+            other => panic!("expected Remote for status={status} body={body}, got {other:?}"),
+        }
+        assert_eq!(c.unanswered(), 0, "Remote error proves WDA answered");
+    }
+
+    // 3. HTTP status >= 400 (including exact 400 boundary) without a string `value.error` (JSON 400/404 without value,
+    //    non-string error, string value, or non-JSON 400/502) maps to `WdaError::Remote { kind: "http", message: status }`
+    //    and resets `unanswered`.
+    for (status, body) in [
+        (400, r#"{"value":"AAAA"}"#),
+        (400, "Bad Request"),
+        (404, r#"{"message":"unknown route"}"#),
+        (404, r#"{"value":{"error":123,"message":"ignored"}}"#),
+        (404, r#"{"value":"AAAA"}"#),
+        (502, "Bad Gateway"),
+    ] {
+        let t = Script::new(vec![timed_out(), Ok((status, body.as_bytes().to_vec()))]);
+        let c = WdaClient::new(&t);
+        assert!(c.xctest_responsive().await.unwrap_err().no_answer());
+        assert_eq!(c.unanswered(), 1);
+        match c.screenshot_png().await {
+            Err(WdaError::Remote { kind, message }) => {
+                assert_eq!(kind, "http");
+                assert_eq!(message, status.to_string());
+            }
+            other => panic!("expected http Remote for status={status} body={body}, got {other:?}"),
+        }
+        assert_eq!(c.unanswered(), 0);
+    }
+
+    // 4. Non-JSON body with HTTP 200 maps to `WdaError::Interrupted` (`no_answer() == true`), increments `unanswered`,
+    //    and triggers the short `/wda/activeAppInfo` probe (since screenshot uses DEFAULT_TIMEOUT > 5s).
+    {
+        let t = Script::new(vec![
+            Ok((200, b"<html>truncated".to_vec())),
+            ok(r#"{"value":{"bundleId":"com.apple.springboard"}}"#),
+        ]);
+        let c = WdaClient::new(&t);
+        assert!(matches!(c.screenshot_png().await, Err(WdaError::Interrupted(_))));
+        assert_eq!(t.sent(), vec!["GET /screenshot", "GET /wda/activeAppInfo"]);
+        assert_eq!(c.unanswered(), 0, "answered short probe clears unanswered");
+    }
+
+    // 5. Valid JSON with HTTP 200 where `value` is not a string (or top-level is non-object JSON) or Base64 is invalid
+    //    maps to `WdaError::Unavailable` AND still resets `unanswered` (WDA answered with valid HTTP 200 JSON).
+    for body in [
+        r#"{"value":null}"#,
+        r#"{"value":false}"#,
+        r#"{"value":-1}"#,
+        r#"{"value":123}"#,
+        r#"{"value":1.5}"#,
+        r#"{"value":{}}"#,
+        r#"{"value":[1,2]}"#,
+        r#"{"value":{"error":123}}"#,
+        r#"{}"#,
+        r#"null"#,
+        r#"false"#,
+        r#"-1"#,
+        r#"42"#,
+        r#"1.5"#,
+        r#"[1,2]"#,
+        r#""plain""#,
+        r#"{"value":"!!!not-base64"}"#,
+        r#"{"value":"!!!\nnot-base64"}"#,
+    ] {
+        let t = Script::new(vec![timed_out(), ok(body)]);
+        let c = WdaClient::new(&t);
+        assert!(c.xctest_responsive().await.unwrap_err().no_answer());
+        assert_eq!(c.unanswered(), 1);
+        assert!(
+            matches!(c.screenshot_png().await, Err(WdaError::Unavailable(_))),
+            "expected Unavailable for body={body}"
+        );
+        assert_eq!(c.unanswered(), 0, "valid HTTP 200 JSON must reset unanswered for body={body}");
+    }
+
+    // 6. Transport `NotConnected` leaves `unanswered` intact; timeout + unanswered probe triggers stall.
+    {
+        let t = Script::new(vec![
+            timed_out(),
+            Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "offline")),
+            timed_out(),
+            timed_out(),
+        ]);
+        let c = WdaClient::new(&t);
+        assert!(c.xctest_responsive().await.unwrap_err().no_answer());
+        assert_eq!(c.unanswered(), 1);
+        assert!(matches!(c.screenshot_png().await, Err(WdaError::Unavailable(_))));
+        assert_eq!(c.unanswered(), 1, "NotConnected must not reset unanswered");
+
+        assert!(matches!(c.screenshot_png().await, Err(WdaError::Timeout(_))));
+        assert!(c.stalled());
+        assert_eq!(c.stall_reason(), Some(StallReason::LongRequestAndProbe));
+        assert_eq!(
+            t.sent(),
+            vec!["GET /wda/activeAppInfo", "GET /screenshot", "GET /screenshot", "GET /wda/activeAppInfo"]
+        );
+        // Once stalled, subsequent screenshot_png fails immediately without issuing another transport request.
+        assert!(matches!(c.screenshot_png().await, Err(WdaError::Unavailable(_))));
+        assert_eq!(t.sent().len(), 4);
+    }
 }

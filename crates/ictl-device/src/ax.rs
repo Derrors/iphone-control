@@ -949,6 +949,248 @@ async fn frontmost_until<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
     }
 }
 
+/// Test-only scripted element returned by an in-memory mock `remoteAXService` peer.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct TestAxNode {
+    pub object: ObjectRef,
+    pub label: String,
+    pub identifier: String,
+    pub value: String,
+    pub xc_type: u64,
+    pub frame: Option<(f64, f64, f64, f64)>,
+    pub children: Vec<ObjectRef>,
+}
+
+/// Test-only scripted reply for `FRONTMOST_APP` on an in-memory mock `remoteAXService` peer.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub enum TestAxFrontmost {
+    Ok(ObjectRef),
+    /// Closes the mock DTX peer immediately so subsequent AX calls fail cleanly without waiting on protocol retries.
+    Close,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Tunnel {
+    /// Test-only helper to connect this tunnel's `remoteAXService` session to an in-memory DTX duplex peer serving
+    /// scripted `FRONTMOST_APP`, `APP_OBJECT`, and `ATTRIBUTES` responses, with optional pre-seeded SpringBoard PID.
+    #[doc(hidden)]
+    pub async fn attach_test_ax<F, A>(
+        &mut self,
+        springboard_pid: Option<i64>,
+        mut frontmost: F,
+        mut attrs: A,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: FnMut() -> TestAxFrontmost + Send + 'static,
+        A: FnMut(ObjectRef) -> Option<TestAxNode> + Send + 'static,
+    {
+        use ictl_ax::{Obj, archive, dtx, session::request, tree::attr};
+        use plist::{Dictionary, Uid, Value};
+        use tokio::io::AsyncWriteExt;
+
+        struct PlWriter {
+            objects: Vec<Value>,
+        }
+        impl PlWriter {
+            fn new() -> Self {
+                Self { objects: vec![Value::String("$null".into())] }
+            }
+            fn add(&mut self, v: Value) -> Uid {
+                self.objects.push(v);
+                Uid::new(self.objects.len() as u64 - 1)
+            }
+            fn class(&mut self, name: &str) -> Uid {
+                let mut d = Dictionary::new();
+                d.insert("$classname".into(), Value::String(name.into()));
+                d.insert(
+                    "$classes".into(),
+                    Value::Array(vec![Value::String(name.into()), Value::String("NSObject".into())]),
+                );
+                self.add(Value::Dictionary(d))
+            }
+            fn obj_ref(&mut self, o: ObjectRef) -> Uid {
+                let id = self.add(Value::Integer(o.id.into()));
+                let cls = self.class("AXPTranslationObject");
+                let mut t = Dictionary::new();
+                t.insert("$class".into(), Value::Uid(cls));
+                t.insert("isApplicationElement".into(), Value::Boolean(o.is_app));
+                t.insert("objectID".into(), Value::Uid(id));
+                t.insert("pid".into(), Value::Integer(o.pid.into()));
+                self.add(Value::Dictionary(t))
+            }
+            fn finish(self, root: Uid) -> Vec<u8> {
+                let mut top = Dictionary::new();
+                top.insert("root".into(), Value::Uid(root));
+                let mut d = Dictionary::new();
+                d.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+                d.insert("$version".into(), Value::Integer(100_000u64.into()));
+                d.insert("$top".into(), Value::Dictionary(top));
+                d.insert("$objects".into(), Value::Array(self.objects));
+                let mut out = Vec::new();
+                Value::Dictionary(d).to_writer_binary(&mut out).unwrap();
+                out
+            }
+        }
+
+        fn encode_obj_reply(req_type: i64, obj: ObjectRef) -> Vec<u8> {
+            let mut w = PlWriter::new();
+            let root = w.add(Value::Boolean(false));
+            let res = w.obj_ref(obj);
+            let cls = w.class("AXPTranslatorResponse");
+            let mut resp = Dictionary::new();
+            resp.insert("$class".into(), Value::Uid(cls));
+            resp.insert("associatedRequestType".into(), Value::Integer(req_type.into()));
+            resp.insert("notification".into(), Value::Integer(0i64.into()));
+            resp.insert("error".into(), Value::Integer(0i64.into()));
+            resp.insert("resultData".into(), Value::Uid(res));
+            w.objects[root.get() as usize] = Value::Dictionary(resp);
+            w.finish(root)
+        }
+
+        fn encode_attrs_reply(requested: ObjectRef, node: Option<TestAxNode>) -> Vec<u8> {
+            let mut w = PlWriter::new();
+            let root = w.add(Value::Boolean(false));
+            let (assoc, result_uid, err_code) = match node {
+                None => (w.obj_ref(requested), Uid::new(0), 1i64),
+                Some(n) => {
+                    let assoc = w.obj_ref(n.object);
+                    let mut keys = Vec::new();
+                    let mut vals = Vec::new();
+                    let mut push = |w: &mut PlWriter, k: i128, v: Uid| {
+                        keys.push(Value::Uid(w.add(Value::Integer((k as i64).into()))));
+                        vals.push(Value::Uid(v));
+                    };
+                    if !n.label.is_empty() {
+                        let v = w.add(Value::String(n.label));
+                        push(&mut w, attr::LABEL, v);
+                    }
+                    if !n.identifier.is_empty() {
+                        let v = w.add(Value::String(n.identifier));
+                        push(&mut w, attr::IDENTIFIER, v);
+                    }
+                    if !n.value.is_empty() {
+                        let v = w.add(Value::String(n.value));
+                        push(&mut w, attr::VALUE, v);
+                    }
+                    let xc = w.add(Value::Integer(n.xc_type.into()));
+                    push(&mut w, attr::AUTOMATION_TYPE, xc);
+                    let yes_en = w.add(Value::Boolean(true));
+                    push(&mut w, attr::ENABLED, yes_en);
+                    let yes_vis = w.add(Value::Boolean(true));
+                    push(&mut w, attr::VISIBLE, yes_vis);
+                    if let Some((x, y, ww, h)) = n.frame {
+                        let rect_str = w.add(Value::String(format!("{{{{{x}, {y}}}, {{{ww}, {h}}}}}")));
+                        let nv_cls = w.class("NSValue");
+                        let mut nv = Dictionary::new();
+                        nv.insert("$class".into(), Value::Uid(nv_cls));
+                        nv.insert("NS.rectval".into(), Value::Uid(rect_str));
+                        let nv_uid = w.add(Value::Dictionary(nv));
+                        push(&mut w, attr::FRAME, nv_uid);
+                    }
+                    if !n.children.is_empty() {
+                        let kids: Vec<Value> = n.children.iter().map(|c| Value::Uid(w.obj_ref(*c))).collect();
+                        let arr_cls = w.class("NSArray");
+                        let mut arr = Dictionary::new();
+                        arr.insert("$class".into(), Value::Uid(arr_cls));
+                        arr.insert("NS.objects".into(), Value::Array(kids));
+                        let arr_uid = w.add(Value::Dictionary(arr));
+                        push(&mut w, attr::CHILDREN, arr_uid);
+                    }
+                    let dict_cls = w.class("NSDictionary");
+                    let mut dict = Dictionary::new();
+                    dict.insert("$class".into(), Value::Uid(dict_cls));
+                    dict.insert("NS.keys".into(), Value::Array(keys));
+                    dict.insert("NS.objects".into(), Value::Array(vals));
+                    let dict_uid = w.add(Value::Dictionary(dict));
+                    (assoc, dict_uid, 0i64)
+                }
+            };
+            let cls = w.class("AXPTranslatorResponse");
+            let mut resp = Dictionary::new();
+            resp.insert("$class".into(), Value::Uid(cls));
+            resp.insert("associatedRequestType".into(), Value::Integer(request::ATTRIBUTES.into()));
+            resp.insert("notification".into(), Value::Integer(0i64.into()));
+            resp.insert("error".into(), Value::Integer(err_code.into()));
+            resp.insert("associatedTranslationObject".into(), Value::Uid(assoc));
+            resp.insert("resultData".into(), Value::Uid(result_uid));
+            w.objects[root.get() as usize] = Value::Dictionary(resp);
+            w.finish(root)
+        }
+
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let rep = dtx::reply(&f, Some(Value::Integer(7u64.into())));
+                        if w.write_all(&rep).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some("processDataFromHost:") => {
+                        let Some(Obj::Data(inner)) = f.first_arg() else { continue };
+                        let Ok(req) = archive::decode(&inner) else { continue };
+                        let req_type = req.field("requestType").and_then(Obj::as_int).unwrap_or(0) as i64;
+                        let body = match req_type {
+                            request::FRONTMOST_APP => match frontmost() {
+                                TestAxFrontmost::Ok(obj) => encode_obj_reply(request::FRONTMOST_APP, obj),
+                                TestAxFrontmost::Close => return,
+                            },
+                            request::APP_OBJECT => {
+                                let pid = req
+                                    .field("parameters")
+                                    .and_then(|p| p.field("pid"))
+                                    .and_then(Obj::as_int)
+                                    .unwrap_or(0) as i64;
+                                encode_obj_reply(request::APP_OBJECT, ObjectRef { pid, id: 1, is_app: true })
+                            }
+                            request::ATTRIBUTES => {
+                                let Some(tr) = req.field("translation") else { continue };
+                                let obj = ObjectRef {
+                                    pid: tr.field("pid").and_then(Obj::as_int).unwrap_or(0) as i64,
+                                    id: tr.field("objectID").and_then(Obj::as_int).unwrap_or(0) as u64,
+                                    is_app: tr.field("isApplicationElement").and_then(Obj::as_bool).unwrap_or(false),
+                                };
+                                encode_attrs_reply(obj, attrs(obj))
+                            }
+                            _ => continue,
+                        };
+                        let msg = dtx::invocation(
+                            next_id,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&body)],
+                            false,
+                        );
+                        next_id += 1;
+                        if w.write_all(&msg).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let session = ictl_ax::Session::connect(Box::new(ours) as Box<dyn idevice::ReadWrite>, Duration::from_secs(2))
+            .await
+            .expect("test AX duplex handshake");
+        self.ax = Some(session);
+        if let Some(pid) = springboard_pid {
+            self.ax_cache.observe_processes(
+                &[(pid as u64, "/System/Library/CoreServices/SpringBoard.app/SpringBoard".into())],
+                Instant::now(),
+            );
+        }
+        server
+    }
+}
+
 #[cfg(test)]
 mod wedge_tests {
     use super::*;

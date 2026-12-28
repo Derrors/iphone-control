@@ -154,6 +154,9 @@ function videoEnded(dev, got, refused) {
 }
 function stopVideo() {
   if (V.ctrl) V.ctrl.abort();
+  if (V.raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(V.raf);
+  V.raf = 0;
+  if (V.pending) { try { V.pending.frame.close(); } catch { /* 已经关了 */ } V.pending = null; }
   V.ctrl = null; V.on = false; V.got = false; V.rate = null; V.stream = ''; V.recv = 0; V.acked = 0; V.acking = 0; V.reported = 0;
   V.device = false; V.crop = false; V.panel = false; V.rot = null; V.frameRotation = null; V.bytes = 0; V.codecName = '';
   if (V.dec && V.dec.state !== 'closed') { try { V.dec.close(); } catch { /* 已经关了 */ } }
@@ -161,12 +164,62 @@ function stopVideo() {
 }
 async function startVideo(q, dev) {
   const ctrl = new AbortController(); V.ctrl = ctrl;
+  const DECODE_QUEUE_MAX = 8, DECODE_QUEUE_LOW = 4;
   // `refused`：这一路走不通（见 videoEnded）
   const ended = (refused = false) => {
     if (V.ctrl !== ctrl) return;   // 已经换了一条连接
     const got = V.got;
     stopVideo();
     videoEnded(dev, got, refused);
+  };
+  const closePending = () => {
+    if (V.raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(V.raf);
+    V.raf = 0;
+    if (V.pending) { try { V.pending.frame.close(); } catch { /* 已经关了 */ } V.pending = null; }
+  };
+  const drawSlot = p => {
+    try {
+      if (cv.width !== p.W || cv.height !== p.H) { cv.width = p.W; cv.height = p.H; }
+      if (p.r) {
+        cvx.save();
+        try {
+          cvx.translate(p.W / 2, p.H / 2); cvx.rotate(p.r * Math.PI / 180);  // r：竖放的顶边顺时针转过的角度，画面同向转回来
+          cvx.drawImage(p.frame, 0, 0, p.sw, p.sh, -p.sw / 2, -p.sh / 2, p.sw, p.sh);
+        } finally {
+          cvx.restore();
+        }
+      } else cvx.drawImage(p.frame, 0, 0, p.sw, p.sh, 0, 0, p.sw, p.sh);
+    } finally {
+      try { p.frame.close(); } catch { /* 已经关了 */ }
+    }
+  };
+  const flushPending = () => {
+    V.raf = 0;
+    const p = V.pending; V.pending = null;
+    if (!p) return;
+    if (V.ctrl !== ctrl) { try { p.frame.close(); } catch { /* 已经关了 */ } return; }
+    drawSlot(p);
+  };
+  const waitDecodeDrain = dec => {
+    if (!dec || dec.state !== 'configured' || !(dec.decodeQueueSize >= DECODE_QUEUE_MAX)) return Promise.resolve();
+    return new Promise(resolve => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        if (typeof dec.removeEventListener === 'function') dec.removeEventListener('dequeue', check);
+        ctrl.signal.removeEventListener('abort', finish);
+        resolve();
+      };
+      const check = () => {
+        if (ctrl.signal.aborted || V.ctrl !== ctrl || dec.state !== 'configured' || !(dec.decodeQueueSize > DECODE_QUEUE_LOW)) finish();
+      };
+      const timer = typeof setTimeout === 'function' ? setTimeout(finish, 100) : 0;
+      if (typeof dec.addEventListener === 'function') dec.addEventListener('dequeue', check);
+      ctrl.signal.addEventListener('abort', finish, { once: true });
+      check();
+    });
   };
   const onFrame = f => {
     if (V.ctrl !== ctrl) { f.close(); return; }
@@ -181,13 +234,18 @@ async function startVideo(q, dev) {
     const ui = V.crop ? (V.rot ?? S.display?.rotation ?? 0) : wdaTurn(sw, sh);
     const r = panelTurn(ui, sw, sh), turned = r === 90 || r === 270;
     const W = turned ? sh : sw, H = turned ? sw : sh;
+    const slot = { frame: f, sw, sh, W, H, r };
     const resized = cv.width !== W || cv.height !== H;
-    if (resized) { cv.width = W; cv.height = H; }
-    if (r) {
-      cvx.save(); cvx.translate(W / 2, H / 2); cvx.rotate(r * Math.PI / 180);  // r：竖放的顶边顺时针转过的角度，画面同向转回来
-      cvx.drawImage(f, 0, 0, sw, sh, -sw / 2, -sh / 2, sw, sh); cvx.restore();
-    } else cvx.drawImage(f, 0, 0, sw, sh, 0, 0, sw, sh);
-    f.close();
+    // 首帧与尺寸变化立即绘制（确保 picW/picH 立刻就绪，后台标签页不会误触 9s 首帧超时，且尺寸变化不闪黑帧）；
+    // 稳态同尺寸帧合并到单个 rAF 绘制，被覆盖的旧待绘帧立刻 close() 防止 GPU 帧泄漏。
+    if (!V.got || resized || typeof requestAnimationFrame !== 'function') {
+      closePending();
+      drawSlot(slot);
+    } else {
+      if (V.pending) { try { V.pending.frame.close(); } catch { /* 已经关了 */ } }
+      V.pending = slot;
+      if (!V.raf) V.raf = requestAnimationFrame(flushPending);
+    }
     const reoriented = V.frameRotation !== ui;
     // 这一路出了画面：之前断开过几次不算数了，以后再断开还能重试那么多次
     if (!V.got) { if (dev) V.devRetries = 0; else V.offRetries = 0; }
@@ -226,6 +284,10 @@ async function startVideo(q, dev) {
           try { const i = JSON.parse(td.decode(body)); if (typeof i.rotation === 'number') V.rot = i.rotation; } catch { /* 忽略 */ }
         } else if (V.dec && V.dec.state === 'configured') {
           V.dec.decode(new EncodedVideoChunk({ type: kind === 1 ? 'key' : 'delta', timestamp: V.ts += 40000, data: body }));
+          while (V.dec && V.dec.state === 'configured' && V.dec.decodeQueueSize >= DECODE_QUEUE_MAX) {
+            await waitDecodeDrain(V.dec);
+            if (V.ctrl !== ctrl) return;
+          }
         }
       }
     }
@@ -233,8 +295,14 @@ async function startVideo(q, dev) {
     if (!ctrl.signal.aborted) ended();
   }
 }
-/* 每秒算一次 H.264 画面的流量，显示在画面下方 */
-setInterval(() => { if (V.on) { V.rate = V.bytes; V.bytes = 0; renderFeed(); } }, 1000);
+/* 每秒算一次 H.264 画面的流量，显示在画面下方；静屏（连续 0 字节）跳过重复 DOM 改写 */
+setInterval(() => {
+  if (!V.on) return;
+  const next = V.bytes; V.bytes = 0;
+  if (next === 0 && V.rate === 0) return;
+  V.rate = next;
+  renderFeed();
+}, 1000);
 /* 告诉服务端读到了多少：链路慢、隧道里堆了数据时，它据此少编几帧，画面不会越来越滞后。
  * 服务端收到才算报过，丢了的下一轮再报（不然它会一直等这次回报）。最多两个回报同时在路上：
  * Wi-Fi 上一次回报偶尔要几百毫秒，下一个不必等它，先到的就先算 */

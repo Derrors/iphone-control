@@ -95,11 +95,11 @@ struct Ctx {
     /// The data directory: whether an Apple ID is signed in (signing WDA from the page needs one)
     data_dir: PathBuf,
     /// The page, marked with the viewer's language (the page's default; it can switch)
-    page: String,
+    page: bytes::Bytes,
     /// The page's `Content-Security-Policy` ([`csp_for`])
     page_csp: String,
     /// The page gzipped, for browsers that take it: about 90 KB instead of 290 ([`gzip`])
-    page_gz: Vec<u8>,
+    page_gz: bytes::Bytes,
     socket: PathBuf,
     port: u16,
     /// The device the page shows and acts on
@@ -521,6 +521,9 @@ pub async fn run(
         (None, None, None, 0)
     };
     let page = page_in(ictl_l10n::lang());
+    let page_csp = csp_for(&page);
+    let page_gz = bytes::Bytes::from(gzip(page.as_bytes()));
+    let page = bytes::Bytes::from(page);
     let ctx = Arc::new(Ctx {
         access,
         socket: socket.to_path_buf(),
@@ -532,8 +535,8 @@ pub async fn run(
         checking: Arc::default(),
         check_error: Arc::default(),
         names: Mutex::default(),
-        page_csp: csp_for(&page),
-        page_gz: gzip(page.as_bytes()),
+        page_csp,
+        page_gz,
         page,
         device_video_allowed,
         video: video_rx,
@@ -827,9 +830,9 @@ pub async fn serve_test_mcp(data_dir: &Path, socket: &Path, login_token: &str) -
         socket: socket.to_owned(),
         data_dir: data_dir.to_owned(),
         port: 0,
-        page: String::new(),
+        page: bytes::Bytes::new(),
         page_csp: String::new(),
-        page_gz: Vec::new(),
+        page_gz: bytes::Bytes::new(),
         checking: Arc::default(),
         check_error: Arc::default(),
         names: Default::default(),

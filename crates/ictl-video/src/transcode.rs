@@ -193,6 +193,7 @@ impl CrashTracker {
 async fn next_encoder(enc: &Encoders, cmd: &mut super::ffmpeg::HevcCommand) -> bool {
     if cmd.hw_decode {
         tracing::debug!("HEVC GPU decode failed on {}, falling back to CPU HEVC decode", cmd.label);
+        enc.give_up_hw_decode(cmd.encoder);
         if let Ok(c) = enc.hevc_command_for(cmd.points, cmd.qp, cmd.low, false) {
             *cmd = c;
             return true;
@@ -1191,10 +1192,13 @@ mod tests {
         assert_eq!(cmd.label, "VideoToolbox");
         assert!(cmd.stand_in && cmd.hw_decode);
 
-        // Step 1: drop GPU HEVC decode to CPU HEVC decode while keeping VideoToolbox encode.
+        // Step 1: drop GPU HEVC decode to CPU HEVC decode while keeping VideoToolbox encode, and remember it for new hubs.
         assert!(next_encoder(&enc, &mut cmd).await);
         assert_eq!(cmd.label, "VideoToolbox");
         assert!(cmd.stand_in && !cmd.hw_decode);
+        let after_hw_fail = enc.hevc_command_for(Some((430.0, 932.0)), 20, false, true).unwrap();
+        assert_eq!(after_hw_fail.label, "VideoToolbox");
+        assert!(after_hw_fail.stand_in && !after_hw_fail.hw_decode);
 
         // Step 2: stand-in still fails -> degrade to x264, shared across subsequent connections.
         assert!(next_encoder(&enc, &mut cmd).await);
@@ -2023,5 +2027,156 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), hub_task).await.unwrap().unwrap();
             tokio::time::timeout(Duration::from_secs(5), serve_task).await.unwrap().unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn next_encoder_records_hw_decode_cooldown_for_indexed_encoder() {
+        let enc = Encoders::dummy_vaapi_for_test(
+            std::path::PathBuf::from("ffmpeg"),
+            std::path::PathBuf::from("/dev/dri/renderD999"),
+            0,
+        );
+        let mut cmd = enc.hevc_command_for(Some((430.0, 932.0)), 20, false, true).unwrap();
+        assert_eq!(cmd.label, "VAAPI");
+        assert_eq!(cmd.encoder, Some(0));
+        assert!(cmd.hw_decode);
+        assert!(cmd.args.windows(2).any(|w| w == ["-hwaccel", "vaapi"]));
+
+        // First fallback drops GPU HEVC decode to CPU HEVC decode while keeping VAAPI encode, and records the
+        // cooldown on `Encoders` so subsequent hubs do not repeat `TRIES` GPU-decode crashes.
+        assert!(next_encoder(&enc, &mut cmd).await);
+        assert_eq!(cmd.label, "VAAPI");
+        assert_eq!(cmd.encoder, Some(0));
+        assert!(!cmd.hw_decode);
+        assert!(!cmd.args.iter().any(|a| a == "-hwaccel"));
+
+        let second_hub = enc.hevc_command_for(Some((430.0, 932.0)), 20, false, true).unwrap();
+        assert_eq!(second_hub.label, "VAAPI");
+        assert_eq!(second_hub.encoder, Some(0));
+        assert!(!second_hub.hw_decode, "subsequent hub within cooldown must skip broken GPU HEVC decode");
+        assert!(!second_hub.args.iter().any(|a| a == "-hwaccel"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_shared_transcoder_falls_back_from_hw_decode_and_remembers_across_hubs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let flv_path = dir.path().join("sample.flv");
+        let log_path = dir.path().join("calls.log");
+        let script_path = dir.path().join("fake-ffmpeg.sh");
+
+        // Build a minimal valid FLV stream carrying one AVC sequence header + one AVC keyframe.
+        let mut flv_bytes = super::super::flv::tests::header();
+        flv_bytes.extend_from_slice(&super::super::flv::tests::tag(9, &[0x17, 0x00, 0, 0, 0, 1, 0x64, 0x00, 0x28]));
+        flv_bytes.extend_from_slice(&super::super::flv::tests::tag(9, &[0x17, 0x01, 0, 0, 0, 0, 0, 0, 2, 0x65, 0x88]));
+        std::fs::write(&flv_path, &flv_bytes).unwrap();
+
+        let script = format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-hwaccel\" ]; then\n    printf 'hw\\n' >> '{}'\n    printf 'vaapi decode unsupported\\n' >&2\n    exit 218\n  fi\ndone\nprintf 'cpu\\n' >> '{}'\ncat '{}'\nexec sleep 60\n",
+            log_path.display(),
+            log_path.display(),
+            flv_path.display(),
+        );
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let enc = Encoders::dummy_vaapi_for_test(script_path, std::path::PathBuf::from("/dev/dri/renderD999"), 0);
+        let hub = HevcHub::default();
+        let slots = Slots::new(2);
+
+        let spawn_fake_daemon = || {
+            let (mut daemon_feed, hub_src) = tokio::io::duplex(64 * 1024);
+            let (hub_daemon_w, mut daemon_ctrl_r) = tokio::io::duplex(1024);
+            let task = tokio::spawn(async move {
+                let sample_hevc = [0x00u8, 0x00, 0x00, 0x01, 0x26, 0x01, 0xaa];
+                write_screen_msg(&mut daemon_feed, ScreenMsg::Key, &sample_hevc).await;
+                let mut byte = [0u8; 1];
+                while daemon_ctrl_r.read_exact(&mut byte).await.is_ok() {
+                    if byte[0] == SCREEN_KEYFRAME {
+                        let mut head = [0u8; 5];
+                        head[0] = ScreenMsg::Key as u8;
+                        head[1..5].copy_from_slice(&(sample_hevc.len() as u32).to_be_bytes());
+                        if daemon_feed.write_all(&head).await.is_err()
+                            || daemon_feed.write_all(&sample_hevc).await.is_err()
+                            || daemon_feed.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+            (hub_src, hub_daemon_w, task)
+        };
+
+        // Hub 1: GPU HEVC decode fails TRIES (3) times with rc=218, then falls back automatically to CPU HEVC decode
+        // and delivers decoder config + keyframe without dropping the viewer stream.
+        let (src1, w1, daemon1) = spawn_fake_daemon();
+        let sub1 = hub
+            .subscribe("TEST-VAAPI-1", false, enc.clone(), Some((430.0, 932.0)), 20, &slots, || async {
+                Ok((src1, w1))
+            })
+            .await
+            .unwrap();
+        let acks = Arc::new(Acks::default());
+        let (mut client1, server1) = tokio::io::duplex(64 * 1024);
+        let serve1 = tokio::spawn(serve_subscriber(sub1, acks.clone(), server1));
+
+        let (k0, cfg1) = tokio::time::timeout(Duration::from_secs(5), read_msg(&mut client1))
+            .await
+            .expect("hub 1 must deliver config after hw_decode fallback restart")
+            .unwrap();
+        assert_eq!(k0, 0);
+        let cfg1_json: serde_json::Value = serde_json::from_slice(&cfg1).unwrap();
+        assert_eq!(cfg1_json["encoder"].as_str(), Some("VAAPI"));
+        let (k1, frame1) = tokio::time::timeout(Duration::from_secs(5), read_msg(&mut client1))
+            .await
+            .expect("hub 1 must deliver keyframe after hw_decode fallback restart")
+            .unwrap();
+        assert_eq!((k1, frame1), (1, vec![0, 0, 0, 2, 0x65, 0x88]));
+
+        let calls_after_hub1: Vec<String> =
+            std::fs::read_to_string(&log_path).unwrap().lines().map(str::to_owned).collect();
+        assert_eq!(
+            calls_after_hub1,
+            vec!["hw", "hw", "hw", "cpu"],
+            "hub 1 should crash TRIES times on GPU HEVC decode then restart cleanly on CPU decode"
+        );
+
+        // Hub 2 on the same Encoders: must start directly with CPU HEVC decode (0 additional GPU-decode crashes).
+        let (src2, w2, daemon2) = spawn_fake_daemon();
+        let sub2 = hub
+            .subscribe("TEST-VAAPI-2", false, enc.clone(), Some((430.0, 932.0)), 20, &slots, || async {
+                Ok((src2, w2))
+            })
+            .await
+            .unwrap();
+        let (mut client2, server2) = tokio::io::duplex(64 * 1024);
+        let serve2 = tokio::spawn(serve_subscriber(sub2, acks, server2));
+
+        let (k0_2, _) = tokio::time::timeout(Duration::from_secs(5), read_msg(&mut client2))
+            .await
+            .expect("hub 2 must immediately deliver config via CPU decode")
+            .unwrap();
+        assert_eq!(k0_2, 0);
+        let (k1_2, frame2) = tokio::time::timeout(Duration::from_secs(5), read_msg(&mut client2))
+            .await
+            .expect("hub 2 must immediately deliver keyframe via CPU decode")
+            .unwrap();
+        assert_eq!((k1_2, frame2), (1, vec![0, 0, 0, 2, 0x65, 0x88]));
+
+        let calls_after_hub2: Vec<String> =
+            std::fs::read_to_string(&log_path).unwrap().lines().map(str::to_owned).collect();
+        assert_eq!(
+            calls_after_hub2,
+            vec!["hw", "hw", "hw", "cpu", "cpu"],
+            "hub 2 within HW_DECODE_COOLDOWN must skip GPU HEVC decode with 0 extra crashes"
+        );
+
+        serve1.abort();
+        serve2.abort();
+        daemon1.abort();
+        daemon2.abort();
     }
 }

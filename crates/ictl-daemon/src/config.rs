@@ -68,6 +68,9 @@ pub struct Config {
     /// Native control: the layout text is typed in as keys, read back and pasted if it doesn't show as typed
     /// (`IPHONE_CONTROL_TYPE_KEYS`); None: all text is pasted
     pub type_keys: Option<KeyLayout>,
+    /// Native control (iOS 27+): merge confirmation of middle passcode digits (`d2..d(len-1)`) in one HID session
+    /// during auto-unlock (`IPHONE_CONTROL_UNLOCK_MERGE_DIGITS`, on by default; never used on WDA)
+    pub unlock_merge_digits: bool,
     /// Whether this daemon finds and keeps alive the Wi-Fi phones itself (`ICTL_WIFI_DISCOVERY`)
     pub own_wifi_discovery: bool,
     pub notify: NotifyConfig,
@@ -342,6 +345,7 @@ impl Config {
             tap_known: switched_on(env(crate::protocol::env::TAP_KNOWN).as_deref()),
             guard_sensitive: !switched_off(env(crate::protocol::env::GUARD_SENSITIVE).as_deref()),
             type_keys: KeyLayout::parse(env(crate::protocol::env::TYPE_KEYS).as_deref()),
+            unlock_merge_digits: !switched_off(env(crate::protocol::env::UNLOCK_MERGE_DIGITS).as_deref()),
             // the daemon's own tests never browse the network nor hold a phone's heartbeat
             own_wifi_discovery: !cfg!(test) && own_wifi_discovery(env(crate::protocol::env::WIFI_DISCOVERY).as_deref()),
             offline_alert: scaled_duration(
@@ -392,6 +396,7 @@ impl Config {
             tap_known: false,
             guard_sensitive: true,
             type_keys: None,
+            unlock_merge_digits: true,
             own_wifi_discovery: false,
             offline_alert: Duration::from_secs(10 * 60),
             notify: NotifyConfig {
@@ -1336,6 +1341,55 @@ mod tests {
             );
             assert!(!canonical_path.exists(), "[{mode}] canonical path must not exist after clear");
             assert!(!same_inode_alias.exists(), "[{mode}] lowercase path must not exist after clear");
+        }
+    }
+
+    /// `Config::from_env` reads `IPHONE_CONTROL_UNLOCK_MERGE_DIGITS`: enabled by default (unset / empty / truthy) and
+    /// disabled for `0`, `false`, `no`, `off` (case-insensitive, trimmed). Uses a single-test child process so
+    /// environment isolation never mutates global `environ` concurrently with sibling unit tests.
+    #[test]
+    fn unlock_merge_digits_from_env_defaults_on_and_disables_for_falsy_values() {
+        const CHILD_FLAG: &str = "ICTL_TEST_CHECK_UNLOCK_MERGE_DIGITS";
+        let dir = std::env::temp_dir().join("ictl-config-merge-digits-test");
+        if let Ok(want) = std::env::var(CHILD_FLAG) {
+            let expected = match want.as_str() {
+                "true" => true,
+                "false" => false,
+                other => panic!("unexpected {CHILD_FLAG}={other}"),
+            };
+            assert_eq!(Config::from_env(&dir).unlock_merge_digits, expected);
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let run_case = |val: Option<&str>, expected: bool| {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("--exact")
+                .arg("config::tests::unlock_merge_digits_from_env_defaults_on_and_disables_for_falsy_values")
+                .arg("--test-threads=1")
+                .env(CHILD_FLAG, if expected { "true" } else { "false" });
+            match val {
+                Some(v) => {
+                    cmd.env(crate::protocol::env::UNLOCK_MERGE_DIGITS, v);
+                }
+                None => {
+                    cmd.env_remove(crate::protocol::env::UNLOCK_MERGE_DIGITS);
+                }
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "Config::from_env unlock_merge_digits failed for val={val:?} expected={expected}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        };
+
+        for on in [None, Some(""), Some("1"), Some("true"), Some("yes"), Some("on")] {
+            run_case(on, true);
+        }
+        for off in ["0", "false", "no", "off", " FALSE ", "Off"] {
+            run_case(Some(off), false);
         }
     }
 }

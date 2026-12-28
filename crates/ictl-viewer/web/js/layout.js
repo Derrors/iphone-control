@@ -41,6 +41,7 @@ function setView(v) {
 }
 function setDevOpen(open) {
   S.devOpen = open; shell.dataset.devOpen = String(open); $('#dev-toggle').setAttribute('aria-expanded', String(open)); syncInert();
+  if (typeof invalidateStageRect === 'function') invalidateStageRect();
   if (open) { setDevTab(S.devTab); setTimeout(() => $(`#tab-${S.devTab}`).focus(), 320); } else $('#dev-toggle').focus();
 }
 mqDrawer.addEventListener('change', syncInert);
@@ -262,6 +263,7 @@ function makeResizer({ handle, pane, cssVar, def, min, key, edge, maxFn }) {
     handle.setAttribute('aria-valuemax', max);
     handle.setAttribute('aria-valuenow', r.w);
     handle.setAttribute('aria-valuetext', `${r.w} ${tr('像素')}`);
+    if (typeof invalidateStageRect === 'function') invalidateStageRect();
     if (save) { try { localStorage.setItem(key, String(r.w)); } catch { /* 只在本次会话生效 */ } }
   };
   handle.addEventListener('pointerdown', ev => {
@@ -355,6 +357,7 @@ function applyZoom() {
     const pad = parseFloat(getComputedStyle(frame).getPropertyValue('--pad')) || 11;
     frame.dataset.zoom = 'fixed'; frame.style.setProperty('--fixed-w', `${Math.round(w * zoom + pad * 2)}px`);
   }
+  if (typeof invalidateStageRect === 'function') invalidateStageRect();
   updateZoomUI();
 }
 function updateZoomUI() {

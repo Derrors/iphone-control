@@ -40,7 +40,7 @@
 | 结束 App | `/wda/apps/terminate` | AppService 发 `SIGKILL` 并等待进程真正退出（上限 2 秒） |
 | 打开链接 | `/url` | AppService 启动处理该链接的 App 并带 `payloadURL`（同 `devicectl --payload-url`） |
 | 锁屏状态 | `/wda/locked` + 树核对 | Lockdown `PasswordProtected`（须先建会话） |
-| 自动解锁 | `ictl-unlock` 经 WDA 读密码栏并逐位核对 | 复用同一套 `ictl-unlock`（`tools/native/unlock.rs` 实现 `Screen`）：无障碍读界面、HID 点击；停用标记与逐位核对规则完全一致 |
+| 自动解锁 | `ictl-unlock` 经 WDA 读密码栏并逐位核对 | 复用同一套 `ictl-unlock`（`tools/native/unlock.rs` 实现 `Screen`）：无障碍读界面、HID 点击；默认开启 `IPHONE_CONTROL_UNLOCK_MERGE_DIGITS`（第 1 位与末位仍单独核对，第 2 位至倒数第 2 位在同一 HID 会话内连按后统一核对，仅正好少 1 位时撤停用记录并退回逐位确认，设 `0`/`false`/`off` 可关回全程逐位确认） |
 | 屏幕尺寸、方向 | `/wda/screen`、`/rotation` | 每次读界面记录尺寸；方向问 Lockdown `springboardservices` |
 | 控制台实时画面 | WDA 9100 MJPEG → 本机 H.264 / MJPEG | 手机硬件 HEVC 媒体流（`ScreenStream`，~60fps；浏览器不支持 HEVC 时由 ffmpeg 转 H.264） |
 | 开发者工具（日志、崩溃、安装、Web Inspector） | 不经 WDA | 完全一致 |

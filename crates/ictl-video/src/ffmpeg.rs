@@ -69,6 +69,13 @@ const CALIBRATE_FOR: Duration = Duration::from_secs(8);
 /// failures forced fallback to `x264`, so a transient GPU/sleep hiccup does not pin future sessions to software x264
 /// forever (already-degraded running hubs stay on `x264` until all their tabs close and a new hub is created).
 pub(crate) const STAND_IN_COOLDOWN: Duration = Duration::from_secs(300);
+/// Cooldown before newly created HEVC transcoding hubs retry GPU HEVC decoding after repeated short-lived crashes
+/// forced fallback to CPU HEVC decoding, so machines whose GPU/driver cannot hardware-decode the phone's HEVC stream
+/// do not repeat `TRIES` startup crashes on every new tab/hub.
+pub(crate) const HW_DECODE_COOLDOWN: Duration = Duration::from_secs(300);
+/// PCI vendor ID for AMD GPUs (Mesa VAAPI), where GPU-side `crop` metadata + `scale_vaapi` has been verified
+/// bit-exact and zero-copy for full-resolution HEVC -> H.264 transcoding.
+const AMD_PCI_VENDOR: &str = "0x1002";
 
 /// What `IPHONE_CONTROL_VIEWER_CODEC` accepts besides `auto` and `mjpeg`
 pub const IDS: [&str; 6] = ["nvenc", "vaapi", "qsv", "v4l2m2m", "videotoolbox", "x264"];
@@ -341,11 +348,14 @@ pub fn args(kind: &Kind, w: u32, h: u32, qp: u8, old: bool) -> Vec<String> {
 /// Builds the ffmpeg command line (without the program) that turns the phone's own HEVC video (Annex-B on stdin, the
 /// framebuffer padded to multiples of 16, portrait or, on some iPads, landscape) into H.264 in FLV with `kind`, for a
 /// page that can't decode HEVC while WDA's MJPEG isn't there ([`super::transcode`]). `points`: the screen in
-/// points, portrait; the padding is cut off by it (1328×2896 → 1290×2796 for 430×932 at ×3). Supports explicit GPU HEVC decoding (`hw_decode`) and optional
-/// resolution downscaling (`downscale`: max long edge 1280 px, even dimensions) for low-bandwidth or software x264
-/// transcoding; frame rate is passed through without `fps=30`, because `vf_fps` buffers at least one frame waiting for
-/// the next timestamp and upsamples raw HEVC input lacking VUI timing from ffmpeg's default 25 fps to 30 fps. `None`
-/// for the native encoder, which takes JPEG only.
+/// points, portrait; the padding is cut off by it (1328×2896 → 1290×2796 for 430×932 at ×3). Supports explicit GPU HEVC
+/// decoding (`hw_decode`) and optional resolution downscaling (`downscale`: max long edge 1280 px, even dimensions) for
+/// low-bandwidth or software x264 transcoding; on verified AMD Mesa VAAPI (`0x1002`) with modern ffmpeg (`!old`),
+/// full-resolution GPU decode stays zero-copy on VAAPI surfaces (`-hwaccel_output_format vaapi` with `crop` metadata +
+/// `scale_vaapi`), whereas non-AMD GPUs, downscaling, and older ffmpeg keep the CPU filter + `hwupload` path. Frame
+/// rate is passed through without `fps=30`, because `vf_fps` buffers at least one frame waiting for the next timestamp
+/// and upsamples raw HEVC input lacking VUI timing from ffmpeg's default 25 fps to 30 fps. `None` for the native
+/// encoder, which takes JPEG only.
 pub fn hevc_args_with(
     kind: &Kind,
     points: Option<(f64, f64)>,
@@ -354,13 +364,31 @@ pub fn hevc_args_with(
     hw_decode: bool,
     downscale: bool,
 ) -> Option<Vec<String>> {
+    let vaapi_vendor = match kind {
+        Kind::Vaapi { node, .. } if hw_decode && !downscale && !old => gpu_vendor(node),
+        _ => None,
+    };
+    hevc_args_for_vendor(kind, points, qp, old, hw_decode, downscale, vaapi_vendor.as_deref())
+}
+
+fn hevc_args_for_vendor(
+    kind: &Kind,
+    points: Option<(f64, f64)>,
+    qp: u8,
+    old: bool,
+    hw_decode: bool,
+    downscale: bool,
+    vaapi_vendor: Option<&str>,
+) -> Option<Vec<String>> {
     // the padding off, to even sizes (4:2:0); the scale is the padded width over the width in points, rounded
-    let crop = points.filter(|(w, h)| *w > 1.0 && *h > 1.0).map(|(w, h)| {
+    let crop_dims = points.filter(|(w, h)| *w > 1.0 && *h > 1.0).map(|(w, h)| {
         let (pw, ph) = (w.min(h).round(), w.max(h).round());
         // an iPad may scan out a landscape framebuffer: the sides swap with it
-        format!("crop=w='2*floor(min(iw,if(gt(iw,ih),{ph},{pw})*round(min(iw,ih)/{pw}))/2)':h='2*floor(min(ih,if(gt(iw,ih),{pw},{ph})*round(min(iw,ih)/{pw}))/2)':x=0:y=0,")
+        let cw = format!("2*floor(min(iw,if(gt(iw,ih),{ph},{pw})*round(min(iw,ih)/{pw}))/2)");
+        let ch = format!("2*floor(min(ih,if(gt(iw,ih),{pw},{ph})*round(min(iw,ih)/{pw}))/2)");
+        (cw, ch)
     });
-    let crop = crop.unwrap_or_default();
+    let crop = crop_dims.as_ref().map(|(cw, ch)| format!("crop=w='{cw}':h='{ch}':x=0:y=0,")).unwrap_or_default();
     let scale = if downscale {
         format!(
             "scale=w='if(gt(max(iw,ih),{m}),max(2,2*round(iw*{m}/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),{m}),max(2,2*round(ih*{m}/max(iw,ih)/2)),ih)',",
@@ -377,8 +405,11 @@ pub fn hevc_args_with(
         }
         Kind::Vaapi { node, .. } => {
             let node_s = node.to_string_lossy().into_owned();
-            let input = if hw_decode {
-                vec![
+            // AMD Mesa VAAPI zero-copy full-resolution path: `crop` writes hardware crop metadata without changing
+            // surface link dimensions, so `scale_vaapi` takes the same target expressions to materialize the cropped
+            // NV12 surface in VRAM without a PCIe download/upload round-trip.
+            if hw_decode && !downscale && !old && vaapi_vendor.is_some_and(|v| v.eq_ignore_ascii_case(AMD_PCI_VENDOR)) {
+                let input = vec![
                     "-init_hw_device".into(),
                     format!("vaapi=va:{node_s}"),
                     "-filter_hw_device".into(),
@@ -387,11 +418,33 @@ pub fn hevc_args_with(
                     "vaapi".into(),
                     "-hwaccel_device".into(),
                     "va".into(),
-                ]
+                    "-hwaccel_output_format".into(),
+                    "vaapi".into(),
+                ];
+                let filter = match &crop_dims {
+                    Some((cw, ch)) => {
+                        format!("crop=w='{cw}':h='{ch}':x=0:y=0,scale_vaapi=w='{cw}':h='{ch}':format=nv12")
+                    }
+                    None => "scale_vaapi=format=nv12".to_owned(),
+                };
+                (input, filter)
             } else {
-                strings(&["-vaapi_device", &node_s])
-            };
-            (input, format!("{pre}format=nv12,hwupload"))
+                let input = if hw_decode {
+                    vec![
+                        "-init_hw_device".into(),
+                        format!("vaapi=va:{node_s}"),
+                        "-filter_hw_device".into(),
+                        "va".into(),
+                        "-hwaccel".into(),
+                        "vaapi".into(),
+                        "-hwaccel_device".into(),
+                        "va".into(),
+                    ]
+                } else {
+                    strings(&["-vaapi_device", &node_s])
+                };
+                (input, format!("{pre}format=nv12,hwupload"))
+            }
         }
         Kind::Qsv => (if hw_decode { strings(&["-hwaccel", "qsv"]) } else { Vec::new() }, format!("{pre}format=nv12")),
         Kind::V4l2m2m => (Vec::new(), format!("{pre}format=nv12")),
@@ -539,6 +592,10 @@ pub struct Encoders {
     /// connections so new tabs use `x264` until [`STAND_IN_COOLDOWN`] elapses without disturbing `Kind::Native`
     /// for WDA MJPEG encoding.
     stand_in_failed_at: Mutex<Option<Instant>>,
+    /// Encoder index (`None` for the macOS `VideoToolbox` stand-in) and timestamp when GPU HEVC decoding last failed
+    /// repeatedly; shared across hubs so new tabs/hubs skip GPU HEVC decode for [`HW_DECODE_COOLDOWN`] instead of
+    /// repeating `TRIES` startup crashes on every connection.
+    hw_decode_failed_at: Mutex<Option<(Option<usize>, Instant)>>,
     /// Only one picks at a time (picking starts processes and takes a second or two)
     picking: tokio::sync::Mutex<()>,
 }
@@ -665,6 +722,7 @@ impl Encoders {
             cache,
             current: Mutex::new(cached_current),
             stand_in_failed_at: Mutex::new(None),
+            hw_decode_failed_at: Mutex::new(None),
             picking: tokio::sync::Mutex::new(()),
         });
         if cached_current.is_none() {
@@ -685,6 +743,7 @@ impl Encoders {
             cache: None,
             current: Mutex::new(Some(Current { index: 0, kicks: 0, software: false })),
             stand_in_failed_at: Mutex::new(None),
+            hw_decode_failed_at: Mutex::new(None),
             picking: tokio::sync::Mutex::new(()),
         })
     }
@@ -701,6 +760,7 @@ impl Encoders {
             cache: None,
             current: Mutex::new(Some(Current { index: 0, kicks: 0, software: true })),
             stand_in_failed_at: Mutex::new(None),
+            hw_decode_failed_at: Mutex::new(None),
             picking: tokio::sync::Mutex::new(()),
         })
     }
@@ -725,8 +785,38 @@ impl Encoders {
             cache: None,
             current: Mutex::new(Some(Current { index: current_index, kicks: 0, software })),
             stand_in_failed_at: Mutex::new(None),
+            hw_decode_failed_at: Mutex::new(None),
             picking: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Test-only Linux-style encoder list (`Vaapi`, `Qsv`, `X264`) with a caller-supplied `ffmpeg` path and render
+    /// node so GPU HEVC decode cooldown, encoder scoping, and real-process fallback restarts are verified
+    /// deterministically without probing host hardware.
+    #[cfg(test)]
+    pub(crate) fn dummy_vaapi_for_test(ffmpeg: PathBuf, node: PathBuf, current_index: usize) -> Arc<Self> {
+        let list = vec![Kind::Vaapi { node, hw_jpeg: true }, Kind::Qsv, Kind::X264];
+        assert!(current_index < list.len());
+        let software = matches!(list[current_index], Kind::X264);
+        Arc::new(Self {
+            ffmpeg: Some(ffmpeg),
+            qp: 20,
+            old: false,
+            list,
+            sample: tokio::sync::OnceCell::new(),
+            cache: None,
+            current: Mutex::new(Some(Current { index: current_index, kicks: 0, software })),
+            stand_in_failed_at: Mutex::new(None),
+            hw_decode_failed_at: Mutex::new(None),
+            picking: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_current_for_test(&self, index: usize) {
+        assert!(index < self.list.len());
+        let software = matches!(self.list[index], Kind::X264);
+        *self.current.lock().unwrap_or_else(|p| p.into_inner()) = Some(Current { index, kicks: 0, software });
     }
 
     async fn sample_frame(&self) -> Result<Arc<Vec<u8>>, String> {
@@ -797,9 +887,59 @@ impl Encoders {
         true
     }
 
+    fn hw_decode_degraded_at(&self, encoder: Option<usize>, now: Instant) -> bool {
+        let mut slot = self.hw_decode_failed_at.lock().unwrap_or_else(|p| p.into_inner());
+        let Some((failed_encoder, failed_at)) = *slot else { return false };
+        if now.saturating_duration_since(failed_at) >= HW_DECODE_COOLDOWN {
+            *slot = None;
+            return false;
+        }
+        failed_encoder == encoder
+    }
+
     /// Whether the active encoder is currently [`Kind::Native`] (where HEVC uses ffmpeg `VideoToolbox` as a stand-in).
     pub(crate) fn is_native_current(&self) -> bool {
         self.current().is_some_and(|c| matches!(self.list[c.index], Kind::Native))
+    }
+
+    /// Records that GPU HEVC decoding failed repeatedly on `encoder` (`None` for the macOS ffmpeg `VideoToolbox`
+    /// stand-in, `Some(index)` for an indexed encoder), so newly created HEVC hubs skip GPU HEVC decode for
+    /// [`HW_DECODE_COOLDOWN`] instead of repeating `TRIES` startup crashes on every connection. Concurrent hubs
+    /// failing within cooldown do not extend the cooldown window or log duplicate warnings, and stale failures for an
+    /// encoder that is no longer active are ignored.
+    pub(crate) fn give_up_hw_decode(&self, encoder: Option<usize>) {
+        self.give_up_hw_decode_at(encoder, Instant::now());
+    }
+
+    fn give_up_hw_decode_at(&self, encoder: Option<usize>, now: Instant) {
+        let current_encoder = match self.current() {
+            Some(c) if matches!(self.list[c.index], Kind::Native) => None,
+            Some(c) => Some(c.index),
+            None => return,
+        };
+        if encoder != current_encoder {
+            return;
+        }
+        let kind = match encoder {
+            Some(i) => &self.list[i],
+            None => &Kind::VideoToolbox,
+        };
+        if !kind.supports_hw_hevc_decode() {
+            return;
+        }
+        let mut slot = self.hw_decode_failed_at.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_some_and(|(enc, at)| enc == encoder && now.saturating_duration_since(at) < HW_DECODE_COOLDOWN) {
+            return;
+        }
+        *slot = Some((encoder, now));
+        tracing::warn!(
+            "{}",
+            ictl_l10n::log_trf!(
+                "HEVC 转码的 {} 硬件解码失败，暂时改用 CPU 解码",
+                "HEVC GPU decoding via {} failed; temporarily falling back to CPU decoding",
+                kind.label()
+            )
+        );
     }
 
     /// Records that the macOS ffmpeg `VideoToolbox` stand-in failed on HEVC input, degrading newly created HEVC hubs
@@ -852,7 +992,7 @@ impl Encoders {
             Kind::Native => (&Kind::VideoToolbox, true, None),
             k => (k, false, Some(c.index)),
         };
-        let hw_decode = hw_decode && kind.supports_hw_hevc_decode();
+        let hw_decode = hw_decode && kind.supports_hw_hevc_decode() && !self.hw_decode_degraded_at(encoder, now);
         let downscale = low || matches!(kind, Kind::X264);
         let args =
             hevc_args_with(kind, points, qp, self.old, hw_decode, downscale).ok_or("no encoder for HEVC input")?;
@@ -925,6 +1065,7 @@ impl Encoders {
                     tracing::debug!("picture encoder {}: {} copies after each frame", self.list[i].id(), kicks);
                     *self.current.lock().unwrap_or_else(|p| p.into_inner()) =
                         Some(Current { index: i, kicks, software });
+                    *self.hw_decode_failed_at.lock().unwrap_or_else(|p| p.into_inner()) = None;
                     if let Some((path, key)) = &self.cache {
                         let entry = CachedEncoder { key: key.clone(), kind: self.list[i].clone(), kicks, software };
                         save_encoder_cache(path, &entry);
@@ -938,6 +1079,7 @@ impl Encoders {
             }
         }
         *self.current.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.hw_decode_failed_at.lock().unwrap_or_else(|p| p.into_inner()) = None;
         if let Some((path, _)) = &self.cache {
             let _ = std::fs::remove_file(path);
         }
@@ -1561,6 +1703,158 @@ mod tests {
         let cmd_vt = vt_only.hevc_command_for_at(None, 20, false, true, t0).unwrap();
         assert_eq!(cmd_vt.label, "VideoToolbox");
         assert!(cmd_vt.stand_in);
+    }
+
+    #[test]
+    fn vaapi_hevc_zero_copy_gating_covers_vendor_downscale_old_and_points() {
+        let va = Kind::Vaapi { node: PathBuf::from("/dev/dri/renderD128"), hw_jpeg: true };
+        let pts = Some((932.0, 430.0));
+
+        // 1. AMD Mesa (0x1002), modern ffmpeg (!old), full resolution (!downscale), hw_decode=true, with points:
+        //    zero-copy VAAPI surfaces with `crop` metadata + matching `scale_vaapi` target dimensions, no `hwupload`.
+        let amd_pts = hevc_args_for_vendor(&va, pts, 20, false, true, false, Some("0x1002")).unwrap();
+        let exp_amd_pts: Vec<String> = "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va -hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi -f hevc -i pipe:0 -fps_mode passthrough -an -vf crop=w='2*floor(min(iw,if(gt(iw,ih),932,430)*round(min(iw,ih)/430))/2)':h='2*floor(min(ih,if(gt(iw,ih),430,932)*round(min(iw,ih)/430))/2)':x=0:y=0,scale_vaapi=w='2*floor(min(iw,if(gt(iw,ih),932,430)*round(min(iw,ih)/430))/2)':h='2*floor(min(ih,if(gt(iw,ih),430,932)*round(min(iw,ih)/430))/2)':format=nv12 -c:v h264_vaapi -rc_mode CQP -qp 20 -async_depth 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1"
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(amd_pts, exp_amd_pts);
+
+        // 2. AMD Mesa (case-insensitive 0X1002) without points (or degenerate <= 1.0 points): `scale_vaapi=format=nv12`.
+        let exp_amd_none: Vec<String> = "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va -hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi -f hevc -i pipe:0 -fps_mode passthrough -an -vf scale_vaapi=format=nv12 -c:v h264_vaapi -rc_mode CQP -qp 20 -async_depth 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1"
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(hevc_args_for_vendor(&va, None, 20, false, true, false, Some("0X1002")).unwrap(), exp_amd_none);
+        assert_eq!(
+            hevc_args_for_vendor(&va, Some((1.0, 932.0)), 20, false, true, false, Some("0x1002")).unwrap(),
+            exp_amd_none
+        );
+
+        // 3. Non-AMD or unknown vendors must keep the CPU crop + `format=nv12,hwupload` path without
+        //    `-hwaccel_output_format vaapi` (Intel drivers may silently ignore VAAPI crop metadata).
+        for vendor in [Some("0x8086"), Some("0x10de"), None] {
+            let a = hevc_args_for_vendor(&va, pts, 20, false, true, false, vendor).unwrap().join(" ");
+            assert!(a.contains("-hwaccel vaapi -hwaccel_device va -f hevc"), "vendor={vendor:?}: {a}");
+            assert!(!a.contains("-hwaccel_output_format"), "vendor={vendor:?}: {a}");
+            assert!(!a.contains("scale_vaapi"), "vendor={vendor:?}: {a}");
+            assert!(a.contains(",format=nv12,hwupload"), "vendor={vendor:?}: {a}");
+        }
+
+        // 4. Downscale (low-bandwidth) on AMD keeps CPU crop+scale+hwupload (scale_vaapi inflates bitrate ~+69%).
+        let amd_low = hevc_args_for_vendor(&va, pts, 26, false, true, true, Some("0x1002")).unwrap().join(" ");
+        assert!(!amd_low.contains("-hwaccel_output_format"), "{amd_low}");
+        assert!(!amd_low.contains("scale_vaapi"), "{amd_low}");
+        assert!(amd_low.contains("scale=w="), "{amd_low}");
+        assert!(amd_low.contains(",format=nv12,hwupload"), "{amd_low}");
+
+        // 5. Old ffmpeg (< 5.1) on AMD keeps the conservative CPU path.
+        let amd_old = hevc_args_for_vendor(&va, pts, 20, true, true, false, Some("0x1002")).unwrap().join(" ");
+        assert!(!amd_old.contains("-hwaccel_output_format"), "{amd_old}");
+        assert!(!amd_old.contains("scale_vaapi"), "{amd_old}");
+        assert!(amd_old.contains("-vsync passthrough"), "{amd_old}");
+        assert!(amd_old.contains(",format=nv12,hwupload"), "{amd_old}");
+
+        // 6. CPU HEVC decode fallback (`hw_decode = false`) on AMD drops `-hwaccel` and uses `-vaapi_device` + `hwupload`.
+        let amd_cpu = hevc_args_for_vendor(&va, pts, 20, false, false, false, Some("0x1002")).unwrap().join(" ");
+        assert!(!amd_cpu.contains("-hwaccel"), "{amd_cpu}");
+        assert!(!amd_cpu.contains("scale_vaapi"), "{amd_cpu}");
+        assert!(amd_cpu.contains("-vaapi_device /dev/dri/renderD128"), "{amd_cpu}");
+        assert!(amd_cpu.contains(",format=nv12,hwupload"), "{amd_cpu}");
+
+        // 7. Public `hevc_args_with` reads `gpu_vendor(node)`: a nonexistent render node yields `None` -> CPU path,
+        //    and every present host render node matches `hevc_args_for_vendor(..., gpu_vendor(node))`.
+        let missing = Kind::Vaapi { node: PathBuf::from("/dev/dri/renderD999"), hw_jpeg: true };
+        let got_missing = hevc_args_with(&missing, pts, 20, false, true, false).unwrap().join(" ");
+        assert!(!got_missing.contains("-hwaccel_output_format"), "{got_missing}");
+        assert!(!got_missing.contains("scale_vaapi"), "{got_missing}");
+        assert!(got_missing.contains(",format=nv12,hwupload"), "{got_missing}");
+        for node in render_nodes() {
+            let k = Kind::Vaapi { node: node.clone(), hw_jpeg: true };
+            let vendor = gpu_vendor(&node);
+            assert_eq!(
+                hevc_args_with(&k, pts, 20, false, true, false),
+                hevc_args_for_vendor(&k, pts, 20, false, true, false, vendor.as_deref()),
+                "hevc_args_with must delegate vendor lookup for {}",
+                node.display()
+            );
+        }
+    }
+
+    #[test]
+    fn hw_decode_failure_cooldown_shares_across_connections_scopes_by_encoder_and_expires() {
+        let enc = Encoders::dummy_vaapi_for_test(PathBuf::from("ffmpeg"), PathBuf::from("/dev/dri/renderD999"), 0);
+        let t0 = Instant::now();
+
+        let cmd0 = enc.hevc_command_for_at(Some((430.0, 932.0)), 20, false, true, t0).unwrap();
+        assert_eq!(cmd0.label, "VAAPI");
+        assert_eq!(cmd0.encoder, Some(0));
+        assert!(cmd0.hw_decode);
+        assert!(cmd0.args.windows(2).any(|w| w == ["-hwaccel", "vaapi"]));
+
+        // Recording a failure on the active VAAPI encoder degrades subsequent hubs to CPU HEVC decode.
+        enc.give_up_hw_decode_at(Some(0), t0);
+        // Concurrent hub failing within cooldown must NOT extend the cooldown timestamp.
+        enc.give_up_hw_decode_at(Some(0), t0 + Duration::from_secs(10));
+        // Stale/wrong encoder index must be ignored while `current` is index 0.
+        enc.give_up_hw_decode_at(Some(1), t0 + Duration::from_secs(15));
+
+        let cmd_during = enc
+            .hevc_command_for_at(
+                Some((430.0, 932.0)),
+                20,
+                false,
+                true,
+                t0 + HW_DECODE_COOLDOWN - Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(cmd_during.label, "VAAPI");
+        assert_eq!(cmd_during.encoder, Some(0));
+        assert!(!cmd_during.hw_decode, "new hub within HW_DECODE_COOLDOWN must skip GPU HEVC decode");
+        assert!(!cmd_during.args.iter().any(|a| a == "-hwaccel"));
+
+        // Exact boundary from original `t0` (NOT refreshed by `t0 + 10s`) restores GPU HEVC decode and clears the slot.
+        let cmd_after =
+            enc.hevc_command_for_at(Some((430.0, 932.0)), 20, false, true, t0 + HW_DECODE_COOLDOWN).unwrap();
+        assert_eq!(cmd_after.label, "VAAPI");
+        assert!(cmd_after.hw_decode, "cooldown must expire at original t0 + HW_DECODE_COOLDOWN");
+        assert!(cmd_after.args.windows(2).any(|w| w == ["-hwaccel", "vaapi"]));
+        assert!(enc.hw_decode_failed_at.lock().unwrap().is_none(), "expired cooldown must clear hw_decode_failed_at");
+
+        // Scoping by encoder: failure recorded on index 0 (VAAPI) must NOT poison index 1 (QSV), and a stale call
+        // from index 0 after moving to index 1 must not clobber QSV's own cooldown.
+        let t1 = t0 + HW_DECODE_COOLDOWN;
+        enc.give_up_hw_decode_at(Some(0), t1);
+        enc.set_current_for_test(1);
+        let qsv_fresh =
+            enc.hevc_command_for_at(Some((430.0, 932.0)), 20, false, true, t1 + Duration::from_secs(5)).unwrap();
+        assert_eq!(qsv_fresh.label, "QSV");
+        assert_eq!(qsv_fresh.encoder, Some(1));
+        assert!(qsv_fresh.hw_decode, "VAAPI hw_decode failure must not poison QSV");
+
+        enc.give_up_hw_decode_at(Some(1), t1 + Duration::from_secs(10));
+        enc.give_up_hw_decode_at(Some(0), t1 + Duration::from_secs(20)); // stale: must be ignored
+        let qsv_degraded =
+            enc.hevc_command_for_at(Some((430.0, 932.0)), 20, false, true, t1 + Duration::from_secs(25)).unwrap();
+        assert_eq!(qsv_degraded.label, "QSV");
+        assert!(!qsv_degraded.hw_decode, "QSV's own hw_decode cooldown must remain active");
+
+        // macOS VideoToolbox stand-in (`encoder == None`) also remembers hw_decode failures across connections.
+        let mac = Encoders::dummy_macos_for_test(true, 0);
+        mac.give_up_hw_decode_at(None, t0);
+        let mac_during = mac
+            .hevc_command_for_at(
+                Some((430.0, 932.0)),
+                20,
+                false,
+                true,
+                t0 + HW_DECODE_COOLDOWN - Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(mac_during.label, "VideoToolbox");
+        assert!(mac_during.stand_in && !mac_during.hw_decode);
+        let mac_after =
+            mac.hevc_command_for_at(Some((430.0, 932.0)), 20, false, true, t0 + HW_DECODE_COOLDOWN).unwrap();
+        assert!(mac_after.stand_in && mac_after.hw_decode);
     }
 
     #[test]

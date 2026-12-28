@@ -263,7 +263,7 @@ impl Daemon {
                 "切换设备：{from_log} → {target_log}（来源：{origin}）",
                 "Switched device: {from_log} -> {target_log} (via {origin})"
             ));
-            self.online(&mut g, &seen, None).await;
+            self.online(&mut g, &seen, None, false).await;
             self.maybe_block_identity(&mut g).await;
             self.describe_lease(&mut g);
             self.publish(&g);
@@ -839,7 +839,7 @@ mod tests {
         });
         let (mut g, paused) = drained.expect("short work drained");
         assert!(d.gate.check_open().is_err());
-        d.online(&mut g, &target, Some(paused)).await;
+        d.online(&mut g, &target, Some(paused), false).await;
         assert_eq!(g.conn.device().unwrap().link(), Link::Usb);
         assert_ne!(d.endpoint_id(), endpoint);
         assert!(d.gate.check_open().is_ok());

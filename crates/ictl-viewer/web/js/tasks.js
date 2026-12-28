@@ -78,7 +78,7 @@ async function runStep(task, spec) {
   await gate(task);
   if (task.recheck) { task.recheck = false; await runStep(task, { thought: tr('你刚才接管过设备，先重新看一下界面再继续。'), tool: 'iphone_screenshot', args: {}, exec: shot }); }
   const step = { n: task.steps.length + 1, thought: spec.thought, tool: spec.tool, args: spec.argsFrom ? spec.argsFrom() : spec.args, status: 'running' };
-  task.steps.push(step); renderTurns(true);
+  task.steps.push(step); renderTurns(true, { task });
   const t0 = performance.now();
   await sleep(spec.think ?? 700);
   await gate(task);
@@ -94,7 +94,7 @@ async function runStep(task, spec) {
   }
   const r = spec.exec() || {};
   step.ms = performance.now() - t0; step.status = r.error ? 'error' : 'ok'; step.result = r.text;
-  renderTurns(true);
+  renderTurns(true, { task });
   if (r.error) throw new Error(r.text);
   await sleep(300);
 }
@@ -161,9 +161,9 @@ function follow(task, id) {
       // 接管时回答不会改变任务状态，步骤结束时也要收起「去确认」。
       if (step.confirm && step.status !== 'waiting') renderRunbar();
       if (d.gesture && !marked.has(d.id)) { marked.add(d.id); const g = d.gesture; drawMark(g.kind, 'ai', { x: g.x, y: g.y }, g.x2 != null ? { x: g.x2, y: g.y2 } : null); }
-      renderTurns(true);
+      renderTurns(true, { task, defer: true });
     });
-    es.addEventListener('note', e => { const d = parse(e); if (!d) return; upsertNote(task, d); renderTurns(true); });
+    es.addEventListener('note', e => { const d = parse(e); if (!d) return; upsertNote(task, d); renderTurns(true, { task, defer: true }); });
     es.addEventListener('confirm', e => { const d = parse(e); if (!d) return; upsertStep(task, { id: d.step, status: 'waiting', confirm: d }); task.status = 'waiting'; renderAll(); scrollConvo(); });
     // a state this page doesn't know (a newer daemon's) is left alone: the task keeps the last one it knows
     es.addEventListener('state', e => { const d = parse(e); if (d && ACTIVE.includes(task.status) && ACTIVE.includes(d.state)) { task.status = d.state; renderAll(); } });
@@ -480,7 +480,7 @@ function turnHtml(t) {
     : `${isExternal(t) ? '' : `<button type="button" class="mini" data-action="rerun" data-id="${id}" data-focus="rerun-${id}" ${busy ? 'disabled' : ''}>${icon('refresh')}<span>${tr('重新执行')}</span></button>`}<button type="button" class="mini danger" data-action="del-ask" data-id="${id}" data-focus="del-${id}" aria-label="${tr('删除这条记录')}" title="${tr('删除这条记录')}">${icon('trash')}<span>${tr('删除')}</span></button>`;
   const answer = !active && t.summary ? `<div class="answer tone-${st.tone}">${icon(st.icon)}<div class="answer-text"><span class="answer-title">${st.label}</span><div class="answer-body">${mdLite(t.summary)}</div></div></div>` : '';
   const toggle = !active && t.steps.length ? `<button type="button" class="toggle-steps" data-action="toggle-steps" data-id="${id}" data-focus="ts-${id}" aria-expanded="${open}" aria-controls="steps-${id}"><span>${open ? tr('收起步骤') : `${tr('查看')} ${stepCount(t)} ${tr('个步骤')}`}</span>${icon('chevron')}</button>` : '';
-  return `<li class="turn">
+  return `<li class="turn" data-task-id="${id}">
     <div class="msg-user">
       ${isExternal(t) ? `<div class="bubble">${esc(t.prompt)}</div>` : `<button type="button" class="bubble" data-action="rerun" data-id="${id}" data-focus="bubble-${id}" title="${busy ? tr('当前任务结束后可以重新执行') : tr('点击重新执行这条指令')}" aria-label="${tr('重新执行：')}${esc(t.prompt)}" ${busy ? 'disabled' : ''}>${esc(t.prompt)}</button>`}
       <div class="msg-meta"><span class="msg-time">${hhmm(new Date(t.startedAt))}</span>${t.apps?.length ? `<span class="msg-scope" title="${esc(tr('任务只在这些 App 里操作：'))}${esc(scopeText(t.apps))}">${icon('grid')}<span class="od-truncate">${esc(tr('只在') + ' ' + scopeText(t.apps))}</span></span>` : ''}${actions}</div>
@@ -491,15 +491,60 @@ function turnHtml(t) {
       ${t.steps.length ? `<ol class="steps" id="steps-${id}" aria-label="${tr('执行步骤')}"${open ? '' : ' hidden'}>${t.steps.map(stepHtml).join('')}</ol>` : ''}
     </div></li>`;
 }
-function renderTurns(follow) {
+let turnsRaf = 0, turnsPendingFollow = false, turnsPendingTask = null, turnsPendingFull = false;
+function clearPendingTurns() {
+  if (turnsRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(turnsRaf);
+  turnsRaf = 0; turnsPendingFollow = false; turnsPendingTask = null; turnsPendingFull = false;
+}
+function updateSingleTurn(task) {
+  if (!task || !turnsEl.children || turnsEl.children.length !== S.tasks.length) return false;
+  const idx = S.tasks.indexOf(task);
+  if (idx < 0) return false;
+  const cur = turnsEl.children[idx];
+  if (!cur || cur.dataset?.taskId !== task.id) return false;
+  const tpl = document.createElement('template');
+  if (!('content' in tpl)) return false;
+  tpl.innerHTML = turnHtml(task);
+  const next = tpl.content.firstElementChild;
+  if (!next) return false;
+  cur.replaceWith(next);
+  if (activeTask()?.pendingControl) $$('.confirm button', next).forEach(b => { b.disabled = true; });
+  return true;
+}
+function flushTurns(follow, task) {
   const sc = $('#agent-scroll'), near = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 120;
   keepFocus(() => {
-    turnsEl.innerHTML = S.tasks.map(turnHtml).join('');
-    if (activeTask()?.pendingControl) $$('.confirm button', turnsEl).forEach(b => { b.disabled = true; });
+    if (!updateSingleTurn(task)) {
+      turnsEl.innerHTML = S.tasks.map(turnHtml).join('');
+      if (activeTask()?.pendingControl) $$('.confirm button', turnsEl).forEach(b => { b.disabled = true; });
+    }
   });
   saveTasks();
   $('#intro').hidden = S.tasks.length > 0;
   if (follow && near) sc.scrollTop = sc.scrollHeight;
+}
+function renderTurns(follow, opts) {
+  const task = opts && opts.task ? opts.task : null;
+  if (opts && opts.defer && typeof requestAnimationFrame === 'function') {
+    turnsPendingFollow = turnsPendingFollow || !!follow;
+    if (!turnsPendingFull) {
+      if (!task) turnsPendingFull = true;
+      else if (turnsPendingTask && turnsPendingTask !== task) turnsPendingFull = true;
+      else turnsPendingTask = task;
+    }
+    if (!turnsRaf) {
+      turnsRaf = requestAnimationFrame(() => {
+        const f = turnsPendingFollow, t = turnsPendingFull ? null : turnsPendingTask;
+        turnsRaf = 0; turnsPendingFollow = false; turnsPendingTask = null; turnsPendingFull = false;
+        flushTurns(f, t);
+      });
+    }
+    return;
+  }
+  const f = follow || turnsPendingFollow;
+  const t = (!turnsPendingFull && task && (!turnsPendingTask || turnsPendingTask === task)) ? task : null;
+  clearPendingTurns();
+  flushTurns(f, t);
 }
 function scrollConvo() { const sc = $('#agent-scroll'); sc.scrollTop = sc.scrollHeight; }
 function renderRunbar() {

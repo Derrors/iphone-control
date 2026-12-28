@@ -31,7 +31,14 @@ impl Daemon {
             timing: ictl_unlock::Timing { wake_settle: NATIVE_WAKE_SETTLE, ..cfg.timing },
         };
         let total_t0 = Instant::now();
-        let mut screen = NativeScreen { d: self, g, pin: RotationPin::default() };
+        let mut screen = NativeScreen {
+            d: self,
+            g,
+            pin: RotationPin::default(),
+            merge_digits: self.cfg.unlock_merge_digits,
+            #[cfg(test)]
+            read_keys_calls: 0,
+        };
         let r = Box::pin(ictl_unlock::ensure_unlocked(&mut screen, &cfg)).await;
         let unlock_ms = total_t0.elapsed().as_millis();
         let hid_still_open = g.session.tunnel.as_ref().is_some_and(ictl_device::Tunnel::hid_open);
@@ -62,6 +69,10 @@ pub(super) struct NativeScreen<'a> {
     pub(super) g: &'a mut Inner,
     /// The rotation the keys of the last read that could give the keypad are in: taps go by it
     pub(super) pin: RotationPin,
+    /// Whether middle passcode digits (`d2..d(len-1)`) are merged into one HID session (`IPHONE_CONTROL_UNLOCK_MERGE_DIGITS`)
+    pub(super) merge_digits: bool,
+    #[cfg(test)]
+    pub(super) read_keys_calls: usize,
 }
 
 /// The lock screen read put in screen points, as taps take them; returns the screen size it is in then.
@@ -216,6 +227,10 @@ impl NativeScreen<'_> {
     /// A read the keypad may come from (`elements`): [`Self::read_turned`], and the rotation taps go
     /// by pinned to it ([`RotationPin`])
     async fn read_keys(&mut self) -> crate::error::Result<(elements::Source, ScreenSize)> {
+        #[cfg(test)]
+        {
+            self.read_keys_calls += 1;
+        }
         let (src, size, rotation) = self.read_turned().await?;
         self.pin.keys_read(rotation);
         Ok((src, size))
@@ -400,5 +415,9 @@ impl Screen for NativeScreen<'_> {
     fn reads_cheaply(&self) -> bool {
         // a read of the lock screen takes about 0.1 s
         true
+    }
+
+    fn merges_leading_digits(&self) -> bool {
+        self.merge_digits
     }
 }

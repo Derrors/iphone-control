@@ -98,6 +98,7 @@ mod tests {
             key_confirm: Duration::from_millis(20),
             unlock_confirm: Duration::from_millis(20),
             poll: Duration::from_millis(1),
+            ..Timing::default()
         };
         // the daemon's layout: the records and the shadow in different directories. Side by side they would be one
         // name on a case-insensitive file system (macOS)

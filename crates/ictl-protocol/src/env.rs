@@ -56,6 +56,9 @@ pub const GUARD_SENSITIVE: &str = "IPHONE_CONTROL_GUARD_SENSITIVE";
 /// text whose characters all have a key there (excluding straight quotes) is typed as keys and read back, falling back
 /// to a paste on composing keyboards or read-back mismatches; unset: all text is pasted
 pub const TYPE_KEYS: &str = "IPHONE_CONTROL_TYPE_KEYS";
+/// `0` (or false/no/off): disable merging confirmation of middle passcode digits (`d2..d(len-1)`) during iOS 27+
+/// native auto-unlock, reverting to digit-by-digit confirmation; enabled by default (WDA never merges)
+pub const UNLOCK_MERGE_DIGITS: &str = "IPHONE_CONTROL_UNLOCK_MERGE_DIGITS";
 pub const OFFLINE_ALERT_MIN: &str = "OFFLINE_ALERT_MIN";
 pub const DATA_DIR: &str = "ICTL_DATA_DIR";
 pub const SOCKET: &str = "ICTL_SOCKET";
@@ -135,6 +138,7 @@ pub const ALL: &[Var] = &[
     var(TAP_KNOWN, Kind::Setting, true),
     var(GUARD_SENSITIVE, Kind::Setting, true),
     var(TYPE_KEYS, Kind::Setting, true),
+    var(UNLOCK_MERGE_DIGITS, Kind::Setting, true),
     var(OFFLINE_ALERT_MIN, Kind::Setting, true),
     var(DATA_DIR, Kind::Setting, true),
     var(SOCKET, Kind::Setting, true),

@@ -4,7 +4,7 @@
 //! 就绪判定 = 本进程持有的 runner 任务还活着 **且** `/status` ready（手机上残留的 WDA 在 runner 退出后还会响应几十秒）。
 //! 启动时还要等新 runner 开始执行测试计划后才问 `/status`：在那之前应答的只可能是残留的旧 WDA。
 //!
-//! 后台启动：守护进程总在后台启动 runner、不持有 XCTest 会话（见 `ictl_device::Tunnel::launch_in_background`），
+//! 后台启动：守护进程总在后台启动 runner、不持有 XCTest 会话（见 `ictl_device::Tunnel::launch_in_background_with_start`），
 //! 这里只用 [`WdaRunner::attach`] 等 `/status` ready。这样的 runner 不随主机进程退出，就绪判定只看 `/status`。
 
 use std::sync::{Arc, Mutex};
@@ -34,7 +34,7 @@ pub const WDA_PORT: u16 = 8100;
 /// to both servers (`FBWebServer`: the HTTP server's interface and the MJPEG socket's local endpoint)
 pub const WDA_BIND_IP: &str = "127.0.0.1";
 
-/// Environment WDA is launched with, in the background (`Tunnel::launch_in_background`) or by XCTest. `address`: what
+/// Environment WDA is launched with, in the background (`Tunnel::launch_in_background_with_start`) or by XCTest. `address`: what
 /// it listens on, HTTP and MJPEG ([`crate::http::DeviceTransport::bind_address`])
 pub fn launch_env(address: &str) -> [(&str, &str); 1] {
     [("USE_IP", address)]
@@ -276,6 +276,19 @@ pub struct WdaRunner {
     _private: (),
 }
 
+/// Polling interval for [`WdaRunner::attach_for_pid`]: fast early polling while a freshly launched or already-running
+/// WDA comes up (100 ms for the first 1 s, 200 ms up to 3 s), then 500 ms steady-state so waiting for an automation
+/// passcode prompt does not spin unnecessarily.
+fn attach_poll_delay(elapsed: Duration) -> Duration {
+    if elapsed < Duration::from_secs(1) {
+        Duration::from_millis(100)
+    } else if elapsed < Duration::from_secs(3) {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_millis(500)
+    }
+}
+
 impl WdaRunner {
     /// 启动 runner 并等到 `/status` ready。`bundle_id` 是签名后带团队 ID 的 xctrunner Bundle ID。
     #[cfg(feature = "debug-cmds")]
@@ -412,7 +425,8 @@ impl WdaRunner {
         let watching = log.is_some();
         let progress = Arc::new(Mutex::new(Progress::default()));
         let _watcher = log.map(|l| watch_automation(l, progress.clone(), expected_pid));
-        let mut deadline = tokio::time::Instant::now() + timeout;
+        let started = tokio::time::Instant::now();
+        let mut deadline = started + timeout;
         let mut announced = false;
         loop {
             let (wait, failed) = {
@@ -446,7 +460,8 @@ impl WdaRunner {
                 let runner = Self { _private: () };
                 return Ok((runner, client, status));
             }
-            if tokio::time::Instant::now() >= deadline {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
                 if wait.is_some() {
                     return Err(WdaError::NeedsAutomationPin);
                 }
@@ -464,7 +479,9 @@ impl WdaRunner {
                     )
                 }));
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            let delay =
+                attach_poll_delay(now.saturating_duration_since(started)).min(deadline.saturating_duration_since(now));
+            tokio::time::sleep(delay).await;
         }
     }
 
@@ -601,5 +618,54 @@ mod tests {
         // PID-less failure still reports Failed regardless of expected_pid
         let generic = "Failed to enable Automation Mode: Error Domain=x Code=1";
         assert_eq!(testmanagerd_signal_for_pid(generic, Some(4000)), Some(AutomationSignal::Failed));
+    }
+
+    #[test]
+    fn attach_poll_delay_ramps_from_100ms_to_200ms_to_500ms() {
+        assert_eq!(attach_poll_delay(Duration::ZERO), Duration::from_millis(100));
+        assert_eq!(attach_poll_delay(Duration::from_millis(999)), Duration::from_millis(100));
+        assert_eq!(attach_poll_delay(Duration::from_secs(1)), Duration::from_millis(200));
+        assert_eq!(attach_poll_delay(Duration::from_millis(2999)), Duration::from_millis(200));
+        assert_eq!(attach_poll_delay(Duration::from_secs(3)), Duration::from_millis(500));
+        assert_eq!(attach_poll_delay(Duration::from_secs(60)), Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn attach_for_pid_fast_early_poll_detects_ready_without_500ms_wait() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut count = 0u32;
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 1024];
+                if sock.read(&mut buf).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                count += 1;
+                let body = if count == 1 { r#"{"value":{"ready":false}}"# } else { r#"{"value":{"ready":true}}"# };
+                let resp =
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(resp.as_bytes()).await;
+                if count >= 2 {
+                    break;
+                }
+            }
+        });
+
+        let t0 = std::time::Instant::now();
+        let transport = DeviceTransport::for_test_tcp(addr);
+        let (_runner, _client, status) =
+            WdaRunner::attach_for_pid(transport, Duration::from_secs(3), None, Some(123)).await.unwrap();
+        let elapsed = t0.elapsed();
+        server.await.unwrap();
+
+        assert_eq!(status["value"]["ready"], true);
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "early poll backoff should detect ready on 2nd poll (~100 ms), not wait 500 ms (took {elapsed:?})"
+        );
     }
 }

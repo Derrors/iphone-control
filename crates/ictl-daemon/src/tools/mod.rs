@@ -296,7 +296,8 @@ impl Daemon {
     pub(crate) async fn screen(&self, g: &mut Inner) -> crate::error::Result<ScreenSize> {
         let native = match self.route(g) {
             Route::Wda { client: w, then } => {
-                if let Ok(s) = w.screen_size().await {
+                // Boxed to keep `screen -> screen_size` out of `reopen<F>`'s inline layout depth on Windows.
+                if let Ok(s) = Box::pin(w.screen_size()).await {
                     return Ok(s);
                 }
                 then == After::Native
@@ -674,7 +675,7 @@ impl Daemon {
     /// refresh (`allow_size_refresh = false`), while preserving `DISPLAY_SAMPLE_GRACE` (`gesture_start = false`).
     /// Reuses the sampled `(size, rotation)` directly and falls back to [`Self::screen`] only when either is missing.
     async fn wda_screenshot_screen(&self, g: &mut Inner) -> crate::error::Result<ScreenSize> {
-        let (size, rotation, _) = self.sample_display_with(g, false, false).await;
+        let (size, rotation, _) = self.sample_display_with(g, false, false, false).await;
         match size.zip(rotation) {
             Some((s, r)) => Ok(r.orient(s)),
             None => self.screen(g).await,

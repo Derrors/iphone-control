@@ -170,6 +170,13 @@ async def default_steps(r: Runner, d: dev.Device):
         r.fail("iphone_list_elements", f"Spotlight search field doesn't hold {word!r}: {dev.spotlight_queries(field)!r}")
     await r.step("iphone_wait_for", {"text": word, "timeout": 5}, has=[dev.APPEARED])
     await r.step("iphone_screenshot", image=[d.w, d.h])
+    # iOS 27 can retain the previous query but show no results when the next run pastes
+    # the same word. Recheck before clearing only our test input. scenarios.py typing
+    # deliberately keeps the previous query to cover repeated input (#143).
+    if d.native and dev.spotlight_has_test_query(field, word):
+        current = await r.step("iphone_list_elements", {"filter": "SearchField"})
+        if dev.spotlight_has_test_query(current, word):
+            await r.step("iphone_type_text", {"text": "", "replace": True})
     await r.step("iphone_press_button", {"button": "home"})
     await r.step("iphone_status", has=[dev.SPRINGBOARD])
 

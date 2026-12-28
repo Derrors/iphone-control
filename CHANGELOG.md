@@ -12,6 +12,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### New
 
+- Limit `iphone_tap_element` and `iphone_wait_for` to a row, dialog or other container with `within` and `within_kind`. Update the daemon before using these options (#476).
 - Programs that show the phone in a window can now pass on what you type key by key, shortcuts included, through the control socket's new `keys` request (iOS 27 and later) (#433).
 - Click the picture on the control page (or the keyboard pill below it) to type directly onto the phone with your computer's keyboard — including shortcuts (Ctrl maps to Command off a Mac), AltGr/dead keys/ISO layouts, and pasting your computer's clipboard with Ctrl/Cmd+V (iOS 27 and later) (#440, #462).
 

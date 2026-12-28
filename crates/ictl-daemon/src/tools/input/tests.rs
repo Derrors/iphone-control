@@ -29,7 +29,8 @@ async fn rest_from(first: f64, ys: &[Option<f64>]) -> (usize, Option<i64>) {
         n += 1;
         reads.next().flatten().map(settings_at)
     })
-    .await;
+    .await
+    .unwrap();
     (n, target_place(&tree, elements::Selector::text("隐私与安全"), 0).map(|(c, _)| c.1))
 }
 
@@ -1159,4 +1160,122 @@ async fn join_native_context_runs_tunnel_pid_and_lockdown_rotation_concurrently(
         })
         .await;
     assert_eq!((pid2, rot2), (None, Some(Rotation::Portrait)));
+}
+
+#[test]
+fn describe_selector_and_reachable_support_within_and_within_kind() {
+    let sel = crate::protocol::ElementSelector {
+        kind: Some("Button".into()),
+        within: Some("Alice".into()),
+        within_kind: Some("Cell".into()),
+        ..Default::default()
+    };
+    assert_eq!(describe_selector("Delete", &sel), "\"Delete\", kind=Button, within=\"Alice\", within_kind=Cell");
+    let xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="430" height="932">
+        <XCUIElementTypeTable type="XCUIElementTypeTable" x="0" y="100" width="430" height="600">
+            <XCUIElementTypeCell type="XCUIElementTypeCell" x="0" y="100" width="430" height="60">
+                <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Bob" x="20" y="120" width="100" height="20"/>
+                <XCUIElementTypeButton type="XCUIElementTypeButton" label="Delete" x="340" y="110" width="70" height="40"/>
+            </XCUIElementTypeCell>
+        </XCUIElementTypeTable>
+    </XCUIElementTypeApplication>"#;
+    let tree = elements::parse_tree(xml, ScreenSize { width: 430.0, height: 932.0 });
+    // Bob's row does not satisfy within="Alice", so scroll search keeps scrolling instead of stopping on Bob
+    assert!(!reachable(&tree, ui_selector("Delete", &sel), 0));
+    assert!(!reachable_exact(&tree, ui_selector("Delete", &sel), 0));
+    let bob_sel = crate::protocol::ElementSelector { within: Some("Bob".into()), ..Default::default() };
+    assert!(reachable(&tree, ui_selector("Delete", &bob_sel), 0));
+    assert!(reachable_exact(&tree, ui_selector("Delete", &bob_sel), 0));
+}
+
+fn scoped_delete_tree(kind: &str, title: &str) -> Tree {
+    let xml = format!(
+        r#"<Application x="0" y="0" width="430" height="932">
+        <{kind} x="20" y="200" width="390" height="80">
+            <StaticText label="{title}" x="40" y="215" width="180" height="30"/>
+            <Button label="永久删除" x="300" y="210" width="90" height="40"/>
+        </{kind}>
+    </Application>"#
+    );
+    elements::parse_tree(&xml, ScreenSize { width: 430.0, height: 932.0 })
+}
+
+#[test]
+fn scroll_continues_past_partial_scope_even_with_an_exact_button_or_kind_only() {
+    for text in ["永久删除", ""] {
+        let sel = elements::Selector { text, kind: Some("Button"), within: Some("Alice"), ..Default::default() };
+        let partial = scoped_delete_tree("Cell", "Alice Chen");
+        assert!(reachable(&partial, sel, 0));
+        assert!(!reachable_exact(&partial, sel, 0));
+        assert!(reachable_exact(&scoped_delete_tree("Cell", "Alice"), sel, 0));
+        assert!(!reachable(&partial, elements::Selector { mode: elements::MatchMode::Exact, ..sel }, 0));
+    }
+}
+
+#[test]
+fn sensitive_approval_is_bound_to_the_actual_row_or_dialog() {
+    for kind in ["Cell", "Alert"] {
+        let ask = |title: &str| {
+            let tree = scoped_delete_tree(kind, title);
+            let sel = elements::Selector { text: "永久删除", within_kind: Some(kind), ..Default::default() };
+            let e = tree.find_matching(sel)[0];
+            let scope = tree.matched_scope(sel, e).unwrap();
+            tap_element_sensitive_ask(&tree, e, 345.0, 230.0, "永久删除", Some(&scope)).unwrap()
+        };
+        let before = ask("Alice");
+        assert!(before.detail.contains("Alice"));
+        assert_eq!(before.fingerprint, ask("Alice").fingerprint);
+        assert_ne!(before.fingerprint, ask("Bob").fingerprint);
+    }
+}
+
+#[tokio::test]
+async fn scoped_rest_requires_a_fresh_read_of_the_same_row() {
+    let sel = elements::Selector { text: "永久删除", within_kind: Some("Cell"), ..Default::default() };
+    let pace = (Duration::ZERO, Duration::from_secs(1));
+    for title in [None, Some("Bob"), Some("Alice")] {
+        let tree = target_at_rest(scoped_delete_tree("Cell", "Alice"), (sel, 0), pace, async || {
+            title.map(|t| scoped_delete_tree("Cell", t))
+        })
+        .await;
+        assert_eq!(tree.is_some(), title == Some("Alice"));
+    }
+}
+
+/// After a scroll, a scoped target takes a fresh full read of the same row: the button alone looks the same in a
+/// reused cell whose title changed, and a failed read must not fall back to the tree from before
+#[tokio::test]
+async fn a_scoped_target_never_settles_without_a_fresh_read_of_its_row() {
+    let sel = elements::Selector { within: Some("Alice"), ..elements::Selector::text("永久删除") };
+    let pace = (Duration::from_millis(1), Duration::from_millis(300));
+    let screen = ax_screen_with_rows(50, &[(50, 11, "永久删除", Some((300.0, 210.0, 90.0, 40.0)))]);
+    let tree = scoped_delete_tree("Cell", "Alice");
+    assert!(single_rest_target(&tree, &screen, elements::Selector::text("永久删除"), 0).is_some());
+    assert!(single_rest_target(&tree, &screen, sel, 0).is_none(), "the button alone doesn't tell whose row it is");
+
+    let by_kind = elements::Selector { within: None, within_kind: Some("Cell"), ..sel };
+    for (sel, reads, ready) in [
+        (sel, &[Some("Alice")][..], true),
+        (sel, &[None], false),
+        (by_kind, &[Some("Alice")], true),
+        // read while the row was changing, then as it was
+        (by_kind, &[Some("Bob"), Some("Alice")], true),
+        (by_kind, &[Some("Bob"), Some("Bob"), None], false),
+        (by_kind, &[None], false),
+    ] {
+        let mut ops = MockScrollSettleOps {
+            probe_result: SingleProbe::AtRest,
+            overlay_result: None,
+            full_reads: reads.iter().map(|t| t.map(|t| scoped_delete_tree("Cell", t))).collect(),
+            events: Vec::new(),
+        };
+        let out =
+            settle_scrolled_target(scoped_delete_tree("Cell", "Alice"), false, false, (sel, 0), pace, &mut ops).await;
+        match out {
+            ScrollSettleOutcome::Ready { verify_foreground, .. } => assert!(ready && !verify_foreground, "{reads:?}"),
+            ScrollSettleOutcome::ScopeUnverified => assert!(!ready, "{reads:?}"),
+            other => panic!("{reads:?}: {other:?}"),
+        }
+        assert_eq!(ops.events, vec!["read_full_tree"; reads.len()], "{reads:?}");
+    }
 }

@@ -12,34 +12,41 @@ const TARGET_REST_GAP: Duration = Duration::from_millis(250);
 /// 最多等这么久让它停在原处；到时照样点最后一次读到的位置
 const TARGET_REST_MAX: Duration = Duration::from_millis(2000);
 
-/// 要点的那个匹配（按 [`elements::find_matching`] 的第 `index` 个）在哪里：中心和大小
+/// 要点的那个匹配（按 [`Tree::find_matching`] 的第 `index` 个）在哪里：中心和大小
 pub(super) fn target_place(tree: &Tree, sel: elements::Selector<'_>, index: usize) -> Option<((i64, i64), (i64, i64))> {
-    elements::find_matching(&tree.elements, sel).get(index).map(|e| (e.center, e.size))
+    tree.find_matching(sel).get(index).map(|e| (e.center, e.size))
 }
 
 /// 边滑边找停下时用的是 [`STILL_TOLERANCE`]（两次读之间动了不超过 3 点就算停了），列表减速的尾巴还在挪的时候也算；
 /// 这时点下去只让列表停住，点不到要点的那个，却照样报「已点击」（真机 iOS 27.2.1，设置里带 scroll 点「隐私与安全」：
 /// 6 次只进去 1 次；先停 2 秒再点 4 次进去 3 次）。所以点之前再读（`read`，隔 `gap`，用的是 [`TARGET_REST_GAP`]），
 /// 直到它连着两次在同一个地方，最多 `max`（[`TARGET_REST_MAX`]）；返回最后读到的树。读失败了、它不见了就不再等，
-/// 用手上最新的那棵
+/// 普通定位用手上最新的那棵。限定容器时，必须复核到同一作用域：对不上就在 `max` 内再读，读失败、一直对不上或仍在移动则放弃。
 pub(super) async fn target_at_rest(
     mut tree: Tree,
     (sel, index): (elements::Selector<'_>, usize),
     (gap, max): (Duration, Duration),
     mut read: impl AsyncFnMut() -> Option<Tree>,
-) -> Tree {
+) -> Option<Tree> {
     let t0 = Instant::now();
+    let scope = |tree: &Tree| {
+        let e = *tree.find_matching(sel).get(index)?;
+        tree.matched_scope(sel, e).map(|s| s.identity)
+    };
+    let expected = if sel.has_scope() { scope(&tree) } else { None };
     while t0.elapsed() < max {
         let Some(was) = target_place(&tree, sel, index) else { break };
         tokio::time::sleep(gap).await;
-        let Some(next) = read().await else { break };
-        let still = target_place(&next, sel, index) == Some(was);
-        tree = next;
-        if still {
-            break;
+        let Some(next) = read().await else { return (!sel.has_scope()).then_some(tree) };
+        let now = target_place(&next, sel, index);
+        // another row, or this one read while it was changing: only a read that shows the same row again will do
+        let same_row = !sel.has_scope() || (expected.is_some() && scope(&next) == expected);
+        if (now == Some(was) && same_row) || now.is_none() {
+            return Some(next);
         }
+        tree = next;
     }
-    tree
+    expected.is_none().then_some(tree)
 }
 
 /// 边滑边找时算找到了：有匹配，而且要点的那个没有被整个盖住（停在底部工具栏、悬浮栏下面的还要再滑一下）。
@@ -51,13 +58,13 @@ fn reachable_in(tree: &Tree, matches: &[&elements::Element], index: usize) -> bo
     }
 }
 
-/// 有能点到的匹配，按 [`elements::find_matching`]：没有文字完全相同的就算包含它的
+/// 有能点到的匹配，按 [`Tree::find_matching`]：没有文字完全相同的就算包含它的
 pub(in crate::tools) fn reachable(tree: &Tree, sel: elements::Selector<'_>, index: usize) -> bool {
-    reachable_in(tree, &elements::find_matching(&tree.elements, sel), index)
+    reachable_in(tree, &tree.find_matching(sel), index)
 }
 
 /// 有能点到的、文字（标签或名字）完全相同的匹配。边滑边找只在这时停下：当前屏只有包含它的（找「App」时的
-/// 「Apple账户」）不算，要找的多半在后面；当 `mode == Contains` 或 `text` 为空时任意匹配即停
+/// 「Apple账户」）不算，要找的多半在后面。即使目标文字允许任意匹配，作用域也要完全相同才停。
 pub(in crate::tools) fn reachable_exact(tree: &Tree, sel: elements::Selector<'_>, index: usize) -> bool {
     let exact_sel = match sel.mode {
         elements::MatchMode::Contains => sel,
@@ -65,7 +72,7 @@ pub(in crate::tools) fn reachable_exact(tree: &Tree, sel: elements::Selector<'_>
             elements::Selector { mode: elements::MatchMode::Exact, ..sel }
         }
     };
-    reachable_in(tree, &elements::find_matching(&tree.elements, exact_sel), index)
+    tree.exact_scope(sel) && reachable_in(tree, &tree.find_matching(exact_sel), index)
 }
 
 /// 边滑边找的一次滑动：屏幕正中，竖着滑 35% 屏高（前后两屏有重叠，不会漏过一行）。`down` 看下面的内容，手指往上
@@ -161,6 +168,9 @@ pub(super) enum ScrollSettleOutcome {
     MovedUnreadable(crate::error::Error),
     /// SpringBoard overlays could not be attached and fallback `read_full_tree` also failed.
     OverlaysUnavailable(crate::error::Error),
+    /// The selector names a container (`within` / `within_kind`) and no fresh full read confirmed the target still
+    /// sits in the same one: a reused list cell keeps its button while its title changes, so nothing is tapped.
+    ScopeUnverified,
 }
 
 /// Injectable I/O operations for [`settle_scrolled_target`] so production code and unit tests share one state machine.
@@ -172,14 +182,18 @@ pub(super) trait ScrollSettleOps {
 
 /// Resolves the target element `(sel, index)` in `tree` to its native `(ElementRef, expected_name)` from `screen.app`,
 /// only when the element belongs to the frontmost app process itself (`object.pid == screen.app_pid`, guaranteeing its
-/// frame is in screen coordinates rather than relative to a remote host) and has a frame.
+/// frame is in screen coordinates rather than relative to a remote host) and has a frame. Never for a scoped selector:
+/// the button alone can't tell whose row it is in, so the whole tree has to be read again.
 pub(super) fn single_rest_target(
     tree: &Tree,
     screen: &ictl_device::ax::AxScreen,
     sel: elements::Selector<'_>,
     index: usize,
 ) -> Option<(ictl_ax::node::ElementRef, String)> {
-    let e = elements::find_matching(&tree.elements, sel).get(index).copied()?;
+    if sel.has_scope() {
+        return None;
+    }
+    let e = tree.find_matching(sel).get(index).copied()?;
     let refs = ictl_ax::node::element_refs(&screen.app);
     let k = ref_of(tree, e, &refs)?;
     if k.object.pid != screen.app_pid || k.frame.is_none() {
@@ -227,10 +241,12 @@ pub(super) async fn settle_scrolled_target<Ops: ScrollSettleOps>(
                             if !still {
                                 let remaining = max.saturating_sub(t0.elapsed());
                                 if !remaining.is_zero() {
-                                    tree = target_at_rest(tree, (sel, index), (gap, remaining), async || {
+                                    let rested = target_at_rest(tree, (sel, index), (gap, remaining), async || {
                                         ops.read_full_tree().await.ok()
                                     })
                                     .await;
+                                    let Some(rested) = rested else { return ScrollSettleOutcome::ScopeUnverified };
+                                    tree = rested;
                                 }
                             }
                         }
@@ -244,7 +260,7 @@ pub(super) async fn settle_scrolled_target<Ops: ScrollSettleOps>(
                 }
             }
         } else {
-            tree = target_at_rest(tree, (sel, index), (gap, max), async || match ops.read_full_tree().await {
+            let rested = target_at_rest(tree, (sel, index), (gap, max), async || match ops.read_full_tree().await {
                 Ok(next) => {
                     full_tree_read = true;
                     Some(next)
@@ -255,6 +271,8 @@ pub(super) async fn settle_scrolled_target<Ops: ScrollSettleOps>(
                 }
             })
             .await;
+            let Some(rested) = rested else { return ScrollSettleOutcome::ScopeUnverified };
+            tree = rested;
             if full_tree_read {
                 has_overlays = true;
             }
@@ -387,6 +405,8 @@ impl Daemon {
         self.ensure_unlocked(g).await.map_err(Error::preflight)?;
         let sel = ui_selector(text, selector);
         let target_desc = describe_selector(text, selector);
+        // The anchor can change while the target alone still looks identical.
+        let max_age = if sel.has_scope() { Duration::ZERO } else { max_age };
         // `IPHONE_CONTROL_TAP_KNOWN`: a target the last read had, checked alone and on top, is tapped by that read
         let known = if scroll.is_none() && max_age.is_zero() { self.known_target(g, sel, index).await } else { None };
         let by_known = known.is_some();
@@ -400,7 +420,12 @@ impl Daemon {
         let mut back = 0;
         let mut at_end = false;
         let mut last_screen: Option<ictl_device::ax::AxScreen> = None;
-        if let Some(s) = scroll {
+        // The user just approved a target this search had stopped at. If it is still on this fresh read, searching for
+        // a better match again would scroll it away and ask about it once more; the approval check below still
+        // compares it with what was approved.
+        let approved_here =
+            matches!(&sensitive_guard, TapSensitive::Check { approved: Some(_), .. }) && reachable(&tree, sel, index);
+        if let Some(s) = scroll.filter(|_| !approved_here) {
             let failed_scroll = |e: Error, completed: u32| {
                 let message = ictl_l10n::trf!(
                     "查找目标时滚动失败（此前已完成 {completed} 次滑动），尚未点击目标；请查看屏幕：{e}",
@@ -482,6 +507,16 @@ impl Daemon {
                 ScrollSettleOutcome::OverlaysUnavailable(e) => {
                     return Err(Error::preflight(e));
                 }
+                ScrollSettleOutcome::ScopeUnverified => {
+                    return Ok(TapResult::Done((
+                        ictl_l10n::tr!(
+                            "无法复核滚动后的目标容器，没有点击",
+                            "Could not recheck the scoped target after scrolling, not tapped"
+                        )
+                        .to_owned(),
+                        true,
+                    )));
+                }
             }
         }
         let searched = match (scrolled, at_end, back) {
@@ -493,20 +528,21 @@ impl Daemon {
             (n, true, 0) => ictl_l10n::trf!("(滑了 {n} 次,已到尽头)", " (scrolled {n} times, reached the end)"),
             (n, false, 0) => ictl_l10n::trf!("(滑了 {n} 次)", " (scrolled {n} times)"),
         };
-        // 边滑边找了、最后点的却不是文字完全相同的：明说，Agent 看得出这和它要找的不一样
-        let partial_only = scroll.is_some()
-            && sel.mode == elements::MatchMode::Auto
-            && !text.is_empty()
-            && !reachable_exact(&tree, sel, index);
         // 点之前刚读的树就是操作前的界面（比操作开始前记下的更新）
         // (not the last read a known target is tapped by: what was seen since the last action stays the screen before)
         if !by_known {
             g.cache.before_action = Some(std::mem::take(&mut g.cache.seen));
         }
-        let matches = elements::find_matching(&tree.elements, sel);
+        let matches = tree.find_matching(sel);
         if matches.is_empty() {
             let limited = self.snapshot_note(g, &tree);
-            let hint = if scroll.is_some() {
+            let hint = if tree.scope_unsure(sel, false) {
+                ictl_l10n::tr!(
+                    ";同一行有匹配的元素,但分不清它属不属于指定的容器,没有点击;请改用 id 或 within_kind 限定,或截图后按坐标点",
+                    "; a matching element is on the same line, but whether it belongs to that container is unclear, so nothing was tapped: narrow it with id or within_kind, or tap by coordinates from a screenshot"
+                )
+                .to_owned()
+            } else if scroll.is_some() {
                 String::new()
             } else {
                 ictl_l10n::tr!(
@@ -543,6 +579,18 @@ impl Daemon {
             )));
         }
         let e = matches[index];
+        let scope = tree.matched_scope(sel, e);
+        if sel.has_scope() && scope.is_none() {
+            return Ok(TapResult::Done((
+                ictl_l10n::tr!("无法复核目标容器，没有点击", "Could not recheck the scope, not tapped").to_owned(),
+                true,
+            )));
+        }
+        let partial_only = scroll.is_some()
+            && sel.mode == elements::MatchMode::Auto
+            && !text.is_empty()
+            && e.label != text
+            && e.name != text;
         // 中心被悬浮栏、键盘、浮层之类盖住时，点上去会落在盖着的东西上
         let ((x, y), moved) = match tree.tap_point(e) {
             TapPoint::Center(p) => (p, String::new()),
@@ -578,7 +626,17 @@ impl Daemon {
         let permit = match sensitive_guard {
             TapSensitive::Exempt(permit) => permit,
             TapSensitive::Check { pending, approved } => {
-                match tap_element_sensitive_ask(&tree, e, x, y, &target_desc) {
+                match tap_element_sensitive_ask(&tree, e, x, y, &target_desc, scope.as_ref()) {
+                    None if approved.is_some() && sel.has_scope() => {
+                        return Ok(TapResult::Done((
+                            ictl_l10n::tr!(
+                                "确认期间目标已变化，没有点击",
+                                "Target changed during confirmation, not tapped"
+                            )
+                            .to_owned(),
+                            true,
+                        )));
+                    }
                     None => pending.allow_clean(),
                     Some(ask) => match approved.and_then(|a| a.verify(&ask.fingerprint).ok()) {
                         Some(permit) => permit,
@@ -598,11 +656,15 @@ impl Daemon {
         {
             g.cache.typing_into = Some((Instant::now(), k.object));
         }
-        let note = if matches.len() > 1 {
+        let mut note = if matches.len() > 1 {
             ictl_l10n::trf!("(共匹配 {} 个,点的是第 {index} 个)", " ({} matches, tapped number {index})", matches.len())
         } else {
             String::new()
         };
+        if let Some(scope) = scope.filter(|s| s.partial) {
+            let title = scope.description;
+            note.push_str(&ictl_l10n::trf!("（容器为部分匹配「{title}」）", " (partial scope match “{title}”)"));
+        }
         let found = match (scrolled, partial_only) {
             (0, false) => String::new(),
             (0, true) => {
@@ -646,7 +708,9 @@ impl Daemon {
     /// The target is the one the selector picked in that read: an element of the same text that appeared since
     /// isn't seen (the caller planned its taps on the screen it was shown)
     async fn known_target(&self, g: &mut Inner, sel: elements::Selector<'_>, index: usize) -> Option<Tree> {
-        if !self.cfg.tap_known || !matches!(self.route(g), Route::Native) {
+        // Scoped selectors (`within` / `within_kind`) must re-read the live screen so a reused list cell
+        // whose label changed since the previous read can't pass a single-element check on its button alone.
+        if !self.cfg.tap_known || !matches!(self.route(g), Route::Native) || sel.has_scope() {
             return None;
         }
         let (k, (x, y)) = {
@@ -654,7 +718,7 @@ impl Daemon {
             if read.at.elapsed() > KNOWN_READ_MAX || read.tree.app_pid != Some(read.pid) {
                 return None;
             }
-            let e = elements::find_matching(&read.tree.elements, sel).get(index).copied()?;
+            let e = read.tree.find_matching(sel).get(index).copied()?;
             // one whose centre is covered is tapped elsewhere, by what a read says covers it
             let TapPoint::Center(p) = read.tree.tap_point(e) else { return None };
             (ref_of(&read.tree, e, &read.refs)?, p)

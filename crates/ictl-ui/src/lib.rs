@@ -31,7 +31,8 @@ pub use lock::{
 };
 pub use parse::{parse, parse_tree};
 pub use query::{
-    MatchMode, Selector, element_at, elements_at, filter, find, find_matching, find_shown, find_shown_matching,
+    MatchMode, MatchedScope, Selector, element_at, elements_at, filter, find, find_matching, find_shown,
+    find_shown_matching,
 };
 
 use std::sync::LazyLock;
@@ -115,6 +116,11 @@ pub struct Element {
     pub visible: Rect,
     /// 在整棵树里的先后序号：(自己, 最后一个后代)。后出现的画在上层
     span: (usize, usize),
+    parent: usize,
+    /// Only direct siblings under Application can represent a flattened AX container.
+    app_child: bool,
+    /// A field may also publish its current value as a StaticText child.
+    input_echo: bool,
     /// 在哪一层，判断谁能盖住它（见 [`Tree::tap_point`]）
     layer: Layer,
     /// 最近的栏、键盘、弹窗、面板祖先（含自己）的序号；0 = 没有。同一个栏/弹窗里的东西互相不算盖住
@@ -183,6 +189,10 @@ impl IncompleteReason {
 pub struct Tree {
     pub elements: Vec<Element>,
     blockers: Vec<Blocker>,
+    /// Structural nodes, including unlabeled Cell, Alert and TabBar omitted from elements.
+    containers: Vec<Element>,
+    /// Text elided from the public list because a parent already shows it.
+    anchors: Vec<Element>,
     /// 屏幕上有转圈的加载指示（ActivityIndicator，有没有文字都算）
     pub loading: bool,
     /// Some nodes may not have been observed. Missing text on this tree does not prove absence.

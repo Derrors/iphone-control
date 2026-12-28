@@ -334,7 +334,15 @@ fn tap_element_scroll_search_is_optional_and_checked() {
             selector: protocol::ElementSelector::default(),
         }
     );
-    let filtered = req(json!({"text": "搜索", "kind": "Button", "id": "search.go", "match": "exact"})).unwrap();
+    let filtered = req(json!({
+        "text": "搜索",
+        "kind": "Button",
+        "id": "search.go",
+        "match": "exact",
+        "within": " Alice ",
+        "within_kind": " Cell "
+    }))
+    .unwrap();
     assert_eq!(
         filtered,
         Request::TapElement {
@@ -346,9 +354,31 @@ fn tap_element_scroll_search_is_optional_and_checked() {
                 kind: Some("Button".into()),
                 id: Some("search.go".into()),
                 mode: protocol::MatchMode::Exact,
+                within: Some("Alice".into()),
+                within_kind: Some("Cell".into()),
             },
         }
     );
+    assert!(
+        check_args(
+            "iphone_tap_element",
+            &args(json!({"text": "Delete", "within": "Alice", "within_kind": "Cell"})),
+            &[],
+            true
+        )
+        .is_ok()
+    );
+    assert!(
+        check_args(
+            "iphone_wait_for",
+            &args(json!({"text": "Saved", "within": "Profile", "within_kind": "Sheet"})),
+            &[],
+            true
+        )
+        .is_ok()
+    );
+    assert!(req(json!({"text": "x", "within": 123})).is_err());
+    assert!(req(json!({"text": "x", "within_kind": true})).is_err());
     assert!(req(json!({"text": "x", "match": "regex"})).is_err());
     for bad in [
         json!({"text": "x", "scroll": "left"}),
@@ -691,6 +721,14 @@ fn batch_steps_are_checked_before_anything_runs() {
 
 #[test]
 fn reuse_elements_only_affects_tap_element_steps() {
+    let scoped = batch_steps(&args(json!({"reuse_elements": true, "steps": [
+        {"tool":"iphone_tap_element","text":"Delete","within":"Alice"},
+        {"tool":"iphone_tap_element","text":"Cancel","within_kind":"Alert"}
+    ]})))
+    .unwrap();
+    assert!(
+        scoped.iter().all(|step| matches!(step, Step::Request { req: Request::TapElement { max_age_ms: 0, .. }, .. }))
+    );
     let steps = |reuse: bool| {
         batch_steps(&args(json!({"reuse_elements": reuse, "steps": [
             {"tool": "iphone_tap_element", "text": "One"},
@@ -735,6 +773,22 @@ fn wait_for_timeout_is_bounded() {
             text: String::new(),
             timeout_ms: 5000,
             selector: protocol::ElementSelector { id: Some("spinner".into()), ..Default::default() },
+        }
+    );
+    assert_eq!(
+        to_request(
+            "iphone_wait_for",
+            &args(json!({"text": "Saved", "within": "Alice", "within_kind": "Sheet", "timeout": 3}))
+        )
+        .unwrap(),
+        Request::WaitFor {
+            text: "Saved".into(),
+            timeout_ms: 3000,
+            selector: protocol::ElementSelector {
+                within: Some("Alice".into()),
+                within_kind: Some("Sheet".into()),
+                ..Default::default()
+            },
         }
     );
     assert!(to_request("iphone_wait_for", &args(json!({"text": "x", "timeout": 60}))).is_err());
@@ -1355,4 +1409,16 @@ fn requires_session_device_matches_every_pinned_tool() {
     }
     assert!(!requires_session_device(task::CONFIRM_TOOL));
     assert!(!observes_device_tool(task::CONFIRM_TOOL));
+}
+
+#[test]
+fn explicit_invalid_scopes_never_become_global_searches() {
+    for key in ["within", "within_kind"] {
+        for v in [json!("  "), json!(null), json!(true), json!(123)] {
+            let a = args(json!({"text":"Delete", (key):v}));
+            for tool in ["iphone_tap_element", "iphone_wait_for"] {
+                assert!(to_request(tool, &a).is_err());
+            }
+        }
+    }
 }

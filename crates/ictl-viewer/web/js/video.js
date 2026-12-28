@@ -260,10 +260,6 @@ async function startVideo(q, dev) {
     const framer = createVideoFramer();
     const td = new TextDecoder();
     for (;;) {
-      while (V.dec && V.dec.state === 'configured' && V.dec.decodeQueueSize >= DECODE_QUEUE_MAX) {
-        await waitDecodeDrain(V.dec);
-        if (V.ctrl !== ctrl) return;
-      }
       const { value, done } = await rd.read();
       if (V.ctrl !== ctrl) return;
       if (done) return ended();

@@ -136,6 +136,7 @@ mod tests {
             for word in [
                 "iphone-control",
                 "completions",
+                "install-app",
                 "update",
                 "policy",
                 "check",

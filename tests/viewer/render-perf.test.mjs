@@ -588,4 +588,96 @@ test('task SSE step/note bursts coalesce into one rAF and incrementally replace 
   assert.equal(pendingRaf.cleared, true, 'immediate done event cancels queued step rAF');
   assert.equal(active.status, 'success');
   assert.equal(fullHtmlWrites, 1, 'done triggers immediate full render so rerun buttons re-enable');
+
+  // Two distinct tasks dirtied in the same rAF frame fall back to a single full turnsEl.innerHTML render.
+  const rafBeforeMulti = page.timers.length;
+  ctx.renderTurns(false, { defer: true, task: S.tasks[0] });
+  ctx.renderTurns(false, { defer: true, task: S.tasks[1] });
+  const multiRafs = page.timers.slice(rafBeforeMulti).filter(t => t.kind === 'raf');
+  assert.equal(multiRafs.length, 1, 'two distinct task updates in one frame still schedule only one rAF');
+  multiRafs[0].fn();
+  assert.equal(fullHtmlWrites, 2, 'two distinct task updates in one rAF fall back to full turnsEl.innerHTML render');
+});
+
+test('WebCodecs onFrame draws immediately on same-size reconnect (!V.got) and on post-V.got dimension change (resized)', async () => {
+  const html = viewerPage();
+  const src = ['function wdaTurn', 'function panelTurn', 'function dims', 'async function startVideo']
+    .map(name => html.match(new RegExp(`^${name}\\([^]*?^}`, 'm'))[0]).join('\n');
+
+  let out = null;
+  let releaseRead = null;
+  let reads = 0;
+  const drawn = [];
+  const closed = [];
+  const rafs = [];
+  const isoCtx = {
+    V: { ts: 0, bytes: 0, recv: 0, rot: 0, ctrl: null, dec: null, got: false, pending: null, raf: 0 },
+    S: { mode: 'live', stream: 'ok', family: 'iphone', deviceVideo: true, size: { w: 390, h: 844 }, display: { id: 'd', width: 390, height: 844, rotation: 0 } },
+    // Pre-sized canvas from a prior stream before reconnect: resized === false while !V.got === true.
+    cv: { width: 780, height: 1688 },
+    cvx: {
+      save() {}, restore() {}, translate() {}, rotate() {},
+      drawImage(f) { drawn.push({ id: f.id, w: isoCtx.cv.width, h: isoCtx.cv.height }); },
+    },
+    LANG: 'zh', picW: () => isoCtx.cv.width, picH: () => isoCtx.cv.height,
+    refreshFrame() {}, stopVideo() {}, videoEnded() {}, lowBandwidthOn: () => false, loggedOut: () => false,
+    AbortController, TextDecoder, Uint8Array,
+    requestAnimationFrame: fn => { const rec = { fn, cleared: false }; rafs.push(rec); return rafs.length; },
+    cancelAnimationFrame: id => { if (rafs[id - 1]) rafs[id - 1].cleared = true; },
+    createVideoFramer: () => {
+      let sent = false;
+      return {
+        push() {},
+        next: () => sent ? null : (sent = true, { kind: 0, body: new TextEncoder().encode(JSON.stringify({ codec: 'hev1', annexb: true })) }),
+      };
+    },
+    EncodedVideoChunk: class {},
+    VideoDecoder: class {
+      static async isConfigSupported() { return { supported: true }; }
+      constructor({ output }) { out = output; }
+      configure() { this.state = 'configured'; }
+      decode() {}
+    },
+    fetch: async () => ({
+      ok: true,
+      body: {
+        getReader: () => ({
+          read: () => (++reads === 1 ? Promise.resolve({ done: false, value: new Uint8Array(1) }) : new Promise(r => { releaseRead = r; })),
+        }),
+      },
+    }),
+  };
+
+  const { startVideo } = runInNewContext(`${src}\n({ startVideo })`, isoCtx);
+  const running = startVideo('', true);
+  for (let i = 0; i < 10 && !out; i++) await Promise.resolve();
+  assert.ok(out);
+
+  // 1. Same-size reconnect (!V.got === true, resized === false): must draw immediately without queuing rAF.
+  out(makeVideoFrame(780, 1688, 'reconnect-first', closed));
+  assert.equal(isoCtx.V.got, true);
+  assert.equal(rafs.length, 0, 'first frame after same-size reconnect draws immediately (!V.got)');
+  assert.deepEqual(drawn, [{ id: 'reconnect-first', w: 780, h: 1688 }]);
+  assert.deepEqual(closed, ['reconnect-first']);
+
+  // 2. Queue a steady-state same-size pending frame on rAF, then rotate to 90deg (resized === true while V.got === true):
+  //    must cancel pending rAF, close superseded frame, resize canvas, and draw immediately.
+  out(makeVideoFrame(780, 1688, 'steady-pending', closed));
+  assert.equal(rafs.length, 1);
+  assert.equal(drawn.length, 1);
+
+  isoCtx.V.rot = 90;
+  out(makeVideoFrame(780, 1688, 'rotated-resize', closed));
+  assert.equal(rafs[0].cleared, true, 'resize cancels superseded steady-state rAF');
+  assert.equal(rafs.length, 1, 'resize draws immediately instead of queuing another rAF');
+  assert.deepEqual(drawn, [
+    { id: 'reconnect-first', w: 780, h: 1688 },
+    { id: 'rotated-resize', w: 1688, h: 780 },
+  ], 'post-V.got dimension change draws immediately (resized)');
+  assert.deepEqual(closed, ['reconnect-first', 'steady-pending', 'rotated-resize']);
+  assert.equal(isoCtx.V.pending, null);
+  assert.equal(isoCtx.V.raf, 0);
+
+  releaseRead({ done: true });
+  await running;
 });

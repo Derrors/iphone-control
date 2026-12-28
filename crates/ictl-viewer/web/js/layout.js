@@ -209,7 +209,6 @@ function setDevHidden(hidden, moveFocus) {
   try { localStorage.setItem('ictl.devHidden', hidden ? '1' : '0'); } catch { /* 只在本次会话生效 */ }
   $('#dev-toggle').setAttribute('aria-expanded', String(!hidden));
   syncInert(); fitPanes();
-  if (typeof invalidateStageRect === 'function') invalidateStageRect();
   if (!hidden) setDevTab(S.devTab);
   if (moveFocus) (hidden ? $('#dev-toggle') : $(`#tab-${S.devTab}`)).focus();
   show(hidden ? tr('已隐藏设备面板，点右上角「设备面板」可以再打开') : tr('已显示设备面板'));

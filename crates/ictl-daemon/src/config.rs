@@ -68,9 +68,9 @@ pub struct Config {
     /// Native control: the layout text is typed in as keys, read back and pasted if it doesn't show as typed
     /// (`IPHONE_CONTROL_TYPE_KEYS`); None: all text is pasted
     pub type_keys: Option<KeyLayout>,
-    /// Native control: bypass the on-screen keyboard preflight check and fall back to direct HID clipboard paste when
-    /// `remoteAXService` fails or hides the keyboard/focused field (`IPHONE_CONTROL_SKIP_KEYBOARD_CHECK`, off by
-    /// default)
+    /// Native control (iOS 27+): unconditionally skip pre-paste AX keyboard/focus checks, `IPHONE_CONTROL_TYPE_KEYS`,
+    /// and field readback on `type_text` / `replace_text`, sending blind HID paste (or `Cmd+A` + Backspace/paste) with
+    /// bounded SpringBoard "Allow Paste" polling (`IPHONE_CONTROL_SKIP_KEYBOARD_CHECK`, off by default)
     pub skip_keyboard_check: bool,
     /// Native control (iOS 27+): merge confirmation of middle passcode digits (`d2..d(len-1)`) in one HID session
     /// during auto-unlock (`IPHONE_CONTROL_UNLOCK_MERGE_DIGITS`, on by default; never used on WDA)

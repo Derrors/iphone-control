@@ -56,9 +56,10 @@ pub const GUARD_SENSITIVE: &str = "IPHONE_CONTROL_GUARD_SENSITIVE";
 /// text whose characters all have a key there (excluding straight quotes) is typed as keys and read back, falling back
 /// to a paste on composing keyboards or read-back mismatches; unset: all text is pasted
 pub const TYPE_KEYS: &str = "IPHONE_CONTROL_TYPE_KEYS";
-/// `1` (or true/yes/on): under iOS 27+ native control, skip the on-screen keyboard preflight check and fall back to
-/// direct HID clipboard paste (with best-effort "Allow Paste" prompt handling) when `remoteAXService` fails or does
-/// not report an on-screen keyboard / focused text field; off by default
+/// `1` (or true/yes/on): under iOS 27+ native control, unconditionally bypass pre-paste AX keyboard/focus checks,
+/// `IPHONE_CONTROL_TYPE_KEYS`, and field readback on `type_text` / `replace_text`, sending blind HID clipboard paste
+/// (or `Cmd+A` + Backspace/paste) with bounded SpringBoard "Allow Paste" polling; when no prompt is confirmed,
+/// preserves the clipboard for 45 s, omits Return, and sets `Outcome::paste_prompt_unconfirmed`; off by default
 pub const SKIP_KEYBOARD_CHECK: &str = "IPHONE_CONTROL_SKIP_KEYBOARD_CHECK";
 /// `0` (or false/no/off): disable merging confirmation of middle passcode digits (`d2..d(len-1)`) during iOS 27+
 /// native auto-unlock, reverting to digit-by-digit confirmation; enabled by default (WDA never merges)

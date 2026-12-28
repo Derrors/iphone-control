@@ -902,8 +902,10 @@ impl McpServer {
                 self.finish(Err(message), then, false, false, Some(input), target).await
             }
             (Response::Text { text, outcome, .. }, input) if req.is_device_action() => {
-                // 结果里已经说了有弹窗（启动 App 被挡），或守护进程已完成完整弹窗核对且确认无弹窗，就不再查
-                let check = wants_alert_check(&req) && !outcome.is_some_and(|o| o.alert_reported || o.alert_checked);
+                // 结果里已经说了有弹窗（启动 App 被挡）、守护进程已完成完整弹窗核对且确认无弹窗，或盲贴已通过
+                // `paste_prompt_unconfirmed` 告知调用方自行确认，就不再追加阻塞式弹窗检查
+                let check = wants_alert_check(&req)
+                    && !outcome.is_some_and(|o| o.alert_reported || o.alert_checked || o.paste_prompt_unconfirmed);
                 // 按名字没点到东西：界面没动过，不用等它稳定，直接给界面（按名字点击刚读过的树）
                 let settle = !tap_missed(outcome);
                 self.finish(Ok(text), then, check, settle, input, target).await
@@ -1219,8 +1221,9 @@ impl McpServer {
                         return self.finish(Err(lines.join("\n")), then, false, true, None, Some(&target)).await;
                     }
                     Response::Text { text, outcome, .. } => {
-                        check =
-                            wants_alert_check(&req) && !outcome.is_some_and(|o| o.alert_reported || o.alert_checked);
+                        check = wants_alert_check(&req)
+                            && !outcome
+                                .is_some_and(|o| o.alert_reported || o.alert_checked || o.paste_prompt_unconfirmed);
                         lines.push(format!("{n}. {tool} → {text}"));
                     }
                     Response::Image { caption, .. } => lines.push(format!("{n}. {tool} → {caption}")),

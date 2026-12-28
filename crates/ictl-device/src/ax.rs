@@ -507,6 +507,83 @@ impl Tunnel {
         })
     }
 
+    /// Single-shot bounded system-alert read sharing one `budget` deadline across SpringBoard PID lookup, AX session
+    /// connect, frontmost-app lookup, and overlay / SpringBoard walk (used by blind paste prompt checks so a stalled
+    /// `remoteAXService` or crowded SpringBoard cannot exceed `budget`).
+    ///
+    /// Unlike [`Self::ax_system_alert`], does not run a second reconnect walk when SpringBoard reads empty, and
+    /// callers should pair it with `rebuild_on_timeout = false` when `budget < PORT_WAIT` so a tight probe budget
+    /// never triggers a CoreDevice tunnel teardown.
+    pub async fn ax_system_alert_bounded(&mut self, budget: Duration) -> Result<AxScreen> {
+        let deadline = Instant::now() + budget;
+        let mut sb = if let Some(pid) = self.ax_cache.fresh_pid(Instant::now()) {
+            Some(pid)
+        } else if let Some(rem) = remaining_budget(deadline, Instant::now()) {
+            match tokio::time::timeout(rem, self.processes()).await {
+                Ok(Ok(procs)) => self.ax_cache.observe_processes(&procs, Instant::now()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let app = {
+            let s = self.ax_within(deadline).await?;
+            frontmost_until(s, tokio::time::Instant::from_std(deadline)).await?
+        };
+        if sb != Some(app.pid) {
+            let ov = self.ax_overlays_report_until(app.pid, deadline).await;
+            sb = ov.springboard_pid;
+            if !is_springboard_front(sb, app.pid) {
+                let mut screen = AxScreen {
+                    app: Vec::new(),
+                    app_complete: true,
+                    app_cutoff: None,
+                    overlays: Vec::new(),
+                    overlays_complete: true,
+                    overlays_cutoff: None,
+                    app_pid: app.pid,
+                    springboard_front: false,
+                    at: Instant::now(),
+                };
+                screen.apply_overlays(ov);
+                return Ok(screen);
+            }
+        }
+        let Some(walk_rem) = remaining_budget(deadline, Instant::now()) else {
+            return Err(DeviceError::AxUnanswered {
+                why: ictl_l10n::text!("检查粘贴弹窗超时", "timed out checking for paste prompt"),
+                handshake: false,
+            });
+        };
+        let prune = ictl_ax::tree::trait_bit::STATUS_BAR;
+        let (elements, app_cutoff) = {
+            let s = self.ax_within(deadline).await?;
+            s.walk_report(app, WALK_LIMIT, walk_rem, prune).await?
+        };
+        if elements.is_empty() {
+            return Err(if app_cutoff == Some(ictl_ax::WalkCutoff::Timeout) {
+                DeviceError::AxUnanswered {
+                    why: ictl_l10n::text!("检查粘贴弹窗超时", "timed out checking for paste prompt"),
+                    handshake: false,
+                }
+            } else {
+                nothing_read()
+            });
+        }
+        let springboard_front = is_springboard_front(sb, app.pid);
+        Ok(AxScreen {
+            app: elements,
+            app_complete: app_cutoff.is_none(),
+            app_cutoff,
+            overlays: Vec::new(),
+            overlays_complete: true,
+            overlays_cutoff: None,
+            app_pid: app.pid,
+            springboard_front,
+            at: Instant::now(),
+        })
+    }
+
     /// One element as it is now: its attributes asked again in a single request (about 10 ms), nothing under it.
     /// None: the element is gone
     pub async fn ax_element(&mut self, object: ObjectRef, wait: Duration) -> Result<Option<Element>> {
@@ -2599,6 +2676,131 @@ mod wedge_tests {
         tunnel.ax_request_timeout = Duration::from_secs(10);
         assert_eq!(tunnel.ax_walk_budget(), Duration::from_secs(12));
         assert_eq!(tunnel.ax_connect_wait(), Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn ax_system_alert_bounded_caps_connect_and_walk_to_single_budget() {
+        use ictl_ax::{Obj, archive, dtx, session::request};
+        use plist::{Dictionary, Uid, Value};
+        use tokio::io::AsyncWriteExt;
+
+        fn encode_frontmost_reply(obj: ObjectRef) -> Vec<u8> {
+            let mut cls_obj = Dictionary::new();
+            cls_obj.insert("$classname".into(), Value::String("AXPTranslationObject".into()));
+            cls_obj.insert("$classes".into(), Value::Array(vec![Value::String("AXPTranslationObject".into())]));
+            let mut cls_resp = Dictionary::new();
+            cls_resp.insert("$classname".into(), Value::String("AXPTranslatorResponse".into()));
+            cls_resp.insert("$classes".into(), Value::Array(vec![Value::String("AXPTranslatorResponse".into())]));
+
+            let mut trans = Dictionary::new();
+            trans.insert("$class".into(), Value::Uid(Uid::new(4)));
+            trans.insert("isApplicationElement".into(), Value::Boolean(obj.is_app));
+            trans.insert("objectID".into(), Value::Uid(Uid::new(3)));
+            trans.insert("pid".into(), Value::Integer(obj.pid.into()));
+
+            let mut resp = Dictionary::new();
+            resp.insert("$class".into(), Value::Uid(Uid::new(5)));
+            resp.insert("associatedRequestType".into(), Value::Integer(request::FRONTMOST_APP.into()));
+            resp.insert("notification".into(), Value::Integer(0i64.into()));
+            resp.insert("error".into(), Value::Integer(0i64.into()));
+            resp.insert("resultData".into(), Value::Uid(Uid::new(2)));
+
+            let mut top = Dictionary::new();
+            top.insert("root".into(), Value::Uid(Uid::new(1)));
+            let mut arch = Dictionary::new();
+            arch.insert("$version".into(), Value::Integer(100_000u64.into()));
+            arch.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+            arch.insert("$top".into(), Value::Dictionary(top));
+            arch.insert(
+                "$objects".into(),
+                Value::Array(vec![
+                    Value::String("$null".into()),
+                    Value::Dictionary(resp),
+                    Value::Dictionary(trans),
+                    Value::Integer(obj.id.into()),
+                    Value::Dictionary(cls_obj),
+                    Value::Dictionary(cls_resp),
+                ]),
+            );
+            let mut out = Vec::new();
+            Value::Dictionary(arch).to_writer_binary(&mut out).unwrap();
+            out
+        }
+
+        // Helper: AX server that answers handshake + FRONTMOST_APP(pid), then stalls on subsequent requests.
+        async fn tunnel_with_frontmost_then_stall(
+            front_pid: i64,
+            sb_pid: u64,
+        ) -> (Tunnel, tokio::task::JoinHandle<()>) {
+            let (ours, theirs) = tokio::io::duplex(1 << 20);
+            let server = tokio::spawn(async move {
+                let (mut r, mut w) = tokio::io::split(theirs);
+                let mut next_id = 100u32;
+                while let Ok(f) = dtx::read_frame(&mut r).await {
+                    match f.selector().as_deref() {
+                        Some("deviceAPIVersion") => {
+                            let rep = dtx::reply(&f, Some(Value::Integer(7u64.into())));
+                            if w.write_all(&rep).await.is_err() {
+                                return;
+                            }
+                        }
+                        Some("processDataFromHost:") => {
+                            let Some(Obj::Data(inner)) = f.first_arg() else { continue };
+                            let Ok(req) = archive::decode(&inner) else { continue };
+                            if req.field("requestType").and_then(Obj::as_int) == Some(request::FRONTMOST_APP as i128) {
+                                let body = encode_frontmost_reply(ObjectRef { pid: front_pid, id: 1, is_app: true });
+                                let msg = dtx::invocation(
+                                    next_id,
+                                    "processDataFromRemoteDevice:",
+                                    vec![archive::encode_data(&body)],
+                                    false,
+                                );
+                                next_id += 1;
+                                if w.write_all(&msg).await.is_err() {
+                                    return;
+                                }
+                            }
+                            // Deliberately stall all ATTRIBUTES / APP_OBJECT requests.
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let session =
+                ictl_ax::Session::connect(Box::new(ours) as Box<dyn idevice::ReadWrite>, Duration::from_secs(2))
+                    .await
+                    .unwrap();
+            let (mut tunnel, _peer) = Tunnel::for_test_duplex();
+            tunnel.ax = Some(session);
+            let sb = tunnel.ax_cache.observe_processes(
+                &[(sb_pid, "/System/Library/CoreServices/SpringBoard.app/SpringBoard".into())],
+                Instant::now(),
+            );
+            assert_eq!(sb, Some(sb_pid as i64));
+            (tunnel, server)
+        }
+
+        let budget = Duration::from_millis(180);
+
+        // 1. Stalled SpringBoard walk must exit within `budget` (not 4-6 s `WALK_BUDGET`) with `AxUnanswered`.
+        let (mut tunnel, server) = tunnel_with_frontmost_then_stall(99, 99).await;
+        let t0 = Instant::now();
+        let err = tunnel.ax_system_alert_bounded(budget).await.unwrap_err();
+        let took = t0.elapsed();
+        assert!(matches!(err, DeviceError::AxUnanswered { handshake: false, .. }), "{err:?}");
+        assert!(took < Duration::from_millis(900), "bounded SpringBoard walk overran budget: {took:?}");
+        server.abort();
+
+        // 2. Stalled overlay walk (regular app frontmost) must exit within `budget` (not 2 s `OVERLAY_BUDGET`)
+        //    with `overlays_complete == false`.
+        let (mut tunnel, server) = tunnel_with_frontmost_then_stall(42, 99).await;
+        let t0 = Instant::now();
+        let screen = tunnel.ax_system_alert_bounded(budget).await.unwrap();
+        let took = t0.elapsed();
+        assert!(!screen.springboard_front);
+        assert!(!screen.overlays_complete, "timed-out bounded overlay walk must mark overlays incomplete");
+        assert!(took < Duration::from_millis(900), "bounded overlay walk overran budget: {took:?}");
+        server.abort();
     }
 
     /// B1: `Tunnel::ax_element_at` forwards `target_display().await.map(|d| d.id)` to `remoteAXService` `HIT_TEST`

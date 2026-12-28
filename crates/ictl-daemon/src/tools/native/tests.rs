@@ -3721,13 +3721,13 @@ async fn skip_keyboard_check_skips_pre_paste_ax_and_goes_straight_to_blind_paste
     assert!(!ok.contains("[paste_prompt_unconfirmed]"), "{ok}");
 
     //    2d. Late-arriving "Allow Paste" (at 1.4 s, near `BLIND_PROMPT_WAIT`) -> extends deadline to satisfy
-    //        `PROMPT_SHOWN`, taps once, restores pasteboard, and presses Return.
+    //        `PROMPT_SHOWN`, taps once, observes complete cleared overlays, restores pasteboard, and presses Return.
     let mut ops = make_ops(Ok((empty_screen(true), Tree::default())));
     ops.blind_prompt_fn = Box::new(|t| {
         if t >= Duration::from_millis(1400) && t <= Duration::from_millis(2300) {
             Ok(PastePromptCheck { allow: Some((140.0, 520.0)), checked: true, overlays_complete: true })
         } else {
-            Ok(PastePromptCheck { allow: None, checked: true, overlays_complete: false })
+            Ok(PastePromptCheck { allow: None, checked: true, overlays_complete: true })
         }
     });
     let mut outcome = crate::protocol::Outcome { field_verified: Some(false), ..Default::default() };
@@ -3774,6 +3774,61 @@ async fn skip_keyboard_check_skips_pre_paste_ax_and_goes_straight_to_blind_paste
     assert_eq!(ops.return_pressed, 0);
     assert!(outcome.paste_prompt_unconfirmed);
     assert!(!ok.contains("[paste_prompt_unconfirmed]"), "{ok}");
+
+    //    2h. After tapping "Allow Paste", AX fails (`Err`) before confirming the prompt cleared -> must NOT treat the
+    //        tap as confirmed (keep clipboard intact, omit Return, set `paste_prompt_unconfirmed`).
+    let mut ops = make_ops(Ok((empty_screen(true), Tree::default())));
+    ops.blind_prompt_fn = Box::new(|t| {
+        if t <= PROMPT_SHOWN {
+            Ok(PastePromptCheck { allow: Some((140.0, 520.0)), checked: true, overlays_complete: true })
+        } else {
+            Err(AxRetryErr::Op(ictl_device::DeviceError::AxUnanswered {
+                why: "axauditd stalled after tap".into(),
+                handshake: false,
+            }))
+        }
+    });
+    let mut outcome = crate::protocol::Outcome::default();
+    let ok = run_native_type_with("点后失联", true, true, &mut outcome, &mut ops).await.unwrap();
+    assert_eq!(ops.prompt_taps, 1);
+    assert_eq!(ops.restores, 1, "post-tap AX error must not restore/wipe clipboard");
+    assert_eq!(ops.return_pressed, 0, "post-tap AX error must not press Return");
+    assert!(outcome.paste_prompt_unconfirmed, "post-tap AX error must report paste_prompt_unconfirmed");
+    assert!(!ok.contains("pressed Return") && !ok.contains("并按了回车"), "{ok}");
+
+    //    2i. After tapping "Allow Paste", overlays read incomplete (`overlays_complete: false`, `allow: None`) -> must
+    //        NOT treat the tap as confirmed (an unseen prompt may still be up).
+    let mut ops = make_ops(Ok((empty_screen(true), Tree::default())));
+    ops.blind_prompt_fn = Box::new(|t| {
+        if t <= PROMPT_SHOWN {
+            Ok(PastePromptCheck { allow: Some((140.0, 520.0)), checked: true, overlays_complete: true })
+        } else {
+            Ok(PastePromptCheck { allow: None, checked: true, overlays_complete: false })
+        }
+    });
+    let mut outcome = crate::protocol::Outcome::default();
+    let ok = run_native_type_with("覆盖层不全", true, true, &mut outcome, &mut ops).await.unwrap();
+    assert_eq!(ops.prompt_taps, 1);
+    assert_eq!(ops.restores, 1, "post-tap incomplete overlays must not restore/wipe clipboard");
+    assert_eq!(ops.return_pressed, 0, "post-tap incomplete overlays must not press Return");
+    assert!(outcome.paste_prompt_unconfirmed, "post-tap incomplete overlays must report paste_prompt_unconfirmed");
+    assert!(!ok.contains("pressed Return") && !ok.contains("并按了回车"), "{ok}");
+
+    //    2j. Persistent prompt up to `latest` followed by a late AX error at `latest` -> still unconfirmed.
+    let mut ops = make_ops(Ok((empty_screen(true), Tree::default())));
+    ops.blind_prompt_fn = Box::new(|t| {
+        if t < PASTE_WAIT + PASTE_AFTER_ANSWER {
+            Ok(PastePromptCheck { allow: Some((140.0, 520.0)), checked: true, overlays_complete: true })
+        } else {
+            Err(AxRetryErr::Op(ictl_device::DeviceError::Timeout("blind probe timed out".into())))
+        }
+    });
+    let mut outcome = crate::protocol::Outcome::default();
+    let _ = run_native_type_with("上限失联", true, true, &mut outcome, &mut ops).await.unwrap();
+    assert!(ops.prompt_taps >= 1);
+    assert_eq!(ops.restores, 1, "late AX error on stuck prompt must not restore/wipe clipboard");
+    assert_eq!(ops.return_pressed, 0);
+    assert!(outcome.paste_prompt_unconfirmed);
 
     // 3. `Daemon::native_type_keys` skips key-typing and pre-paste AX immediately when `skip_keyboard_check = true`
     //    even if `IPHONE_CONTROL_TYPE_KEYS` is configured and text is pure ASCII.
@@ -3854,4 +3909,56 @@ async fn skip_keyboard_check_skips_pre_paste_ax_and_goes_straight_to_blind_paste
     assert!(zh.contains("允许粘贴") && zh.contains("未按回车") && !zh.contains('['), "{zh}");
     let en = ictl_l10n::with_lang(ictl_l10n::Lang::En, || unconfirmed_paste_note(true));
     assert!(en.contains("Allow Paste") && en.contains("Return not pressed") && !en.contains('['), "{en}");
+}
+
+#[tokio::test]
+async fn run_ax_retry_with_skips_timeout_tunnel_rebuild_when_disabled() {
+    use std::collections::VecDeque;
+
+    struct FakeOps {
+        outcomes: VecDeque<std::result::Result<ictl_device::Result<u32>, ictl_device::DeviceError>>,
+        drops: usize,
+        restarts: usize,
+    }
+
+    impl AxRetryOps<u32> for &mut FakeOps {
+        async fn attempt(
+            &mut self,
+            _confirming: bool,
+        ) -> std::result::Result<ictl_device::Result<u32>, ictl_device::DeviceError> {
+            self.outcomes.pop_front().expect("unexpected extra attempt")
+        }
+
+        fn record_ax_success(&mut self) {}
+
+        async fn drop_tunnel(&mut self) {
+            self.drops += 1;
+        }
+
+        async fn restart_stuck_ax(&mut self, _kind: ictl_device::AxStuckKind, _why: &str) -> bool {
+            self.restarts += 1;
+            true
+        }
+    }
+
+    // 1. Short blind-probe `DeviceError::Timeout` with `rebuild_on_timeout = false` must NOT drop the healthy tunnel.
+    let mut ops = FakeOps {
+        outcomes: VecDeque::from([Ok(Err(ictl_device::DeviceError::Timeout("800ms probe".into())))]),
+        drops: 0,
+        restarts: 0,
+    };
+    let err = run_ax_retry_with(false, false, &mut ops).await.unwrap_err();
+    assert!(matches!(err, AxRetryErr::Op(ictl_device::DeviceError::Timeout(_))), "{err:?}");
+    assert_eq!(ops.drops, 0, "bounded blind probe timeout must never tear down a healthy CoreDevice tunnel");
+    assert_eq!(ops.restarts, 0);
+
+    // 2. Genuine `DeviceError::TunnelClosed` still rebuilds the dead tunnel once even when `rebuild_on_timeout = false`.
+    let mut ops = FakeOps {
+        outcomes: VecDeque::from([Ok(Err(ictl_device::DeviceError::TunnelClosed("dead tunnel".into()))), Ok(Ok(99))]),
+        drops: 0,
+        restarts: 0,
+    };
+    assert_eq!(run_ax_retry_with(false, false, &mut ops).await.unwrap(), 99);
+    assert_eq!(ops.drops, 1, "genuine TunnelClosed must still rebuild once");
+    assert_eq!(ops.restarts, 0);
 }

@@ -383,8 +383,8 @@ const PASTE_POLL: Duration = Duration::from_millis(150);
 /// and `Outcome::paste_prompt_unconfirmed = true` for external confirmation.
 pub(super) const BLIND_PROMPT_WAIT: Duration = Duration::from_millis(1600);
 
-/// Per-call AX wait/connect cap for bounded blind paste prompt checks so a stalled `remoteAXService` handshake
-/// cannot burn the default 8–10 s connect timeout.
+/// Total per-poll AX budget for bounded blind paste prompt checks (covers connect, frontmost lookup, and SpringBoard
+/// / overlay walk without triggering timeout-based CoreDevice tunnel teardown).
 const BLIND_AX_WAIT: Duration = Duration::from_millis(800);
 
 /// Human-facing note appended to `type_text` / `replace_text` responses under `IPHONE_CONTROL_SKIP_KEYBOARD_CHECK`
@@ -1382,7 +1382,7 @@ impl NativePasteOps for DaemonNativeTypeOps<'_> {
     }
 
     async fn paste_prompt_blind(&mut self) -> std::result::Result<PastePromptCheck, super::ax::AxRetryErr> {
-        let s = self.daemon.ax_alert_snapshot_typed(self.g, BLIND_AX_WAIT, Some(BLIND_AX_WAIT), false).await?;
+        let s = self.daemon.ax_alert_snapshot_bounded(self.g, BLIND_AX_WAIT).await?;
         let tree = self.daemon.snapshot_tree(self.g, &s).await.ok();
         let allow = tree.as_ref().and_then(paste_allow);
         let overlays_complete = tree.is_some() && overlays_readable_for_prompt(&s);
@@ -1576,8 +1576,9 @@ pub(super) async fn run_native_paste<Ops: NativePasteOps>(
 /// writes the pasteboard and sends HID `Cmd+V` with zero pre-paste AX, polls SpringBoard overlays via
 /// [`NativePasteOps::paste_prompt_blind`] within [`BLIND_PROMPT_WAIT`] to auto-tap "Allow Paste" if visible,
 /// degrades gracefully if AX fails or the prompt never appears, and restores the pasteboard immediately only when
-/// "Allow Paste" was confirmed (leaving `pending_paste` intact for [`PASTE_RESTORE_AFTER`] otherwise so an external
-/// caller can tap the prompt without losing clipboard contents).
+/// "Allow Paste" was tapped **and** subsequently observed gone on a complete overlay read (leaving `pending_paste`
+/// intact for [`PASTE_RESTORE_AFTER`] otherwise so an external caller can tap the prompt without losing clipboard
+/// contents).
 async fn run_native_paste_blind<Ops: NativePasteOps>(text: &str, ops: &mut Ops) -> crate::error::Result<bool> {
     ops.restore_pasteboard().await;
     ops.send_paste(text).await?;
@@ -1587,19 +1588,21 @@ async fn run_native_paste_blind<Ops: NativePasteOps>(text: &str, ops: &mut Ops) 
         let mut deadline = pasted + BLIND_PROMPT_WAIT;
         let mut answered: Option<Instant> = None;
         let mut seen: Option<Instant> = None;
+        let mut prompt_cleared = false;
         loop {
             let now = ops.now();
-            if answered.is_some_and(|t| now.saturating_duration_since(t) >= PASTE_SAME_SETTLE) {
+            if prompt_cleared && answered.is_some_and(|t| now.saturating_duration_since(t) >= PASTE_SAME_SETTLE) {
                 break Ok(true);
             }
-            let prompt = match ops.paste_prompt_blind().await {
-                Ok(check) => check.allow,
+            let (prompt, overlays_complete) = match ops.paste_prompt_blind().await {
+                Ok(check) => (check.allow, check.overlays_complete),
                 Err(err) => {
                     tracing::debug!("blind paste prompt check failed: {}", err.into_read_error());
-                    None
+                    (None, false)
                 }
             };
             if prompt.is_some() {
+                prompt_cleared = false;
                 if ops.now() >= latest {
                     break Ok(false);
                 }
@@ -1622,13 +1625,17 @@ async fn run_native_paste_blind<Ops: NativePasteOps>(text: &str, ops: &mut Ops) 
                 ops.tap_prompt(x, y).await.map_err(|e| Error::action(Delivery::Sent, FailureStage::Send, e))?;
                 let now = ops.now();
                 answered = Some(now);
+                prompt_cleared = false;
                 deadline = deadline.max((now + PASTE_SAME_SETTLE).min(latest));
                 ops.sleep(Duration::from_millis(300)).await;
                 continue;
             }
+            if answered.is_some() && overlays_complete {
+                prompt_cleared = true;
+            }
             let now = ops.now();
             if now >= deadline {
-                break Ok(answered.is_some());
+                break Ok(answered.is_some() && prompt_cleared);
             }
             ops.sleep(PASTE_POLL.min(deadline - now)).await;
         }

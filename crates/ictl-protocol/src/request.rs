@@ -206,6 +206,14 @@ pub enum Request {
         /// 为 0 时不写进请求，旧版本守护进程照常认（旧守护进程遇到该字段也会忽略并重截）
         #[serde(default, skip_serializing_if = "is_zero_u64")]
         max_age_ms: u64,
+        /// 在截图画幅内部叠加半透明点坐标网格和边缘 `pt` 刻度数字，不改变输出像素尺寸与坐标映射公式。
+        /// 为 false 时不写进请求，旧版本守护进程照常认
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        grid: bool,
+        /// 在截图上标注本会话最近一次成功坐标点击/长按落点（空心红十字，保留中心像素原色）。
+        /// 为 false 时不写进请求，旧版本守护进程照常认
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mark_last_tap: bool,
     },
     ListElements {
         filter: String,
@@ -308,6 +316,12 @@ pub enum Request {
     },
     /// 查屏幕上有没有挡着的系统弹窗：有就返回提醒文字，没有返回空文字。不带 then 的操作做完后调
     AlertCheck,
+    /// 查当前前台 App 的 Bundle ID（在 [`crate::Outcome::foreground_app`] 里），供批量防漂移护栏使用。
+    /// `keep_locked`：手机锁着也不解锁（批量中途核对用）；为 false 时不写进请求
+    ForegroundApp {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_locked: bool,
+    },
     /// 等包含 `text`（或满足 `selector`）的元素出现，最多等 `timeout_ms`（代替 agent 反复截图轮询）
     WaitFor {
         text: String,
@@ -626,6 +640,7 @@ impl Request {
             | Self::ListApps { .. }
             | Self::Settle { .. }
             | Self::AlertCheck
+            | Self::ForegroundApp { .. }
             | Self::WaitFor { .. }
             | Self::WaitForDisappearance { .. }
             | Self::Daemon

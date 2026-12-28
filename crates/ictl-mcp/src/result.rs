@@ -1,8 +1,15 @@
 use super::*;
 
 /// tap_element 的结果是不是「没点到」（没找到、index 超出匹配个数、或整个被别的东西盖住）
-pub fn tap_missed(outcome: Option<protocol::Outcome>) -> bool {
+pub fn tap_missed(outcome: Option<&protocol::Outcome>) -> bool {
     outcome.is_some_and(|o| o.tapped_nothing)
+}
+
+/// [`wants_alert_check`], unless the answer already settles it: it reports the alert itself, the daemon looked and found
+/// none, or a blind paste told the caller to check (`paste_prompt_unconfirmed`)
+pub(crate) fn needs_alert_check(req: &Request, outcome: Option<&protocol::Outcome>) -> bool {
+    wants_alert_check(req)
+        && !outcome.is_some_and(|o| o.alert_reported || o.alert_checked || o.paste_prompt_unconfirmed)
 }
 
 /// 不带 then 的操作做完后要不要查系统弹窗（弹窗挡着时操作都落在弹窗上，WDA 照样报成功）。
@@ -41,6 +48,7 @@ pub fn wants_alert_check(req: &Request) -> bool {
         | Request::ListApps { .. }
         | Request::Settle { .. }
         | Request::AlertCheck
+        | Request::ForegroundApp { .. }
         | Request::WaitFor { .. }
         | Request::WaitForDisappearance { .. }
         | Request::Daemon

@@ -5,6 +5,9 @@ use std::io::Cursor;
 use ictl_types::{ImageGeometry, ImageRegion, ScreenSize};
 use image::{DynamicImage, GenericImageView, codecs::jpeg::JpegEncoder, imageops::FilterType};
 
+mod overlay;
+pub use overlay::OverlayOptions;
+
 /// Opaque decoded screenshot returned by [`decode_with_thumb`] and consumed by [`answer_decoded`],
 /// keeping `image::DynamicImage` private to `ictl-imaging`.
 pub struct DecodedImage(DynamicImage);
@@ -646,7 +649,38 @@ fn thumb_of(img: &DynamicImage) -> Vec<u8> {
     img.resize_exact(THUMB_W, THUMB_H, FilterType::Nearest).into_luma8().into_raw()
 }
 
-fn format_full_screen_result(jpeg: Vec<u8>, w: u32, h: u32, via: &str) -> (Vec<u8>, String, ImageGeometry) {
+/// Encodes the final-size image. Requested guides are drawn on a copy, so callers can pass borrowed views and the
+/// default path stays copy-free and byte-identical.
+fn encode_answer<I>(
+    img: &I,
+    quality: u8,
+    mut caption: String,
+    geometry: ImageGeometry,
+    opts: OverlayOptions,
+) -> Result<(Vec<u8>, String, ImageGeometry), String>
+where
+    I: GenericImageView<Pixel = image::Rgb<u8>>,
+{
+    if opts.is_empty() {
+        return Ok((jpeg_rgb_view(img, quality)?, caption, geometry));
+    }
+    let mut drawn = image::RgbImage::from_fn(img.width(), img.height(), |x, y| img.get_pixel(x, y));
+    let applied = overlay::apply_overlays(&mut drawn, &geometry, opts);
+    if let Some(step) = applied.grid_step {
+        caption.push_str(&ictl_l10n::trf!(";网格步长 {} 点", "; {} pt grid", fmt_g(step)));
+    }
+    if let Some((tx, ty)) = applied.marked_tap {
+        caption.push_str(&ictl_l10n::trf!(";上次落点 ({},{})", "; last tap ({},{})", fmt_g(tx), fmt_g(ty)));
+    }
+    Ok((jpeg_rgb_view(&drawn, quality)?, caption, geometry))
+}
+
+/// `img` is already at its point size
+fn full_screen_answer<I>(img: &I, via: &str, opts: OverlayOptions) -> Result<(Vec<u8>, String, ImageGeometry), String>
+where
+    I: GenericImageView<Pixel = image::Rgb<u8>>,
+{
+    let (w, h) = img.dimensions();
     let geometry = ImageGeometry {
         width: w,
         height: h,
@@ -659,10 +693,20 @@ fn format_full_screen_result(jpeg: Vec<u8>, w: u32, h: u32, via: &str) -> (Vec<u
         "{w}x{h} 点,图像像素即点坐标(经 {via})",
         "{w}x{h} points, image pixels are point coordinates (via {via})"
     );
-    (jpeg, caption, geometry)
+    encode_answer(img, 80, caption, geometry, opts)
 }
 
-fn format_region_result(jpeg: Vec<u8>, pw: u32, ph: u32, p: &ZoomPlan, via: &str) -> (Vec<u8>, String, ImageGeometry) {
+/// `img` is the crop, already at `p.out`; `points` is the whole screen's size
+fn region_answer<I>(
+    img: &I,
+    points: (u32, u32),
+    p: &ZoomPlan,
+    via: &str,
+    opts: OverlayOptions,
+) -> Result<(Vec<u8>, String, ImageGeometry), String>
+where
+    I: GenericImageView<Pixel = image::Rgb<u8>>,
+{
     let (x1, y1, rw, rh) = p.region;
     let (x, y, z) = (fmt_g(x1), fmt_g(y1), fmt_3g(p.zoom));
     let caption = ictl_l10n::trf!(
@@ -674,12 +718,12 @@ fn format_region_result(jpeg: Vec<u8>, pw: u32, ph: u32, p: &ZoomPlan, via: &str
     let geometry = ImageGeometry {
         width: p.out.0,
         height: p.out.1,
-        point_width: f64::from(pw),
-        point_height: f64::from(ph),
+        point_width: f64::from(points.0),
+        point_height: f64::from(points.1),
         region: ImageRegion { x: x1, y: y1, width: rw, height: rh },
         coordinate_scale: p.zoom,
     };
-    (jpeg, caption, geometry)
+    encode_answer(img, 90, caption, geometry, opts)
 }
 
 /// 截图工具的回答（整屏缩放到点尺寸或区域放大）、结构化几何信息和整屏指纹，只解码一次。
@@ -690,6 +734,18 @@ pub fn answer(
     rect: Option<(f64, f64, f64, f64)>,
     via: &str,
 ) -> Result<(Vec<u8>, String, ImageGeometry, Vec<u8>), String> {
+    answer_with_options(png, screen, rect, via, OverlayOptions::default())
+}
+
+/// Like [`answer`], with optional in-image visual guides ([`OverlayOptions`]) drawn inside the existing
+/// output dimensions without altering [`ImageGeometry`] or default output when all options are off.
+pub fn answer_with_options(
+    png: &[u8],
+    screen: ScreenSize,
+    rect: Option<(f64, f64, f64, f64)>,
+    via: &str,
+    opts: OverlayOptions,
+) -> Result<(Vec<u8>, String, ImageGeometry, Vec<u8>), String> {
     if let Some(open) = open_streaming_png(png) {
         let stream = open?;
         match rect {
@@ -699,30 +755,29 @@ pub fn answer(
                     && matches!(stream.color, png::ColorType::Rgb | png::ColorType::Rgba)
                 {
                     let (scaled, thumb) = stream_downscale_box_with_thumb(stream, w, h, scale)?;
-                    let (jpeg, caption, geometry) = format_full_screen_result(jpeg_rgb_view(&scaled, 80)?, w, h, via);
+                    let (jpeg, caption, geometry) = full_screen_answer(&scaled, via, opts)?;
                     return Ok((jpeg, caption, geometry, thumb));
                 }
                 let (img, thumb) = finish_streaming_rgb8(stream, true)?;
-                let (jpeg, caption, geometry) = full_screen_of(&img, screen, via)?;
+                let (jpeg, caption, geometry) = full_screen_of(&img, screen, via, opts)?;
                 return Ok((jpeg, caption, geometry, thumb.expect("requested thumbnail")));
             }
             Some(r) => {
                 let (pw, ph) = oriented(stream.w, stream.h, screen);
                 let p = plan_zoom(stream.w, stream.h, screen, r.0, r.1, r.2, r.3)?;
                 let (crop, thumb) = stream_crop_with_thumb(stream, p.crop)?;
-                let jpeg = if p.out == (p.crop.2, p.crop.3) {
-                    jpeg_rgb_view(&crop, 90)?
+                let (jpeg, caption, geometry) = if p.out == (p.crop.2, p.crop.3) {
+                    region_answer(&crop, (pw, ph), &p, via, opts)?
                 } else {
                     let resized = resize_rgb8_fast(&crop, p.out.0, p.out.1);
-                    jpeg_rgb_view(&resized, 90)?
+                    region_answer(&resized, (pw, ph), &p, via, opts)?
                 };
-                let (jpeg, caption, geometry) = format_region_result(jpeg, pw, ph, &p, via);
                 return Ok((jpeg, caption, geometry, thumb));
             }
         }
     }
     let (img, thumb) = decode_with_thumb_fallback(png)?;
-    let (jpeg, caption, geometry) = answer_decoded(&img, screen, rect, via)?;
+    let (jpeg, caption, geometry) = answer_decoded_with_options(&img, screen, rect, via, opts)?;
     Ok((jpeg, caption, geometry, thumb))
 }
 
@@ -734,17 +789,28 @@ pub fn answer_decoded(
     rect: Option<(f64, f64, f64, f64)>,
     via: &str,
 ) -> Result<(Vec<u8>, String, ImageGeometry), String> {
+    answer_decoded_with_options(img, screen, rect, via, OverlayOptions::default())
+}
+
+/// Like [`answer_decoded`], with optional in-image visual guides ([`OverlayOptions`]).
+pub fn answer_decoded_with_options(
+    img: &DecodedImage,
+    screen: ScreenSize,
+    rect: Option<(f64, f64, f64, f64)>,
+    via: &str,
+    opts: OverlayOptions,
+) -> Result<(Vec<u8>, String, ImageGeometry), String> {
     let img = &img.0;
     match rect {
         None => {
             if matches!(img, DynamicImage::ImageRgb8(_)) {
-                full_screen_of(img, screen, via)
+                full_screen_of(img, screen, via, opts)
             } else {
                 let rgb = DynamicImage::ImageRgb8(img.to_rgb8());
-                full_screen_of(&rgb, screen, via)
+                full_screen_of(&rgb, screen, via, opts)
             }
         }
-        Some(r) => region_of(img, screen, r, via),
+        Some(r) => region_of(img, screen, r, via, opts),
     }
 }
 
@@ -826,7 +892,7 @@ pub fn thumb_motion(a: &[u8], b: &[u8]) -> Motion {
 /// 整屏缩放到点尺寸：图像像素即点坐标。返回 (jpeg, 说明文字)
 #[cfg(test)]
 fn full_screen(png: &[u8], screen: ScreenSize, via: &str) -> Result<(Vec<u8>, String), String> {
-    let (jpeg, caption, _) = full_screen_of(&decode(png)?, screen, via)?;
+    let (jpeg, caption, _) = full_screen_of(&decode(png)?, screen, via, OverlayOptions::default())?;
     Ok((jpeg, caption))
 }
 
@@ -834,23 +900,23 @@ fn full_screen_of(
     img: &DynamicImage,
     screen: ScreenSize,
     via: &str,
+    opts: OverlayOptions,
 ) -> Result<(Vec<u8>, String, ImageGeometry), String> {
     let (w, h) = oriented(img.width(), img.height(), screen);
-    let out = match img {
+    match img {
         DynamicImage::ImageRgb8(rgb) => {
             if rgb.dimensions() == (w, h) {
-                jpeg_rgb_view(rgb, 80)?
+                full_screen_answer(rgb, via, opts)
             } else {
                 let resized = resize_rgb8_fast(rgb, w, h);
-                jpeg_rgb_view(&resized, 80)?
+                full_screen_answer(&resized, via, opts)
             }
         }
         other => {
             let rgb = other.resize_exact(w, h, filter_for((other.width(), other.height()), (w, h))).into_rgb8();
-            jpeg_rgb_view(&rgb, 80)?
+            full_screen_answer(&rgb, via, opts)
         }
-    };
-    Ok(format_full_screen_result(out, w, h, via))
+    }
 }
 
 /// 区域放大的几何计算（纯函数）：裁剪框（原图像素）、输出尺寸、放大倍数、裁剪后的点区域
@@ -911,7 +977,7 @@ fn plan_zoom(
 /// 从原始高清截图裁出一块并放大。返回 (jpeg, 说明文字，含坐标换算式)
 #[cfg(test)]
 fn region(png: &[u8], screen: ScreenSize, rect: (f64, f64, f64, f64), via: &str) -> Result<(Vec<u8>, String), String> {
-    let (jpeg, caption, _) = region_of(&decode(png)?, screen, rect, via)?;
+    let (jpeg, caption, _) = region_of(&decode(png)?, screen, rect, via, OverlayOptions::default())?;
     Ok((jpeg, caption))
 }
 
@@ -920,33 +986,33 @@ fn region_of(
     screen: ScreenSize,
     rect: (f64, f64, f64, f64),
     via: &str,
+    opts: OverlayOptions,
 ) -> Result<(Vec<u8>, String, ImageGeometry), String> {
     let (pw, ph) = oriented(img.width(), img.height(), screen);
     let p = plan_zoom(img.width(), img.height(), screen, rect.0, rect.1, rect.2, rect.3)?;
     let (cx, cy, cw, ch) = p.crop;
-    let out = if let DynamicImage::ImageRgb8(rgb) = img {
+    if let DynamicImage::ImageRgb8(rgb) = img {
         if p.out == (cw, ch) {
             let view = rgb.view(cx, cy, cw, ch);
-            jpeg_rgb_view(&*view, 90)?
+            region_answer(&*view, (pw, ph), &p, via, opts)
         } else if let Some(scale) = exact_box_scale(cw, ch, p.out.0, p.out.1) {
             let resized =
                 downscale_rgb8_box_subrect(rgb.as_raw(), rgb.width() as usize * 3, cx, cy, p.out.0, p.out.1, scale);
-            jpeg_rgb_view(&resized, 90)?
+            region_answer(&resized, (pw, ph), &p, via, opts)
         } else {
             let view = rgb.view(cx, cy, cw, ch);
             let resized = image::imageops::resize(&*view, p.out.0, p.out.1, filter_for((cw, ch), p.out));
-            jpeg_rgb_view(&resized, 90)?
+            region_answer(&resized, (pw, ph), &p, via, opts)
         }
     } else {
         let crop = img.crop_imm(cx, cy, cw, ch).into_rgb8();
         if p.out == (cw, ch) {
-            jpeg_rgb_view(&crop, 90)?
+            region_answer(&crop, (pw, ph), &p, via, opts)
         } else {
             let resized = resize_rgb8_fast(&crop, p.out.0, p.out.1);
-            jpeg_rgb_view(&resized, 90)?
+            region_answer(&resized, (pw, ph), &p, via, opts)
         }
-    };
-    Ok(format_region_result(out, pw, ph, &p, via))
+    }
 }
 
 /// 读取 PNG 尺寸（只读文件头，不解码像素）
@@ -1319,6 +1385,178 @@ mod tests {
             hex(&Sha256::digest(&box_thumb)),
             "b716b7f8879158968fd913934fdbc86f146acc932ada39d60722cf7271c37f92"
         );
+    }
+
+    #[test]
+    fn grid_overlay_preserves_geometry_and_draws_bilingual_caption() {
+        let raw = png(1290, 2796);
+        let (base_j, base_cap, base_geo, _) =
+            ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || answer(&raw, SCREEN, None, "CoreDevice").unwrap());
+        let (grid_j, grid_cap_zh, grid_geo, _) = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+            answer_with_options(&raw, SCREEN, None, "CoreDevice", OverlayOptions { grid: true, last_tap: None })
+                .unwrap()
+        });
+        assert_eq!(grid_geo, base_geo, "grid must not alter ImageGeometry");
+        assert_eq!(jpeg_size(&grid_j), (430, 932), "grid must not alter output dimensions");
+        assert_ne!(grid_j, base_j, "grid must modify pixels");
+        assert_eq!(grid_cap_zh, format!("{base_cap};网格步长 50 点"));
+
+        let (_, grid_cap_en, _, _) = ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
+            answer_with_options(&raw, SCREEN, None, "CoreDevice", OverlayOptions { grid: true, last_tap: None })
+                .unwrap()
+        });
+        assert_eq!(grid_cap_en, "430x932 points, image pixels are point coordinates (via CoreDevice); 50 pt grid");
+
+        // Zoomed region: step adapts to zoom scale and preserves region geometry & pixel size.
+        let rect = Some((100.0, 200.0, 120.0, 120.0));
+        let (reg_base_j, _, reg_base_geo, _) = answer(&raw, SCREEN, rect, "CoreDevice").unwrap();
+        let (reg_grid_j, reg_grid_cap, reg_grid_geo, _) = ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
+            answer_with_options(&raw, SCREEN, rect, "CoreDevice", OverlayOptions { grid: true, last_tap: None })
+                .unwrap()
+        });
+        assert_eq!(reg_grid_geo, reg_base_geo);
+        assert_eq!(jpeg_size(&reg_grid_j), (reg_base_geo.width, reg_base_geo.height));
+        assert_ne!(reg_grid_j, reg_base_j);
+        assert!(reg_grid_cap.ends_with("; 10 pt grid"), "{reg_grid_cap}");
+    }
+
+    #[test]
+    fn a_grid_without_room_for_a_line_is_not_announced() {
+        let geometry = |x, y, side: u32| ImageGeometry {
+            width: side,
+            height: side,
+            point_width: 430.0,
+            point_height: 932.0,
+            region: ImageRegion { x, y, width: f64::from(side), height: f64::from(side) },
+            coordinate_scale: 1.0,
+        };
+        for (what, geo) in [
+            ("between two lines", geometry(101.0, 101.0, 10)),
+            ("two pixels", geometry(0.0, 0.0, 2)),
+            ("x not a number", geometry(f64::NAN, 0.0, 200)),
+            ("y infinite", geometry(0.0, f64::NEG_INFINITY, 200)),
+        ] {
+            let plain = image::RgbImage::from_pixel(geo.width, geo.height, image::Rgb([30, 120, 210]));
+            let mut img = plain.clone();
+            let applied = overlay::apply_overlays(&mut img, &geo, OverlayOptions { grid: true, last_tap: None });
+            assert_eq!(applied.grid_step, None, "{what}");
+            assert_eq!(img, plain, "{what}");
+        }
+    }
+
+    #[test]
+    fn hollow_red_crosshair_preserves_center_pixel_and_respects_region_bounds() {
+        let orig = image::Rgb([30, 120, 210]);
+        let mut rgb = image::RgbImage::from_pixel(430, 932, orig);
+        let geo = ImageGeometry {
+            width: 430,
+            height: 932,
+            point_width: 430.0,
+            point_height: 932.0,
+            region: ImageRegion { x: 0.0, y: 0.0, width: 430.0, height: 932.0 },
+            coordinate_scale: 1.0,
+        };
+
+        // Tap sits directly on a 50pt grid intersection (150, 250): center pixel must STILL keep exact `orig`.
+        let applied =
+            overlay::apply_overlays(&mut rgb, &geo, OverlayOptions { grid: true, last_tap: Some((150.0, 250.0)) });
+        assert_eq!(applied.grid_step, Some(50.0));
+        assert_eq!(applied.marked_tap, Some((150.0, 250.0)));
+        assert_eq!(*rgb.get_pixel(150, 250), orig, "center pixel must remain unmodified");
+
+        // Arms at distance 6 from center must be vivid red.
+        for (px, py) in [(144, 250), (156, 250), (150, 244), (150, 256)] {
+            let p = *rgb.get_pixel(px, py);
+            assert!(p[0] > 220 && p[1] < 50 && p[2] < 50, "arm at ({px},{py}) should be red, got {p:?}");
+        }
+
+        // Without grid, the entire 5x5 hollow interior around (150, 250) stays untouched.
+        let mut rgb_only_tap = image::RgbImage::from_pixel(430, 932, orig);
+        let applied = overlay::apply_overlays(
+            &mut rgb_only_tap,
+            &geo,
+            OverlayOptions { grid: false, last_tap: Some((150.0, 250.0)) },
+        );
+        assert_eq!(applied.grid_step, None);
+        assert_eq!(applied.marked_tap, Some((150.0, 250.0)));
+        for dy in -2..=2i32 {
+            for dx in -2..=2i32 {
+                assert_eq!(
+                    *rgb_only_tap.get_pixel((150 + dx) as u32, (250 + dy) as u32),
+                    orig,
+                    "hollow center ({dx},{dy}) must remain untouched"
+                );
+            }
+        }
+
+        // Region crop: tap outside region is ignored; tap inside region is drawn and noted in caption.
+        let raw = png(1290, 2796);
+        let rect = Some((100.0, 200.0, 100.0, 100.0));
+        let (base_j, base_cap, _, _) =
+            ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || answer(&raw, SCREEN, rect, "WDA").unwrap());
+        let (out_j, out_cap, _, _) = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+            answer_with_options(
+                &raw,
+                SCREEN,
+                rect,
+                "WDA",
+                OverlayOptions { grid: false, last_tap: Some((50.0, 250.0)) },
+            )
+            .unwrap()
+        });
+        assert_eq!(out_j, base_j, "tap outside region must leave image unchanged");
+        assert_eq!(out_cap, base_cap, "tap outside region must leave caption unchanged");
+
+        let (in_j, in_cap_zh, _, _) = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+            answer_with_options(
+                &raw,
+                SCREEN,
+                rect,
+                "WDA",
+                OverlayOptions { grid: false, last_tap: Some((150.0, 250.0)) },
+            )
+            .unwrap()
+        });
+        assert_ne!(in_j, base_j);
+        assert_eq!(in_cap_zh, format!("{base_cap};上次落点 (150,250)"));
+
+        let (_, in_cap_en, _, _) = ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
+            answer_with_options(
+                &raw,
+                SCREEN,
+                rect,
+                "WDA",
+                OverlayOptions { grid: true, last_tap: Some((150.0, 250.0)) },
+            )
+            .unwrap()
+        });
+        assert!(in_cap_en.ends_with("; 10 pt grid; last tap (150,250)"), "{in_cap_en}");
+
+        // Boundary corners (exact region edge) and non-finite coords must never panic.
+        let (_, edge_cap, _, _) = ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
+            answer_with_options(
+                &raw,
+                SCREEN,
+                rect,
+                "WDA",
+                OverlayOptions { grid: false, last_tap: Some((200.0, 300.0)) },
+            )
+            .unwrap()
+        });
+        assert!(edge_cap.ends_with("; last tap (200,300)"), "{edge_cap}");
+
+        let (nan_j, nan_cap, _, _) = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+            answer_with_options(
+                &raw,
+                SCREEN,
+                rect,
+                "WDA",
+                OverlayOptions { grid: false, last_tap: Some((f64::NAN, 250.0)) },
+            )
+            .unwrap()
+        });
+        assert_eq!(nan_j, base_j);
+        assert_eq!(nan_cap, base_cap);
     }
 
     fn encode_png_with(

@@ -233,6 +233,7 @@ impl Daemon {
                 g.cache.unlocked_at = Some(Instant::now());
                 g.cache.elements = None;
                 g.cache.screenshot = None;
+                g.cache.last_tap = None;
                 g.cache.sparse_pid = None;
                 self.log.log(&ictl_l10n::log_trf!(
                     "已自动解锁(用时 {:.1} 秒)",
@@ -682,11 +683,58 @@ impl Daemon {
         }
     }
 
+    /// The bundle ID of the app in front, without unlocking the phone; not knowing it is an error
+    pub(crate) async fn foreground_app_now(&self, g: &mut Inner) -> crate::error::Result<String> {
+        let app = match self.route(g) {
+            Route::Wda { client: w, .. } => w.active_app().await?,
+            Route::Native => Box::pin(self.native_foreground(g)).await?,
+            Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
+        };
+        let app = app.trim();
+        if app.is_empty() {
+            return Err(ictl_l10n::tr!("无法确定当前前台 App", "Can't determine the foreground app").into());
+        }
+        Ok(app.to_owned())
+    }
+
+    /// [`crate::protocol::Request::ForegroundApp`]
+    pub(crate) async fn foreground_app(&self, g: &mut Inner, keep_locked: bool) -> crate::error::Result<String> {
+        if !keep_locked {
+            self.ensure_unlocked(g).await?;
+        }
+        self.foreground_app_now(g).await
+    }
+
+    /// The point to mark for `mark_last_tap`. Called once the picture's size is known: reading that through WDA also
+    /// reads the rotation, natively it doesn't and is done here. Not known: nothing is marked, rather than a wrong spot
+    async fn tap_to_mark(&self, g: &mut Inner, mark_last_tap: bool) -> Option<(f64, f64)> {
+        if !mark_last_tap || g.cache.last_tap.is_none() {
+            return None;
+        }
+        if !matches!(self.route(g), Route::Wda { .. }) {
+            let rotation = self.native_rotation(g).await?;
+            self.observe_rotation(g, rotation, crate::core::RotationSource::SpringBoard).await;
+        }
+        g.cache.last_tap
+    }
+
+    #[cfg(test)]
     pub(crate) async fn screenshot(
         &self,
         g: &mut Inner,
         region: Option<(f64, f64, f64, f64)>,
         max_age: Duration,
+    ) -> crate::error::Result<Response> {
+        self.screenshot_with(g, region, max_age, false, false).await
+    }
+
+    pub(crate) async fn screenshot_with(
+        &self,
+        g: &mut Inner,
+        region: Option<(f64, f64, f64, f64)>,
+        max_age: Duration,
+        grid: bool,
+        mark_last_tap: bool,
     ) -> crate::error::Result<Response> {
         self.ensure_unlocked(g).await?;
         if let Some((shot, age)) = reusable_shot(&g.cache.screenshot, max_age, g.dev.unlocked.is_some()) {
@@ -699,10 +747,11 @@ impl Daemon {
             } else {
                 self.screen(g).await?
             };
+            let overlays = imaging::OverlayOptions { grid, last_tap: self.tap_to_mark(g, mark_last_tap).await };
             let lang = ictl_l10n::lang();
             let processed = Instant::now();
             let (jpeg, caption, geometry) = tokio::task::spawn_blocking(move || {
-                ictl_l10n::with_lang(lang, || imaging::answer_decoded(&img, screen, region, via))
+                ictl_l10n::with_lang(lang, || imaging::answer_decoded_with_options(&img, screen, region, via, overlays))
             })
             .await
             .map_err(|e| ictl_l10n::trf!("图像处理任务异常：{e}", "Image processing task failed: {e}"))??;
@@ -748,13 +797,14 @@ impl Daemon {
                 (png, if after == After::Native { "CoreDevice" } else { "HID" }, screen)
             }
         };
+        let overlays = imaging::OverlayOptions { grid, last_tap: self.tap_to_mark(g, mark_last_tap).await };
         // 解码、缩放、JPEG 编码是 CPU 活（1290×2796），放到阻塞线程，不卡住主循环
         // 说明文字在阻塞线程里生成：带上这个请求的语言
         let lang = ictl_l10n::lang();
         let (png_len, processed) = (png.len(), Instant::now());
         let fetch_ms = processed.duration_since(fetched).as_millis();
         let (jpeg, caption, geometry, thumb) = tokio::task::spawn_blocking(move || {
-            ictl_l10n::with_lang(lang, || imaging::answer(&png, screen, region, via))
+            ictl_l10n::with_lang(lang, || imaging::answer_with_options(&png, screen, region, via, overlays))
         })
         .await
         .map_err(|e| ictl_l10n::trf!("图像处理任务异常：{e}", "Image processing task failed: {e}"))??;
@@ -1025,6 +1075,8 @@ pub(crate) fn video_bitrate(g: &Inner) -> u32 {
     if g.session.low_bandwidth_viewers > 0 { ictl_device::LOW_BANDWIDTH_BITRATE } else { ictl_device::FULL_BITRATE }
 }
 
+#[cfg(test)]
+mod guard_tests;
 #[cfg(test)]
 mod tests {
     use super::input::*;

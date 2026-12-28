@@ -47,9 +47,9 @@ mod wire_lang {
 
 /// Flat call-level metadata carried alongside a [`Request`] on the daemon control socket.
 ///
-/// Field names are the exact wire keys (`cancel_on_close`, `expect_udid`, `expect_view`, `lang`, `task`, `task_step`,
-/// `background`, `watched`, `low_bandwidth`) and serve as the single source of truth for both client encoding and
-/// daemon decoding.
+/// Field names are the exact wire keys (`cancel_on_close`, `expect_udid`, `expect_view`, `expect_app`, `lang`,
+/// `task`, `task_step`, `background`, `watched`, `low_bandwidth`) and serve as the single source of truth for both
+/// client encoding and daemon decoding.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestMeta {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -58,6 +58,10 @@ pub struct RequestMeta {
     pub expect_udid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect_view: Option<String>,
+    /// Expected foreground app bundle ID verified under the daemon's device lock right before dispatching
+    /// (`iphone_batch` with `stop_on_app_change=true`). Omitted from wire when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_app: Option<String>,
     /// Wire language (`"zh"` / `"en"`). Kept as `Option<Lang>` so clients always write `Some(ictl_l10n::lang())`
     /// while older clients omitting `"lang"` (or sending an unrecognized language string) decode to `None`.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "wire_lang")]
@@ -250,25 +254,38 @@ impl<'de> Deserialize<'de> for RequestEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BACKGROUND, CANCEL_ON_CLOSE, EXPECT_UDID, EXPECT_VIEW, LANG, LOW_BANDWIDTH, TASK, TASK_STEP, WATCHED};
+    use crate::{
+        BACKGROUND, CANCEL_ON_CLOSE, EXPECT_APP, EXPECT_UDID, EXPECT_VIEW, LANG, LOW_BANDWIDTH, TASK, TASK_STEP,
+        WATCHED,
+    };
 
-    /// Kills A7: `RawEnvelope` must declare `meta` before `body` so serde's `FlatMapDeserializer` strips all 9
+    /// Kills A7: `RawEnvelope` must declare `meta` before `body` so serde's `FlatMapDeserializer` strips all
     /// metadata keys before collecting the remaining request body keys (preventing metadata from leaking into `body`).
     #[test]
     fn raw_envelope_strips_all_meta_keys_before_body() {
-        let wire = r#"{"op":"tap","x":1.0,"y":2.0,"cancel_on_close":true,"expect_udid":"U1","expect_view":"V1","lang":"en","task":"T1","task_step":7,"background":true,"watched":true,"low_bandwidth":true,"future_key":1}"#;
+        let wire = r#"{"op":"tap","x":1.0,"y":2.0,"cancel_on_close":true,"expect_udid":"U1","expect_view":"V1","expect_app":"com.apple.Preferences","lang":"en","task":"T1","task_step":7,"background":true,"watched":true,"low_bandwidth":true,"future_key":1}"#;
         let raw: RawEnvelope = serde_json::from_str(wire).unwrap();
         assert!(raw.meta.cancel_on_close);
         assert_eq!(raw.meta.expect_udid.as_deref(), Some("U1"));
         assert_eq!(raw.meta.expect_view.as_deref(), Some("V1"));
+        assert_eq!(raw.meta.expect_app.as_deref(), Some("com.apple.Preferences"));
         assert_eq!(raw.meta.lang, Some(ictl_l10n::Lang::En));
         assert_eq!(raw.meta.task.as_deref(), Some("T1"));
         assert_eq!(raw.meta.task_step, Some(7));
         assert!(raw.meta.background && raw.meta.watched && raw.meta.low_bandwidth);
 
-        for meta_key in
-            [CANCEL_ON_CLOSE, EXPECT_UDID, EXPECT_VIEW, LANG, TASK, TASK_STEP, BACKGROUND, WATCHED, LOW_BANDWIDTH]
-        {
+        for meta_key in [
+            CANCEL_ON_CLOSE,
+            EXPECT_UDID,
+            EXPECT_VIEW,
+            EXPECT_APP,
+            LANG,
+            TASK,
+            TASK_STEP,
+            BACKGROUND,
+            WATCHED,
+            LOW_BANDWIDTH,
+        ] {
             assert!(
                 !raw.body.contains_key(meta_key),
                 "metadata key `{meta_key}` leaked into RawEnvelope::body (flatten order swapped?)"

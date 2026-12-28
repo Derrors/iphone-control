@@ -4,19 +4,20 @@ use super::*;
 
 impl Daemon {
     /// `watched`: someone watches the screen ([`ictl_protocol::WATCHED`]), so Home is pressed without first looking for
-    /// an alert in the way; only when it didn't get to the home screen ([`press_home`])
+    /// an alert in the way; only when it didn't get to the home screen ([`press_home`]).
+    /// Returns `(text, alert_reported, app_switch_unconfirmed)`.
     pub(crate) async fn press_button(
         &self,
         g: &mut Inner,
         button: &str,
         watched: bool,
-    ) -> crate::error::Result<(String, bool)> {
+    ) -> crate::error::Result<(String, bool, bool)> {
         let hid_button = Button::parse(button).ok_or(ictl_l10n::tr!(
             "button 只能是 home / volume_up / volume_down / lock",
             "button must be home / volume_up / volume_down / lock"
         ))?;
         let wda_name = match hid_button {
-            Button::Lock => return self.lock_screen(g).await.map(|t| (t, false)),
+            Button::Lock => return self.lock_screen(g).await.map(|t| (t, false, false)),
             Button::Home => "home",
             Button::VolumeUp => "volumeUp",
             Button::VolumeDown => "volumeDown",
@@ -26,6 +27,7 @@ impl Daemon {
         let fallback = match self.route(g) {
             Route::Wda { client: w, then } => {
                 let mut home_worked = None;
+                let mut unconfirmed = false;
                 let r = if hid_button == Button::Home {
                     match press_home(w, xctest_first, !watched).await {
                         Ok(Home::Alert { text, pressed }) => {
@@ -47,9 +49,11 @@ impl Daemon {
                                     ),
                                 },
                                 true,
+                                true,
                             ));
                         }
                         Ok(Home::Pressed(text, worked)) => {
+                            unconfirmed = worked.is_none();
                             home_worked = worked;
                             Ok(text)
                         }
@@ -62,7 +66,7 @@ impl Daemon {
                     self.learn(g, |w| w.home_via_xctest = via_xctest).await;
                 }
                 match r {
-                    Ok(text) => return Ok((text, false)),
+                    Ok(text) => return Ok((text, false, unconfirmed)),
                     Err(WdaError::Unavailable(_)) if then.has_hid() => then,
                     Err(e) => return Err(e.into()),
                 }
@@ -77,7 +81,7 @@ impl Daemon {
             After::None => return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into()),
         }
         self.hid_do(g, |h| Box::pin(h.press(hid_button))).await?;
-        Ok((ictl_l10n::trf!("已按 {button}", "Pressed {button}"), false))
+        Ok((ictl_l10n::trf!("已按 {button}", "Pressed {button}"), false, hid_button == Button::Home))
     }
 
     pub(super) async fn lock_screen(&self, g: &mut Inner) -> crate::error::Result<String> {
@@ -146,6 +150,7 @@ impl Daemon {
     pub(super) fn locked_now(&self, g: &mut Inner) -> crate::error::Result<String> {
         g.dev.last_lock = Some(Instant::now());
         g.cache.unlocked_at = None;
+        g.cache.last_tap = None;
         Ok(ictl_l10n::tr!("已锁屏", "Locked").into())
     }
 }

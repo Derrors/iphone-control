@@ -60,7 +60,7 @@ pub enum Response {
         /// What the text reports, as fields, so clients don't have to read the text (which depends on the
         /// language). Daemons before this field existed don't send it; their text is always Chinese
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        outcome: Option<Outcome>,
+        outcome: Option<Box<Outcome>>,
         /// The same facts as data, for programs such as the control page ([`Data`]): the text is worded for people
         /// and agents, in their language, and may change. Only some requests have it
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,7 +118,7 @@ pub struct ActionFailure {
 }
 
 /// Facts about a [`Response::Text`] that clients act on
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outcome {
     /// `iphone_tap_element` tapped nothing: no match, index out of range, or the element is covered
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -130,6 +130,16 @@ pub struct Outcome {
     /// so MCP can skip a redundant `Request::AlertCheck` round trip
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alert_checked: bool,
+    /// An explicit app-switching action (`LaunchApp`, `OpenUrl`, `PressButton(home)`, `TerminateApp` sent with
+    /// `expect_app`) did not confirm reaching its destination (e.g. blocked by an alert, timed out as slow, or the
+    /// previous app is still in front)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app_switch_unconfirmed: bool,
+    /// The app now in front: what `ForegroundApp` read, or the confirmed destination of an app-switching action
+    /// (`LaunchApp`, `OpenUrl`, `PressButton(home)`, and `TerminateApp` sent with `expect_app`). Omitted when `None`
+    /// for wire compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_app: Option<String>,
     /// Non-empty text input: whether a subsequent field read saw the requested text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_verified: Option<bool>,
@@ -405,11 +415,11 @@ impl Response {
     }
     /// Text with its [`Outcome`] (the daemon answers every text request this way)
     pub fn text_with(s: impl Into<String>, outcome: Outcome) -> Self {
-        Self::Text { text: s.into(), outcome: Some(outcome), data: None, device: None }
+        Self::Text { text: s.into(), outcome: Some(Box::new(outcome)), data: None, device: None }
     }
     /// Text with its [`Outcome`] and the same facts as [`Data`]
     pub fn text_data(s: impl Into<String>, outcome: Outcome, data: Option<Data>) -> Self {
-        Self::Text { text: s.into(), outcome: Some(outcome), data, device: None }
+        Self::Text { text: s.into(), outcome: Some(Box::new(outcome)), data, device: None }
     }
     pub fn image(jpeg_base64: String, caption: String, geometry: Option<ImageGeometry>) -> Self {
         Self::Image { jpeg_base64, caption, geometry: geometry.map(Box::new), device: None }
@@ -471,7 +481,7 @@ impl Response {
                 Delivery::NotSent
             }
             Self::Text { outcome, .. } if matches!(req, Request::ReplaceText { .. }) => {
-                outcome.and_then(|o| o.delivery).unwrap_or(Delivery::Unknown)
+                outcome.as_ref().and_then(|o| o.delivery).unwrap_or(Delivery::Unknown)
             }
             Self::Text { .. } if req.reports_delivery() => Delivery::Sent,
             Self::Error { failure: Some(f), .. } => f.delivery,

@@ -524,7 +524,7 @@ pub(super) fn paste_allow(tree: &Tree) -> Option<(f64, f64)> {
     named.copied().or_else(first).map(|e| (e.center.0 as f64, e.center.1 as f64))
 }
 
-/// Injectable operations for [`run_native_home`] so tests pin every ordering invariant (`close_ax` before Home and
+/// Injectable operations for [`run_native_home_outcome`] so tests pin every ordering invariant (`close_ax` before Home and
 /// before the swipe-up fallback, waiting [`HOME_ANIMATION`] after the leave action returns before any AX poll, and
 /// leaving `HOME_SETTLE` intact).
 pub(super) trait NativeHomeOps: super::LeaveOps {
@@ -536,6 +536,16 @@ pub(super) trait NativeHomeOps: super::LeaveOps {
     fn foreground(&mut self) -> impl std::future::Future<Output = String>;
 }
 
+/// [`run_native_home_outcome`] without its `app_switch_unconfirmed`, for the tests that pin the order of steps.
+#[cfg(test)]
+pub(super) async fn run_native_home<Ops: NativeHomeOps>(
+    watched: bool,
+    ops: Ops,
+) -> crate::error::Result<(String, bool)> {
+    let (text, alert_reported, _) = run_native_home_outcome(watched, ops).await?;
+    Ok((text, alert_reported))
+}
+
 /// Core state machine for [`Daemon::native_home`]:
 /// 1. Check blocking system alerts first when `!watched` (so Home isn't pressed under an alert).
 /// 2. Open the HID session first (case #157: opening an idle HID session takes ~0.6 s and must not consume
@@ -545,10 +555,12 @@ pub(super) trait NativeHomeOps: super::LeaveOps {
 ///    and avoiding a fresh outgoing-app dump while iOS suspends the app, while also leaving `HOME_SETTLE` untouched.
 /// 4. If Home didn't reach SpringBoard, repeat the same `close_ax_and_leave(HOME_ANIMATION)` sequence for the
 ///    bottom-edge swipe-up fallback.
-pub(super) async fn run_native_home<Ops: NativeHomeOps>(
+///
+/// Returns `(text, alert_reported, app_switch_unconfirmed)`.
+pub(super) async fn run_native_home_outcome<Ops: NativeHomeOps>(
     watched: bool,
     mut ops: Ops,
-) -> crate::error::Result<(String, bool)> {
+) -> crate::error::Result<(String, bool, bool)> {
     if !watched && let Some(text) = ops.alert().await? {
         return Ok((
             ictl_l10n::trf!(
@@ -556,6 +568,7 @@ pub(super) async fn run_native_home<Ops: NativeHomeOps>(
                 "{}, pressing Home would have no effect, not pressed; {TAP_ALERT_EN}",
                 blocking(&text)
             ),
+            true,
             true,
         ));
     }
@@ -565,7 +578,7 @@ pub(super) async fn run_native_home<Ops: NativeHomeOps>(
     ops.open_hid().await?;
     super::close_ax_and_leave(HOME_ANIMATION, &mut ops, async |o| o.press_home().await).await?;
     if ops.reached_home().await {
-        return Ok((ictl_l10n::tr!("已按 home", "Pressed home").into(), false));
+        return Ok((ictl_l10n::tr!("已按 home", "Pressed home").into(), false, false));
     }
     super::close_ax_and_leave(HOME_ANIMATION, &mut ops, async |o| o.swipe_up().await).await?;
     if ops.reached_home().await {
@@ -573,7 +586,7 @@ pub(super) async fn run_native_home<Ops: NativeHomeOps>(
             "已按 home(Home 键没反应,改为从屏幕底部上滑)",
             "Pressed home (the key did nothing, swiped up from the bottom edge instead)"
         );
-        return Ok((text.into(), false));
+        return Ok((text.into(), false, false));
     }
     if let Some(text) = ops.alert().await? {
         return Ok((
@@ -583,6 +596,7 @@ pub(super) async fn run_native_home<Ops: NativeHomeOps>(
                 blocking(&text)
             ),
             true,
+            true,
         ));
     }
     let app = ops.foreground().await;
@@ -590,7 +604,7 @@ pub(super) async fn run_native_home<Ops: NativeHomeOps>(
         "已按 home,但前台还是 {app},先截图看看",
         "Pressed home, but the foreground is still {app}; take a screenshot"
     );
-    Ok((text, false))
+    Ok((text, false, true))
 }
 
 struct DaemonNativeHomeOps<'a> {
@@ -641,8 +655,8 @@ impl Daemon {
     /// Home, natively: not pressed under a system alert (it would do nothing), and confirmed by the home screen
     /// coming to the front; when the key does nothing, a swipe up from the bottom edge does it. The bool: the text
     /// reports a system alert ([`crate::protocol::Outcome::alert_reported`])
-    pub(crate) async fn native_home(&self, g: &mut Inner, watched: bool) -> crate::error::Result<(String, bool)> {
-        run_native_home(watched, DaemonNativeHomeOps { daemon: self, g }).await
+    pub(crate) async fn native_home(&self, g: &mut Inner, watched: bool) -> crate::error::Result<(String, bool, bool)> {
+        run_native_home_outcome(watched, DaemonNativeHomeOps { daemon: self, g }).await
     }
 
     /// Whether the home screen comes to the front within [`HOME_SETTLE`]

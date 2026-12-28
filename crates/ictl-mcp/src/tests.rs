@@ -775,8 +775,8 @@ fn reuse_elements_only_affects_tap_element_steps() {
 #[test]
 fn missed_tap_is_read_from_outcome() {
     let missed = protocol::Outcome { tapped_nothing: true, ..Default::default() };
-    assert!(tap_missed(Some(missed)));
-    assert!(!tap_missed(Some(protocol::Outcome::default())));
+    assert!(tap_missed(Some(&missed)));
+    assert!(!tap_missed(Some(&protocol::Outcome::default())));
     assert!(!tap_missed(None));
 }
 
@@ -872,12 +872,36 @@ fn wrong_typed_parameters_are_errors_not_defaults() {
 fn screenshot_region_needs_all_four() {
     assert_eq!(
         to_request("iphone_screenshot", &Map::new()).unwrap(),
-        Request::Screenshot { region: None, max_age_ms: 0 }
+        Request::Screenshot { region: None, max_age_ms: 0, grid: false, mark_last_tap: false }
     );
     assert_eq!(
         to_request("iphone_screenshot", &args(json!({"x": 0, "y": 55, "width": 430, "height": 40}))).unwrap(),
-        Request::Screenshot { region: Some((0.0, 55.0, 430.0, 40.0)), max_age_ms: 0 }
+        Request::Screenshot {
+            region: Some((0.0, 55.0, 430.0, 40.0)),
+            max_age_ms: 0,
+            grid: false,
+            mark_last_tap: false
+        }
     );
+    assert_eq!(
+        to_request("iphone_screenshot", &args(json!({"grid": true, "mark_last_tap": true}))).unwrap(),
+        Request::Screenshot { region: None, max_age_ms: 0, grid: true, mark_last_tap: true }
+    );
+    assert_eq!(
+        to_request(
+            "iphone_screenshot",
+            &args(json!({"x": 10, "y": 20, "width": 100, "height": 80, "grid": true, "mark_last_tap": false}))
+        )
+        .unwrap(),
+        Request::Screenshot {
+            region: Some((10.0, 20.0, 100.0, 80.0)),
+            max_age_ms: 0,
+            grid: true,
+            mark_last_tap: false
+        }
+    );
+    assert!(to_request("iphone_screenshot", &args(json!({"grid": "maybe"}))).is_err());
+    assert!(to_request("iphone_screenshot", &args(json!({"mark_last_tap": 1}))).is_err());
     assert_eq!(
         ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
             to_request("iphone_screenshot", &args(json!({"x": 10, "y": 10}))).unwrap_err()
@@ -1153,12 +1177,12 @@ async fn alert_checked_outcome_skips_redundant_alert_check_in_single_and_batch_c
         // 6. iphone_batch ending with type_text (paste_prompt_unconfirmed=true) -> NO trailing alert_check
         let exchanges = [
             ("daemon", snap()),
-            ("launch_app", Response::text_with("Launched A", checked)),
+            ("launch_app", Response::text_with("Launched A", checked.clone())),
             ("daemon", snap()),
-            ("launch_app", Response::text_with("Launched B", unchecked)),
+            ("launch_app", Response::text_with("Launched B", unchecked.clone())),
             ("alert_check", Response::text("")),
             ("daemon", snap()),
-            ("open_url", Response::text_with("Opened URL", checked)),
+            ("open_url", Response::text_with("Opened URL", checked.clone())),
             ("daemon", snap()),
             ("launch_app", Response::text_with("Batch launched A", checked)),
             ("daemon", snap()),
@@ -1471,6 +1495,350 @@ fn requires_session_device_matches_every_pinned_tool() {
     }
     assert!(!requires_session_device(task::CONFIRM_TOOL));
     assert!(!observes_device_tool(task::CONFIRM_TOOL));
+}
+
+#[test]
+fn batch_rejects_one_gesture_combined_with_stop_on_app_change() {
+    let err = batch_steps(&args(json!({
+        "one_gesture": true,
+        "stop_on_app_change": true,
+        "steps": [
+            {"tool": "iphone_tap", "x": 10, "y": 20},
+            {"tool": "iphone_tap", "x": 30, "y": 40}
+        ]
+    })))
+    .unwrap_err();
+    assert!(err.contains("one_gesture") && err.contains("stop_on_app_change"), "{err}");
+}
+
+fn in_front(app: &str) -> Response {
+    Response::text_with(
+        format!("Foreground app: {app}"),
+        protocol::Outcome { foreground_app: Some(app.into()), ..Default::default() },
+    )
+}
+
+/// Runs one guarded batch against a daemon that expects exactly these requests, in order: the operation, the
+/// `expect_app` it carries, and the answer. Returns whether it failed, its text, and the requests as sent
+async fn guarded_batch(steps: Value, script: Vec<(&str, Option<&str>, Response)>) -> (bool, String, Vec<Value>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = dir.path().join("guard.sock");
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+    let server = McpServer::new(socket, false, None);
+    let daemon = async {
+        let device = Response::text(json!({"device": {"udid": "A"}, "endpoint_id": "usb:1"}).to_string());
+        let mut sent = Vec::new();
+        for (op, expect_app, reply) in std::iter::once(("daemon", None, device)).chain(script) {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let inner = if req["op"] == protocol::ON_ENDPOINT { req["request"].clone() } else { req.clone() };
+            assert_eq!(inner["op"], op, "{req}");
+            assert_eq!(req.get(protocol::EXPECT_APP).and_then(Value::as_str), expect_app, "{req}");
+            sent.push(inner);
+            peer.write_all(format!("{}\n", json!(reply)).as_bytes()).await.unwrap();
+        }
+        sent
+    };
+    let client = async {
+        let params = CallToolRequestParams::new("iphone_batch")
+            .with_arguments(args(json!({"stop_on_app_change": true, "steps": steps})));
+        let CallToolResponse::Complete(res) = server.call_tool_inner(params).await.unwrap() else { panic!() };
+        (res.is_error == Some(true), res.content[0].as_text().unwrap().text.clone())
+    };
+    let (sent, (failed, text)) =
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
+    (failed, text, sent)
+}
+
+/// The app is looked at before a wait too, without unlocking a phone that locked itself meanwhile; and the answer
+/// keeps the daemon's word that it unlocked the phone at the start
+#[tokio::test]
+async fn a_guarded_wait_looks_without_unlocking_and_stops_when_the_app_changed() {
+    let unlocked = Response::text_with(
+        "Foreground app: A (the phone was locked and was unlocked first, which took 7.1 s)",
+        protocol::Outcome { foreground_app: Some("A".into()), ..Default::default() },
+    );
+    let (failed, text, sent) = guarded_batch(
+        json!([
+            {"tool": "iphone_tap", "x": 1, "y": 1},
+            {"tool": "wait", "seconds": 0.01},
+            {"tool": "wait", "seconds": 0.01},
+            {"tool": "iphone_tap", "x": 2, "y": 2}
+        ]),
+        vec![
+            ("foreground_app", None, unlocked),
+            ("tap", Some("A"), Response::text("Tapped")),
+            ("foreground_app", None, in_front("A")),
+            ("foreground_app", None, in_front("B")),
+            ("alert_check", None, Response::text("")),
+        ],
+    )
+    .await;
+    assert!(failed, "{text}");
+    assert!(text.contains("7.1 s") && text.contains("2. wait") && !text.contains("3. wait"), "{text}");
+    assert!(sent[1].get("keep_locked").is_none(), "the start may unlock: {}", sent[1]);
+    assert!([3, 4].iter().all(|&i| sent[i]["keep_locked"] == true), "{sent:?}");
+}
+
+/// After ending an app the batch goes on in the one the daemon saw come to the front; it doesn't look by itself, when
+/// the phone may still name the app that ended
+#[tokio::test]
+async fn a_guarded_batch_goes_on_in_the_app_left_after_quitting_one() {
+    let quit = Response::text_with(
+        "Terminated A",
+        protocol::Outcome { foreground_app: Some("com.apple.springboard".into()), ..Default::default() },
+    );
+    let (failed, text, _) = guarded_batch(
+        json!([
+            {"tool": "iphone_terminate_app", "app": "A"},
+            {"tool": "wait", "seconds": 0.01},
+            {"tool": "iphone_tap", "x": 1, "y": 1}
+        ]),
+        vec![
+            ("foreground_app", None, in_front("A")),
+            ("terminate_app", Some("A"), quit),
+            ("tap", Some("com.apple.springboard"), Response::text("Tapped")),
+            ("alert_check", None, Response::text("")),
+        ],
+    )
+    .await;
+    assert!(!failed, "{text}");
+}
+
+/// Stopped at a launch that never came to the front: an alert may be why, and nobody has looked for one yet
+#[tokio::test]
+async fn a_guarded_batch_stopped_at_a_slow_launch_still_reports_an_alert() {
+    let slow = Response::text_with(
+        "Launched A, but it didn't come to the foreground",
+        protocol::Outcome { app_switch_unconfirmed: true, ..Default::default() },
+    );
+    let (failed, text, _) = guarded_batch(
+        json!([{"tool": "iphone_launch_app", "app": "A"}, {"tool": "iphone_tap", "x": 1, "y": 1}]),
+        vec![
+            ("foreground_app", None, in_front("com.apple.springboard")),
+            ("launch_app", None, slow),
+            ("alert_check", None, Response::text("\nAn alert is in the way")),
+        ],
+    )
+    .await;
+    assert!(failed && text.contains("An alert is in the way"), "{text}");
+}
+
+#[tokio::test]
+async fn batch_stop_on_app_change_aborts_on_unexpected_switch_and_attaches_then() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = _dir.path().join("batch-guard.sock");
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+    let server = McpServer::new(socket, false, None);
+
+    let daemon = async {
+        // Expected exchange: daemon snapshot -> baseline foreground_app ->
+        // step 1 tap (with expect_app=Preferences) ->
+        // step 2 tap (with expect_app=Preferences, refused under lock because Safari is front!) ->
+        // settle -> screenshot (step 3 NEVER sent!)
+        let script: [(&str, Option<&str>, Response); 6] = [
+            ("daemon", None, Response::text(json!({"device":{"udid":"A"},"endpoint_id":"usb:1"}).to_string())),
+            ("foreground_app", None, in_front("com.apple.Preferences")),
+            ("tap", Some("com.apple.Preferences"), Response::text("Tapped (100,200)")),
+            (
+                "tap",
+                Some("com.apple.Preferences"),
+                Response::error(
+                    "Foreground app changed to com.apple.mobilesafari (was com.apple.Preferences); action not sent",
+                )
+                .with_failure(Delivery::NotSent, FailureStage::Preflight),
+            ),
+            ("settle", None, Response::text("Settled")),
+            ("screenshot", None, Response::image("AAAA".into(), "430x932 points".into(), None)),
+        ];
+        for (expected_op, expected_app, reply) in script {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let op = if req["op"] == "daemon" {
+                req["op"].as_str().unwrap()
+            } else {
+                assert_eq!(req["op"], protocol::ON_ENDPOINT);
+                req["request"]["op"].as_str().unwrap()
+            };
+            assert_eq!(op, expected_op, "unexpected request order: {req}");
+            assert_eq!(req.get(protocol::EXPECT_APP).and_then(Value::as_str), expected_app, "{req}");
+            peer.write_all(format!("{}\n", json!(reply)).as_bytes()).await.unwrap();
+        }
+    };
+
+    let client = async {
+        let params = CallToolRequestParams::new("iphone_batch").with_arguments(args(json!({
+            "stop_on_app_change": true,
+            "then": "screenshot",
+            "steps": [
+                {"tool": "iphone_tap", "x": 100, "y": 200},
+                {"tool": "iphone_tap", "x": 120, "y": 240},
+                {"tool": "iphone_type_text", "text": "never-typed"}
+            ]
+        })));
+        let CallToolResponse::Complete(res) = server.call_tool_inner(params).await.unwrap() else { panic!() };
+        assert_eq!(res.is_error, Some(true));
+        let first_text = res.content[0].as_text().unwrap().text.as_str();
+        assert!(first_text.contains("com.apple.mobilesafari"), "{first_text}");
+        assert!(first_text.contains("com.apple.Preferences"), "{first_text}");
+        assert!(res.content.iter().any(|c| c.as_image().is_some()), "then=screenshot should attach image");
+    };
+
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
+}
+
+#[tokio::test]
+async fn batch_stop_on_app_change_refreshes_baseline_after_explicit_app_switch() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = _dir.path().join("batch-refresh.sock");
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+    let server = McpServer::new(socket, false, None);
+
+    let daemon = async {
+        // Flow:
+        // 1. daemon snapshot
+        // 2. initial baseline: SpringBoard
+        // 3. step 1: launch_app("Settings") -> returns confirmed outcome.foreground_app = Preferences (0 extra RTT!)
+        // 4. step 2: tap(100, 200) with expect_app=Preferences
+        // 5. step 3: press_button("home") with expect_app=Preferences -> returns confirmed outcome.foreground_app = SpringBoard
+        // 6. step 4: wait(0.01) (skips redundant pre-wait query; clears skip flag)
+        // 7. step 5: tap(50, 50) with expect_app=SpringBoard (checked under lock after wait)
+        // 8. alert_check (for trailing tap)
+        let launched = Response::text_with(
+            "Launched com.apple.Preferences",
+            protocol::Outcome { foreground_app: Some("com.apple.Preferences".into()), ..Default::default() },
+        );
+        let homed = Response::text_with(
+            "Pressed home",
+            protocol::Outcome { foreground_app: Some("com.apple.springboard".into()), ..Default::default() },
+        );
+        let script: [(&str, Option<&str>, Response); 7] = [
+            ("daemon", None, Response::text(json!({"device":{"udid":"A"},"endpoint_id":"usb:1"}).to_string())),
+            ("foreground_app", None, in_front("com.apple.springboard")),
+            ("launch_app", None, launched),
+            ("tap", Some("com.apple.Preferences"), Response::text("Tapped (100,200)")),
+            ("press_button", Some("com.apple.Preferences"), homed),
+            ("tap", Some("com.apple.springboard"), Response::text("Tapped (50,50)")),
+            ("alert_check", None, Response::text("")),
+        ];
+        for (expected_op, expected_app, reply) in script {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let op = if req["op"] == "daemon" {
+                req["op"].as_str().unwrap()
+            } else {
+                assert_eq!(req["op"], protocol::ON_ENDPOINT);
+                req["request"]["op"].as_str().unwrap()
+            };
+            assert_eq!(op, expected_op, "unexpected request: {req}");
+            assert_eq!(req.get(protocol::EXPECT_APP).and_then(Value::as_str), expected_app, "{req}");
+            peer.write_all(format!("{}\n", json!(reply)).as_bytes()).await.unwrap();
+        }
+    };
+
+    let client = async {
+        let params = CallToolRequestParams::new("iphone_batch").with_arguments(args(json!({
+            "stop_on_app_change": true,
+            "steps": [
+                {"tool": "iphone_launch_app", "app": "com.apple.Preferences"},
+                {"tool": "iphone_tap", "x": 100, "y": 200},
+                {"tool": "iphone_press_button", "button": "home"},
+                {"tool": "wait", "seconds": 0.01},
+                {"tool": "iphone_tap", "x": 50, "y": 50}
+            ]
+        })));
+        let CallToolResponse::Complete(res) = server.call_tool_inner(params).await.unwrap() else { panic!() };
+        assert_ne!(res.is_error, Some(true), "{res:?}");
+    };
+
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
+}
+
+#[tokio::test]
+async fn batch_stop_on_app_change_stops_on_unconfirmed_switch_and_never_unlocks_after_lock() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = _dir.path().join("batch-edge.sock");
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+    let server = McpServer::new(socket, false, None);
+
+    // 1. Unconfirmed LaunchApp (blocked by alert / slow) must abort before step 2 instead of refreshing baseline.
+    let daemon = async {
+        let blocked = Response::text_with(
+            "Launched com.apple.Preferences, but blocked by alert",
+            protocol::Outcome { alert_reported: true, app_switch_unconfirmed: true, ..Default::default() },
+        );
+        let script = [
+            // Batch 1: unconfirmed launch aborts before tap
+            ("daemon", Response::text(json!({"device":{"udid":"A"},"endpoint_id":"usb:1"}).to_string())),
+            ("foreground_app", in_front("com.apple.springboard")),
+            ("launch_app", blocked),
+            // Batch 2: [press_button("lock"), wait(0.01)] must make ZERO foreground_app calls (never unlocks!)
+            ("daemon", Response::text(json!({"device":{"udid":"A"},"endpoint_id":"usb:1"}).to_string())),
+            ("press_button", Response::text("Locked")),
+            // Batch 3: [press_button("lock"), wait(0.01), tap] must stop before tap without sending it!
+            ("daemon", Response::text(json!({"device":{"udid":"A"},"endpoint_id":"usb:1"}).to_string())),
+            ("press_button", Response::text("Locked")),
+        ];
+        for (expected_op, reply) in script {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let op = if req["op"] == "daemon" {
+                req["op"].as_str().unwrap()
+            } else {
+                assert_eq!(req["op"], protocol::ON_ENDPOINT);
+                req["request"]["op"].as_str().unwrap()
+            };
+            assert_eq!(op, expected_op, "unexpected request: {req}");
+            peer.write_all(format!("{}\n", json!(reply)).as_bytes()).await.unwrap();
+        }
+    };
+
+    let client = async {
+        let p1 = CallToolRequestParams::new("iphone_batch").with_arguments(args(json!({
+            "stop_on_app_change": true,
+            "steps": [
+                {"tool": "iphone_launch_app", "app": "com.apple.Preferences"},
+                {"tool": "iphone_tap", "x": 100, "y": 200}
+            ]
+        })));
+        let CallToolResponse::Complete(r1) = server.call_tool_inner(p1).await.unwrap() else { panic!() };
+        assert_eq!(r1.is_error, Some(true), "unconfirmed app switch must stop batch: {r1:?}");
+
+        let p2 = CallToolRequestParams::new("iphone_batch").with_arguments(args(json!({
+            "stop_on_app_change": true,
+            "steps": [
+                {"tool": "iphone_press_button", "button": "lock"},
+                {"tool": "wait", "seconds": 0.01}
+            ]
+        })));
+        let CallToolResponse::Complete(r2) = server.call_tool_inner(p2).await.unwrap() else { panic!() };
+        assert_ne!(r2.is_error, Some(true), "lock + wait must succeed without unlocking: {r2:?}");
+
+        let p3 = CallToolRequestParams::new("iphone_batch").with_arguments(args(json!({
+            "stop_on_app_change": true,
+            "steps": [
+                {"tool": "iphone_press_button", "button": "lock"},
+                {"tool": "wait", "seconds": 0.01},
+                {"tool": "iphone_tap", "x": 50, "y": 50}
+            ]
+        })));
+        let CallToolResponse::Complete(r3) = server.call_tool_inner(p3).await.unwrap() else { panic!() };
+        assert_eq!(r3.is_error, Some(true), "post-lock tap must be refused without sending: {r3:?}");
+    };
+
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
 }
 
 #[test]

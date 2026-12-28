@@ -266,14 +266,45 @@ fn steering_leaves_the_other_task_requests_as_they_were() {
 
 #[test]
 fn screenshot_max_age_is_omitted_when_zero_and_roundtrips() {
-    let fresh = Request::Screenshot { region: None, max_age_ms: 0 };
+    let fresh = Request::Screenshot { region: None, max_age_ms: 0, grid: false, mark_last_tap: false };
     let wire = serde_json::to_string(&fresh).unwrap();
     assert_eq!(wire, r#"{"op":"screenshot","region":null}"#, "zero max_age_ms stays wire-identical for older daemons");
     assert_eq!(serde_json::from_str::<Request>(&wire).unwrap(), fresh);
-    let cached = Request::Screenshot { region: Some((0.0, 10.0, 100.0, 200.0)), max_age_ms: 1500 };
+    let cached = Request::Screenshot {
+        region: Some((0.0, 10.0, 100.0, 200.0)),
+        max_age_ms: 1500,
+        grid: false,
+        mark_last_tap: false,
+    };
     let wire = serde_json::to_string(&cached).unwrap();
     assert!(wire.contains(r#""max_age_ms":1500"#), "{wire}");
+    assert!(!wire.contains("grid") && !wire.contains("mark_last_tap"), "{wire}");
     assert_eq!(serde_json::from_str::<Request>(&wire).unwrap(), cached);
+}
+
+#[test]
+fn screenshot_overlay_flags_are_omitted_when_false_and_roundtrip() {
+    let legacy: Request = serde_json::from_str(r#"{"op":"screenshot","region":null}"#).unwrap();
+    assert_eq!(legacy, Request::Screenshot { region: None, max_age_ms: 0, grid: false, mark_last_tap: false });
+    assert_eq!(serde_json::to_string(&legacy).unwrap(), r#"{"op":"screenshot","region":null}"#);
+
+    let with_overlays = Request::Screenshot { region: None, max_age_ms: 0, grid: true, mark_last_tap: true };
+    let wire = serde_json::to_string(&with_overlays).unwrap();
+    assert_eq!(wire, r#"{"op":"screenshot","region":null,"grid":true,"mark_last_tap":true}"#);
+    assert_eq!(serde_json::from_str::<Request>(&wire).unwrap(), with_overlays);
+
+    // An older daemon ignoring unknown fields still decodes the request cleanly.
+    #[derive(Deserialize, PartialEq, Debug)]
+    #[serde(tag = "op", rename_all = "snake_case")]
+    enum OldRequest {
+        Screenshot {
+            region: Option<(f64, f64, f64, f64)>,
+            #[serde(default)]
+            max_age_ms: u64,
+        },
+    }
+    let decoded: OldRequest = serde_json::from_str(&wire).unwrap();
+    assert_eq!(decoded, OldRequest::Screenshot { region: None, max_age_ms: 0 });
 }
 
 #[test]
@@ -326,12 +357,29 @@ fn outcome_alert_checked_is_omitted_when_false_and_roundtrips() {
     assert!(!Response::text("Typed").paste_prompt_unconfirmed());
 }
 
+#[test]
+fn foreground_app_keep_locked_is_omitted_when_false() {
+    for (keep_locked, wire) in
+        [(false, r#"{"op":"foreground_app"}"#), (true, r#"{"op":"foreground_app","keep_locked":true}"#)]
+    {
+        let req = Request::ForegroundApp { keep_locked };
+        assert_eq!(serde_json::to_string(&req).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<Request>(wire).unwrap(), req);
+    }
+}
+
+/// It is the `Err` of many functions: clippy's `result_large_err` starts at 128 bytes
+#[test]
+fn response_stays_small() {
+    assert!(std::mem::size_of::<Response>() < 128, "{}", std::mem::size_of::<Response>());
+}
+
 fn all_request_variant_samples() -> Vec<Request> {
     vec![
         Request::Status,
         Request::ScreenStream,
         Request::MjpegStream,
-        Request::Screenshot { region: Some((1.0, 2.0, 30.0, 40.0)), max_age_ms: 500 },
+        Request::Screenshot { region: Some((1.0, 2.0, 30.0, 40.0)), max_age_ms: 500, grid: true, mark_last_tap: true },
         Request::ListElements { filter: "ok".into(), limit: 50, max_age_ms: 200, keep_locked: true },
         Request::ElementAt { x: 120.5, y: 240.0 },
         Request::ScrollCollect(ScrollCollect {
@@ -372,6 +420,7 @@ fn all_request_variant_samples() -> Vec<Request> {
         Request::OpenUrl { url: "https://example.com".into() },
         Request::Settle { max_ms: 1500 },
         Request::AlertCheck,
+        Request::ForegroundApp { keep_locked: true },
         Request::WaitFor { text: "Ready".into(), timeout_ms: 3000, selector: ElementSelector::default() },
         Request::WaitForDisappearance {
             text: "Loading".into(),
@@ -447,6 +496,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
             Request::OpenUrl { .. } => "open_url",
             Request::Settle { .. } => "settle",
             Request::AlertCheck => "alert_check",
+            Request::ForegroundApp { .. } => "foreground_app",
             Request::WaitFor { .. } => "wait_for",
             Request::WaitForDisappearance { .. } => "wait_for_disappearance",
             Request::Daemon => "daemon",
@@ -493,7 +543,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
         let roundtrip: Request = serde_json::from_str(&wire).unwrap();
         assert_eq!(&roundtrip, req, "round-trip mismatch for op={want_op}");
     }
-    assert_eq!(ops.len(), 54, "update golden test list whenever Request variants change");
+    assert_eq!(ops.len(), 55, "update golden test list whenever Request variants change");
 }
 
 #[test]
@@ -663,7 +713,7 @@ fn legacy_wire_fixtures_deserialize_compatibly() {
     // Legacy client requests omitting newer optional fields.
     assert_eq!(
         serde_json::from_str::<Request>(r#"{"op":"screenshot","region":null}"#).unwrap(),
-        Request::Screenshot { region: None, max_age_ms: 0 }
+        Request::Screenshot { region: None, max_age_ms: 0, grid: false, mark_last_tap: false }
     );
     assert_eq!(
         serde_json::from_str::<Request>(r#"{"op":"list_elements","filter":"","limit":50}"#).unwrap(),
@@ -823,7 +873,12 @@ async fn capture_client_wire_cases() -> Vec<GoldenWireCase> {
             .unwrap();
     record("call_swipe_default_hold_en", &mut rx);
 
-    let _ = scope(Lang::Zh, call(&sock, &Request::Screenshot { region: None, max_age_ms: 0 }, t)).await.unwrap();
+    let _ = scope(
+        Lang::Zh,
+        call(&sock, &Request::Screenshot { region: None, max_age_ms: 0, grid: false, mark_last_tap: false }, t),
+    )
+    .await
+    .unwrap();
     record("call_screenshot_zero_max_age_zh", &mut rx);
 
     let _ = scope(
@@ -988,11 +1043,12 @@ fn legacy_main_parse_request(
     line: &[u8],
 ) -> serde_json::Result<(Request, Option<String>, RequestMeta, ictl_l10n::Lang)> {
     let mut v: serde_json::Value = serde_json::from_slice(line)?;
-    let (cancel, udid, view, lang, task, task_step, background, watched, low_bandwidth) = match v.as_object_mut() {
+    let (cancel, udid, view, app, lang, task, task_step, background, watched, low_bandwidth) = match v.as_object_mut() {
         Some(o) => (
             o.remove(CANCEL_ON_CLOSE).is_some_and(|c| c == true),
             o.remove(EXPECT_UDID).and_then(|u| u.as_str().map(str::to_owned)),
             o.remove(EXPECT_VIEW).and_then(|v| v.as_str().map(str::to_owned)),
+            o.remove(EXPECT_APP).and_then(|a| a.as_str().map(str::to_owned)),
             o.remove(LANG).and_then(|l| l.as_str().and_then(ictl_l10n::parse)),
             o.remove(TASK).and_then(|t| t.as_str().map(str::to_owned)),
             o.remove(TASK_STEP).and_then(|s| s.as_u64()),
@@ -1000,7 +1056,7 @@ fn legacy_main_parse_request(
             o.remove(WATCHED).is_some_and(|b| b == true),
             o.remove(LOW_BANDWIDTH).is_some_and(|b| b == true),
         ),
-        None => (false, None, None, None, None, None, false, false, false),
+        None => (false, None, None, None, None, None, None, false, false, false),
     };
     let (req, expect_endpoint) = if v["op"] == ON_ENDPOINT {
         #[derive(Deserialize)]
@@ -1021,6 +1077,7 @@ fn legacy_main_parse_request(
             cancel_on_close: cancel,
             expect_udid: udid,
             expect_view: view,
+            expect_app: app,
             lang,
             task,
             task_step,
@@ -1135,6 +1192,7 @@ fn all_request_variants_round_trip_through_envelope_with_all_meta_fields() {
         cancel_on_close: true,
         expect_udid: Some("00008130-00000000000000AA".into()),
         expect_view: Some("v:430x932:0".into()),
+        expect_app: Some("com.apple.Preferences".into()),
         lang: Some(Lang::En),
         task: Some("tok-all".into()),
         task_step: Some(99),
@@ -1144,7 +1202,7 @@ fn all_request_variants_round_trip_through_envelope_with_all_meta_fields() {
     };
 
     let cases = all_request_variant_samples();
-    assert_eq!(cases.len(), 54);
+    assert_eq!(cases.len(), 55);
 
     for req in cases {
         let env = RequestEnvelope::new(req.clone(), full_meta.clone());

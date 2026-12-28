@@ -11,7 +11,7 @@ MCP 服务提供 18 个工具，开启[开发者工具](#开发者工具-显式�
 | 工具 | 作用 |
 |---|---|
 | `iphone_status` | 是否就绪、控制方式（原生或 WDA）、是否锁屏、前台 App、屏幕尺寸 |
-| `iphone_screenshot` | 截图；给出 `x`、`y`、`width`、`height` 时只返回这块区域的放大图，看清小字和小图标 |
+| `iphone_screenshot` | 截图；给出 `x`、`y`、`width`、`height` 时只返回这块区域的放大图，看清小字和小图标。`grid` 叠加点坐标网格，`mark_last_tap` 用红十字标出上次点击或长按的位置 |
 | `iphone_list_elements` | 列出屏幕上带文字的元素：类型、文字、中心点、尺寸；`filter` 可按文字或类型筛选。结构化输出含 `matched_count`（本次读到且匹配的元素数）和 `truncated`（是否受 `limit` 截断）；原生读树提前截断时还会返回 `incomplete: true` 与 `incomplete_reason`（`element_limit` / `timeout` / `depth_limit` / `unreadable` / `overlays_incomplete`）。操作和批量的 `then: "elements"` 也返回这些字段 |
 | `iphone_wait_for` | 默认等文字出现，支持 `kind`（元素类型）、`id`（精确 accessibility identifier）、`match`（`auto` / `exact` / `contains`）以及 `within` / `within_kind`（限定在包含指定文字或类型的行/弹窗/容器内）；传入 `kind` 或 `id` 时 `text` 可为空字符串。`state: "disappeared"` 等当前界面不再匹配。输入框里正在编辑的字不计入匹配。`timeout` 默认 5 秒，最多 30 秒 |
 | `iphone_list_apps` | 已安装的 App；只读，没有 `then` |
@@ -31,7 +31,7 @@ MCP 服务提供 18 个工具，开启[开发者工具](#开发者工具-显式�
 | `iphone_press_button` | `home`、`volume_up`、`volume_down`、`lock` |
 | `iphone_launch_app` / `iphone_terminate_app` | 启动 / 结束 App，可以用名字（如「设置」）或 Bundle ID。按名字查找时先精确匹配显示名，再匹配内置的 32 个常见系统 App 英/简/繁别名（如 `Settings`/`设置`/`設定`、`Photos`/`相册`、`Messages`/`信息`），最后不区分大小写子串匹配（自动忽略隐藏系统服务）。启动时若目标 App 已在前台（SpringBoard 除外），核查无阻塞弹窗后直接返回，不触发冗余重启 |
 | `iphone_open_url` | 打开链接或 URL Scheme |
-| `iphone_batch` | 一次执行最多 20 步，出错就停。步骤全是坐标点击时，`one_gesture` 把它们放进一个手势里依次点完，适合在同一个键盘上连按。MCP 客户端取消调用时，剩下的步骤不再执行；没选定设备时，执行中控制的设备变了也会停下报错 |
+| `iphone_batch` | 一次执行最多 20 步，出错就停。步骤全是坐标点击时，`one_gesture` 把它们放进一个手势里依次点完，适合在同一个键盘上连按。`stop_on_app_change` 在前台 App 意外切换（误点广告、App 闪退）时停下。MCP 客户端取消调用时，剩下的步骤不再执行；没选定设备时，执行中控制的设备变了也会停下报错 |
 
 点击、长按、滑动和输入会在 `structuredContent.delivery` 中明确报告输入的发送状态（使用 `then` 时，界面回读结果另由 `readback` 报告）：
 

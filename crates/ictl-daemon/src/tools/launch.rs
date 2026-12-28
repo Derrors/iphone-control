@@ -5,17 +5,27 @@ use super::*;
 
 const SPRINGBOARD: &str = "com.apple.springboard";
 
-/// Alert-reporting flags attached to `Request::LaunchApp` / `Request::OpenUrl` `Outcome`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Alert-reporting and switch-confirmation flags attached to `Request::LaunchApp` / `Request::OpenUrl` `Outcome`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LaunchFlags {
     pub(crate) alert_reported: bool,
     pub(crate) alert_checked: bool,
+    pub(crate) app_switch_unconfirmed: bool,
+    pub(crate) foreground_app: Option<String>,
 }
 
 impl LaunchFlags {
-    fn from_outcome(outcome: &LaunchOutcome) -> Self {
+    fn from_outcome(outcome: &LaunchOutcome, destination: &str) -> Self {
         let alert_reported = matches!(outcome.launch, Launch::Blocked(_));
-        Self { alert_reported, alert_checked: !alert_reported && outcome.alert_checked }
+        let confirmed = matches!(outcome.launch, Launch::Foreground);
+        let destination = destination.trim();
+        let foreground_app = (confirmed && !destination.is_empty()).then(|| destination.to_owned());
+        Self {
+            alert_reported,
+            alert_checked: !alert_reported && outcome.alert_checked,
+            app_switch_unconfirmed: foreground_app.is_none(),
+            foreground_app,
+        }
     }
 }
 
@@ -143,7 +153,7 @@ impl Daemon {
             }
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
         };
-        let flags = LaunchFlags::from_outcome(&outcome);
+        let flags = LaunchFlags::from_outcome(&outcome, &bid);
         let text = match outcome.launch {
             Launch::Foreground if already_foreground => {
                 ictl_l10n::trf!("已启动 {bid}（已在前台）", "Launched {bid} (already in foreground)")
@@ -164,19 +174,37 @@ impl Daemon {
         Ok((text, flags))
     }
 
-    pub(crate) async fn terminate_app(&self, g: &mut Inner, app: &str) -> crate::error::Result<String> {
+    /// Returns the answer and the bundle ID `app` stands for
+    pub(crate) async fn terminate_app(&self, g: &mut Inner, app: &str) -> crate::error::Result<(String, String)> {
         let bid = self.resolve_app(g, app).await?;
         self.ensure_unlocked(g).await?;
         match self.route(g) {
             Route::Wda { client: w, .. } => w.terminate_app(&bid).await?,
             Route::Native => {
                 if !Box::pin(self.native_terminate(g, &bid)).await? {
-                    return Ok(ictl_l10n::trf!("{bid} 没在运行", "{bid} wasn't running"));
+                    return Ok((ictl_l10n::trf!("{bid} 没在运行", "{bid} wasn't running"), bid));
                 }
             }
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
         }
-        Ok(ictl_l10n::trf!("已结束 {bid}", "Terminated {bid}"))
+        Ok((ictl_l10n::trf!("已结束 {bid}", "Terminated {bid}"), bid))
+    }
+
+    /// The app that comes to the front once `quit`, which was there, has ended. For a moment after that the phone still
+    /// names `quit`, or natively a process that is gone; `None` when nothing else shows up within [`HOME_SETTLE`]
+    pub(crate) async fn foreground_after_quitting(&self, g: &mut Inner, quit: &str) -> Option<String> {
+        let deadline = Instant::now() + HOME_SETTLE;
+        loop {
+            if let Ok(app) = self.foreground_app_now(g).await
+                && !app.eq_ignore_ascii_case(quit)
+            {
+                return Some(app);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
     }
 
     pub(crate) async fn open_url(&self, g: &mut Inner, url: &str) -> crate::error::Result<(String, LaunchFlags)> {
@@ -199,7 +227,7 @@ impl Daemon {
             }
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
         };
-        let flags = LaunchFlags::from_outcome(&outcome);
+        let flags = LaunchFlags::from_outcome(&outcome, &app);
         let text = match outcome.launch {
             Launch::Foreground => ictl_l10n::trf!("已打开 {url}(前台 {app})", "Opened {url} (foreground {app})"),
             Launch::Blocked(text) => {
@@ -483,7 +511,15 @@ mod tests {
         };
         let (out, already) = run_launch_app("com.apple.mobileslideshow", &mut ops).await.unwrap();
         assert_eq!(out, LaunchOutcome { launch: Launch::Foreground, alert_checked: true });
-        assert_eq!(LaunchFlags::from_outcome(&out), LaunchFlags { alert_reported: false, alert_checked: true });
+        assert_eq!(
+            LaunchFlags::from_outcome(&out, "com.apple.mobileslideshow"),
+            LaunchFlags {
+                alert_reported: false,
+                alert_checked: true,
+                app_switch_unconfirmed: false,
+                foreground_app: Some("com.apple.mobileslideshow".into()),
+            }
+        );
         assert!(already);
         assert!(!ops.launched);
 
@@ -510,7 +546,15 @@ mod tests {
         };
         let (out, already) = run_launch_app("com.apple.Preferences", &mut ops).await.unwrap();
         assert!(matches!(&out.launch, Launch::Blocked(msg) if msg == "Allow access?"));
-        assert_eq!(LaunchFlags::from_outcome(&out), LaunchFlags { alert_reported: true, alert_checked: false });
+        assert_eq!(
+            LaunchFlags::from_outcome(&out, "com.apple.Preferences"),
+            LaunchFlags {
+                alert_reported: true,
+                alert_checked: false,
+                app_switch_unconfirmed: true,
+                foreground_app: None,
+            }
+        );
         assert!(already);
         assert!(!ops.launched);
     }

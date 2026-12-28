@@ -6,25 +6,47 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
+Type on the phone from your browser, faster auto-unlock, stricter approval of web page scripts in AI tasks, and Apple ID sign-in fixed again.
+
 ### Upgrade notes
 
-- **Viewer LAN HTTPS (`viewer --lan`)**: The viewer now generates a persistent local self-signed root CA (`viewer-tls/cert.pem`) and signs dynamic server leaf certificates from it whenever host LAN IPv4 addresses change, so future DHCP renewals work without restarting the viewer or re-trusting certificates. Upgrading once from older single-leaf certificates replaces `viewer-tls/cert.pem` with the new local root CA (and deletes legacy `viewer-tls/key.pem` and `viewer-tls/names.json`), so remote clients using `--ca` or browsers that previously pinned the old leaf certificate need to trust the new `cert.pem` once.
+- The control page on the local network (`viewer --lan`) now uses its own long-lived certificate authority. Trust the new `viewer-tls/cert.pem` once in browsers and clients that use `--ca`; after that a new IP address no longer needs a restart or trusting it again (#448).
+- In AI tasks, `iphone_web_eval` now always asks a person to approve each script, whether or not the task is limited to certain apps (#444).
+- Self-hosted anisette servers now need a certificate that can be verified. If yours uses a self-signed or private one, point `ICTL_ANISETTE_CA` at its CA certificate, or signing in and re-signing stop working (#442).
 
 ### New
 
 - `iphone_screenshot` accepts optional `grid` and `mark_last_tap` flags to overlay a point-coordinate grid with edge ticks and a hollow red crosshair where the last tap or long press landed (both off by default, keeping image dimensions and coordinate math unchanged). Update the daemon before using these options (#478).
 - `iphone_batch` accepts an optional `stop_on_app_change` flag (off by default) that stops remaining steps and returns the current screen if the foreground app changes unexpectedly between steps, and goes on in the new app after steps that switch apps on purpose. Update the daemon before using it (#478).
-- `iphone-control install-app <path>` installs an already-signed `.ipa` or `.app` bundle directly from the CLI via the daemon without requiring Apple ID login or enabling `IPHONE_CONTROL_DEV_TOOLS` (#485).
+- `iphone-control install-app <path>` installs an already-signed `.ipa` or `.app` on the phone, without an Apple ID or the developer tools (#485).
+- `iphone-control element-at <x> <y>` says which element is at a point on the screen (#488).
 - Opt-in `IPHONE_CONTROL_SKIP_KEYBOARD_CHECK` lets typing and replacing work in custom-rendered input modals or when an external keyboard hides the soft keyboard (iOS 27 and later) (#492).
 - Limit `iphone_tap_element` and `iphone_wait_for` to a row, dialog or other container with `within` and `within_kind`. Update the daemon before using these options (#476).
 - Programs that show the phone in a window can now pass on what you type key by key, shortcuts included, through the control socket's new `keys` request (iOS 27 and later) (#433).
 - Click the picture on the control page (or the keyboard pill below it) to type directly onto the phone with your computer's keyboard — including shortcuts (Ctrl maps to Command off a Mac), AltGr/dead keys/ISO layouts, and pasting your computer's clipboard with Ctrl/Cmd+V (iOS 27 and later) (#440, #462).
 
+### Improvements
+
+- Auto-unlock is about a third faster on iOS 27 and later. Set `IPHONE_CONTROL_UNLOCK_MERGE_DIGITS=0` to go back to checking every digit (#474).
+- `iphone_tap_element` with `scroll` finds and taps things further down a list sooner on iOS 27 and later (#484).
+- Taking a screenshot uses less memory and CPU on the computer (#477, #480).
+- Reading the screen puts less load on the app in front on iOS 27 and later (#487).
+- The control page's picture arrives with fewer stalls, and dragging on it is smoother (#467, #486).
+- The control page stops the video while its tab is in the background and picks it up again when you return (#449).
+- On Linux with an AMD graphics card, converting the video for browsers without HEVC support takes much less CPU (#475).
+- On Windows, the control page can convert video on NVIDIA and Intel graphics cards; not yet tested on such a computer (#463).
+- `iphone-control doctor` no longer holds up other operations while it checks other phones over Wi-Fi (#446).
+
 ### Fixes
 
 - The control page shows an iPad mini 6 the right way up and lets you touch it (#438).
 - Typing on an iPad no longer fails when iPadOS asks whether to allow the paste (#439).
-- Apple ID sign-in no longer fails with SRP `-29004` ("possible environment mismatch") or `-20970` after Apple's December 2026 GrandSlam changes: provisioning and sign-in requests now send matching modern Mac headers, Xcode app identification, and Mac serial number, omit `X-Apple-I-MD-RINFO` from `cpd`, and automatically retry with freshly provisioned in-memory Anisette states on `-29004` without overwriting a working state on disk (#453).
+- Apple ID sign-in no longer fails with SRP `-29004` or `-20970` after Apple's changes in December 2026 (#466).
+- A key or button no longer stays held down on the phone when the connection breaks in the middle of a press (#443).
+- With `IPHONE_CONTROL_TAP_KNOWN=1`, tapping works on the inner display of an unfolded iPhone (#445).
+- When WDA can't start because the phone is locked, the message says so instead of asking you to trust the developer (#445).
 
 ## [0.5.5] - 2026-12-24
 
@@ -760,7 +782,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.5...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Derrors/iphone-control/compare/v0.5.5...v0.6.0
 [0.5.5]: https://github.com/Derrors/iphone-control/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/Derrors/iphone-control/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/Derrors/iphone-control/compare/v0.5.2...v0.5.3

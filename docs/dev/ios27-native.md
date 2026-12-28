@@ -28,7 +28,7 @@
 | 能力 | WDA 路线（iOS 17–26） | 原生路线（iOS 27+ 默认） |
 |---|---|---|
 | 截图 | `/screenshot`，约 0.4 秒 | CoreDevice `screencaptureservice`（仅接受 `"png"` 格式，实测 iOS 27.2.1 拒绝 `jpeg`/`heic`/`webp` 等），约 0.5 秒；使用流式 PNG 解码与快速整数盒滤缩放（`ictl-imaging`），判稳复用解码后的 RGB8 帧，省去二次 PNG 解码与重复缩略图 |
-| 读元素（`list_elements`、`then=elements`、按名点击） | `/source` XML | `remoteAXService` **64 并发滑动窗口流水线**走树：类型 4 取前台 App，再以最多 64 个在途请求持续流水线拉取类型 5 属性（默认单请求超时 4 秒，可经 `IPHONE_CONTROL_AX_TIMEOUT_MS` 调节；上限 400 元素 / 6 秒并随超时联动）。直接拼成 `ictl_ui::Source`（零 XML，#211）交给 `ictl_ui::Tree::of`，复用全部查找、遮挡、弹窗与密码栏逻辑 |
+| 读元素（`list_elements`、`then=elements`、按名点击） | `/source` XML | `remoteAXService` **12 并发滑动窗口流水线**走树：类型 4 取前台 App，再以最多 12 个在途请求持续流水线拉取类型 5 批量属性（`CHILDREN`/`FRAME`/`IDENTIFIER`/`LABEL`/`PLACEHOLDER`/`RAW_VALUE`/`AUTOMATION_TYPE`/`TRAITS`，由 `TRAITS` 派生状态与标签栏选中值，仅在根/`REMOTE_HOST`/`WebView`/`Keyboard` 的 `CHILDREN` 为空时按需回退查 `NAVIGATION_ORDER`；默认单请求超时 4 秒，可经 `IPHONE_CONTROL_AX_TIMEOUT_MS` 调节；上限 400 元素 / 6 秒并随超时联动）。直接拼成 `ictl_ui::Source`（零 XML，#211）交给 `ictl_ui::Tree::of`，复用全部查找、遮挡、弹窗与密码栏逻辑 |
 | 跨进程元素（小组件、网页） | `ictl_ui::Tree::of` 换算相对坐标 | traits 标出宿主视图并叠加宿主位置；WebKit WebContent 网页元素已为屏幕坐标，原样放置 |
 | 系统弹窗、通知横幅、权限请求 | `/alert/text`、SpringBoard 树 | 另读 SpringBoard 应用元素（类型 1，带其 PID）：除状态栏外即为遮盖层，上限 80 元素 / 2 秒（滚动收集与常规浮层合并过滤仅状态栏层，避免多余整树重读）；只需查系统弹窗时（`ax_system_alert`）前台为普通 App 则跳过 App 树遍历（App 自有 `UIAlertController` 仍由判稳后的完整树报告） |
 | 点击、长按、滑动 | W3C actions | CoreDevice HID（0..65535 归一化坐标）；按名点击使用无障碍提供的点击点；每次触摸经 120 秒热连接向 SpringBoard 实时确认四向屏幕方向 |
@@ -72,7 +72,7 @@
 ## 附：真机协议实测笔记（iPhone 15 Pro Max，iOS 27.2.1）
 
 - **推送局限**：手机仅在前台 App 切换或刚连上时主动推送树，App 内跳页不推送；主动请求整棵树（类型 11，无参）会触发手机断连，故固定按层走树。
-- **滑动窗口流水线加速**：逐个串行请求约 40ms/元素（57 元素需 2.5s）；改按层批量并发发出后整屏降至 0.45～1.2 秒；进一步升级为 **64 并发滑动窗口流水线**（#275，子元素到达即刻补发不等待整层对齐）并配合 `associatedTranslationObject` 配对后，复杂长树的读屏等待进一步缩短。
+- **滑动窗口流水线与批量属性加速**：逐个串行请求约 40ms/元素（57 元素需 2.5s）；改按层批量并发发出后整屏降至 0.45～1.2 秒；升级为滑动窗口流水线（#275，子元素到达即刻补发不等待整层对齐）并配合 `associatedTranslationObject` 配对；进一步精简为批量纯属性（`WALK`/`OVERLAY` 改取 `RAW_VALUE` 与 `TRAITS` 派生、仅对空容器按需回退 `NAVIGATION_ORDER`）并将并发窗口收敛至 **12**（#487）后，常规与重型界面读树耗时再降约 20%～70%。
 - **HID 媒体流遮蔽锁屏无障碍**：HID 屏幕媒体流开启时，锁屏界面在无障碍树中为空。读锁屏前须先关闭 HID 会话（约 0.1～0.7s 后恢复可读），点击时再重开（约 0.5s）；解锁完成后等待 0.7s 避免锁屏滑开动画吞掉首个点击。
 - **密码栏与系统弹窗归一化**：锁屏密码栏原始类型为 `TextField`（值「共6位数，已输入0位」），`node::to_node` 归一化为 `SecureTextField`；SpringBoard 权限问询（如「允许粘贴」）不含 `Alert` 节点，符合「前台为 SpringBoard、元素少、≥2 按钮、无图标/键盘/密码栏/单元格」特征时自动包裹为 `Alert`。
 - **锁屏状态与解锁耗时**：Lockdown 读取 `PasswordProtected` 须先建立会话（否则报 `this request was prohibited`）；常驻查询连接（`kept`）保活至 120 秒（与 HID 默认空闲时限一致），避免 AI 思考间隙重建 Lockdown/SpringBoard 连接。原生 6 位密码自动解锁全程约 **8～10 秒**（关 HID 等锁屏 1.5s + 每位点击核对 ~0.7s）。

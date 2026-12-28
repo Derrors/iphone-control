@@ -293,8 +293,28 @@ pub struct PushedAt {
 /// Where answers go while requests are out (one caller at a time, [`Session::requests`])
 type Waiter = Arc<Mutex<Option<mpsc::UnboundedSender<Response>>>>;
 /// Attribute requests sent at once in a walk: answers carry the element they are for, so they need no waiting one by
-/// one (a walk of 57 elements took 2.5 s one at a time over USB)
-const BATCH: usize = 64;
+/// one (a walk of 57 elements took 2.5 s one at a time over USB). Kept at 12 rather than 64 to keep the pipeline full
+/// without saturating `axauditd`'s serial main queue on the device.
+const BATCH: usize = 12;
+
+/// Single-attribute fallback list used only when `CHILDREN` (8) returns empty on a root or remote/web container.
+const NAV_ORDER_FALLBACK: [i64; 1] = [attr::NAVIGATION_ORDER as i64];
+
+/// Re-read attributes for a parent that discovered its children via [`NAV_ORDER_FALLBACK`].
+const RECHECK_CHILDREN_AND_NAV: [i64; 2] = [attr::CHILDREN as i64, attr::NAVIGATION_ORDER as i64];
+
+/// Whether a node whose batched `CHILDREN` (8) came back empty should fall back to an on-demand `NAVIGATION_ORDER` (9)
+/// query. Restricting fallback to the root application element, cross-process `REMOTE_HOST` views, and `WebView` /
+/// `Keyboard` containers (and skipping single-element `limit == 1` queries) preserves traversal of containers that
+/// only expose VoiceOver navigation order without paying an unbatched IPC round-trip on every leaf element.
+fn should_fallback_nav_order(depth: usize, e: &Element, limit: usize, walk_attrs: &[i64]) -> bool {
+    limit > 1
+        && walk_attrs.contains(&(attr::CHILDREN as i64))
+        && !walk_attrs.contains(&(attr::NAVIGATION_ORDER as i64))
+        && (depth == 0
+            || e.traits & tree::trait_bit::REMOTE_HOST != 0
+            || matches!(crate::node::kind(e), "WebView" | "Keyboard"))
+}
 
 #[cfg(test)]
 #[derive(Default)]
@@ -1194,6 +1214,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         let mut parsed: HashMap<(i64, u64), (Element, Vec<ObjectRef>)> = HashMap::new();
         let mut seen = HashSet::from([(root.pid, root.id)]);
         let mut frontier: VecDeque<(ObjectRef, usize, Option<ObjectRef>)> = VecDeque::from([(root, 0, None)]);
+        let mut nav_fallback_frontier: VecDeque<(ObjectRef, usize, Option<ObjectRef>)> = VecDeque::new();
+        let mut used_nav_fallback: HashSet<(i64, u64)> = HashSet::new();
         let mut missing: Vec<(ObjectRef, ObjectRef)> = Vec::new();
         let mut cutoff = None;
         // Set whenever we stop early with in-flight requests or an interrupted write on the wire, so dropping
@@ -1202,7 +1224,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
 
         let (mut rx, flight) = self.start()?;
         let mut closed = self.closed.clone();
-        let mut pending: PendingMap<(usize, Option<ObjectRef>)> = PendingMap::new();
+        // Metadata: (depth, parent, is_nav_fallback)
+        let mut pending: PendingMap<(usize, Option<ObjectRef>, bool)> = PendingMap::new();
+        let mut normal_pending: usize = 0;
         let mut write_buf = Vec::new();
         let mut stop_dispatch = false;
         let mut batch_skipped = 0usize;
@@ -1210,7 +1234,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         let walk_res: Result<Result<()>> = async {
             loop {
                 if tokio::time::Instant::now() >= deadline {
-                    if !pending.is_empty() || !frontier.is_empty() {
+                    if !pending.is_empty() || !frontier.is_empty() || !nav_fallback_frontier.is_empty() {
                         cutoff.get_or_insert(WalkCutoff::Timeout);
                         if !pending.is_empty() {
                             leave_abandoned = true;
@@ -1219,48 +1243,82 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                     break;
                 }
 
-                if !stop_dispatch && !frontier.is_empty() {
+                if !stop_dispatch && (!nav_fallback_frontier.is_empty() || !frontier.is_empty()) {
+                    let mut sent_any = 0usize;
+                    write_buf.clear();
                     if parsed.len() >= limit {
-                        cutoff = Some(WalkCutoff::ElementLimit);
-                        stop_dispatch = true;
+                        if !frontier.is_empty() {
+                            cutoff = Some(WalkCutoff::ElementLimit);
+                            stop_dispatch = true;
+                        } else {
+                            // `parsed.len() == limit` with an empty normal frontier, yet a container still has a
+                            // deferred `NAVIGATION_ORDER` fallback. Probe it so `WalkCutoff::ElementLimit` is reported
+                            // iff unseen children exist behind it (and `None` when genuinely empty).
+                            let nav_avail = BATCH.saturating_sub(pending.len());
+                            let nav_to_send = nav_fallback_frontier.len().min(nav_avail);
+                            for _ in 0..nav_to_send {
+                                let Some((o, depth, parent)) = nav_fallback_frontier.pop_front() else { break };
+                                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                                push_attr_request(&mut write_buf, id, o, &NAV_ORDER_FALLBACK);
+                                pending.insert(o, (depth, parent, true));
+                                sent_any += 1;
+                            }
+                        }
                     } else {
-                        let avail_window = BATCH.saturating_sub(pending.len());
-                        let avail_limit = limit.saturating_sub(parsed.len() + pending.len());
-                        let to_send = frontier.len().min(avail_window).min(avail_limit);
-                        if to_send > 0 {
-                            write_buf.clear();
+                        // First schedule any conditional `NAVIGATION_ORDER` fallbacks (they refine already-parsed nodes
+                        // and do not consume additional `limit` slots). Skip dispatching them while normal slots are
+                        // already full and `frontier` already guarantees `ElementLimit` if in-flight nodes succeed.
+                        if parsed.len() + normal_pending < limit || frontier.is_empty() {
+                            let nav_avail = BATCH.saturating_sub(pending.len());
+                            let nav_to_send = nav_fallback_frontier.len().min(nav_avail);
+                            for _ in 0..nav_to_send {
+                                let Some((o, depth, parent)) = nav_fallback_frontier.pop_front() else { break };
+                                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                                push_attr_request(&mut write_buf, id, o, &NAV_ORDER_FALLBACK);
+                                pending.insert(o, (depth, parent, true));
+                                sent_any += 1;
+                            }
+                        }
+                        if !frontier.is_empty() {
+                            let avail_window = BATCH.saturating_sub(pending.len());
+                            let avail_limit = limit.saturating_sub(parsed.len() + normal_pending);
+                            let to_send = frontier.len().min(avail_window).min(avail_limit);
                             for _ in 0..to_send {
                                 let Some((o, depth, parent)) = frontier.pop_front() else { break };
                                 let id = self.next_id.fetch_add(1, Ordering::Relaxed);
                                 push_attr_request(&mut write_buf, id, o, walk_attrs);
-                                pending.insert(o, (depth, parent));
+                                pending.insert(o, (depth, parent, false));
+                                normal_pending += 1;
+                                sent_any += 1;
                             }
-                            let write_started = Instant::now();
-                            let now = tokio::time::Instant::now();
-                            let write_wait = WRITE_TIMEOUT + Duration::from_millis(5) * to_send as u32;
-                            let per_write_deadline = now + write_wait;
-                            let write_deadline = per_write_deadline.min(deadline);
-                            let write_budget = write_deadline.saturating_duration_since(now);
-                            match tokio::time::timeout_at(write_deadline, async {
-                                send(&mut *self.writer.lock().await, &write_buf).await
-                            })
-                            .await
-                            {
-                                Ok(r) => r?,
-                                Err(_) if !parsed.is_empty() && deadline <= per_write_deadline => {
-                                    cutoff.get_or_insert(WalkCutoff::Timeout);
-                                    leave_abandoned = true;
-                                    break;
-                                }
-                                Err(_) => {
-                                    return Err(write_stalled(self.timeout_detail(
-                                        TimeoutOp::Attributes,
-                                        TimeoutPhase::Write,
-                                        write_started,
-                                        write_budget,
-                                        0,
-                                    )));
-                                }
+                        }
+                    }
+                    if sent_any > 0 {
+                        let write_started = Instant::now();
+                        let now = tokio::time::Instant::now();
+                        let write_wait = WRITE_TIMEOUT + Duration::from_millis(5) * sent_any as u32;
+                        let per_write_deadline = now + write_wait;
+                        let write_deadline = per_write_deadline.min(deadline);
+                        let write_budget = write_deadline.saturating_duration_since(now);
+                        match tokio::time::timeout_at(write_deadline, async {
+                            send(&mut *self.writer.lock().await, &write_buf).await
+                        })
+                        .await
+                        {
+                            Ok(r) => r?,
+                            Err(_) if !parsed.is_empty() && deadline <= per_write_deadline => {
+                                cutoff.get_or_insert(WalkCutoff::Timeout);
+                                leave_abandoned = true;
+                                break;
+                            }
+                            Err(_) => {
+                                return Err(write_stalled(self.timeout_detail(
+                                    TimeoutOp::Attributes,
+                                    TimeoutPhase::Write,
+                                    write_started,
+                                    write_budget,
+                                    0,
+                                )));
                             }
                         }
                     }
@@ -1312,7 +1370,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                         return pending.is_empty();
                     };
                     batch_skipped = 0;
-                    let (o, (depth, parent)) = (entry.object, entry.meta);
+                    let (o, (depth, parent, is_nav_fallback)) = (entry.object, entry.meta);
+                    if is_nav_fallback {
+                        if r.error != 0 {
+                            if let Some(parent) = parent {
+                                missing.push((parent, o));
+                            } else {
+                                cutoff.get_or_insert(WalkCutoff::Unreadable);
+                            }
+                            return pending.is_empty();
+                        }
+                        let (_, nav_kids) = tree::element(Some(o), &r.result, None, depth);
+                        if !nav_kids.is_empty() {
+                            used_nav_fallback.insert((o.pid, o.id));
+                            for k in &nav_kids {
+                                if seen.insert((k.pid, k.id)) {
+                                    frontier.push_back((*k, depth + 1, Some(o)));
+                                }
+                            }
+                            if let Some((_, stored_kids)) = parsed.get_mut(&(o.pid, o.id)) {
+                                *stored_kids = nav_kids;
+                            }
+                        }
+                        return pending.is_empty();
+                    }
+                    normal_pending = normal_pending.saturating_sub(1);
                     if r.error != 0 {
                         if let Some(parent) = parent {
                             missing.push((parent, o));
@@ -1328,6 +1410,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                             if !kids.is_empty() {
                                 cutoff.get_or_insert(WalkCutoff::DepthLimit);
                             }
+                        } else if kids.is_empty() && should_fallback_nav_order(depth, &e, limit, walk_attrs) {
+                            nav_fallback_frontier.push_back((o, depth, parent));
                         } else {
                             for k in &kids {
                                 if seen.insert((k.pid, k.id)) {
@@ -1363,7 +1447,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                             continue;
                         }
                         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                        push_attr_request(&mut write_buf, id, parent, walk_attrs);
+                        let recheck_attrs = if used_nav_fallback.contains(&(parent.pid, parent.id)) {
+                            &RECHECK_CHILDREN_AND_NAV[..]
+                        } else {
+                            walk_attrs
+                        };
+                        push_attr_request(&mut write_buf, id, parent, recheck_attrs);
                         recheck_pending.insert(parent, ());
                     }
                     let count = recheck_pending.len() as u32;
@@ -1706,7 +1795,7 @@ mod tests {
         assert_eq!(cutoff, Some(WalkCutoff::ElementLimit));
         assert_eq!(limited.len(), 3);
 
-        // walk_children_report uses the leaner OVERLAY attribute set and drops the root
+        // walk_children_report uses the OVERLAY attribute set and drops the root
         seen_attrs.lock().unwrap().clear();
         let (kids, cutoff) = s.walk_children_report(obj(1, true), 100, Duration::from_secs(2), 0).await.unwrap();
         assert_eq!(cutoff, None);
@@ -3635,5 +3724,414 @@ mod tests {
         let decoded = archive::decode(&inner).unwrap();
         assert_eq!(decoded.field("requestType"), Some(&Obj::Int(i128::from(CUSTOM_REQUEST_TYPE))));
         server.abort();
+    }
+
+    fn encode_custom_attr_response(
+        object: ObjectRef,
+        label: Option<&str>,
+        xc_type: Option<i64>,
+        traits: Option<u64>,
+        raw_value: Option<&str>,
+        children: &[ObjectRef],
+        nav_order: &[ObjectRef],
+    ) -> Vec<u8> {
+        use plist::{Dictionary, Uid};
+        let mut objects: Vec<Value> = Vec::new();
+        let mut push = |v: Value| -> Uid {
+            objects.push(v);
+            Uid::new(objects.len() as u64)
+        };
+        let trans_cls = push(test_class("AXPTranslationObject"));
+        let resp_cls = push(test_class("AXPTranslatorResponse"));
+        let dict_cls = push(test_class("NSDictionary"));
+        let arr_cls = push(test_class("NSArray"));
+
+        let encode_obj = |o: ObjectRef, objs: &mut Vec<Value>| -> Uid {
+            objs.push(Value::Integer(o.id.into()));
+            let id_uid = Uid::new(objs.len() as u64);
+            let mut t = Dictionary::new();
+            t.insert("$class".into(), Value::Uid(trans_cls));
+            t.insert("isApplicationElement".into(), Value::Boolean(o.is_app));
+            t.insert("objectID".into(), Value::Uid(id_uid));
+            t.insert("pid".into(), Value::Integer(o.pid.into()));
+            objs.push(Value::Dictionary(t));
+            Uid::new(objs.len() as u64)
+        };
+
+        let assoc = encode_obj(object, &mut objects);
+        let mut keys = Vec::new();
+        let mut vals = Vec::new();
+
+        let add_kv = |k: i128, v: Value, keys: &mut Vec<Value>, vals: &mut Vec<Value>, objs: &mut Vec<Value>| {
+            objs.push(Value::Integer((k as i64).into()));
+            keys.push(Value::Uid(Uid::new(objs.len() as u64)));
+            objs.push(v);
+            vals.push(Value::Uid(Uid::new(objs.len() as u64)));
+        };
+
+        if let Some(l) = label {
+            add_kv(attr::LABEL, Value::String(l.into()), &mut keys, &mut vals, &mut objects);
+        }
+        if let Some(t) = xc_type {
+            add_kv(attr::AUTOMATION_TYPE, Value::Integer(t.into()), &mut keys, &mut vals, &mut objects);
+        }
+        if let Some(tr) = traits {
+            add_kv(attr::TRAITS, Value::Integer((tr as i64).into()), &mut keys, &mut vals, &mut objects);
+        }
+        if let Some(rv) = raw_value {
+            add_kv(attr::RAW_VALUE, Value::String(rv.into()), &mut keys, &mut vals, &mut objects);
+        }
+        if !children.is_empty() {
+            let kids: Vec<Value> = children.iter().map(|c| Value::Uid(encode_obj(*c, &mut objects))).collect();
+            let mut arr = Dictionary::new();
+            arr.insert("$class".into(), Value::Uid(arr_cls));
+            arr.insert("NS.objects".into(), Value::Array(kids));
+            add_kv(attr::CHILDREN, Value::Dictionary(arr), &mut keys, &mut vals, &mut objects);
+        }
+        if !nav_order.is_empty() {
+            let kids: Vec<Value> = nav_order.iter().map(|c| Value::Uid(encode_obj(*c, &mut objects))).collect();
+            let mut arr = Dictionary::new();
+            arr.insert("$class".into(), Value::Uid(arr_cls));
+            arr.insert("NS.objects".into(), Value::Array(kids));
+            add_kv(attr::NAVIGATION_ORDER, Value::Dictionary(arr), &mut keys, &mut vals, &mut objects);
+        }
+
+        let mut dict = Dictionary::new();
+        dict.insert("$class".into(), Value::Uid(dict_cls));
+        dict.insert("NS.keys".into(), Value::Array(keys));
+        dict.insert("NS.objects".into(), Value::Array(vals));
+        objects.push(Value::Dictionary(dict));
+        let dict_uid = Uid::new(objects.len() as u64);
+
+        let mut resp = Dictionary::new();
+        resp.insert("$class".into(), Value::Uid(resp_cls));
+        resp.insert("associatedRequestType".into(), Value::Integer(request::ATTRIBUTES.into()));
+        resp.insert("notification".into(), Value::Integer(0i64.into()));
+        resp.insert("error".into(), Value::Integer(0i64.into()));
+        resp.insert("associatedTranslationObject".into(), Value::Uid(assoc));
+        resp.insert("resultData".into(), Value::Uid(dict_uid));
+        objects.insert(0, Value::Dictionary(resp));
+        // Shift every UID in objects[1..] by +1 since resp was inserted at index 0 (UID 1).
+        fn shift_uids(v: &mut Value) {
+            match v {
+                Value::Uid(u) if u.get() > 0 => *u = Uid::new(u.get() + 1),
+                Value::Array(a) => a.iter_mut().for_each(shift_uids),
+                Value::Dictionary(d) => d.values_mut().for_each(shift_uids),
+                _ => {}
+            }
+        }
+        for obj in &mut objects {
+            shift_uids(obj);
+        }
+        encode_test_archive(objects)
+    }
+
+    #[tokio::test]
+    async fn walk_falls_back_to_navigation_order_only_when_children_empty() {
+        type RecordedQueries = Vec<(u64, Vec<i64>)>;
+        let obj = |id, is_app| ObjectRef { pid: 55, id, is_app };
+        let queries: Arc<Mutex<RecordedQueries>> = Arc::default();
+        let queries_srv = queries.clone();
+
+        // Root(1) exposes children ONLY via NAVIGATION_ORDER -> [WebView(2)];
+        // WebView(2) exposes children ONLY via NAVIGATION_ORDER -> [Button(3)];
+        // Button(3) is a disabled+selected leaf returning RAW_VALUE="42" and empty CHILDREN (must NOT trigger fallback).
+        let s = tree_phone(move |o, attrs| {
+            queries_srv.lock().unwrap().push((o.id, attrs.clone()));
+            let wants_nav = attrs.contains(&(attr::NAVIGATION_ORDER as i64));
+            match o.id {
+                1 => {
+                    let nav = if wants_nav { vec![obj(2, false)] } else { vec![] };
+                    vec![encode_custom_attr_response(o, Some("App"), Some(2), Some(0), None, &[], &nav)]
+                }
+                2 => {
+                    let nav = if wants_nav { vec![obj(3, false)] } else { vec![] };
+                    vec![encode_custom_attr_response(o, Some("Web"), Some(58), Some(0), None, &[], &nav)]
+                }
+                3 => vec![encode_custom_attr_response(
+                    o,
+                    Some("Submit"),
+                    Some(9),
+                    Some(tree::trait_bit::BUTTON | tree::trait_bit::NOT_ENABLED | tree::trait_bit::SELECTED),
+                    Some("42"),
+                    &[],
+                    &[],
+                )],
+                _ => vec![archive::encode_attr_response(o, -25212, None, &[])],
+            }
+        })
+        .await;
+
+        let (els, cutoff) = s.walk_report(obj(1, true), 50, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(cutoff, None);
+        let labels: Vec<&str> = els.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["App", "Web", "Submit"]);
+        assert_eq!(els[1].parent, Some(0));
+        assert_eq!(els[2].parent, Some(1));
+        assert!(!els[2].enabled, "NOT_ENABLED trait bit must derive enabled=false");
+        assert!(els[2].selected, "SELECTED trait bit must derive selected=true");
+        assert_eq!(els[2].value, "42", "RAW_VALUE must populate Element::value");
+
+        let recorded = queries.lock().unwrap().clone();
+        // Root(1) and WebView(2) each had 1 WALK query + 1 NAV_ORDER_FALLBACK query; leaf Button(3) had ONLY 1 WALK query.
+        let nav_ids: Vec<u64> =
+            recorded.iter().filter(|(_, a)| a.as_slice() == NAV_ORDER_FALLBACK).map(|(id, _)| *id).collect();
+        assert_eq!(nav_ids, vec![1, 2], "fallback must fire only on root/WebView containers, never on leaf Button(3)");
+
+        // Single-element query (`limit == 1`, as used by `ax_element`) must NEVER issue a NAVIGATION_ORDER fallback.
+        queries.lock().unwrap().clear();
+        let (single, _) = s.walk_report(obj(1, true), 1, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(queries.lock().unwrap().len(), 1, "limit=1 must stay strictly 1 RTT without fallback");
+    }
+
+    #[tokio::test]
+    async fn walk_pipeline_caps_in_flight_requests_at_batch() {
+        const { assert!(BATCH <= 12) };
+        let obj = |id| ObjectRef { pid: 66, id, is_app: id == 1 };
+        let children: Vec<ObjectRef> = (2..=41).map(obj).collect();
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let max_srv = max_in_flight.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            let mut buffered: Vec<ObjectRef> = Vec::new();
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        let Some(Obj::Data(inner)) = f.first_arg() else { continue };
+                        let Ok(req) = archive::decode(&inner) else { continue };
+                        if req.field("requestType").and_then(Obj::as_int) != Some(request::ATTRIBUTES as i128) {
+                            continue;
+                        }
+                        let Some(o) = req.field("translation").and_then(tree::object_ref) else { continue };
+                        if o.id == 1 {
+                            let body = archive::encode_attr_response(o, 0, Some("root"), &children);
+                            let msg = dtx::invocation(
+                                next_id,
+                                "processDataFromRemoteDevice:",
+                                vec![archive::encode_data(&body)],
+                                false,
+                            );
+                            next_id += 1;
+                            if send(&mut w, &msg).await.is_err() {
+                                return;
+                            }
+                        } else {
+                            buffered.push(o);
+                            max_srv.fetch_max(buffered.len(), Ordering::SeqCst);
+                            // Reply only once a full window (or the tail) has accumulated so we measure peak window size.
+                            if buffered.len() >= BATCH || o.id == 41 {
+                                for pending_o in buffered.drain(..) {
+                                    let body = archive::encode_attr_response(
+                                        pending_o,
+                                        0,
+                                        Some(&format!("c{}", pending_o.id)),
+                                        &[],
+                                    );
+                                    let msg = dtx::invocation(
+                                        next_id,
+                                        "processDataFromRemoteDevice:",
+                                        vec![archive::encode_data(&body)],
+                                        false,
+                                    );
+                                    next_id += 1;
+                                    if send(&mut w, &msg).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let s = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let (els, cutoff) = s.walk_report(obj(1), 100, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(cutoff, None);
+        assert_eq!(els.len(), 41);
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), BATCH);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn walk_nav_fallback_covers_remote_host_and_rechecks_missing_children() {
+        type RecordedQueries = Vec<(u64, Vec<i64>)>;
+        let obj = |id, is_app| ObjectRef { pid: 71, id, is_app };
+
+        // 1. Transient missing child under a REMOTE_HOST parent that discovered children via NAV_ORDER_FALLBACK:
+        //    recheck must request RECHECK_CHILDREN_AND_NAV and report complete walk (cutoff == None).
+        let queries: Arc<Mutex<RecordedQueries>> = Arc::default();
+        let queries_srv = queries.clone();
+        let mut host_nav_reads = 0usize;
+        let transient = tree_phone(move |o, attrs| {
+            queries_srv.lock().unwrap().push((o.id, attrs.clone()));
+            let wants_nav = attrs.contains(&(attr::NAVIGATION_ORDER as i64));
+            match o.id {
+                1 => vec![encode_custom_attr_response(o, Some("App"), Some(2), Some(0), None, &[obj(2, false)], &[])],
+                2 => {
+                    let nav = if wants_nav {
+                        host_nav_reads += 1;
+                        if host_nav_reads == 1 { vec![obj(3, false), obj(4, false)] } else { vec![obj(3, false)] }
+                    } else {
+                        vec![]
+                    };
+                    vec![encode_custom_attr_response(
+                        o,
+                        Some("Host"),
+                        Some(1),
+                        Some(tree::trait_bit::REMOTE_HOST),
+                        None,
+                        &[],
+                        &nav,
+                    )]
+                }
+                3 => vec![encode_custom_attr_response(o, Some("Alive"), Some(9), Some(1), None, &[], &[])],
+                _ => vec![archive::encode_attr_response(o, -25212, None, &[])],
+            }
+        })
+        .await;
+        let (els, cutoff) = transient.walk_report(obj(1, true), 50, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(cutoff, None);
+        let labels: Vec<&str> = els.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["App", "Host", "Alive"]);
+        let host_queries: Vec<Vec<i64>> =
+            queries.lock().unwrap().iter().filter(|(id, _)| *id == 2).map(|(_, a)| a.clone()).collect();
+        assert_eq!(
+            host_queries,
+            vec![attr::WALK.to_vec(), NAV_ORDER_FALLBACK.to_vec(), RECHECK_CHILDREN_AND_NAV.to_vec()]
+        );
+
+        // 2. Persistent unreadable child still listed in REMOTE_HOST's NAVIGATION_ORDER on recheck -> Unreadable.
+        let persistent = tree_phone(move |o, attrs| {
+            let wants_nav = attrs.contains(&(attr::NAVIGATION_ORDER as i64));
+            match o.id {
+                1 => vec![encode_custom_attr_response(o, Some("App"), Some(2), Some(0), None, &[obj(2, false)], &[])],
+                2 => {
+                    let nav = if wants_nav { vec![obj(3, false), obj(4, false)] } else { vec![] };
+                    vec![encode_custom_attr_response(
+                        o,
+                        Some("Host"),
+                        Some(1),
+                        Some(tree::trait_bit::REMOTE_HOST),
+                        None,
+                        &[],
+                        &nav,
+                    )]
+                }
+                3 => vec![encode_custom_attr_response(o, Some("Alive"), Some(9), Some(1), None, &[], &[])],
+                _ => vec![archive::encode_attr_response(o, -25212, None, &[])],
+            }
+        })
+        .await;
+        let (els, cutoff) = persistent.walk_report(obj(1, true), 50, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(cutoff, Some(WalkCutoff::Unreadable));
+        assert_eq!(els.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn walk_nav_fallback_reports_element_limit_accurately_when_limit_reached_on_container() {
+        let obj = |id, is_app| ObjectRef { pid: 72, id, is_app };
+
+        // Limit=2 hits exactly on WebView(2) whose CHILDREN=[] and NAVIGATION_ORDER=[Button(3), Button(4)]:
+        // must probe fallback and report ElementLimit rather than falsely claiming cutoff == None.
+        let non_empty_web = tree_phone(move |o, attrs| {
+            let wants_nav = attrs.contains(&(attr::NAVIGATION_ORDER as i64));
+            match o.id {
+                1 => vec![encode_custom_attr_response(o, Some("App"), Some(2), Some(0), None, &[obj(2, false)], &[])],
+                2 => {
+                    let nav = if wants_nav { vec![obj(3, false), obj(4, false)] } else { vec![] };
+                    vec![encode_custom_attr_response(o, Some("Web"), Some(58), Some(0), None, &[], &nav)]
+                }
+                _ => vec![archive::encode_attr_response(o, -25212, None, &[])],
+            }
+        })
+        .await;
+        let (els, cutoff) = non_empty_web.walk_report(obj(1, true), 2, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(els.len(), 2);
+        assert_eq!(cutoff, Some(WalkCutoff::ElementLimit));
+
+        // Same limit=2 when WebView(2) is genuinely empty in NAVIGATION_ORDER too -> cutoff == None.
+        let empty_web = tree_phone(move |o, _| match o.id {
+            1 => vec![encode_custom_attr_response(o, Some("App"), Some(2), Some(0), None, &[obj(2, false)], &[])],
+            2 => vec![encode_custom_attr_response(o, Some("Web"), Some(58), Some(0), None, &[], &[])],
+            _ => vec![archive::encode_attr_response(o, -25212, None, &[])],
+        })
+        .await;
+        let (els, cutoff) = empty_web.walk_report(obj(1, true), 2, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(els.len(), 2);
+        assert_eq!(cutoff, None);
+    }
+
+    #[tokio::test]
+    async fn walk_nav_fallback_propagates_errors_and_honors_budget_timeout() {
+        let obj = |id, is_app| ObjectRef { pid: 73, id, is_app };
+
+        // 1. Root NAV_ORDER_FALLBACK error -> WalkCutoff::Unreadable (never silently swallowed).
+        let bad_root_fb = tree_phone(move |o, attrs| {
+            if attrs.as_slice() == NAV_ORDER_FALLBACK {
+                vec![archive::encode_attr_response(o, -25204, None, &[])]
+            } else {
+                vec![encode_custom_attr_response(o, Some("App"), Some(2), Some(0), None, &[], &[])]
+            }
+        })
+        .await;
+        let (els, cutoff) = bad_root_fb.walk_report(obj(1, true), 50, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(els.len(), 1);
+        assert_eq!(cutoff, Some(WalkCutoff::Unreadable));
+
+        // 2. Child WebView NAV_ORDER_FALLBACK error while still listed by root -> WalkCutoff::Unreadable.
+        let bad_child_fb = tree_phone(move |o, attrs| match o.id {
+            1 => vec![encode_custom_attr_response(o, Some("App"), Some(2), Some(0), None, &[obj(2, false)], &[])],
+            2 if attrs.as_slice() == NAV_ORDER_FALLBACK => vec![archive::encode_attr_response(o, -25204, None, &[])],
+            2 => vec![encode_custom_attr_response(o, Some("Web"), Some(58), Some(0), None, &[], &[])],
+            _ => vec![archive::encode_attr_response(o, -25212, None, &[])],
+        })
+        .await;
+        let (els, cutoff) = bad_child_fb.walk_report(obj(1, true), 50, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(els.len(), 2);
+        assert_eq!(cutoff, Some(WalkCutoff::Unreadable));
+
+        // 3. Child WebView vanished between WALK and NAV_ORDER_FALLBACK (root recheck no longer lists it) -> cutoff == None.
+        let mut root_reads = 0usize;
+        let vanished_child_fb = tree_phone(move |o, attrs| match o.id {
+            1 => {
+                root_reads += 1;
+                let kids = if root_reads == 1 { vec![obj(2, false)] } else { vec![] };
+                vec![encode_custom_attr_response(o, Some("App"), Some(2), Some(0), None, &kids, &[])]
+            }
+            2 if attrs.as_slice() == NAV_ORDER_FALLBACK => vec![archive::encode_attr_response(o, -25202, None, &[])],
+            2 => vec![encode_custom_attr_response(o, Some("Web"), Some(58), Some(0), None, &[], &[])],
+            _ => vec![archive::encode_attr_response(o, -25212, None, &[])],
+        })
+        .await;
+        let (_, cutoff) = vanished_child_fb.walk_report(obj(1, true), 50, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(cutoff, None);
+
+        // 4. Slow NAV_ORDER_FALLBACK exceeding walk budget -> WalkCutoff::Timeout and session abandoned.
+        let mut root_calls = 0usize;
+        let slow_fb = slow_tree_phone(move |o| {
+            root_calls += 1;
+            if root_calls == 1 {
+                (Duration::ZERO, encode_custom_attr_response(o, Some("App"), Some(2), Some(0), None, &[], &[]))
+            } else {
+                (
+                    Duration::from_millis(300),
+                    encode_custom_attr_response(o, None, None, None, None, &[], &[obj(2, false)]),
+                )
+            }
+        })
+        .await;
+        let (els, cutoff) = slow_fb.walk_report(obj(1, true), 50, Duration::from_millis(90), 0).await.unwrap();
+        assert_eq!(els.len(), 1);
+        assert_eq!(cutoff, Some(WalkCutoff::Timeout));
+        assert!(slow_fb.is_closed(), "timed-out nav fallback must abandon session");
     }
 }

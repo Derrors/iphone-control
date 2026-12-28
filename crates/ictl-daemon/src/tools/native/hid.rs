@@ -3,7 +3,7 @@
 use super::super::*;
 
 /// After Cmd-V: how long for the text to show in the field, answering the paste prompt meanwhile
-const PASTE_WAIT: Duration = Duration::from_secs(5);
+pub(super) const PASTE_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a field emptied by [`Daemon::native_replace`] may take to read as empty
 const CLEAR_WAIT: Duration = Duration::from_millis(1500);
@@ -299,7 +299,7 @@ pub(super) fn error_after_keys_sent(err: Error) -> Error {
     }
 }
 
-enum KeyTypeOutcome {
+pub(super) enum KeyTypeOutcome {
     Done(crate::error::Result<String>),
     /// Fall back to paste, optionally reusing an already-fetched preflight screen when no keys were sent
     Paste(Option<(ictl_device::ax::AxScreen, Tree)>),
@@ -369,7 +369,7 @@ pub(super) const PASTE_SAME_SETTLE: Duration = Duration::from_millis(1000);
 const PROMPT_GRACE: Duration = Duration::from_millis(2500);
 /// After the paste prompt was answered, at least this long for the text to show in the field (the 5 s of
 /// [`PASTE_WAIT`] may be mostly gone by then)
-const PASTE_AFTER_ANSWER: Duration = Duration::from_millis(2500);
+pub(super) const PASTE_AFTER_ANSWER: Duration = Duration::from_millis(2500);
 /// The paste prompt takes taps only about a second after it can be read (Safari, iOS 27.2.1: read 0.27 s after Cmd-V,
 /// taps at 0.27 and 0.76 s did nothing, the one at 1.23 s answered it): tapped once it was seen this long ago. One that
 /// is still there after a tap is tapped again
@@ -377,6 +377,27 @@ pub(super) const PROMPT_SHOWN: Duration = Duration::from_millis(800);
 
 /// Backoff between failed AX reads while waiting for a paste prompt or field update (avoids 100% CPU spin)
 const PASTE_POLL: Duration = Duration::from_millis(150);
+
+/// Bounded AX poll budget for detecting iOS's "Allow Paste" prompt under `IPHONE_CONTROL_SKIP_KEYBOARD_CHECK`
+/// ([`run_native_paste_blind`]). Kept short so stalled custom-rendered apps fast-return with `pending_paste` intact
+/// and `Outcome::paste_prompt_unconfirmed = true` for external confirmation.
+pub(super) const BLIND_PROMPT_WAIT: Duration = Duration::from_millis(1600);
+
+/// Per-call AX wait/connect cap for bounded blind paste prompt checks so a stalled `remoteAXService` handshake
+/// cannot burn the default 8–10 s connect timeout.
+const BLIND_AX_WAIT: Duration = Duration::from_millis(800);
+
+/// Human-facing note appended to `type_text` / `replace_text` responses under `IPHONE_CONTROL_SKIP_KEYBOARD_CHECK`
+/// when HID `Cmd+V` was sent without confirming iOS's "Allow Paste" prompt; clients act on the structured
+/// [`crate::protocol::Outcome::paste_prompt_unconfirmed`] field rather than matching this wording.
+pub(super) fn unconfirmed_paste_note(submit: bool) -> String {
+    let secs = PASTE_RESTORE_AFTER.as_secs();
+    let enter = if submit { ictl_l10n::tr!("，未按回车", ", Return not pressed") } else { "" };
+    ictl_l10n::trf!(
+        "(未确认「允许粘贴」弹窗，已保留剪贴板 {secs} 秒供外部确认{enter})",
+        " (“Allow Paste” prompt not confirmed; clipboard preserved for {secs} s for external confirmation{enter})"
+    )
+}
 
 /// Home is answered no sooner than this after it was pressed, and no AX request is sent during this window:
 /// what Home closes on the home screen animates meanwhile, and reopening `remoteAXService` while an outgoing app is
@@ -675,16 +696,27 @@ impl Daemon {
         g: &mut Inner,
         text: &str,
         submit: bool,
-        field_verified: &mut Option<bool>,
+        outcome: &mut crate::protocol::Outcome,
     ) -> crate::error::Result<String> {
         // Always consume `typing_into` here: `dispatch.rs` preserves it across `TypeText`, so going straight to paste
         // (e.g. non-ASCII text with `submit: true`) must not leave a stale field cached.
         let left = g.cache.typing_into.take();
-        let initial_preflight = match Box::pin(self.native_type_keys(g, left, text, submit, field_verified)).await {
-            KeyTypeOutcome::Done(done) => return done,
-            KeyTypeOutcome::Paste(preflight) => preflight,
+        let initial_preflight = if self.cfg.skip_keyboard_check {
+            None
+        } else {
+            match Box::pin(self.native_type_keys(g, left, text, submit, &mut outcome.field_verified)).await {
+                KeyTypeOutcome::Done(done) => return done,
+                KeyTypeOutcome::Paste(preflight) => preflight,
+            }
         };
-        run_native_type(text, submit, field_verified, DaemonNativeTypeOps { daemon: self, g, initial_preflight }).await
+        run_native_type_with(
+            text,
+            submit,
+            self.cfg.skip_keyboard_check,
+            outcome,
+            DaemonNativeTypeOps { daemon: self, g, initial_preflight },
+        )
+        .await
     }
 
     /// `IPHONE_CONTROL_TYPE_KEYS`: the keys for `text` in that layout, when it is set, every character has a key, and
@@ -790,7 +822,7 @@ impl Daemon {
     /// when the active keyboard is not composing/marked. Falls back cleanly to paste (reusing any preflight screen
     /// snapshot when no keys were sent) when not eligible or after [`take_back`] restores the field. Return is pressed
     /// only after the field read back as committed text.
-    async fn native_type_keys(
+    pub(super) async fn native_type_keys(
         &self,
         g: &mut Inner,
         left: Option<(Instant, ictl_ax::ObjectRef)>,
@@ -798,6 +830,9 @@ impl Daemon {
         submit: bool,
         field_verified: &mut Option<bool>,
     ) -> KeyTypeOutcome {
+        if self.cfg.skip_keyboard_check {
+            return KeyTypeOutcome::Paste(None);
+        }
         let Some(keys) = self.typing_keys(g, text) else {
             return KeyTypeOutcome::Paste(None);
         };
@@ -880,15 +915,29 @@ impl Daemon {
     }
 
     /// Replaces a single focused, readable field natively ([`Daemon::replace_text`]). Verifies the full value before
-    /// sending Return
+    /// sending Return. When `IPHONE_CONTROL_SKIP_KEYBOARD_CHECK` is enabled, bypasses pre-paste AX completely (so
+    /// walking custom-rendered UIs never dismisses the active keyboard) and runs `Cmd+A` followed by HID Backspace
+    /// (`0x2A`) or blind clipboard paste without claiming verified readback.
     pub(crate) async fn native_replace(
         &self,
         g: &mut Inner,
         text: &str,
         submit: bool,
+        outcome: &mut crate::protocol::Outcome,
     ) -> crate::error::Result<(String, Delivery)> {
         // Always consume `typing_into` here so paste replacements don't leave a stale field cached
         let left = g.cache.typing_into.take();
+        if self.cfg.skip_keyboard_check {
+            // Bypass pre-paste AX completely: walking custom-rendered UIs via `remoteAXService` can dismiss the active
+            // keyboard before `Cmd+A` + Backspace/paste runs.
+            return run_native_replace_blind(
+                text,
+                submit,
+                outcome,
+                DaemonNativeTypeOps { daemon: self, g, initial_preflight: None },
+            )
+            .await;
+        }
         // `IPHONE_CONTROL_TYPE_KEYS`, for text keys can give: the field being edited is asked alone
         // ([`Self::editing_field`]); when that doesn't tell, the screen is read
         let keys = self.typing_keys(g, text);
@@ -997,6 +1046,7 @@ impl Daemon {
         }
         let delivery = if old != text || submit { Delivery::Sent } else { Delivery::NotSent };
         let note = if keyed { ictl_l10n::tr!("(按键)", " (as keys)") } else { "" };
+        outcome.field_verified = Some(true);
         Ok((input::replaced(text, submit, note), delivery))
     }
 
@@ -1206,6 +1256,13 @@ pub(super) trait NativePasteOps {
         &mut self,
         before: &ictl_device::ax::AxScreen,
     ) -> impl std::future::Future<Output = std::result::Result<PastePromptCheck, super::ax::AxRetryErr>>;
+    /// Lightweight SpringBoard-only paste-prompt check used under `IPHONE_CONTROL_SKIP_KEYBOARD_CHECK` (never walks
+    /// the frontmost app).
+    fn paste_prompt_blind(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::result::Result<PastePromptCheck, super::ax::AxRetryErr>> {
+        async { Ok(PastePromptCheck { allow: None, checked: false, overlays_complete: false }) }
+    }
     fn snapshot_screen(
         &mut self,
         overlays: bool,
@@ -1226,6 +1283,12 @@ pub(super) trait NativeTypeOps: NativePasteOps {
     fn preflight_screen(
         &mut self,
     ) -> impl std::future::Future<Output = crate::error::Result<(ictl_device::ax::AxScreen, Tree)>>;
+    fn press_return(&mut self) -> impl std::future::Future<Output = crate::error::Result<()>>;
+}
+
+pub(super) trait NativeReplaceBlindOps: NativePasteOps {
+    fn select_all(&mut self) -> impl std::future::Future<Output = crate::error::Result<()>>;
+    fn delete_backward(&mut self) -> impl std::future::Future<Output = crate::error::Result<()>>;
     fn press_return(&mut self) -> impl std::future::Future<Output = crate::error::Result<()>>;
 }
 
@@ -1318,6 +1381,14 @@ impl NativePasteOps for DaemonNativeTypeOps<'_> {
         self.daemon.paste_prompt(self.g, before).await
     }
 
+    async fn paste_prompt_blind(&mut self) -> std::result::Result<PastePromptCheck, super::ax::AxRetryErr> {
+        let s = self.daemon.ax_alert_snapshot_typed(self.g, BLIND_AX_WAIT, Some(BLIND_AX_WAIT), false).await?;
+        let tree = self.daemon.snapshot_tree(self.g, &s).await.ok();
+        let allow = tree.as_ref().and_then(paste_allow);
+        let overlays_complete = tree.is_some() && overlays_readable_for_prompt(&s);
+        Ok(PastePromptCheck { allow, checked: true, overlays_complete })
+    }
+
     async fn snapshot_screen(
         &mut self,
         overlays: bool,
@@ -1360,6 +1431,20 @@ impl NativeTypeOps for DaemonNativeTypeOps<'_> {
 
     async fn press_return(&mut self) -> crate::error::Result<()> {
         self.daemon.hid_do(self.g, |h| Box::pin(async move { h.type_ascii("\n").await })).await
+    }
+}
+
+impl NativeReplaceBlindOps for DaemonNativeTypeOps<'_> {
+    async fn select_all(&mut self) -> crate::error::Result<()> {
+        self.daemon.hid_do(self.g, |h| Box::pin(h.select_all())).await
+    }
+
+    async fn delete_backward(&mut self) -> crate::error::Result<()> {
+        self.daemon.hid_do(self.g, |h| Box::pin(h.delete_backward())).await
+    }
+
+    async fn press_return(&mut self) -> crate::error::Result<()> {
+        NativeTypeOps::press_return(self).await
     }
 }
 
@@ -1487,60 +1572,197 @@ pub(super) async fn run_native_paste<Ops: NativePasteOps>(
     result
 }
 
+/// Blind HID paste path used when `IPHONE_CONTROL_SKIP_KEYBOARD_CHECK` is enabled:
+/// writes the pasteboard and sends HID `Cmd+V` with zero pre-paste AX, polls SpringBoard overlays via
+/// [`NativePasteOps::paste_prompt_blind`] within [`BLIND_PROMPT_WAIT`] to auto-tap "Allow Paste" if visible,
+/// degrades gracefully if AX fails or the prompt never appears, and restores the pasteboard immediately only when
+/// "Allow Paste" was confirmed (leaving `pending_paste` intact for [`PASTE_RESTORE_AFTER`] otherwise so an external
+/// caller can tap the prompt without losing clipboard contents).
+async fn run_native_paste_blind<Ops: NativePasteOps>(text: &str, ops: &mut Ops) -> crate::error::Result<bool> {
+    ops.restore_pasteboard().await;
+    ops.send_paste(text).await?;
+    let result = async {
+        let pasted = ops.now();
+        let latest = pasted + PASTE_WAIT + PASTE_AFTER_ANSWER;
+        let mut deadline = pasted + BLIND_PROMPT_WAIT;
+        let mut answered: Option<Instant> = None;
+        let mut seen: Option<Instant> = None;
+        loop {
+            let now = ops.now();
+            if answered.is_some_and(|t| now.saturating_duration_since(t) >= PASTE_SAME_SETTLE) {
+                break Ok(true);
+            }
+            let prompt = match ops.paste_prompt_blind().await {
+                Ok(check) => check.allow,
+                Err(err) => {
+                    tracing::debug!("blind paste prompt check failed: {}", err.into_read_error());
+                    None
+                }
+            };
+            if prompt.is_some() {
+                if ops.now() >= latest {
+                    break Ok(false);
+                }
+                let first_seen = *seen.get_or_insert_with(|| ops.now());
+                // Once AX sees "Allow Paste", extend deadline enough to satisfy PROMPT_SHOWN before tapping.
+                deadline = deadline.max((first_seen + PROMPT_SHOWN).min(latest));
+                if ops.now() < deadline
+                    && let Some(left) = PROMPT_SHOWN.checked_sub(ops.now().saturating_duration_since(first_seen))
+                    && !left.is_zero()
+                {
+                    ops.sleep(Duration::from_millis(150).min(left)).await;
+                    continue;
+                }
+            }
+            if let Some((x, y)) = prompt {
+                tracing::debug!(
+                    "blind paste prompt answered {:.2} s after pasting",
+                    ops.now().saturating_duration_since(pasted).as_secs_f64()
+                );
+                ops.tap_prompt(x, y).await.map_err(|e| Error::action(Delivery::Sent, FailureStage::Send, e))?;
+                let now = ops.now();
+                answered = Some(now);
+                deadline = deadline.max((now + PASTE_SAME_SETTLE).min(latest));
+                ops.sleep(Duration::from_millis(300)).await;
+                continue;
+            }
+            let now = ops.now();
+            if now >= deadline {
+                break Ok(answered.is_some());
+            }
+            ops.sleep(PASTE_POLL.min(deadline - now)).await;
+        }
+    }
+    .await;
+    if matches!(result, Ok(true)) {
+        ops.restore_pasteboard().await;
+    }
+    result
+}
+
+pub(super) async fn run_native_replace_blind<Ops: NativeReplaceBlindOps>(
+    text: &str,
+    submit: bool,
+    outcome: &mut crate::protocol::Outcome,
+    mut ops: Ops,
+) -> crate::error::Result<(String, Delivery)> {
+    ops.select_all().await?;
+    let mut note = String::new();
+    let mut prompt_unconfirmed = false;
+    if text.is_empty() {
+        ops.delete_backward().await.map_err(|e| Error::action(Delivery::Sent, FailureStage::Send, e))?;
+    } else {
+        let confirmed = run_native_paste_blind(text, &mut ops).await.map_err(error_after_keys_sent)?;
+        if confirmed {
+            note += ictl_l10n::tr!("(已替你点了「允许粘贴」)", " (“Allow Paste” was tapped for you)");
+        } else {
+            prompt_unconfirmed = true;
+            outcome.paste_prompt_unconfirmed = true;
+            note += &unconfirmed_paste_note(submit);
+        }
+    }
+    note += ictl_l10n::tr!(
+        "(无法核对输入框内容，请查看屏幕确认)",
+        " (field contents could not be verified; inspect the screen)"
+    );
+    let submitted = submit && !prompt_unconfirmed;
+    if submitted {
+        ops.press_return().await.map_err(|e| Error::action(Delivery::Sent, FailureStage::Send, e))?;
+    }
+    outcome.field_verified = Some(false);
+    Ok((input::replaced(text, submitted, &note), Delivery::Sent))
+}
+
+#[cfg(test)]
 pub(super) async fn run_native_type<Ops: NativeTypeOps>(
     text: &str,
     submit: bool,
     field_verified: &mut Option<bool>,
+    ops: Ops,
+) -> crate::error::Result<String> {
+    let mut outcome = crate::protocol::Outcome { field_verified: *field_verified, ..Default::default() };
+    let result = run_native_type_with(text, submit, false, &mut outcome, ops).await;
+    *field_verified = outcome.field_verified;
+    result
+}
+
+pub(super) async fn run_native_type_with<Ops: NativeTypeOps>(
+    text: &str,
+    submit: bool,
+    skip_keyboard_check: bool,
+    outcome: &mut crate::protocol::Outcome,
     mut ops: Ops,
 ) -> crate::error::Result<String> {
     let n = text.chars().count();
-    let (before, before_tree) = ops.preflight_screen().await?;
-    if !keyboard_up(&before_tree) {
-        return Err(Error::preflight(ictl_l10n::tr!(
-            "屏幕上没有键盘(没有输入框获得焦点),什么都没输;先点一下输入框,截图确认键盘出来了再输入",
-            "No keyboard on screen (no text field has focus), nothing typed; tap a text field first and check with a screenshot that the keyboard is up"
-        )));
-    }
-    let old = focused_text_field(&before).and_then(|f| Some((f.object?, shown_text(f))));
     let mut note = String::new();
-    if !text.is_empty() {
-        let (typed, prompt) = run_native_paste(text, &before, PasteTarget::Append(old), &mut ops).await?;
-        if prompt {
-            note += ictl_l10n::tr!("(已替你点了「允许粘贴」)", " (“Allow Paste” was tapped for you)");
+    let mut prompt_unconfirmed = false;
+    if skip_keyboard_check {
+        // Bypass pre-paste AX (`preflight_screen`) completely: walking custom-rendered UIs via `remoteAXService`
+        // can dismiss the active keyboard before HID `Cmd+V` runs.
+        if !text.is_empty() {
+            outcome.field_verified = Some(false);
+            let prompt = run_native_paste_blind(text, &mut ops).await?;
+            if prompt {
+                note += ictl_l10n::tr!("(已替你点了「允许粘贴」)", " (“Allow Paste” was tapped for you)");
+            } else {
+                prompt_unconfirmed = true;
+                outcome.paste_prompt_unconfirmed = true;
+                note += &unconfirmed_paste_note(submit);
+            }
+            note += ictl_l10n::tr!(
+                "(无法核对输入框内容，请查看屏幕确认)",
+                " (field contents could not be verified; inspect the screen)"
+            );
         }
-        match typed {
-            Pasted::Typed => *field_verified = Some(true),
-            Pasted::Trimmed | Pasted::Unreadable => {
-                note += ictl_l10n::tr!(
-                    "(无法核对输入框内容，请查看屏幕确认)",
-                    " (field contents could not be verified; inspect the screen)"
-                )
+    } else {
+        let (before, before_tree) = ops.preflight_screen().await?;
+        if !keyboard_up(&before_tree) {
+            return Err(Error::preflight(ictl_l10n::tr!(
+                "屏幕上没有键盘(没有输入框获得焦点),什么都没输;先点一下输入框,截图确认键盘出来了再输入",
+                "No keyboard on screen (no text field has focus), nothing typed; tap a text field first and check with a screenshot that the keyboard is up"
+            )));
+        }
+        let old = focused_text_field(&before).and_then(|f| Some((f.object?, shown_text(f))));
+        if !text.is_empty() {
+            let (typed, prompt) = run_native_paste(text, &before, PasteTarget::Append(old), &mut ops).await?;
+            if prompt {
+                note += ictl_l10n::tr!("(已替你点了「允许粘贴」)", " (“Allow Paste” was tapped for you)");
             }
-            // the same text, selected, replaced by the paste (a search field keeping the last search)
-            Pasted::Unchanged => {
-                note += ictl_l10n::tr!(
-                    "(输入框里原来就是这段文字,粘贴后看不出变化,截图确认)",
-                    " (the field already held this text, so the paste shows no change; check with a screenshot)"
-                )
-            }
-            Pasted::OverlaysUnreadable => {
-                return Err(Error::readback(ictl_l10n::trf!(
-                    "粘贴了 {n} 个字符，但无法核对输入框内容且系统覆盖层未能读全（可能弹出了「允许粘贴」未被确认）{}；请查看屏幕确认",
-                    "Pasted {n} characters, but neither the field nor system overlays could be read in full (an “Allow Paste” prompt may be waiting){}; inspect the screen",
-                    if submit { ictl_l10n::tr!("，没有按回车", "; Return not pressed") } else { "" }
-                )));
-            }
-            Pasted::Missing => {
-                return Err(Error::readback(ictl_l10n::trf!(
-                    "粘贴了 {n} 个字符,但 {} 秒内输入框里没有这段文字{};截图看看:输入框可能没有焦点,或 App 不接受粘贴",
-                    "Pasted {n} characters, but the field didn't show the text within {} s{}; take a screenshot: the field may not have focus, or the app doesn't take pastes",
-                    PASTE_WAIT.as_secs(),
-                    if submit { ictl_l10n::tr!(",没有按回车", ", Return not pressed") } else { "" }
-                )));
+            match typed {
+                Pasted::Typed => outcome.field_verified = Some(true),
+                Pasted::Trimmed | Pasted::Unreadable => {
+                    note += ictl_l10n::tr!(
+                        "(无法核对输入框内容，请查看屏幕确认)",
+                        " (field contents could not be verified; inspect the screen)"
+                    )
+                }
+                // the same text, selected, replaced by the paste (a search field keeping the last search)
+                Pasted::Unchanged => {
+                    note += ictl_l10n::tr!(
+                        "(输入框里原来就是这段文字,粘贴后看不出变化,截图确认)",
+                        " (the field already held this text, so the paste shows no change; check with a screenshot)"
+                    )
+                }
+                Pasted::OverlaysUnreadable => {
+                    return Err(Error::readback(ictl_l10n::trf!(
+                        "粘贴了 {n} 个字符，但无法核对输入框内容且系统覆盖层未能读全（可能弹出了「允许粘贴」未被确认）{}；请查看屏幕确认",
+                        "Pasted {n} characters, but neither the field nor system overlays could be read in full (an “Allow Paste” prompt may be waiting){}; inspect the screen",
+                        if submit { ictl_l10n::tr!("，没有按回车", "; Return not pressed") } else { "" }
+                    )));
+                }
+                Pasted::Missing => {
+                    return Err(Error::readback(ictl_l10n::trf!(
+                        "粘贴了 {n} 个字符,但 {} 秒内输入框里没有这段文字{};截图看看:输入框可能没有焦点,或 App 不接受粘贴",
+                        "Pasted {n} characters, but the field didn't show the text within {} s{}; take a screenshot: the field may not have focus, or the app doesn't take pastes",
+                        PASTE_WAIT.as_secs(),
+                        if submit { ictl_l10n::tr!(",没有按回车", ", Return not pressed") } else { "" }
+                    )));
+                }
             }
         }
     }
-    if submit {
+    let submitted = submit && !prompt_unconfirmed;
+    if submitted {
         ops.press_return().await.map_err(|e| {
             if text.is_empty() {
                 return e;
@@ -1555,6 +1777,6 @@ pub(super) async fn run_native_type<Ops: NativeTypeOps>(
     Ok(ictl_l10n::trf!(
         "已输入 {n} 个字符{note}{}",
         "Typed {n} characters{note}{}",
-        if submit { ictl_l10n::tr!(",并按了回车", " and pressed Return") } else { "" }
+        if submitted { ictl_l10n::tr!(",并按了回车", " and pressed Return") } else { "" }
     ))
 }

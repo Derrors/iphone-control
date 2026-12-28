@@ -891,6 +891,7 @@ impl McpServer {
             delivery: resp.delivery(&req),
             stage: resp.failure_stage(),
             field: resp.field_readback(&req),
+            paste_prompt_unconfirmed: resp.paste_prompt_unconfirmed(),
         });
         if matches!(req, Request::ScrollCollect(_)) {
             return Ok(to_result(resp).into());
@@ -1056,6 +1057,9 @@ impl McpServer {
             data["readback"] = readback;
             if let Some(field) = input.field {
                 data["readback"]["field"] = field.into();
+            }
+            if input.paste_prompt_unconfirmed {
+                data["paste_prompt_unconfirmed"] = json!(true);
             }
             if let Some(stage) = input.stage.or_else(|| (read_failed && !failed).then_some(FailureStage::Readback)) {
                 data["stage"] = json!(stage);

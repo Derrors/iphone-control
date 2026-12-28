@@ -310,11 +310,20 @@ fn outcome_alert_checked_is_omitted_when_false_and_roundtrips() {
     assert_eq!(default_wire, "{}", "default Outcome must omit alert_checked for wire compatibility");
     let from_legacy: Outcome = serde_json::from_str(r#"{"alert_reported":false}"#).unwrap();
     assert!(!from_legacy.alert_checked);
+    assert!(!from_legacy.paste_prompt_unconfirmed);
 
     let checked = Outcome { alert_checked: true, ..Default::default() };
     let wire = serde_json::to_string(&checked).unwrap();
     assert_eq!(wire, r#"{"alert_checked":true}"#);
     assert_eq!(serde_json::from_str::<Outcome>(&wire).unwrap(), checked);
+
+    let unconfirmed = Outcome { paste_prompt_unconfirmed: true, ..Default::default() };
+    let unconfirmed_wire = serde_json::to_string(&unconfirmed).unwrap();
+    assert_eq!(unconfirmed_wire, r#"{"paste_prompt_unconfirmed":true}"#);
+    assert_eq!(serde_json::from_str::<Outcome>(&unconfirmed_wire).unwrap(), unconfirmed);
+    let resp = Response::text_with("Typed", unconfirmed);
+    assert!(resp.paste_prompt_unconfirmed());
+    assert!(!Response::text("Typed").paste_prompt_unconfirmed());
 }
 
 fn all_request_variant_samples() -> Vec<Request> {

@@ -218,7 +218,10 @@ impl AxCall for AxScreenCall {
     }
 }
 
-struct AxAlertCall(Duration);
+struct AxAlertCall {
+    wait: Duration,
+    connect_wait: Option<Duration>,
+}
 
 impl AxCall for AxAlertCall {
     type Out = ictl_device::ax::AxScreen;
@@ -227,7 +230,8 @@ impl AxCall for AxAlertCall {
         t: &'t mut Tunnel,
         connect_wait: Option<Duration>,
     ) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't {
-        let wait = self.0;
+        let wait = self.wait;
+        let connect_wait = connect_wait.or(self.connect_wait);
         async move {
             match connect_wait {
                 Some(cw) => t.ax_system_alert_with_connect(wait, cw).await,
@@ -365,7 +369,19 @@ impl Daemon {
         g: &mut Inner,
         wait: Duration,
     ) -> crate::error::Result<ictl_device::ax::AxScreen> {
-        self.with_ax_retry(g, true, AxAlertCall(wait)).await.map_err(AxRetryErr::into_read_error)
+        self.ax_alert_snapshot_typed(g, wait, None, true).await.map_err(AxRetryErr::into_read_error)
+    }
+
+    /// Typed lightweight system-alert snapshot preserving [`AxRetryErr`] and optionally bounding session connect wait
+    /// (used by blind paste fallback to check SpringBoard's "Allow Paste" alert without walking a stalled app).
+    pub(super) async fn ax_alert_snapshot_typed(
+        &self,
+        g: &mut Inner,
+        wait: Duration,
+        connect_wait: Option<Duration>,
+        restart_stuck: bool,
+    ) -> std::result::Result<ictl_device::ax::AxScreen, AxRetryErr> {
+        self.with_ax_retry(g, restart_stuck, AxAlertCall { wait, connect_wait }).await
     }
 
     /// remoteAXService didn't answer or returned an empty tree: unless blocked by [`crate::core::AxRestartCooldown`]

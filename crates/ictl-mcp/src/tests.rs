@@ -185,6 +185,14 @@ async fn input_delivery_is_independent_of_field_and_screen_readback() {
             Some(Response::text_with("Typed", protocol::Outcome { field_verified: Some(false), ..Default::default() })),
         ),
         ("alert_check", Some(Response::text(""))),
+        (
+            "type_text",
+            Some(Response::text_with(
+                "Typed",
+                protocol::Outcome { field_verified: Some(false), paste_prompt_unconfirmed: true, ..Default::default() },
+            )),
+        ),
+        ("alert_check", Some(Response::text(""))),
         ("type_text", Some(Response::error("field mismatch").with_failure(Delivery::Sent, FailureStage::Readback))),
         (
             "tap_element",
@@ -250,6 +258,14 @@ async fn input_delivery_is_independent_of_field_and_screen_readback() {
         let typed = call("iphone_type_text", text.clone()).await.structured_content.unwrap();
         assert_eq!(typed["delivery"], "sent");
         assert_eq!(typed["readback"]["field"], "unverified");
+        assert!(
+            typed.get("paste_prompt_unconfirmed").is_none(),
+            "normal typed output must omit paste_prompt_unconfirmed"
+        );
+        let unconfirmed = call("iphone_type_text", text.clone()).await.structured_content.unwrap();
+        assert_eq!(unconfirmed["delivery"], "sent");
+        assert_eq!(unconfirmed["readback"]["field"], "unverified");
+        assert_eq!(unconfirmed["paste_prompt_unconfirmed"], true);
         let mismatch = call("iphone_type_text", text.clone()).await;
         assert_eq!(mismatch.is_error, Some(true));
         let data = mismatch.structured_content.unwrap();

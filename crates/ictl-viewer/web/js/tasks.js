@@ -360,6 +360,34 @@ function confirmDelete(id) {
   const near = S.tasks[i] || S.tasks[i - 1];
   ((near && $(`[data-focus="del-${CSS.escape(near.id)}"]`)) || (promptEl.disabled ? $('#intro-title') : promptEl)).focus({ preventScroll: true });
 }
+/* 导出已完成真实任务的脱敏离线 HTML 审计报告（只读令牌也可使用） */
+async function exportTask(id) {
+  const t = S.tasks.find(x => x.id === id);
+  if (!t || ACTIVE.includes(t.status) || t.source !== 'live' || !t.remoteId) return;
+  try {
+    const r = await fetch(`/api/agent/tasks/${encodeURIComponent(t.remoteId)}/export`, {
+      headers: { 'X-Ictl-Lang': LANG }
+    });
+    if (!r.ok) {
+      let msg = `HTTP ${r.status}`;
+      try { const j = await r.json(); if (j?.message) msg = j.message; } catch {}
+      throw new Error(msg);
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const safeId = String(t.remoteId).replace(/[^A-Za-z0-9_-]/g, '') || 'task';
+    a.download = `task-${safeId}-report.html`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    show(tr('已导出任务审计报告'));
+  } catch (e) {
+    show(`${tr('导出失败：')}${e?.message || e}`, 'err');
+  }
+}
 function control(action) {
   const t = activeTask(); if (!t) return;
   if (t.source === 'live') return liveControl(t, action);
@@ -452,6 +480,25 @@ function stepHtml(s) {
   }
   const st = STEP_STATUS[s.status] || STEP_STATUS.running;
   const text = s.thought || describeStep(s);
+  const fmtMs = v => (!Number.isFinite(v) || v < 0 ? '' : v < 1000 ? `${Math.round(v)}ms` : `${(v / 1000).toFixed(1)}s`);
+  const stepMs = Number.isFinite(s.timings_ms?.total) ? s.timings_ms.total : (Number.isFinite(s.ms) ? s.ms : null);
+  let tip = '';
+  if (s.timings_ms && typeof s.timings_ms === 'object') {
+    const tm = s.timings_ms;
+    const parts = [
+      `${tr('准入')} ${tm.admit ?? 0}ms`,
+      `${tr('等锁')} ${tm.lock_wait ?? 0}ms`,
+      `${tr('观察')} ${tm.observe ?? 0}ms`,
+      `${tr('执行')} ${tm.dispatch ?? 0}ms`,
+      `${tr('判稳')} ${tm.settle ?? 0}ms`,
+    ];
+    if (tm.human_wait > 0) parts.push(`${tr('等待人工')} ${fmtMs(tm.human_wait)}`);
+    if (Number.isFinite(tm.total)) parts.push(`${tr('总计')} ${fmtMs(tm.total)}`);
+    tip = parts.join(' · ');
+  }
+  const msBadge = stepMs != null
+    ? ` <span class="step-ms"${tip ? ` title="${esc(tip)}"` : ''}>${esc(fmtMs(stepMs))}</span>`
+    : '';
   const timeoutSecs = s.confirm?.timeout_secs;
   const timeoutNote = Number.isInteger(timeoutSecs) && timeoutSecs > 0
     ? `<p class="confirm-timeout">${esc(tr('超时 {s} 秒未回复将自动拒绝（接管期间暂停计时）').replace('{s}', String(timeoutSecs)))}</p>`
@@ -462,7 +509,7 @@ function stepHtml(s) {
       ${timeoutNote}
       <div class="od-cluster"><button type="button" class="btn btn-primary" data-action="approve" data-focus="approve">${icon('check')}<span>${tr('批准并执行')}</span></button><button type="button" class="btn" data-action="reject" data-focus="reject">${tr('拒绝')}</button></div></div>` : '';
   return `<li class="step"><div class="step-rail"><span class="step-dot tone-${st.tone}" title="${st.label}">${icon(st.icon, st.icon === 'loader' ? 'spin' : '')}<span class="sr-only">${st.label}</span></span><span class="step-line"></span></div>
-    <div class="step-body"><p class="step-thought">${esc(text)}</p>${s.status === 'error' ? `<p class="step-result err">${tr('这一步没成功')}</p>` : ''}${confirm}</div></li>`;
+    <div class="step-body"><p class="step-thought">${esc(text)}${msBadge}</p>${s.status === 'error' ? `<p class="step-result err">${tr('这一步没成功')}</p>` : ''}${confirm}</div></li>`;
 }
 /* 谁在执行：本机的 Claude Code / Codex，或者在别处开任务的程序（iphone-control task run 的 --owner）。
  * 外部任务不是这个页面交给 AI 的，所以不能「重新执行」，提示里也不说是 AI */
@@ -480,9 +527,12 @@ function turnHtml(t) {
   const id = esc(t.id);
   const st = taskStatus(t.status), active = ACTIVE.includes(t.status), open = S.expanded.has(t.id) || active;
   const busy = !!activeTask();
+  const exportBtn = !active && t.source === 'live' && t.remoteId
+    ? `<button type="button" class="mini" data-action="export" data-id="${id}" data-focus="export-${id}" title="${tr('导出离线审计报告')}">${icon('download')}<span>${tr('导出报告')}</span></button>`
+    : '';
   const actions = active ? '' : S.pendingDelete === t.id
     ? `<button type="button" class="mini confirm-del" data-action="del-yes" data-id="${id}" data-focus="dely-${id}">${icon('trash')}<span>${tr('确认删除')}</span></button><button type="button" class="mini" data-action="del-no" data-id="${id}" data-focus="deln-${id}">${tr('取消')}</button>`
-    : `${isExternal(t) ? '' : `<button type="button" class="mini" data-action="rerun" data-id="${id}" data-focus="rerun-${id}" ${busy ? 'disabled' : ''}>${icon('refresh')}<span>${tr('重新执行')}</span></button>`}<button type="button" class="mini danger" data-action="del-ask" data-id="${id}" data-focus="del-${id}" aria-label="${tr('删除这条记录')}" title="${tr('删除这条记录')}">${icon('trash')}<span>${tr('删除')}</span></button>`;
+    : `${exportBtn}${isExternal(t) ? '' : `<button type="button" class="mini" data-action="rerun" data-id="${id}" data-focus="rerun-${id}" ${busy ? 'disabled' : ''}>${icon('refresh')}<span>${tr('重新执行')}</span></button>`}<button type="button" class="mini danger" data-action="del-ask" data-id="${id}" data-focus="del-${id}" aria-label="${tr('删除这条记录')}" title="${tr('删除这条记录')}">${icon('trash')}<span>${tr('删除')}</span></button>`;
   const answer = !active && t.summary ? `<div class="answer tone-${st.tone}">${icon(st.icon)}<div class="answer-text"><span class="answer-title">${st.label}</span><div class="answer-body">${mdLite(t.summary)}</div></div></div>` : '';
   const toggle = !active && t.steps.length ? `<button type="button" class="toggle-steps" data-action="toggle-steps" data-id="${id}" data-focus="ts-${id}" aria-expanded="${open}" aria-controls="steps-${id}"><span>${open ? tr('收起步骤') : `${tr('查看')} ${stepCount(t)} ${tr('个步骤')}`}</span>${icon('chevron')}</button>` : '';
   return `<li class="turn" data-task-id="${id}">

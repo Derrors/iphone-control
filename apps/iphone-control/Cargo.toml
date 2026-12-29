@@ -18,6 +18,7 @@ ictl-device.workspace = true
 ictl-ax = { workspace = true, optional = true }
 ictl-mcp.workspace = true
 ictl-sign.workspace = true
+ictl-tasks.workspace = true
 ictl-ui.workspace = true
 ictl-update = { workspace = true, features = ["cli"] }
 ictl-viewer = { workspace = true, features = ["cli"] }

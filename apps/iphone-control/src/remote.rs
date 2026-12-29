@@ -131,6 +131,39 @@ impl Remote {
         Ok(Events::new(resp))
     }
 
+    /// Fetches a redacted offline HTML audit report from `GET /api/agent/tasks/<id>/export`.
+    /// Returns `Ok(None)` only when connected to an older viewer that does not expose `/export` (`404 text/plain`).
+    pub async fn export_html(&self, id: &str) -> anyhow::Result<Option<String>> {
+        let lang = match ictl_l10n::lang() {
+            ictl_l10n::Lang::Zh => "zh",
+            ictl_l10n::Lang::En => "en",
+        };
+        let r = self
+            .request(reqwest::Method::GET, &format!("/api/agent/tasks/{id}/export"))
+            .header("X-Ictl-Lang", lang)
+            .timeout(Duration::from_secs(30));
+        let resp = r.send().await.with_context(|| self.base.clone())?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            let is_plain = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.starts_with("text/plain"));
+            let body = resp.text().await.unwrap_or_default();
+            if is_plain && body.trim() == "not found" {
+                return Ok(None);
+            }
+            let message =
+                serde_json::from_str::<Value>(&body).ok().and_then(|v| v["message"].as_str().map(str::to_owned));
+            let why = message.unwrap_or_else(|| body.trim().chars().take(200).collect());
+            bail!("HTTP 404 Not Found: {why}");
+        }
+        if !resp.status().is_success() {
+            bail!("{}", failure(resp).await);
+        }
+        Ok(Some(resp.text().await?))
+    }
+
     /// `pause`, `resume`, `takeover`, `handback`, `stop`, `confirm` (`body`: `{step, approve}`)
     pub async fn control(&self, id: &str, action: &str, body: &Value) -> anyhow::Result<()> {
         let r = self.post(&format!("/api/agent/tasks/{id}/{action}"), body).timeout(Duration::from_secs(15));

@@ -3,6 +3,38 @@
 use super::super::*;
 use super::Stroke;
 
+/// Split timing between element observation/search and the actual tap dispatch inside [`Daemon::tap_element`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TapTiming {
+    pub observe: Duration,
+    pub dispatch: Duration,
+}
+
+struct ObserveGuard<'a> {
+    start: Instant,
+    slot: Option<&'a mut Duration>,
+}
+
+impl<'a> ObserveGuard<'a> {
+    fn new(slot: Option<&'a mut Duration>) -> Self {
+        Self { start: Instant::now(), slot }
+    }
+
+    fn finish(mut self) {
+        if let Some(slot) = self.slot.take() {
+            *slot = slot.saturating_add(self.start.elapsed());
+        }
+    }
+}
+
+impl Drop for ObserveGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            *slot = slot.saturating_add(self.start.elapsed());
+        }
+    }
+}
+
 /// 边滑边找时每次滑多久：1 秒的慢滑停下时几乎没有惯性，内容移动和手指移动差不多（iPhone 12 mini 设置首页：
 /// 手指移 300 点，0.3 秒滚了 618 点，0.6 秒 420 点，1 秒 282 点；W3C 在抬起前停一下也去不掉惯性）
 const SEARCH_SWIPE_SECONDS: f64 = 1.0;
@@ -461,7 +493,9 @@ impl Daemon {
         g: &mut Inner,
         target: TapTarget<'_>,
         may_continue: &mut dyn FnMut() -> bool,
+        mut timing: Option<&mut TapTiming>,
     ) -> crate::error::Result<TapResult> {
+        let obs_guard = ObserveGuard::new(timing.as_deref_mut().map(|t| &mut t.observe));
         let TapTarget { text, index, max_age, scroll, selector, sensitive_guard, privacy } = target;
         let privacy_active = privacy.active;
         self.ensure_unlocked(g).await.map_err(Error::preflight)?;
@@ -732,7 +766,13 @@ impl Daemon {
                 }
             }
         };
-        self.tap_at_with_rotation(g, x, y, measured_rot, permit).await?;
+        obs_guard.finish();
+        let t_disp = Instant::now();
+        let tap_res = self.tap_at_with_rotation(g, x, y, measured_rot, permit).await;
+        if let Some(t) = timing {
+            t.dispatch = t.dispatch.saturating_add(t_disp.elapsed());
+        }
+        tap_res?;
         g.cache.last_tap = Some((x, y));
         // `IPHONE_CONTROL_TYPE_KEYS`: typing that follows asks this field alone whether it is being edited yet.
         // Password fields (`SecureTextField`) are skipped here so typing doesn't spin for `EDITING_WAIT` before

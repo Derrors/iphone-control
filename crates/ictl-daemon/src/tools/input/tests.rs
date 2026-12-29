@@ -990,7 +990,7 @@ async fn tap_element_scroll_real_wiring_verifies_probe_foreground_and_overlay_gu
         seed_native_inner(&mut g, tunnel);
 
         let res =
-            ictl_l10n::scope(ictl_l10n::Lang::En, d.tap_element(&mut g, tap_privacy_scroll(&empty_sel), &mut || true))
+            ictl_l10n::scope(ictl_l10n::Lang::En, d.tap_element(&mut g, tap_privacy_scroll(&empty_sel), &mut || true, None))
                 .await
                 .expect("foreground switch must return Done(drift, true), not proceed to HID");
         match res {
@@ -1062,7 +1062,7 @@ async fn tap_element_scroll_real_wiring_verifies_probe_foreground_and_overlay_gu
         seed_native_inner(&mut g, tunnel);
 
         let res =
-            ictl_l10n::scope(ictl_l10n::Lang::En, d.tap_element(&mut g, tap_privacy_scroll(&empty_sel), &mut || true))
+            ictl_l10n::scope(ictl_l10n::Lang::En, d.tap_element(&mut g, tap_privacy_scroll(&empty_sel), &mut || true, None))
                 .await
                 .expect("moved target re-read must return Not found without attempting HID tap");
         match res {
@@ -1120,7 +1120,7 @@ async fn tap_element_scroll_real_wiring_verifies_probe_foreground_and_overlay_gu
         seed_native_inner(&mut g, tunnel);
 
         let err =
-            ictl_l10n::scope(ictl_l10n::Lang::En, d.tap_element(&mut g, tap_privacy_scroll(&empty_sel), &mut || true))
+            ictl_l10n::scope(ictl_l10n::Lang::En, d.tap_element(&mut g, tap_privacy_scroll(&empty_sel), &mut || true, None))
                 .await
                 .err()
                 .expect("Changed + failed full read must error instead of tapping stale coordinates");
@@ -1142,7 +1142,7 @@ async fn tap_element_scroll_real_wiring_verifies_probe_foreground_and_overlay_gu
         seed_native_inner(&mut g, tunnel);
 
         let err = d
-            .tap_element(&mut g, tap_privacy_scroll(&empty_sel), &mut || true)
+            .tap_element(&mut g, tap_privacy_scroll(&empty_sel), &mut || true, None)
             .await
             .err()
             .expect("missing overlays + failed full read must error instead of tapping overlay-free tree");

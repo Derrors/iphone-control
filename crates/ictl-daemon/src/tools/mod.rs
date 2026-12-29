@@ -9,7 +9,7 @@ mod observe;
 pub(crate) mod privacy;
 mod scroll;
 
-pub(crate) use input::{Stroke, TapResult, TapSensitive, TapTarget};
+pub(crate) use input::{Stroke, TapResult, TapSensitive, TapTarget, TapTiming};
 pub(crate) use privacy::PrivacyCtx;
 
 use std::sync::Arc;

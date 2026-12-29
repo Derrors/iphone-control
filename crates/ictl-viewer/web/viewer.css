@@ -233,6 +233,7 @@ body.resizing .stage, body.resizing iframe { pointer-events: none; }
 .step:last-child .step-line { visibility: hidden; }
 .step-body { display: flex; flex-direction: column; gap: 6px; padding-bottom: var(--sp-5); min-width: 0; }
 .step-thought { font-size: var(--fs-sm); line-height: 1.5; color: var(--text); overflow-wrap: anywhere; }
+.step-ms { margin-left: 6px; font-size: var(--fs-2xs); color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .step-result { font-size: var(--fs-sm); color: var(--muted); overflow-wrap: anywhere; }
 .step-result.err { color: var(--danger-text); }
 .step-note .step-thought { white-space: pre-wrap; }

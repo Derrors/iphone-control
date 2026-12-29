@@ -681,6 +681,66 @@ pub struct AppLogsData {
     pub lines: Vec<AppLogLine>,
 }
 
+/// Six-stage latency breakdown (milliseconds) for one AI task step (`2A-1`), attached as `data.timings_ms` on the
+/// closing `"step"` event in `tasks/<id>.jsonl`.
+///
+/// `admit` includes any interactive wait for human pause, takeover, or confirmation; `human_wait` reports that human
+/// wait separately (omitted on the wire when `0`) so replay and benchmarks can compute pure automation latency
+/// (`total - human_wait`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepTimingsMs {
+    /// Task admission, scope/privacy/sensitive gate checks, and pause/takeover/confirmation wait (includes `human_wait`)
+    #[serde(default)]
+    pub admit: u64,
+    /// Interactive human wait time (confirm prompts, pause, takeover); omitted when zero
+    #[serde(default, skip_serializing_if = "crate::request::is_zero_u64")]
+    pub human_wait: u64,
+    /// Time spent queued waiting for daemon device/lane mutexes (`self.inner`, `self.web`, `self.install`)
+    #[serde(default)]
+    pub lock_wait: u64,
+    /// Device observation time: AX tree reads, screenshots, pre-dispatch security reads, alert checks, app lists
+    #[serde(default)]
+    pub observe: u64,
+    /// Action execution time: HID/WDA touches & text input, app launch/terminate, URL open, install/uninstall, WebEval, logs
+    #[serde(default)]
+    pub dispatch: u64,
+    /// UI settle wait time (`Request::Settle`)
+    #[serde(default)]
+    pub settle: u64,
+    /// Total step wall-clock duration in milliseconds (aligned with the closing `"step"` event's `ms`)
+    #[serde(default)]
+    pub total: u64,
+}
+
+impl StepTimingsMs {
+    /// Sum of the five mutually exclusive execution stages (`admit + lock_wait + observe + dispatch + settle`).
+    pub fn stage_sum(self) -> u64 {
+        self.admit
+            .saturating_add(self.lock_wait)
+            .saturating_add(self.observe)
+            .saturating_add(self.dispatch)
+            .saturating_add(self.settle)
+    }
+
+    /// Pure automation time with interactive human wait excluded (`total.saturating_sub(human_wait)`).
+    pub fn auto_ms(self) -> u64 {
+        self.total.saturating_sub(self.human_wait)
+    }
+
+    /// Saturating element-wise sum of two [`StepTimingsMs`] breakdowns.
+    pub fn saturating_add(self, rhs: Self) -> Self {
+        Self {
+            admit: self.admit.saturating_add(rhs.admit),
+            human_wait: self.human_wait.saturating_add(rhs.human_wait),
+            lock_wait: self.lock_wait.saturating_add(rhs.lock_wait),
+            observe: self.observe.saturating_add(rhs.observe),
+            dispatch: self.dispatch.saturating_add(rhs.dispatch),
+            settle: self.settle.saturating_add(rhs.settle),
+            total: self.total.saturating_add(rhs.total),
+        }
+    }
+}
+
 impl Response {
     pub fn text(s: impl Into<String>) -> Self {
         Self::Text { text: s.into(), outcome: None, data: None, device: None }

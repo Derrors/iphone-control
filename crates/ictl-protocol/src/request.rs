@@ -129,7 +129,7 @@ fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }
 
-fn is_zero_u64(v: &u64) -> bool {
+pub(crate) fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 

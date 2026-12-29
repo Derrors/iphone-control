@@ -219,7 +219,7 @@
 - **命名令牌（`viewer-tokens.json`，0600）**：
   - `owner` 为首个默认可操作令牌，支持 `viewer token add <名字> [--read-only]`、`list`、`show <名字> [--new]`、`remove <名字>`（最后一个可操作令牌禁止删除）。
   - 每次校验前检查文件 `mtime` 热重载：增删与轮换立即生效无需重启，被吊销令牌的活跃流（画面、SSE、`/mcp`、任务租约）5 秒内自动切断。
-  - **只读令牌（`view`）**：仅放行 `GET`（不含 `/mcp`）与 `POST /api/video/ack`，其余一律 `403`；读元素/查弹窗时不会触发自动解锁；前端根据 `/api/info` 的 `login.role` 自动隐藏全部操作入口。
+  - **只读令牌（`view`）**：仅放行 `GET`（不含 `/mcp`，含 `GET /api/agent/tasks/<id>/export` 导出已完成任务的强制脱敏离线 HTML 审计报告）与 `POST /api/video/ack`，其余一律 `403`；读元素/查弹窗时不会触发自动解锁；前端根据 `/api/info` 的 `login.role` 自动隐藏全部操作入口（保留已完成任务的只读「导出报告」按钮）。
 - **跨主机开任务与物理隔离**：
   - `POST /api/agent/tasks/open`（需 `operate` 令牌，`{title, owner?, apps?}`）：控制台向守护进程 `task_open`，首条 SSE 事件 `opened` 返回 `{id, token}`，随后转发任务事件（每 15 秒发注释保活防代理掐断）；**该 HTTP 响应流即连接租约**。
   - 平台保留登录令牌用于 `POST /api/agent/tasks/<id>/<动作>`，仅将任务口令下发给远端 Agent；控制台仅对 `/mcp` 与 `POST /api/agent/tasks/finish` 接受 `Iphone-Control-Task-Token`，其余控制接口一律拒绝，实现跨主机下的彻底执行/控制分离。

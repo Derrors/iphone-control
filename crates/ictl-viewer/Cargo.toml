@@ -14,6 +14,7 @@ ictl-fs.workspace = true
 ictl-l10n.workspace = true
 ictl-mcp.workspace = true
 ictl-protocol.workspace = true
+ictl-tasks.workspace = true
 ictl-update.workspace = true
 ictl-video.workspace = true
 anyhow.workspace = true

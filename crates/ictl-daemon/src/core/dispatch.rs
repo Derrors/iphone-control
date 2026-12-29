@@ -14,6 +14,75 @@ enum PrivacyGateOutcome {
     },
 }
 
+/// RAII flusher ensuring every exit path of [`Daemon::handle`] (including cancellations and preflight refusals)
+/// records its accumulated [`ictl_tasks::StepTimingDelta`] onto the owning task step.
+struct StepTimingFlusher<'a> {
+    tasks: &'a ictl_tasks::Tasks,
+    token: Option<String>,
+    task: Option<Arc<ictl_tasks::Task>>,
+    step: Option<u64>,
+    delta: ictl_tasks::StepTimingDelta,
+}
+
+impl<'a> StepTimingFlusher<'a> {
+    fn new(tasks: &'a ictl_tasks::Tasks, token: Option<&str>, step: Option<u64>) -> Self {
+        Self {
+            tasks,
+            token: token.map(str::to_owned),
+            task: None,
+            step,
+            delta: ictl_tasks::StepTimingDelta::default(),
+        }
+    }
+
+    fn attach_task(&mut self, task: Arc<ictl_tasks::Task>) {
+        self.task = Some(task);
+    }
+
+    fn attach_step(&mut self, task: Arc<ictl_tasks::Task>, step: u64) {
+        self.task = Some(task);
+        self.step = Some(step);
+    }
+
+    fn flush(&mut self) {
+        let Some(step) = self.step else { return };
+        if self.delta.is_empty() {
+            return;
+        }
+        let delta = std::mem::take(&mut self.delta);
+        if let Some(task) = self.task.as_ref() {
+            task.record_step_timing(step, delta);
+        } else if let Some(tok) = self.token.as_deref() {
+            self.tasks.record_step_timing_by_token(tok, step, delta);
+        }
+    }
+}
+
+impl Drop for StepTimingFlusher<'_> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// Pure observation requests whose [`Daemon::dispatch`] body belongs to `StepTimingsMs.observe` (`2A-1`).
+fn is_observe_request(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::Screenshot { .. }
+            | Request::ListElements { .. }
+            | Request::ElementAt { .. }
+            | Request::ScrollCollect(_)
+            | Request::Status
+            | Request::ListApps { .. }
+            | Request::AlertCheck
+            | Request::ForegroundApp { .. }
+            | Request::WaitFor { .. }
+            | Request::WaitForDisappearance { .. }
+            | Request::ListDevices { .. }
+            | Request::WifiList
+    )
+}
+
 impl Daemon {
     // ------------------------------------------------------------------ 请求处理
 
@@ -64,19 +133,32 @@ impl Daemon {
         if let Some(r) = self.tasks.handle(&req, ctx.task.as_deref(), ctx.peer, &mut ctx.gone).await {
             return r;
         }
+        let t0 = Instant::now();
+        let mut timing = StepTimingFlusher::new(&self.tasks, ctx.task.as_deref(), ctx.task_step);
         // while a task runs, only it acts on the phone (or the user, after taking over): see `ictl_tasks`
-        let (pending, waited) =
-            match self.tasks.admit(&req, ctx.task.as_deref(), &mut ctx.expect_udid, &mut ctx.gone).await {
-                Ok(a) => a,
-                Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
-            };
+        let t_admit = Instant::now();
+        let admit_res = self.tasks.admit(&req, ctx.task.as_deref(), &mut ctx.expect_udid, &mut ctx.gone).await;
+        let admit_dur = t_admit.elapsed();
+        timing.delta.admit = timing.delta.admit.saturating_add(admit_dur);
+        let (pending, waited) = match admit_res {
+            Ok((p, w)) => {
+                if w {
+                    timing.delta.human_wait = timing.delta.human_wait.saturating_add(admit_dur);
+                }
+                (p, w)
+            }
+            Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+        };
         // Task action confirmation witness (`A6-a`): `PendingAdmission` must pass through `GateStep` inside
         // `ictl-tasks` (app scope, unconditional destructive `UninstallApp`, or `PendingPageEvalGate` for AI-task
         // `WebEval`) before entering any lane (docs/task-control.md §5.5).
-        let (verified, asked) = match self.complete_gate(pending, &mut ctx).await {
+        let (verified, asked) = match self.complete_gate(pending, &mut ctx, &mut timing.delta).await {
             Ok(a) => a,
             Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
         };
+        if let Some(t) = verified.actor() {
+            timing.attach_task(t.clone());
+        }
         if reset {
             return self.unlock_reset_now(&req, ctx.expect_udid.as_deref()).await;
         }
@@ -85,13 +167,16 @@ impl Daemon {
         // an action of the task that no announced step covers is a step of its own
         let auto = match verified.actor() {
             Some(t) if ctx.task_step.is_none() && req.is_device_action() => {
-                Some((t.clone(), self.tasks.auto_step(t, &req)))
+                let step = self.tasks.auto_step(t, &req);
+                ctx.task_step = Some(step);
+                timing.attach_step(t.clone(), step);
+                Some((t.clone(), step))
             }
             _ => None,
         };
-        let t0 = Instant::now();
         // boxed: the request's state machine is large, and a connection's task shouldn't carry it on the stack
-        let resp = Box::pin(self.handle_admitted(req, queued_at, received_gen, ctx, verified)).await;
+        let resp = Box::pin(self.handle_admitted(req, queued_at, received_gen, ctx, verified, &mut timing.delta)).await;
+        timing.flush();
         if let Some((t, step)) = auto {
             self.tasks.auto_step_done(&t, step, &resp, t0.elapsed().as_millis() as u64);
         }
@@ -154,9 +239,28 @@ impl Daemon {
         gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
         counted: bool,
     ) -> Result<tokio::sync::MutexGuard<'a, T>, Response> {
+        self.lock_admitted_timed(lock, req, check, queued_at, gone, counted, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn lock_admitted_timed<'a, T>(
+        &self,
+        lock: &'a Mutex<T>,
+        req: &Request,
+        check: ictl_tasks::TaskQueueCheck<'_>,
+        queued_at: &mut Instant,
+        gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+        counted: bool,
+        mut timing: Option<&mut ictl_tasks::StepTimingDelta>,
+    ) -> Result<tokio::sync::MutexGuard<'a, T>, Response> {
         loop {
             let waiting = counted.then(|| Waiting::new(self));
-            let g = acquire(lock, gone).await?;
+            let t_lock = Instant::now();
+            let g_res = acquire(lock, gone).await;
+            if let Some(t) = timing.as_deref_mut() {
+                t.lock_wait = t.lock_wait.saturating_add(t_lock.elapsed());
+            }
+            let g = g_res?;
             drop(waiting);
             match self.preflight_task_check(req, check, gone) {
                 TaskCheck::Admitted => return Ok(g),
@@ -164,7 +268,14 @@ impl Daemon {
                 TaskCheck::Retry => {}
                 TaskCheck::Wait(t) => {
                     drop(g);
-                    t.wait_running(gone).await?;
+                    let t_wait = Instant::now();
+                    let w_res = t.wait_running(gone).await;
+                    let dt = t_wait.elapsed();
+                    if let Some(delta) = timing.as_deref_mut() {
+                        delta.admit = delta.admit.saturating_add(dt);
+                        delta.human_wait = delta.human_wait.saturating_add(dt);
+                    }
+                    w_res?;
                     *queued_at = Instant::now();
                 }
             }
@@ -183,6 +294,7 @@ impl Daemon {
         &self,
         pending: ictl_tasks::PendingAdmission,
         ctx: &mut CallCtx,
+        timing: &mut ictl_tasks::StepTimingDelta,
     ) -> Result<(VerifiedAdmission, bool), Response> {
         use ictl_tasks::{GateStep, ScopeGate};
         let CallCtx { task_step, expect_endpoint, expect_app, gone, .. } = ctx;
@@ -193,32 +305,85 @@ impl Daemon {
             GateStep::DeferPageEval(page_gate) => Ok((VerifiedAdmission::PageEval(page_gate), false)),
             GateStep::Confirm(gate) => {
                 let (permit, asked) = match gate {
-                    ScopeGate::Always(g) | ScopeGate::AlwaysWhenScoped(g) => g.confirm(step, gone).await?,
+                    ScopeGate::Always(g) | ScopeGate::AlwaysWhenScoped(g) => {
+                        let t = Instant::now();
+                        let res = g.confirm(step, gone).await;
+                        let dt = t.elapsed();
+                        timing.admit = timing.admit.saturating_add(dt);
+                        if matches!(&res, Ok((_, true)) | Err(_)) {
+                            timing.human_wait = timing.human_wait.saturating_add(dt);
+                        }
+                        res?
+                    }
                     ScopeGate::Url(g) => {
                         let resolved = {
-                            let mut inner = self.lock_counted(gone, endpoint).await?;
-                            self.check_expected_app(&mut inner, expected).await?;
-                            Box::pin(self.resolve_url_bundle_best_effort(&mut inner, g.url())).await
+                            let t_lock = Instant::now();
+                            let inner_res = self.lock_counted(gone, endpoint).await;
+                            timing.lock_wait = timing.lock_wait.saturating_add(t_lock.elapsed());
+                            let mut inner = inner_res?;
+                            let t_obs = Instant::now();
+                            let check_res = self.check_expected_app(&mut inner, expected).await;
+                            let resolved = match check_res {
+                                Ok(()) => Ok(Box::pin(self.resolve_url_bundle_best_effort(&mut inner, g.url())).await),
+                                Err(r) => Err(r),
+                            };
+                            timing.observe = timing.observe.saturating_add(t_obs.elapsed());
+                            resolved?
                         };
-                        g.confirm(resolved, step, gone).await?
+                        let t = Instant::now();
+                        let res = g.confirm(resolved, step, gone).await;
+                        let dt = t.elapsed();
+                        timing.admit = timing.admit.saturating_add(dt);
+                        if matches!(&res, Ok((_, true)) | Err(_)) {
+                            timing.human_wait = timing.human_wait.saturating_add(dt);
+                        }
+                        res?
                     }
                     ScopeGate::Launch(g) => {
                         let resolved = {
-                            let mut inner = self.lock_counted(gone, endpoint).await?;
-                            self.check_expected_app(&mut inner, expected).await?;
-                            self.resolve_app(&mut inner, g.app()).await.map_err(Response::error)?
+                            let t_lock = Instant::now();
+                            let inner_res = self.lock_counted(gone, endpoint).await;
+                            timing.lock_wait = timing.lock_wait.saturating_add(t_lock.elapsed());
+                            let mut inner = inner_res?;
+                            let t_obs = Instant::now();
+                            let resolved = match self.check_expected_app(&mut inner, expected).await {
+                                Ok(()) => self.resolve_app(&mut inner, g.app()).await.map_err(Response::error),
+                                Err(r) => Err(r),
+                            };
+                            timing.observe = timing.observe.saturating_add(t_obs.elapsed());
+                            resolved?
                         };
-                        g.confirm(resolved, step, gone).await?
+                        let t = Instant::now();
+                        let res = g.confirm(resolved, step, gone).await;
+                        let dt = t.elapsed();
+                        timing.admit = timing.admit.saturating_add(dt);
+                        if matches!(&res, Ok((_, true)) | Err(_)) {
+                            timing.human_wait = timing.human_wait.saturating_add(dt);
+                        }
+                        res?
                     }
                     ScopeGate::Foreground(g) => {
                         let front = {
-                            let mut inner = self.lock_counted(gone, endpoint).await?;
-                            self.front_app(&mut inner).await?
+                            let t_lock = Instant::now();
+                            let inner_res = self.lock_counted(gone, endpoint).await;
+                            timing.lock_wait = timing.lock_wait.saturating_add(t_lock.elapsed());
+                            let mut inner = inner_res?;
+                            let t_obs = Instant::now();
+                            let front_res = self.front_app(&mut inner).await;
+                            timing.observe = timing.observe.saturating_add(t_obs.elapsed());
+                            front_res?
                         };
                         if let Some(expected) = expected {
                             same_app(&front, expected)?;
                         }
-                        g.confirm(front, step, gone).await?
+                        let t = Instant::now();
+                        let res = g.confirm(front, step, gone).await;
+                        let dt = t.elapsed();
+                        timing.admit = timing.admit.saturating_add(dt);
+                        if matches!(&res, Ok((_, true)) | Err(_)) {
+                            timing.human_wait = timing.human_wait.saturating_add(dt);
+                        }
+                        res?
                     }
                 };
                 Ok((VerifiedAdmission::Permit(permit), asked))
@@ -551,6 +716,7 @@ impl Daemon {
         ctx: &mut CallCtx,
         permit: &ictl_tasks::TaskPermit,
         long: Option<crate::admission::Long>,
+        timing: &mut ictl_tasks::StepTimingDelta,
         work: F,
     ) -> Response
     where
@@ -559,7 +725,15 @@ impl Daemon {
     {
         let (device, resp_dev, pass) = {
             let g = match self
-                .lock_admitted(&self.inner, req, permit.queue_check(), queued_at, &mut ctx.gone, true)
+                .lock_admitted_timed(
+                    &self.inner,
+                    req,
+                    permit.queue_check(),
+                    queued_at,
+                    &mut ctx.gone,
+                    true,
+                    Some(timing),
+                )
                 .await
             {
                 Ok(g) => g,
@@ -570,7 +744,9 @@ impl Daemon {
                 Err(r) => return r,
             }
         };
+        let t_work = Instant::now();
         let (device, pass, response) = work(device, resp_dev, pass).await;
+        timing.dispatch = timing.dispatch.saturating_add(t_work.elapsed());
         self.check_wifi_identity(&device).await;
         drop(pass);
         response
@@ -605,6 +781,7 @@ impl Daemon {
         received_gen: u64,
         mut ctx: CallCtx,
         verified: VerifiedAdmission,
+        timing: &mut ictl_tasks::StepTimingDelta,
     ) -> Response {
         let text = |r: crate::error::Result<String>| {
             r.map(|t| Response::text_with(t, crate::protocol::Outcome::default())).unwrap_or_else(Response::error)
@@ -630,14 +807,25 @@ impl Daemon {
             let mut approved: Option<ictl_tasks::ApprovedPageEval<crate::web::PageIdentity>> = None;
             loop {
                 let mut slot = match self
-                    .lock_admitted(&self.web, &req, verified.queue_check(), &mut queued_at, &mut ctx.gone, false)
+                    .lock_admitted_timed(
+                        &self.web,
+                        &req,
+                        verified.queue_check(),
+                        &mut queued_at,
+                        &mut ctx.gone,
+                        false,
+                        Some(timing),
+                    )
                     .await
                 {
                     Ok(s) => s,
                     Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
                 };
                 let (device, resp_dev, pass) = {
-                    let g = match acquire(&self.inner, &mut ctx.gone).await {
+                    let t_lock = Instant::now();
+                    let g_res = acquire(&self.inner, &mut ctx.gone).await;
+                    timing.lock_wait = timing.lock_wait.saturating_add(t_lock.elapsed());
+                    let g = match g_res {
                         Ok(g) => g,
                         Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
                     };
@@ -653,7 +841,12 @@ impl Daemon {
                         TaskCheck::Wait(t) => {
                             drop(g);
                             drop(slot);
-                            if let Err(r) = t.wait_running(&mut ctx.gone).await {
+                            let t_wait = Instant::now();
+                            let w_res = t.wait_running(&mut ctx.gone).await;
+                            let dt = t_wait.elapsed();
+                            timing.admit = timing.admit.saturating_add(dt);
+                            timing.human_wait = timing.human_wait.saturating_add(dt);
+                            if let Err(r) = w_res {
                                 return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
                             }
                             queued_at = Instant::now();
@@ -670,6 +863,7 @@ impl Daemon {
                         let VerifiedAdmission::Permit(permit) = &verified else {
                             unreachable!("Request::WebTargets always yields TaskPermit")
                         };
+                        let t_obs = Instant::now();
                         let r = match permit.privacy_gate(&req, &self.cfg.privacy_policy, privacy_exempt_caller) {
                             ictl_tasks::PrivacyGate::Exempt(_pp) => self.web_targets(&mut slot, &device, None).await,
                             ictl_tasks::PrivacyGate::Check { pending, .. } => {
@@ -678,6 +872,7 @@ impl Daemon {
                                 res
                             }
                         };
+                        timing.observe = timing.observe.saturating_add(t_obs.elapsed());
                         drop(slot);
                         self.check_wifi_identity(&device).await;
                         drop(pass);
@@ -704,7 +899,14 @@ impl Daemon {
                     },
                 };
                 let timeout = Duration::from_millis(timeout_ms);
+                let t_eval = Instant::now();
                 let result = self.web_eval(&mut slot, &device, target, expression, timeout, gate).await;
+                let eval_dur = t_eval.elapsed();
+                if matches!(result, Err(crate::web::EvalError::Ask(_) | crate::web::EvalError::Refused(_))) {
+                    timing.observe = timing.observe.saturating_add(eval_dur);
+                } else {
+                    timing.dispatch = timing.dispatch.saturating_add(eval_dur);
+                }
                 drop(slot);
                 self.check_wifi_identity(&device).await;
                 // Release the admission pass before potentially waiting on interactive user confirmation.
@@ -722,10 +924,13 @@ impl Daemon {
                         let VerifiedAdmission::PageEval(page_gate) = &verified else {
                             unreachable!("asked only for AI task WebEval")
                         };
-                        let verified_page = match page_gate
-                            .confirm(ask.page, ask.action, ask.detail, ctx.task_step, &mut ctx.gone)
-                            .await
-                        {
+                        let t_wait = Instant::now();
+                        let res =
+                            page_gate.confirm(ask.page, ask.action, ask.detail, ctx.task_step, &mut ctx.gone).await;
+                        let dt = t_wait.elapsed();
+                        timing.admit = timing.admit.saturating_add(dt);
+                        timing.human_wait = timing.human_wait.saturating_add(dt);
+                        let verified_page = match res {
                             Ok(v) => v,
                             Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
                         };
@@ -799,6 +1004,7 @@ impl Daemon {
                         &mut ctx,
                         admission,
                         Some(crate::admission::Long::Install),
+                        timing,
                         |device, _resp_dev, pass| async move {
                             // install_app clears the app lists itself once installed
                             let r = self.install_app(&device, &pass, &path).await;
@@ -810,9 +1016,19 @@ impl Daemon {
             // the checks of this machine first, without the device lock; then any off-lock Wi-Fi probes for
             // non-controlled devices; finally the phone's own state and report assembly with the lock
             Lane::Doctor => {
+                let t_host = Instant::now();
                 let host = self.doctor_host().await;
+                timing.observe = timing.observe.saturating_add(t_host.elapsed());
                 let mut g = match self
-                    .lock_admitted(&self.inner, &req, admission.queue_check(), &mut queued_at, &mut ctx.gone, true)
+                    .lock_admitted_timed(
+                        &self.inner,
+                        &req,
+                        admission.queue_check(),
+                        &mut queued_at,
+                        &mut ctx.gone,
+                        true,
+                        Some(timing),
+                    )
                     .await
                 {
                     Ok(g) => g,
@@ -834,14 +1050,23 @@ impl Daemon {
                 } else {
                     let probe_gen = host.listed_gen;
                     drop(g);
-                    let Some(probes) =
-                        self.doctor_probe_off_lock_wifi(probe_gen, off_lock_targets, &mut ctx.gone).await
-                    else {
+                    let t_probe = Instant::now();
+                    let probes = self.doctor_probe_off_lock_wifi(probe_gen, off_lock_targets, &mut ctx.gone).await;
+                    timing.observe = timing.observe.saturating_add(t_probe.elapsed());
+                    let Some(probes) = probes else {
                         return cancelled().with_failure(Delivery::NotSent, FailureStage::Preflight);
                     };
                     queued_at = Instant::now();
                     g = match self
-                        .lock_admitted(&self.inner, &req, admission.queue_check(), &mut queued_at, &mut ctx.gone, true)
+                        .lock_admitted_timed(
+                            &self.inner,
+                            &req,
+                            admission.queue_check(),
+                            &mut queued_at,
+                            &mut ctx.gone,
+                            true,
+                            Some(timing),
+                        )
                         .await
                     {
                         Ok(g) => g,
@@ -859,7 +1084,9 @@ impl Daemon {
                     }
                     Some(probes)
                 };
+                let t_doc = Instant::now();
                 let report = self.doctor(&mut g, host, off_lock_probes.as_ref()).await;
+                timing.observe = timing.observe.saturating_add(t_doc.elapsed());
                 let text = report.render_text();
                 return Response::Text {
                     text,
@@ -878,13 +1105,14 @@ impl Daemon {
                     loop {
                         let (device, resp_dev, pass, protected_procs) = {
                             let g = match self
-                                .lock_admitted(
+                                .lock_admitted_timed(
                                     &self.inner,
                                     &req,
                                     admission.queue_check(),
                                     &mut queued_at,
                                     &mut ctx.gone,
                                     true,
+                                    Some(timing),
                                 )
                                 .await
                             {
@@ -907,6 +1135,7 @@ impl Daemon {
                         let gate = admission.privacy_gate(&req, &self.cfg.privacy_policy, privacy_exempt_caller);
                         let privacy_active = matches!(gate, ictl_tasks::PrivacyGate::Check { .. });
                         let allow_once = approved_crash.take().and_then(|a| a.verify(&name).ok()).is_some();
+                        let t_disp = Instant::now();
                         let read = self
                             .crash_reports(
                                 &device,
@@ -918,6 +1147,7 @@ impl Daemon {
                                 allow_once,
                             )
                             .await;
+                        timing.dispatch = timing.dispatch.saturating_add(t_disp.elapsed());
                         self.check_wifi_identity(&device).await;
                         drop(pass);
                         match read {
@@ -937,7 +1167,8 @@ impl Daemon {
                                         .deny_standalone(&matched)
                                         .with_failure(Delivery::NotSent, FailureStage::Preflight);
                                 }
-                                let approved = match pending
+                                let t_wait = Instant::now();
+                                let res = pending
                                     .confirm_in_task(
                                         &matched,
                                         name.clone(),
@@ -947,8 +1178,11 @@ impl Daemon {
                                         ctx.task_step,
                                         &mut ctx.gone,
                                     )
-                                    .await
-                                {
+                                    .await;
+                                let dt = t_wait.elapsed();
+                                timing.admit = timing.admit.saturating_add(dt);
+                                timing.human_wait = timing.human_wait.saturating_add(dt);
+                                let approved = match res {
                                     Ok(a) => a,
                                     Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
                                 };
@@ -962,13 +1196,14 @@ impl Daemon {
                     let app = app.clone();
                     let (device, pass, bid) = loop {
                         let mut g = match self
-                            .lock_admitted(
+                            .lock_admitted_timed(
                                 &self.inner,
                                 &req,
                                 admission.queue_check(),
                                 &mut queued_at,
                                 &mut ctx.gone,
                                 true,
+                                Some(timing),
                             )
                             .await
                         {
@@ -981,7 +1216,10 @@ impl Daemon {
                                 Err(r) => return r,
                             };
                         // which app: from the lists, with the lock (they are cached there)
-                        let bid = match self.uninstall_target_of(&mut g, &app).await {
+                        let t_obs = Instant::now();
+                        let bid_res = self.uninstall_target_of(&mut g, &app).await;
+                        timing.observe = timing.observe.saturating_add(t_obs.elapsed());
+                        let bid = match bid_res {
                             Ok(b) => b,
                             Err(e) => return text(Err(e)),
                         };
@@ -1016,7 +1254,12 @@ impl Daemon {
                             }
                             TaskCheck::Wait(t) => {
                                 drop(pass);
-                                if let Err(r) = t.wait_running(&mut ctx.gone).await {
+                                let t_wait = Instant::now();
+                                let w_res = t.wait_running(&mut ctx.gone).await;
+                                let dt = t_wait.elapsed();
+                                timing.admit = timing.admit.saturating_add(dt);
+                                timing.human_wait = timing.human_wait.saturating_add(dt);
+                                if let Err(r) = w_res {
                                     return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
                                 }
                                 queued_at = Instant::now();
@@ -1024,6 +1267,7 @@ impl Daemon {
                             }
                         }
                     };
+                    let t_disp = Instant::now();
                     #[cfg(test)]
                     let r = if let Some(ops) = self.test_device_ops.lock().unwrap_or_else(|p| p.into_inner()).clone() {
                         ops.lock().unwrap_or_else(|p| p.into_inner()).push(format!("uninstall:{bid}"));
@@ -1033,6 +1277,7 @@ impl Daemon {
                     };
                     #[cfg(not(test))]
                     let r = device.uninstall(&bid).await;
+                    timing.dispatch = timing.dispatch.saturating_add(t_disp.elapsed());
                     self.check_wifi_identity(&device).await;
                     // an action on the phone: what was read of the screen and the apps is out of date
                     let mut g = self.inner.lock().await;
@@ -1073,7 +1318,15 @@ impl Daemon {
             } else {
                 // still let through now that it holds the lock: the task may have been paused or taken over meanwhile
                 match self
-                    .lock_admitted(&self.inner, &req, admission.queue_check(), &mut queued_at, &mut ctx.gone, true)
+                    .lock_admitted_timed(
+                        &self.inner,
+                        &req,
+                        admission.queue_check(),
+                        &mut queued_at,
+                        &mut ctx.gone,
+                        true,
+                        Some(timing),
+                    )
                     .await
                 {
                     Ok(g) => g,
@@ -1095,12 +1348,18 @@ impl Daemon {
             {
                 return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
             }
-            if let Err(r) = self.scope_recheck(g, &req, admission).await {
+            let t_scope = Instant::now();
+            let scope_res = self.scope_recheck(g, &req, admission).await;
+            timing.observe = timing.observe.saturating_add(t_scope.elapsed());
+            if let Err(r) = scope_res {
                 return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
             }
             // `iphone_batch(stop_on_app_change=true)`: checked with the lock the action then runs under, so the app can't
             // change in between
-            if let Err(r) = self.check_expected_app(g, ctx.expect_app.as_deref()).await {
+            let t_exp = Instant::now();
+            let exp_res = self.check_expected_app(g, ctx.expect_app.as_deref()).await;
+            timing.observe = timing.observe.saturating_add(t_exp.elapsed());
+            if let Err(r) = exp_res {
                 return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
             }
             // Execution-time privacy guard witness (`1A`): strictly BEFORE cache reads, sensitive checks, and dispatch.
@@ -1108,7 +1367,10 @@ impl Daemon {
             let privacy_permit = match admission.privacy_gate(&req, &self.cfg.privacy_policy, privacy_exempt_caller) {
                 ictl_tasks::PrivacyGate::Exempt(permit) => permit,
                 ictl_tasks::PrivacyGate::Check { check, pending } => {
-                    match Box::pin(self.check_privacy_gate(g, &check, &pending, &req)).await {
+                    let t_priv = Instant::now();
+                    let priv_out = Box::pin(self.check_privacy_gate(g, &check, &pending, &req)).await;
+                    timing.observe = timing.observe.saturating_add(t_priv.elapsed());
+                    match priv_out {
                         PrivacyGateOutcome::Clean => pending.allow_clean(),
                         PrivacyGateOutcome::Deny(matched) => {
                             return pending
@@ -1130,7 +1392,8 @@ impl Daemon {
                             }
                             None => {
                                 drop(g_guard);
-                                let approved = match pending
+                                let t_wait = Instant::now();
+                                let res = pending
                                     .confirm_in_task(
                                         &matched,
                                         target_key,
@@ -1140,8 +1403,11 @@ impl Daemon {
                                         ctx.task_step,
                                         &mut ctx.gone,
                                     )
-                                    .await
-                                {
+                                    .await;
+                                let dt = t_wait.elapsed();
+                                timing.admit = timing.admit.saturating_add(dt);
+                                timing.human_wait = timing.human_wait.saturating_add(dt);
+                                let approved = match res {
                                     Ok(approved) => approved,
                                     Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
                                 };
@@ -1164,16 +1430,23 @@ impl Daemon {
             ) {
                 ictl_tasks::SensitiveGate::Exempt(permit) => DispatchSensitive::Cleared(permit),
                 ictl_tasks::SensitiveGate::CheckCoordinates(pending) => {
-                    match self.check_sensitive_coords(g, &req).await {
+                    let t_obs = Instant::now();
+                    let found = self.check_sensitive_coords(g, &req).await;
+                    timing.observe = timing.observe.saturating_add(t_obs.elapsed());
+                    match found {
                         None => DispatchSensitive::Cleared(pending.allow_clean()),
                         Some(ask) => match approved_sensitive.take().and_then(|a| a.verify(&ask.fingerprint).ok()) {
                             Some(permit) => DispatchSensitive::Cleared(permit),
                             None => {
                                 drop(g_guard);
-                                let approved = match pending
+                                let t_wait = Instant::now();
+                                let res = pending
                                     .confirm(ask.fingerprint, ask.action, ask.detail, ctx.task_step, &mut ctx.gone)
-                                    .await
-                                {
+                                    .await;
+                                let dt = t_wait.elapsed();
+                                timing.admit = timing.admit.saturating_add(dt);
+                                timing.human_wait = timing.human_wait.saturating_add(dt);
+                                let approved = match res {
                                     Ok(approved) => approved,
                                     Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
                                 };
@@ -1191,7 +1464,10 @@ impl Daemon {
                     if self.cfg.skip_keyboard_check {
                         DispatchSensitive::Cleared(pending.allow_clean())
                     } else {
-                        match Box::pin(self.check_secret_input(g, &req)).await {
+                        let t_obs = Instant::now();
+                        let found = Box::pin(self.check_secret_input(g, &req)).await;
+                        timing.observe = timing.observe.saturating_add(t_obs.elapsed());
+                        match found {
                             None => DispatchSensitive::Cleared(pending.allow_clean()),
                             Some(ask) => {
                                 secret_field_active = true;
@@ -1199,7 +1475,8 @@ impl Daemon {
                                     Some(permit) => DispatchSensitive::Cleared(permit),
                                     None => {
                                         drop(g_guard);
-                                        let approved = match pending
+                                        let t_wait = Instant::now();
+                                        let res = pending
                                             .confirm(
                                                 ask.fingerprint,
                                                 ask.action,
@@ -1207,8 +1484,11 @@ impl Daemon {
                                                 ctx.task_step,
                                                 &mut ctx.gone,
                                             )
-                                            .await
-                                        {
+                                            .await;
+                                        let dt = t_wait.elapsed();
+                                        timing.admit = timing.admit.saturating_add(dt);
+                                        timing.human_wait = timing.human_wait.saturating_add(dt);
+                                        let approved = match res {
                                             Ok(approved) => approved,
                                             Err(r) => {
                                                 return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
@@ -1227,7 +1507,10 @@ impl Daemon {
                     if self.cfg.skip_keyboard_check {
                         DispatchSensitive::Cleared(guard.allow_clean())
                     } else {
-                        match Box::pin(self.detect_secret_input_field(g)).await {
+                        let t_obs = Instant::now();
+                        let found = Box::pin(self.detect_secret_input_field(g)).await;
+                        timing.observe = timing.observe.saturating_add(t_obs.elapsed());
+                        match found {
                             None => DispatchSensitive::Cleared(guard.allow_clean()),
                             Some((kind, fg, _)) => {
                                 return guard.deny(kind, &fg).with_failure(Delivery::NotSent, FailureStage::Preflight);
@@ -1285,6 +1568,7 @@ impl Daemon {
                             secret_field_active,
                             dispatch_sensitive,
                             &mut tap_ask,
+                            None,
                         )),
                     );
                     tokio::select! {
@@ -1331,6 +1615,8 @@ impl Daemon {
                     }
                 }
                 // boxed, like the request in `handle`: two of its large state machine on the stack overflowed a test thread
+                let mut tap_timing = matches!(req, Request::TapElement { .. }).then(crate::tools::TapTiming::default);
+                let t_exec = Instant::now();
                 let r = Box::pin(self.dispatch(
                     g,
                     req.clone(),
@@ -1345,9 +1631,21 @@ impl Daemon {
                     secret_field_active,
                     dispatch_sensitive,
                     &mut tap_ask,
+                    tap_timing.as_mut(),
                 ))
                 .await
                 .with_device(response_device(g));
+                let exec_dur = t_exec.elapsed();
+                if let Some(tt) = tap_timing {
+                    timing.observe = timing.observe.saturating_add(tt.observe);
+                    timing.dispatch = timing.dispatch.saturating_add(tt.dispatch);
+                } else if matches!(req, Request::Settle { .. }) {
+                    timing.settle = timing.settle.saturating_add(exec_dur);
+                } else if is_observe_request(&req) {
+                    timing.observe = timing.observe.saturating_add(exec_dur);
+                } else {
+                    timing.dispatch = timing.dispatch.saturating_add(exec_dur);
+                }
                 if let Some(ask) = tap_ask {
                     // No tap was sent: restore pre-action markers, drop the device lock, ask the user, and re-verify.
                     g.cache.before_action = saved_before;
@@ -1362,10 +1660,12 @@ impl Daemon {
                     ) else {
                         unreachable!("tap_ask is only set for guarded TapElement inside an AI task")
                     };
-                    let approved = match pending
-                        .confirm(ask.fingerprint, ask.action, ask.detail, ctx.task_step, &mut ctx.gone)
-                        .await
-                    {
+                    let t_wait = Instant::now();
+                    let res = pending.confirm(ask.fingerprint, ask.action, ask.detail, ctx.task_step, &mut ctx.gone).await;
+                    let dt = t_wait.elapsed();
+                    timing.admit = timing.admit.saturating_add(dt);
+                    timing.human_wait = timing.human_wait.saturating_add(dt);
+                    let approved = match res {
                         Ok(approved) => approved,
                         Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
                     };
@@ -1415,6 +1715,7 @@ impl Daemon {
         secret_field: bool,
         sensitive: DispatchSensitive<'_>,
         tap_ask: &mut Option<crate::tools::SensitiveAsk>,
+        tap_timing: Option<&mut crate::tools::TapTiming>,
     ) -> Response {
         let approved_task = permit.actor().map(Arc::as_ref);
         let pctx = crate::tools::PrivacyCtx { active: privacy_active, approved_task };
@@ -1501,7 +1802,7 @@ impl Daemon {
                     sensitive_guard: sensitive.into_tap_sensitive(),
                     privacy: pctx,
                 };
-                match self.tap_element(g, target, &mut || may_continue(&req)).await {
+                match self.tap_element(g, target, &mut || may_continue(&req), tap_timing).await {
                     Ok(crate::tools::TapResult::Done((t, missed))) => {
                         outcome.tapped_nothing = missed;
                         // nothing was tapped: there is no "before the action" to compare the screen with, or the next

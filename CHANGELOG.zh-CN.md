@@ -14,6 +14,9 @@
 
 ### 改进
 
+- AI 任务日志（`tasks/<id>.jsonl`）现为每步结束事件记录 6 阶段耗时拆分 `timings_ms`（`admit`、可选 `human_wait`、`lock_wait`、`observe`、`dispatch`、`settle`、`total`，精细拆分 `TapElement` 观察与点击执行并去除嵌套确认双计），并在 `done` 事件附带 `ended` 时间戳。
+- 新增 `iphone-control task replay <id> [--json]` 回放已完成任务的执行轨迹与 6 阶段 P50/P90/Max 分位统计（剥离人工等待的纯自动化耗时与最慢 Top-3 步骤，支持本机在线、离线 JSONL 及 `--url` 远端）。
+- 新增 `iphone-control task export <id> [-o FILE] [--raw]` 与控制台 `GET /api/agent/tasks/<id>/export`（同步在控制台已结束真实任务卡片提供只读可用的「导出报告」按钮，并在步骤旁展示耗时与 6 阶段悬浮明细），生成零 `<script>`、零外链、严格 CSP 的单文件离线 HTML 审计报告（默认/控制台强制执行二次脱敏）。
 - `iphone-control doctor --json` 现可输出结构化 JSON 诊断报告（含 `summary.ok`、各分组检查项、修复建议与设备元信息；默认已脱敏，加 `--raw` 输出原文），与文本输出共用单一 `DoctorReport` 数据源（`Data::Doctor`）。
 - 新增 `iphone-control diagnose [-o FILE]` 一键收集严格白名单、始终强制脱敏的 `.tar.gz` 排障诊断包（含 `doctor` 报告、状态快照、脱敏配置与状态、剥离正文的极简任务统计及按 UTF-8 字符边界截尾的守护进程日志，绝不含截图、密码、凭据或任务正文），守护进程不可达时自动离线降级采集。
 - `iphone_app_logs` 新增单调 `after_seq` 增量游标正序分页（传 `after_seq` 且省略 `since` 时自动不按 60 秒截断），同步返回结构化 `cursor` / `more` / `dropped` / `cursor_reset` / `started_now` 字段，并在开启隐私守卫时彻底阻断受保护进程日志的游标与淘汰计数侧信道。

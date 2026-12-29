@@ -4541,3 +4541,125 @@ async fn an_approved_partial_match_is_not_scrolled_for_again() {
         })
         .await;
 }
+
+/// 2A-1: real `Daemon::handle` wiring accumulates 6-stage `StepTimingsMs` across multi-request MCP steps
+/// (`TapElement` observe/dispatch split + `Settle` + `Screenshot`), ignores `Lane::Snapshot`, flushes `auto_step`
+/// pre-gate/human_wait/observe timings onto the auto-created step without double-counting nested `iphone_confirm`,
+/// and records `admit`/`human_wait` even when a confirmation is rejected.
+#[tokio::test]
+async fn daemon_records_six_stage_step_timings_for_announced_and_auto_steps() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let tree = || {
+                ictl_ui::parse_tree(
+                    r#"<Application x="0" y="0" width="400" height="800">
+                        <Button label="永久删除这张照片" x="100" y="600" width="200" height="50"/>
+                    </Application>"#,
+                    ictl_ui::ScreenSize { width: 400.0, height: 800.0 },
+                )
+            };
+            let (d, _ops, _ipa) = simulated_phone_daemon("step-timings-e2e");
+            {
+                let mut g = d.inner.lock().await;
+                g.cache.unlocked_at = Some(Instant::now());
+                g.cache.elements = Some((Instant::now(), tree()));
+            }
+            let (task, token) = d.tasks.open("timings", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
+
+            // 1. Announced step #1: ListElements (observe) + Settle (settle) + Daemon snapshot (skipped).
+            let step_resp = d
+                .handle(
+                    Request::TaskStep {
+                        tool: "iphone_list_elements".into(),
+                        args: serde_json::json!({}),
+                        steer: true,
+                    },
+                    Instant::now(),
+                    CallCtx { task: Some(token.clone()), ..Default::default() },
+                )
+                .await;
+            let Response::Text { text, .. } = step_resp else { panic!("{step_resp:?}") };
+            let step1 = crate::protocol::TaskStepGo::parse(&text).step;
+
+            let _ = d
+                .handle(
+                    Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 5000, keep_locked: false },
+                    Instant::now(),
+                    CallCtx { task: Some(token.clone()), task_step: Some(step1), ..Default::default() },
+                )
+                .await;
+            let _ = d
+                .handle(
+                    Request::Settle { max_ms: 30 },
+                    Instant::now(),
+                    CallCtx { task: Some(token.clone()), task_step: Some(step1), ..Default::default() },
+                )
+                .await;
+            // Snapshot request must not crash or pollute step timings.
+            let _ = d
+                .handle(
+                    Request::Daemon,
+                    Instant::now(),
+                    CallCtx { task: Some(token.clone()), task_step: Some(step1), ..Default::default() },
+                )
+                .await;
+            let _ = d
+                .handle(
+                    Request::TaskStepDone { step: step1, ok: true, ms: 40, text: "ok".into(), steer: true },
+                    Instant::now(),
+                    CallCtx { task: Some(token.clone()), ..Default::default() },
+                )
+                .await;
+
+            // 2. Unannounced `auto_step` (TapElement hitting sensitive confirm, rejected after >=25ms wait):
+            //    `auto_step` must set `ctx.task_step` so `admit` + `human_wait` flush into the auto_step (and mark
+            //    status == "rejected"), while nested `iphone_confirm` omits `timings_ms`.
+            let tap_req = Request::TapElement {
+                text: "永久删除".into(),
+                index: 0,
+                max_age_ms: 5000,
+                scroll: None,
+                selector: Default::default(),
+            };
+            let d2 = d.clone();
+            let tok2 = token.clone();
+            let call = tokio::task::spawn_local(async move {
+                d2.handle(tap_req, Instant::now(), CallCtx { task: Some(tok2), ..Default::default() }).await
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while task_state_of(&d, task.id()) != "waiting" {
+                assert!(Instant::now() < deadline, "never asked");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            answer_pending_confirm(&d, task.id(), false).await;
+            let resp = tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap();
+            assert!(matches!(resp, Response::Error { .. }), "{resp:?}");
+
+            task.end(ictl_tasks::End::Completed, "done");
+            let events: Vec<_> = task.subscribe().await.events.into_iter().map(|(_, e)| e).collect();
+            let report = ictl_tasks::replay::TaskReplayReport::from_events(&events, None).unwrap();
+            assert!(report.has_timings);
+
+            let s1 = report.steps.iter().find(|s| s.id == step1).expect("step 1");
+            let tm1 = s1.timings_ms.expect("step 1 timings_ms");
+            assert!(tm1.total >= 40, "{tm1:?}");
+
+            let auto = report.steps.iter().find(|s| s.tool == "tap_element").expect("auto_step tap_element");
+            assert_eq!(auto.status, "rejected", "auto_step must record declined rejection: {auto:?}");
+            let tm_auto = auto.timings_ms.expect("auto_step timings_ms");
+            assert!(tm_auto.human_wait >= 20, "auto_step must capture human confirm wait: {tm_auto:?}");
+            assert!(tm_auto.admit >= tm_auto.human_wait, "{tm_auto:?}");
+
+            let nested = report
+                .steps
+                .iter()
+                .find(|s| s.tool == "iphone_confirm" && s.parent_step == Some(auto.id))
+                .expect("nested confirm for auto_step");
+            assert!(nested.nested_confirm);
+            assert!(nested.timings_ms.is_none(), "nested confirm must not duplicate timings_ms");
+            assert_eq!(report.stats.human_wait_ms, tm_auto.human_wait, "no double-counting in ReplayStats");
+        })
+        .await;
+}

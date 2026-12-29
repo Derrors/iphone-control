@@ -1,13 +1,14 @@
 //! A logged-in request, by its method and path: the page, the API, the picture and task streams, `/mcp`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use super::server::{BodyError, ConnState, Reply, RequestBody, json_reply, read_body, reply, reply_with};
 use super::{
-    Ctx, Head, MAX_BODY, Pass, Request, Response, SHORT, action_allowed, agent, api::*, auth, peer, post, protocol,
-    task_events_id, updates,
+    Ctx, Head, MAX_BODY, Pass, Request, Response, SHORT, action_allowed, agent, api::*, auth, peer, percent_decode,
+    post, protocol, task_events_id, task_export_id, updates,
 };
 
 pub(super) async fn route(
@@ -47,6 +48,10 @@ pub(super) async fn route(
                 Ok(stream) => super::stream::events(&head, stream),
                 Err(m) => json_reply(404, &json!({"message": m})),
             }
+        }
+        ("GET", p) if task_export_id(p).is_some() => {
+            let raw_id = task_export_id(p).unwrap_or_default();
+            export_task(&ctx, raw_id).await
         }
         ("GET", p) if p.starts_with("/api/") => {
             let v = match &p[5..] {
@@ -198,6 +203,130 @@ pub(super) async fn route(
         }
         _ => reply(404, "text/plain", "not found"),
     }
+}
+
+/// `GET /api/agent/tasks/<id>/export`: renders a strictly redacted, self-contained offline HTML audit report (`2A-3`).
+///
+/// Allowed for `Operate` and `View` logins (refused for AI task tokens via [`super::head::Pass::may`]). Rejects active
+/// tasks with `409 Conflict`, falls back to `<data_dir>/tasks/<id>.jsonl` when rotated out or daemon unreachable, and
+/// explicitly preserves the request's `X-Ictl-Lang` inside `spawn_blocking`.
+async fn export_task(ctx: &Arc<Ctx>, raw_id: &str) -> Reply {
+    const EXPORT_STREAM_TIMEOUT: Duration = Duration::from_secs(15);
+    let id = percent_decode(raw_id);
+    if !ictl_tasks::replay::is_valid_task_id(&id) {
+        return json_reply(400, &json!({"ok": false, "message": ictl_l10n::tr!("无效的任务 ID", "Invalid task ID")}));
+    }
+
+    let mut report_opt: Option<ictl_tasks::replay::TaskReplayReport> = None;
+    if let Ok(list) = protocol::task_list(&ctx.socket).await
+        && let Some(info) = list.into_iter().find(|t| t.id == id)
+    {
+        if info.active() {
+            return json_reply(
+                409,
+                &json!({
+                    "ok": false,
+                    "message": ictl_l10n::tr!(
+                        "任务还在进行中，结束后才能导出审计报告",
+                        "Task is still running; wait for it to finish before exporting the audit report"
+                    )
+                }),
+            );
+        }
+        if let Ok(mut stream) = protocol::task_events(&ctx.socket, &id).await {
+            let mut events = Vec::new();
+            let drained = tokio::time::timeout(EXPORT_STREAM_TIMEOUT, async {
+                while let Some(ev) = stream.next().await {
+                    if events.len() >= ictl_tasks::replay::MAX_REPLAY_EVENTS {
+                        return Err(413u16);
+                    }
+                    let done = ev.event == "done";
+                    events.push(ev);
+                    if done {
+                        break;
+                    }
+                }
+                Ok(())
+            })
+            .await;
+            match drained {
+                Ok(Ok(())) => match ictl_tasks::replay::TaskReplayReport::from_events(&events, info.ended) {
+                    Ok(rep) => report_opt = Some(rep),
+                    Err(ictl_tasks::replay::ReplayError::TooLarge { .. }) => {
+                        return json_reply(
+                            413,
+                            &json!({"ok": false, "message": ictl_l10n::tr!("任务日志超出导出上限", "Task log exceeded export size limit")}),
+                        );
+                    }
+                    Err(e) => {
+                        return json_reply(502, &json!({"ok": false, "message": e.to_string()}));
+                    }
+                },
+                Ok(Err(413)) => {
+                    return json_reply(
+                        413,
+                        &json!({"ok": false, "message": ictl_l10n::tr!("任务日志超出导出上限", "Task log exceeded export size limit")}),
+                    );
+                }
+                Ok(Err(_)) | Err(_) => {
+                    return json_reply(
+                        504,
+                        &json!({"ok": false, "message": ictl_l10n::tr!("读取任务事件流超时", "Timed out reading task event stream")}),
+                    );
+                }
+            }
+        }
+    }
+
+    let lang = ictl_l10n::lang();
+    let offline_path = ctx.data_dir.join("tasks").join(format!("{id}.jsonl"));
+    let rendered = tokio::task::spawn_blocking(move || {
+        ictl_l10n::with_lang(lang, || {
+            let report = match report_opt {
+                Some(r) => r,
+                None => match std::fs::symlink_metadata(&offline_path) {
+                    Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                        match ictl_tasks::replay::TaskReplayReport::from_jsonl_file(&offline_path) {
+                            Ok(r) => r,
+                            Err(ictl_tasks::replay::ReplayError::TooLarge { .. }) => {
+                                return Err((
+                                    413u16,
+                                    ictl_l10n::tr!("任务日志超出导出上限", "Task log exceeded export size limit")
+                                        .to_owned(),
+                                ));
+                            }
+                            Err(e) => return Err((502u16, e.to_string())),
+                        }
+                    }
+                    _ => {
+                        return Err((404u16, ictl_l10n::tr!("没有这个任务", "No such task").to_owned()));
+                    }
+                },
+            };
+            // Viewer exports are unconditionally secondary-redacted (never expose `--raw` over HTTP).
+            Ok(ictl_tasks::report::render_html(&report, true))
+        })
+    })
+    .await;
+
+    let html = match rendered {
+        Ok(Ok(html)) => html,
+        Ok(Err((code, msg))) => return json_reply(code, &json!({"ok": false, "message": msg})),
+        Err(e) => return json_reply(500, &json!({"ok": false, "message": e.to_string()})),
+    };
+
+    let disposition = format!("attachment; filename=\"task-{id}-report.html\"");
+    // `server::with_headers` already attaches `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`,
+    // `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`; only add export-specific headers here.
+    reply_with(
+        200,
+        "text/html; charset=utf-8",
+        html,
+        &[
+            ("Content-Disposition", disposition.as_str()),
+            ("Content-Security-Policy", ictl_tasks::report::REPORT_CSP_HEADER),
+        ],
+    )
 }
 
 /// An action's JSON body (`POST /api/…`), once it may be sent from where it comes ([`action_allowed`]); otherwise

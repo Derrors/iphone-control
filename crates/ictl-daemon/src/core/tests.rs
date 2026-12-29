@@ -4541,3 +4541,256 @@ async fn an_approved_partial_match_is_not_scrolled_for_again() {
         })
         .await;
 }
+
+/// 2A-1: real `Daemon::handle` wiring accumulates 6-stage `StepTimingsMs` across multi-request MCP steps
+/// (`TapElement` observe/dispatch split + `Settle` + `Screenshot`), ignores `Lane::Snapshot`, flushes `auto_step`
+/// pre-gate/human_wait/observe timings onto the auto-created step without double-counting nested `iphone_confirm`,
+/// and records `admit`/`human_wait` even when a confirmation is rejected.
+#[tokio::test]
+async fn daemon_records_six_stage_step_timings_for_announced_and_auto_steps() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let tree = || {
+                ictl_ui::parse_tree(
+                    r#"<Application x="0" y="0" width="400" height="800">
+                        <Button label="永久删除这张照片" x="100" y="600" width="200" height="50"/>
+                    </Application>"#,
+                    ictl_ui::ScreenSize { width: 400.0, height: 800.0 },
+                )
+            };
+            let (d, _ops, _ipa) = simulated_phone_daemon("step-timings-e2e");
+            {
+                let mut g = d.inner.lock().await;
+                g.cache.unlocked_at = Some(Instant::now());
+                g.cache.elements = Some((Instant::now(), tree()));
+            }
+            let (task, token) = d.tasks.open("timings", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
+
+            // 1. Announced step #1: ListElements (observe) + Settle (settle) + Daemon snapshot (skipped).
+            let step_resp = d
+                .handle(
+                    Request::TaskStep { tool: "iphone_list_elements".into(), args: serde_json::json!({}), steer: true },
+                    Instant::now(),
+                    CallCtx { task: Some(token.clone()), ..Default::default() },
+                )
+                .await;
+            let Response::Text { text, .. } = step_resp else { panic!("{step_resp:?}") };
+            let step1 = crate::protocol::TaskStepGo::parse(&text).step;
+
+            let _ = d
+                .handle(
+                    Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 5000, keep_locked: false },
+                    Instant::now(),
+                    CallCtx { task: Some(token.clone()), task_step: Some(step1), ..Default::default() },
+                )
+                .await;
+            let _ = d
+                .handle(
+                    Request::Settle { max_ms: 30 },
+                    Instant::now(),
+                    CallCtx { task: Some(token.clone()), task_step: Some(step1), ..Default::default() },
+                )
+                .await;
+            // Snapshot request must not crash or pollute step timings.
+            let _ = d
+                .handle(
+                    Request::Daemon,
+                    Instant::now(),
+                    CallCtx { task: Some(token.clone()), task_step: Some(step1), ..Default::default() },
+                )
+                .await;
+            let _ = d
+                .handle(
+                    Request::TaskStepDone { step: step1, ok: true, ms: 40, text: "ok".into(), steer: true },
+                    Instant::now(),
+                    CallCtx { task: Some(token.clone()), ..Default::default() },
+                )
+                .await;
+
+            // 2. Unannounced `auto_step` (TapElement hitting sensitive confirm, rejected after >=25ms wait):
+            //    `auto_step` must set `ctx.task_step` so `admit` + `human_wait` flush into the auto_step (and mark
+            //    status == "rejected"), while nested `iphone_confirm` omits `timings_ms`.
+            let tap_req = Request::TapElement {
+                text: "永久删除".into(),
+                index: 0,
+                max_age_ms: 5000,
+                scroll: None,
+                selector: Default::default(),
+            };
+            let d2 = d.clone();
+            let tok2 = token.clone();
+            let call = tokio::task::spawn_local(async move {
+                d2.handle(tap_req, Instant::now(), CallCtx { task: Some(tok2), ..Default::default() }).await
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while task_state_of(&d, task.id()) != "waiting" {
+                assert!(Instant::now() < deadline, "never asked");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            answer_pending_confirm(&d, task.id(), false).await;
+            let resp = tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap();
+            assert!(matches!(resp, Response::Error { .. }), "{resp:?}");
+
+            task.end(ictl_tasks::End::Completed, "done");
+            let events: Vec<_> = task.subscribe().await.events.into_iter().map(|(_, e)| e).collect();
+            let report = ictl_tasks::replay::TaskReplayReport::from_events(&events, None).unwrap();
+            assert!(report.has_timings);
+
+            let s1 = report.steps.iter().find(|s| s.id == step1).expect("step 1");
+            let tm1 = s1.timings_ms.expect("step 1 timings_ms");
+            assert!(tm1.total >= 40, "{tm1:?}");
+            // Kills M10: `Request::Settle` (30 ms on unavailable route) must accrue to `settle`, never `dispatch`.
+            assert!(tm1.settle >= 20, "Request::Settle must accrue to settle stage: {tm1:?}");
+            assert_eq!(tm1.dispatch, 0, "ListElements + Settle must not accrue to dispatch: {tm1:?}");
+            assert_eq!(tm1.human_wait, 0, "{tm1:?}");
+
+            let auto = report.steps.iter().find(|s| s.tool == "tap_element").expect("auto_step tap_element");
+            assert_eq!(auto.status, "rejected", "auto_step must record declined rejection: {auto:?}");
+            let tm_auto = auto.timings_ms.expect("auto_step timings_ms");
+            assert!(tm_auto.human_wait >= 20, "auto_step must capture human confirm wait: {tm_auto:?}");
+            assert!(tm_auto.admit >= tm_auto.human_wait, "{tm_auto:?}");
+
+            let nested = report
+                .steps
+                .iter()
+                .find(|s| s.tool == "iphone_confirm" && s.parent_step == Some(auto.id))
+                .expect("nested confirm for auto_step");
+            assert!(nested.nested_confirm);
+            assert!(nested.timings_ms.is_none(), "nested confirm must not duplicate timings_ms");
+            assert_eq!(report.stats.human_wait_ms, tm_auto.human_wait, "no double-counting in ReplayStats");
+        })
+        .await;
+}
+
+/// Kills M08 (`Drop for StepTimingFlusher` on early `complete_gate` refusal) and verifies that an unannounced
+/// `auto_step` (`ctx.task_step == None`) approved in `complete_gate` does NOT double-count standalone `iphone_confirm`
+/// wait into `auto_step`'s `human_wait` or `total`.
+#[tokio::test]
+async fn daemon_complete_gate_flushes_on_early_reject_and_avoids_auto_step_confirm_double_count() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            // Part 1 (M08): announced step rejected in `complete_gate` returns `Err` before explicit `timing.flush()`.
+            {
+                let (d, _ops, _ipa) = simulated_phone_daemon("timings-m08-early-reject");
+                let (task, token) = d.tasks.open("early-reject", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
+                let step_resp = d
+                    .handle(
+                        Request::TaskStep {
+                            tool: "iphone_uninstall_app".into(),
+                            args: serde_json::json!({"app": "com.example.demo"}),
+                            steer: true,
+                        },
+                        Instant::now(),
+                        CallCtx { task: Some(token.clone()), ..Default::default() },
+                    )
+                    .await;
+                let Response::Text { text, .. } = step_resp else { panic!("{step_resp:?}") };
+                let step1 = crate::protocol::TaskStepGo::parse(&text).step;
+
+                let d2 = d.clone();
+                let tok2 = token.clone();
+                let call = tokio::task::spawn_local(async move {
+                    d2.handle(
+                        Request::UninstallApp { app: "com.example.demo".into() },
+                        Instant::now(),
+                        CallCtx { task: Some(tok2), task_step: Some(step1), ..Default::default() },
+                    )
+                    .await
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while task_state_of(&d, task.id()) != "waiting" {
+                    assert!(Instant::now() < deadline, "never asked");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                answer_pending_confirm(&d, task.id(), false).await;
+                let resp = tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap();
+                assert!(matches!(resp, Response::Error { .. }), "{resp:?}");
+
+                let _ = d
+                    .handle(
+                        Request::TaskStepDone { step: step1, ok: false, ms: 35, text: "rejected".into(), steer: true },
+                        Instant::now(),
+                        CallCtx { task: Some(token.clone()), ..Default::default() },
+                    )
+                    .await;
+                task.end(ictl_tasks::End::Completed, "done");
+                let events: Vec<_> = task.subscribe().await.events.into_iter().map(|(_, e)| e).collect();
+                let report = ictl_tasks::replay::TaskReplayReport::from_events(&events, None).unwrap();
+                let s1 = report.steps.iter().find(|s| s.id == step1).expect("step 1");
+                let tm1 = s1.timings_ms.expect("step 1 timings_ms");
+                assert!(tm1.human_wait >= 20, "Drop flusher must flush complete_gate reject wait: {tm1:?}");
+                assert!(tm1.admit >= tm1.human_wait, "{tm1:?}");
+            }
+
+            // Part 2 (Must-Fix #3): unannounced `auto_step` approved in `complete_gate` must NOT double-count wait.
+            {
+                let (d, _ops, _ipa) = simulated_phone_daemon("timings-auto-no-double-count");
+                let entered = Arc::new(tokio::sync::Notify::new());
+                let release = Arc::new(tokio::sync::Notify::new());
+                release.notify_one();
+                *d.test_uninstall_resolve.lock().unwrap() =
+                    Some(UninstallResolveHook { entered, release, bundle_id: "com.example.demo".into() });
+                let (task, token) = d.tasks.open("auto-approve", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
+
+                let d2 = d.clone();
+                let tok2 = token.clone();
+                let call = tokio::task::spawn_local(async move {
+                    d2.handle(
+                        Request::UninstallApp { app: "com.example.demo".into() },
+                        Instant::now(),
+                        CallCtx { task: Some(tok2), ..Default::default() },
+                    )
+                    .await
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while task_state_of(&d, task.id()) != "waiting" {
+                    assert!(Instant::now() < deadline, "never asked");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                answer_pending_confirm(&d, task.id(), true).await;
+                let resp = tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap();
+                assert!(matches!(resp, Response::Text { .. }), "{resp:?}");
+
+                task.end(ictl_tasks::End::Completed, "done");
+                let events: Vec<_> = task.subscribe().await.events.into_iter().map(|(_, e)| e).collect();
+                let report = ictl_tasks::replay::TaskReplayReport::from_events(&events, None).unwrap();
+
+                let confirm_step =
+                    report.steps.iter().find(|s| s.tool == "iphone_confirm").expect("standalone iphone_confirm step");
+                assert_eq!(confirm_step.parent_step, None);
+                assert!(!confirm_step.nested_confirm);
+                let tm_confirm = confirm_step.timings_ms.expect("standalone confirm timings_ms");
+                assert!(tm_confirm.human_wait >= 45, "standalone confirm must record >=45ms wait: {tm_confirm:?}");
+                assert_eq!(tm_confirm.total, tm_confirm.human_wait);
+
+                let auto_step =
+                    report.steps.iter().find(|s| s.tool == "uninstall_app").expect("auto_step uninstall_app");
+                let tm_auto = auto_step.timings_ms.expect("auto_step timings_ms");
+                assert_eq!(
+                    tm_auto.human_wait, 0,
+                    "auto_step must not double-count standalone complete_gate confirm wait: {tm_auto:?}"
+                );
+                assert!(
+                    tm_auto.total < tm_confirm.human_wait,
+                    "auto_step total ({}ms) must exclude standalone confirm wait ({}ms)",
+                    tm_auto.total,
+                    tm_confirm.human_wait
+                );
+                assert_eq!(
+                    report.stats.human_wait_ms, tm_confirm.human_wait,
+                    "ReplayStats.human_wait_ms must count confirm wait exactly once"
+                );
+                assert_eq!(
+                    report.stats.step_total_ms,
+                    tm_confirm.total + tm_auto.total,
+                    "ReplayStats.step_total_ms must not double-count confirm wait"
+                );
+            }
+        })
+        .await;
+}

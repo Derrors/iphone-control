@@ -1685,7 +1685,7 @@ mod tests {
                         sensitive_guard: crate::tools::TapSensitive::Exempt(ictl_tasks::SensitivePermit::test_permit()),
                         privacy: pctx,
                     };
-                    assert_preflight_err(d.tap_element(&mut g, target, &mut || true).await, "tap_element");
+                    assert_preflight_err(d.tap_element(&mut g, target, &mut || true, None).await, "tap_element");
                     arm_unlocked(&mut g);
                     assert_preflight_err(
                         d.tap(&mut g, 50.0, 110.0, 1, None, pctx, ictl_tasks::SensitivePermit::test_permit()).await,

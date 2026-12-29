@@ -2756,3 +2756,131 @@ async fn one_shot_privacy_confirm_does_not_add_to_protected_approved() {
     );
     assert_eq!(task.scope(), scope(&["com.apple.Preferences"]), "one-shot privacy approval MUST NOT widen task.scope");
 }
+
+/// 2A-1: `StepTimingDelta` accumulates across multiple IPC calls for one step, ignores stale/bogus step IDs, clamps
+/// `total >= max(stage_sum, human_wait)`, emits `timings_ms` on standalone `TaskConfirm` and `auto_step`, omits
+/// `timings_ms` (with `parent_step`) on nested gate confirmations to prevent double-counting, emits `done.ended`, and
+/// clears `step_timings` on step close and task end.
+#[tokio::test]
+async fn step_timings_accumulate_clamp_deduplicate_nested_confirm_and_clean_up() {
+    let ts = tasks();
+    let t = open(&ts);
+
+    // 1. Stale/unknown step IDs must never grow `step_timings`.
+    t.record_step_timing(999, StepTimingDelta { observe: Duration::from_millis(50), ..Default::default() });
+    assert!(t.lock().step_timings.is_empty());
+
+    // 2. Step 1 starts while paused -> `wait_running` wait flows into `admit` + `human_wait`; legacy small `ms` clamps.
+    t.control("pause", None, false, None, None).unwrap();
+    let t_resume = t.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        t_resume.control("resume", None, false, None, None).unwrap();
+    });
+    let Some(Response::Text { text, .. }) =
+        ts.handle(&step_req("iphone_tap_element", true), Some(&t.token), None, &mut None).await
+    else {
+        panic!("expected TaskStepGo");
+    };
+    let step1 = ictl_protocol::TaskStepGo::parse(&text).step;
+    // Simulate TapElement (observe + dispatch) + Settle + Screenshot sharing step1.
+    t.record_step_timing(
+        step1,
+        StepTimingDelta {
+            lock_wait: Duration::from_millis(4),
+            observe: Duration::from_millis(60),
+            dispatch: Duration::from_millis(20),
+            ..Default::default()
+        },
+    );
+    t.record_step_timing(step1, StepTimingDelta { settle: Duration::from_millis(80), ..Default::default() });
+    t.record_step_timing(step1, StepTimingDelta { observe: Duration::from_millis(30), ..Default::default() });
+
+    // Trigger a nested gate confirmation for step1: child `iphone_confirm` must carry `parent_step` and NO `timings_ms`.
+    let permit = admit_permit(admit(&ts, &tap(), Some(&t.token)).await.unwrap().0);
+    let policy = PrivacyPolicy::default();
+    let PrivacyGate::Check { pending, .. } = permit.privacy_gate(&tap(), &policy, false) else {
+        panic!("expected privacy gate");
+    };
+    let PrivacyDecision::Confirm(matched) = pending.check_bundle("com.apple.Passbook") else {
+        panic!("expected Passbook confirm");
+    };
+    answer_soon(&t, true).await;
+    let _approved = pending
+        .confirm_in_task(&matched, "com.apple.passbook".to_owned(), "点击", "Tap", true, Some(step1), &mut None)
+        .await
+        .unwrap();
+
+    // Close step1 with a deliberately tiny `ms = 10` (simulating an older MCP client): `total` must clamp cleanly.
+    let _ = ts
+        .handle(
+            &Request::TaskStepDone { step: step1, ok: true, ms: 10, text: "tapped".into(), steer: true },
+            Some(&t.token),
+            None,
+            &mut None,
+        )
+        .await
+        .unwrap();
+    assert!(!t.lock().step_timings.contains_key(&step1), "closed step timing must be removed");
+
+    // 3. Standalone explicit `Request::TaskConfirm` emits `ms` and `timings_ms` with `admit == human_wait == total`.
+    answer_soon(&t, true).await;
+    let r = ts
+        .handle(
+            &Request::TaskConfirm { action: "Send".into(), detail: "Send payment".into() },
+            Some(&t.token),
+            None,
+            &mut None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(r, Response::Text { .. }), "{r:?}");
+
+    // 4. An in-flight step stopped by `end_inner` emits partial `timings_ms`, cleans up maps, and `done` carries `ended`.
+    let step_open = ts.auto_step(&t, &tap());
+    t.record_step_timing(step_open, StepTimingDelta { lock_wait: Duration::from_millis(12), ..Default::default() });
+    t.end(End::Cancelled, "stopped by user");
+    assert!(t.lock().step_timings.is_empty());
+    assert!(t.lock().step_started.is_empty());
+    assert!(t.lock().nested_steps.is_empty());
+
+    let events: Vec<TaskEvent> = t.subscribe().await.events.into_iter().map(|(_, e)| e).collect();
+    let report = replay::TaskReplayReport::from_events(&events, None).unwrap();
+    assert!(report.has_timings);
+    assert!(report.task.ended.is_some(), "done event must carry ended timestamp");
+    assert!(report.wall_ms.is_some());
+
+    // Step 1: accumulated observe (60+30=90), dispatch (20), settle (80), lock_wait (4), admit >= human_wait >= 15.
+    let s1 = report.steps.iter().find(|s| s.id == step1).unwrap();
+    let tm1 = s1.timings_ms.expect("step1 timings_ms");
+    assert_eq!(tm1.lock_wait, 4);
+    assert_eq!(tm1.observe, 90);
+    assert_eq!(tm1.dispatch, 20);
+    assert_eq!(tm1.settle, 80);
+    assert!(tm1.human_wait >= 15, "pre-step pause wait must be recorded: {tm1:?}");
+    assert!(tm1.admit >= tm1.human_wait, "{tm1:?}");
+    assert!(tm1.total >= tm1.stage_sum() && tm1.total >= tm1.human_wait, "total must clamp: {tm1:?}");
+
+    // Nested child confirm (id == step1 + 1): has parent_step == Some(step1), nested_confirm == true, timings_ms == None.
+    let nested = report.steps.iter().find(|s| s.parent_step == Some(step1)).expect("nested confirm step");
+    assert_eq!(nested.tool, "iphone_confirm");
+    assert!(nested.nested_confirm);
+    assert!(nested.ms.is_some());
+    assert!(nested.timings_ms.is_none(), "nested confirm must omit timings_ms to avoid double counting");
+
+    // Standalone explicit confirm: has timings_ms with admit == human_wait == total.
+    let explicit = report
+        .steps
+        .iter()
+        .find(|s| s.tool == "iphone_confirm" && s.parent_step.is_none())
+        .expect("explicit confirm step");
+    assert!(!explicit.nested_confirm);
+    let tm_exp = explicit.timings_ms.expect("explicit confirm timings_ms");
+    assert_eq!(tm_exp.admit, tm_exp.human_wait);
+    assert_eq!(tm_exp.total, tm_exp.human_wait);
+
+    // Stopped auto_step retains partial lock_wait=12ms.
+    let stopped = report.steps.iter().find(|s| s.id == step_open).unwrap();
+    assert_eq!(stopped.status, "stopped");
+    assert_eq!(stopped.timings_ms.expect("stopped step timings_ms").lock_wait, 12);
+}

@@ -24,6 +24,8 @@
 
 mod privacy;
 mod procs;
+pub mod replay;
+pub mod report;
 mod scope;
 mod sensitive;
 mod store;
@@ -32,7 +34,7 @@ mod task;
 mod tests;
 mod url;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -40,7 +42,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::json;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
-use ictl_protocol::{Request, Response, TaskEvent, TaskInfo, TouchPhase};
+use ictl_protocol::{Request, Response, StepTimingsMs, TaskEvent, TaskInfo, TouchPhase};
 
 pub use privacy::{
     ApprovedPrivacy, CORE_PROTECTED_ALIASES, CORE_PROTECTED_PROCESSES, DEFAULT_PROTECTED_APPS, PendingPrivacy,
@@ -71,6 +73,64 @@ pub const UNANSWERED_AFTER: Duration = Duration::from_secs(30);
 /// in `Status::Waiting` (countdown pauses during `Status::Takeover`), the step is automatically denied without
 /// terminating the task.
 pub const DEFAULT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Sub-millisecond stage accumulator for a single AI task step (`2A-1`).
+///
+/// Accumulated in `TaskState` across all daemon IPC requests sharing one `task_step` (for example `TapElement` +
+/// `Settle` + `Screenshot`, or `iphone_batch`) and converted once to [`StepTimingsMs`] when the step closes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StepTimingDelta {
+    /// Task admission, scope/privacy/sensitive gates, and pause/takeover/confirmation waits (includes `human_wait`).
+    pub admit: Duration,
+    /// Interactive human wait time (pause, takeover, or confirmation prompts).
+    pub human_wait: Duration,
+    /// Queue wait time acquiring daemon mutexes (`self.inner`, `self.web`, `self.install`).
+    pub lock_wait: Duration,
+    /// Device observation time (AX tree reads, screenshots, pre-dispatch security reads, alert checks, app lists).
+    pub observe: Duration,
+    /// Action execution time (HID/WDA actions, app lifecycle, install/uninstall, WebEval, logs).
+    pub dispatch: Duration,
+    /// UI settle wait time (`Request::Settle`).
+    pub settle: Duration,
+}
+
+impl StepTimingDelta {
+    /// Whether every stage duration is zero.
+    pub fn is_empty(&self) -> bool {
+        self.admit.is_zero()
+            && self.human_wait.is_zero()
+            && self.lock_wait.is_zero()
+            && self.observe.is_zero()
+            && self.dispatch.is_zero()
+            && self.settle.is_zero()
+    }
+
+    /// Saturating in-place accumulation from `other`.
+    pub fn merge(&mut self, other: Self) {
+        self.admit = self.admit.saturating_add(other.admit);
+        self.human_wait = self.human_wait.saturating_add(other.human_wait);
+        self.lock_wait = self.lock_wait.saturating_add(other.lock_wait);
+        self.observe = self.observe.saturating_add(other.observe);
+        self.dispatch = self.dispatch.saturating_add(other.dispatch);
+        self.settle = self.settle.saturating_add(other.settle);
+    }
+
+    /// Converts accumulated durations to [`StepTimingsMs`] once at step close, clamping `total` to
+    /// `ms.max(stage_sum).max(human_wait)` so older MCP clients (which measure `ms` after `Task::step` pause waits)
+    /// still produce consistent totals.
+    pub fn to_ms(self, ms: u64) -> StepTimingsMs {
+        let dur_ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let admit = dur_ms(self.admit);
+        let human_wait = dur_ms(self.human_wait).min(admit);
+        let lock_wait = dur_ms(self.lock_wait);
+        let observe = dur_ms(self.observe);
+        let dispatch = dur_ms(self.dispatch);
+        let settle = dur_ms(self.settle);
+        let mut out = StepTimingsMs { admit, human_wait, lock_wait, observe, dispatch, settle, total: ms };
+        out.total = ms.max(out.stage_sum()).max(out.human_wait);
+        out
+    }
+}
 
 /// A question the user hasn't answered after [`UNANSWERED_AFTER`], while the task still waits for it
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,6 +288,12 @@ struct TaskState {
     said: Vec<(u64, String)>,
     /// The last note id given out
     last_note: u64,
+    /// Sub-millisecond stage timings accumulated per active step (`2A-1`); cleaned up on step close and task end.
+    step_timings: HashMap<u64, StepTimingDelta>,
+    /// Start instant of each in-flight step so stopped/aborted steps can still report elapsed duration.
+    step_started: HashMap<u64, Instant>,
+    /// In-flight child `iphone_confirm` steps nested inside a parent tool step (excluded from nested `timings_ms`).
+    nested_steps: HashSet<u64>,
 }
 
 /// Consistent snapshot of a task's stored history paired with its live event receiver, captured without holding the
@@ -827,6 +893,9 @@ impl Tasks {
                 agent_below_opener: false,
                 said: Vec::new(),
                 last_note: 0,
+                step_timings: HashMap::new(),
+                step_started: HashMap::new(),
+                nested_steps: HashSet::new(),
             })),
             tx: broadcast::channel(4096).0,
             changed: Notify::new(),
@@ -1008,7 +1077,7 @@ impl Tasks {
         {
             obj.insert("text".into(), serde_json::Value::String("••••••".into()));
         }
-        task.begin_step(&mut st, &op.unwrap_or_default(), &args, request_gesture(req), "running")
+        task.begin_step(&mut st, &op.unwrap_or_default(), &args, request_gesture(req), "running", None)
     }
 
     pub fn auto_step_done(&self, task: &Task, step: u64, resp: &Response, ms: u64) {
@@ -1018,6 +1087,17 @@ impl Tasks {
             Response::Error { message, .. } => (false, message.as_str()),
         };
         task.step_done(step, ok, ms, text, None);
+    }
+
+    /// Accumulates [`StepTimingDelta`] for `step` on the task identified by `token`, without exposing the task handle.
+    /// Used on early pre-verification refusal paths (for example cancelled/rejected `admit` or `complete_gate`).
+    pub fn record_step_timing_by_token(&self, token: &str, step: u64, delta: StepTimingDelta) {
+        if delta.is_empty() {
+            return;
+        }
+        if let Some(task) = self.by_token(token) {
+            task.record_step_timing(step, delta);
+        }
     }
 
     /// The task requests that aren't about the device; `None` for any other request

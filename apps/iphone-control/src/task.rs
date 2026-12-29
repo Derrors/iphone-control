@@ -11,15 +11,19 @@
 //! With `--url <viewer>` (or `IPHONE_CONTROL_URL`) every subcommand works on a phone on another machine, through
 //! its viewer ([`remote`]).
 
-use std::path::Path;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::Subcommand;
 use ictl_protocol::{self as protocol, Request, Response};
+use ictl_tasks::replay::{MAX_REPLAY_EVENTS, TaskReplayReport, is_valid_task_id};
 use serde_json::json;
 
 use crate::remote;
+
+const REPLAY_STREAM_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Subcommand)]
 pub enum TaskAction {
@@ -41,6 +45,30 @@ pub enum TaskAction {
     },
     #[command(about = ictl_l10n::tr!("跟着一个任务的事件，每行一个 JSON，任务结束时退出", "Follow a task's events, one JSON per line, until it ends"))]
     Events { id: String },
+    #[command(about = ictl_l10n::tr!("回放已完成任务的执行轨迹与各步骤 6 阶段耗时统计（支持离线读取本地 JSONL 或经 --url 拉取远端已完成任务）", "Replay a finished task's trajectory and 6-stage step latency statistics (supports local offline JSONL or remote --url)"))]
+    Replay {
+        #[arg(help = ictl_l10n::tr!("任务 ID（也可直接传存在的本地 .jsonl 日志文件路径）", "Task ID (or path to an existing local .jsonl task log file)"))]
+        id: String,
+        #[arg(long, help = ictl_l10n::tr!("输出结构化 JSON", "Output structured JSON"))]
+        json: bool,
+    },
+    #[command(about = ictl_l10n::tr!("导出已完成任务的单文件离线 HTML 审计报告（默认二次脱敏 UDID/IP/邮箱/路径/令牌/验证码）", "Export a self-contained offline HTML audit report for a finished task (secondary redaction enabled by default)"))]
+    Export {
+        #[arg(help = ictl_l10n::tr!("任务 ID（也可直接传存在的本地 .jsonl 日志文件路径）", "Task ID (or path to an existing local .jsonl task log file)"))]
+        id: String,
+        #[arg(
+            short,
+            long,
+            value_name = "FILE",
+            help = ictl_l10n::tr!("输出 HTML 文件路径（默认 ./task-<id>-report.html）", "Output HTML file path (default: ./task-<id>-report.html)")
+        )]
+        output: Option<PathBuf>,
+        #[arg(
+            long,
+            help = ictl_l10n::tr!("跳过二次脱敏，保留原始 UDID、地址与文本（分享前请谨慎）", "Skip secondary redaction and keep raw UDIDs, addresses, and text (review carefully before sharing)")
+        )]
+        raw: bool,
+    },
     #[command(about = ictl_l10n::tr!("暂停：任务停在下一步之前", "Pause: the task holds before its next step"))]
     Pause { id: String },
     #[command(about = ictl_l10n::tr!("继续暂停的任务", "Resume a paused task"))]
@@ -85,6 +113,7 @@ pub fn prints_and_exits(a: &TaskAction) -> bool {
 /// `url`, `ca`: the viewer of another machine (`--url`, `IPHONE_CONTROL_URL`) instead of the daemon here
 pub async fn run(
     socket: &Path,
+    data_dir: &Path,
     url: Option<String>,
     ca: Option<std::path::PathBuf>,
     action: TaskAction,
@@ -112,6 +141,19 @@ pub async fn run(
                 println!("{}", serde_json::to_string(&e)?);
             }
             return Ok(());
+        }
+        TaskAction::Replay { id, json } => {
+            let report = load_local_replay(socket, data_dir, &id).await?;
+            return print_replay(&report, json);
+        }
+        TaskAction::Export { id, output, raw } => {
+            if let Some(dest) = output.as_deref() {
+                let _ = crate::diagnose::validate_output_path(dest)?;
+            }
+            let report = load_local_replay(socket, data_dir, &id).await?;
+            let html = ictl_tasks::report::render_html(&report, !raw);
+            let dest = output.unwrap_or_else(|| default_export_path(&report.task.id, &id));
+            return write_export_html(&dest, &html, raw);
         }
         TaskAction::Finish { failed, summary } => {
             let token = std::env::var(protocol::TASK_TOKEN_ENV).ok().filter(|t| !t.is_empty()).with_context(|| {
@@ -200,6 +242,30 @@ async fn run_remote(url: &str, ca: Option<&Path>, action: TaskAction) -> anyhow:
                 println!("{}", serde_json::to_string(&e)?);
             }
             return Ok(());
+        }
+        TaskAction::Replay { id, json } => {
+            let report = load_remote_replay(&r, &id).await?;
+            return print_replay(&report, json);
+        }
+        TaskAction::Export { id, output, raw } => {
+            validate_task_id_arg(&id)?;
+            let dest = output.unwrap_or_else(|| default_export_path(&id, &id));
+            // Pre-validate the destination before making remote calls so an existing dir/symlink fails fast.
+            let _ = crate::diagnose::validate_output_path(&dest)?;
+            let html = if !raw {
+                match r.export_html(&id).await? {
+                    Some(html) => html,
+                    None => {
+                        // Connected to an older viewer without `/export`: fall back to SSE events + local render.
+                        let report = load_remote_replay(&r, &id).await?;
+                        ictl_tasks::report::render_html(&report, true)
+                    }
+                }
+            } else {
+                let report = load_remote_replay(&r, &id).await?;
+                ictl_tasks::report::render_html(&report, false)
+            };
+            return write_export_html(&dest, &html, raw);
         }
         TaskAction::Finish { .. } => unreachable!("handled above"),
         TaskAction::Pause { id } => (id, "pause", json!({})),
@@ -445,6 +511,225 @@ fn stop_group(pid: Option<i32>) {
     }
 }
 
+fn active_task_refusal(id: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{}",
+        ictl_l10n::trf!(
+            "任务 {id} 仍在进行中；请等待它结束后再回放/导出，或先用 iphone-control task events {id} 实时查看事件",
+            "Task {id} is still active; wait for it to finish before replaying/exporting, or follow live with `iphone-control task events {id}`"
+        )
+    )
+}
+
+fn validate_task_id_arg(id: &str) -> anyhow::Result<()> {
+    if !is_valid_task_id(id) {
+        bail!(
+            "{}",
+            ictl_l10n::trf!(
+                "无效的任务 ID：{id}（仅允许字母、数字、- 与 _）",
+                "Invalid task ID: {id} (only ASCII letters, digits, '-' and '_' are allowed)"
+            )
+        );
+    }
+    Ok(())
+}
+
+/// Returns `true` when `arg` has a `.jsonl` extension (explicit local task-log file path).
+fn has_jsonl_extension(arg: &str) -> bool {
+    Path::new(arg).extension().is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
+}
+
+async fn load_local_replay(socket: &Path, data_dir: &Path, id: &str) -> anyhow::Result<TaskReplayReport> {
+    if has_jsonl_extension(id) {
+        let path = Path::new(id);
+        match std::fs::metadata(path) {
+            Ok(m) if m.is_file() => {
+                return TaskReplayReport::from_jsonl_file(path)
+                    .with_context(|| format!("failed to parse task log {}", path.display()));
+            }
+            Ok(_) => {
+                bail!(
+                    "{}",
+                    ictl_l10n::trf!("指定路径不是普通文件：{}", "Path is not a regular file: {}", path.display())
+                );
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                bail!("{}", ictl_l10n::trf!("找不到任务日志文件：{}", "Task log file not found: {}", path.display()));
+            }
+            Err(e) => return Err(e).with_context(|| path.display().to_string()),
+        }
+    }
+    validate_task_id_arg(id)?;
+    let daemon_err = match protocol::task_list(socket).await {
+        Ok(list) => {
+            if let Some(info) = list.into_iter().find(|t| t.id == id) {
+                if info.active() {
+                    return Err(active_task_refusal(id));
+                }
+                match drain_local_events(socket, id).await {
+                    Ok(events) => return Ok(TaskReplayReport::from_events(&events, info.ended)?),
+                    Err(e) => Some(e.to_string()),
+                }
+            } else {
+                None
+            }
+        }
+        Err(e) => Some(e),
+    };
+
+    // Offline / rotated-out fallback: read `<data_dir>/tasks/<id>.jsonl` directly.
+    let offline = data_dir.join("tasks").join(format!("{id}.jsonl"));
+    match std::fs::symlink_metadata(&offline) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!(
+                "{}",
+                ictl_l10n::trf!(
+                    "拒绝读取符号链接任务日志：{}",
+                    "Refusing to read symlinked task log: {}",
+                    offline.display()
+                )
+            );
+        }
+        Ok(meta) if meta.is_file() => {
+            return TaskReplayReport::from_jsonl_file(&offline)
+                .with_context(|| format!("failed to parse offline task log {}", offline.display()));
+        }
+        _ => {}
+    }
+
+    if let Some(err) = daemon_err {
+        bail!(
+            "{}",
+            ictl_l10n::trf!(
+                "找不到任务 {id}（守护进程：{err}；离线日志 {} 不存在）",
+                "Task {id} not found (daemon: {err}; offline log {} does not exist)",
+                offline.display()
+            )
+        );
+    }
+    bail!(
+        "{}",
+        ictl_l10n::trf!(
+            "没有找到任务 {id}（离线日志 {} 也不存在）",
+            "No such task: {id} (offline log {} not found either)",
+            offline.display()
+        )
+    );
+}
+
+async fn drain_local_events(socket: &Path, id: &str) -> anyhow::Result<Vec<protocol::TaskEvent>> {
+    let mut stream = protocol::task_events(socket, id).await.map_err(anyhow::Error::msg)?;
+    let mut events = Vec::new();
+    tokio::time::timeout(REPLAY_STREAM_TIMEOUT, async {
+        while let Some(ev) = stream.next().await {
+            if events.len() >= MAX_REPLAY_EVENTS {
+                bail!(
+                    "{}",
+                    ictl_l10n::trf!(
+                        "任务事件流超过安全上限（{MAX_REPLAY_EVENTS} 条）",
+                        "Task event stream exceeded safety limit ({MAX_REPLAY_EVENTS} events)"
+                    )
+                );
+            }
+            let done = ev.event == "done";
+            events.push(ev);
+            if done {
+                break;
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!("{}", ictl_l10n::tr!("读取任务事件流超时", "Timed out reading task event stream"))
+    })??;
+    Ok(events)
+}
+
+async fn load_remote_replay(r: &remote::Remote, id: &str) -> anyhow::Result<TaskReplayReport> {
+    validate_task_id_arg(id)?;
+    let list = r.list().await?;
+    let ended_hint = if let Some(info) = list.into_iter().find(|t| t.id == id) {
+        if info.active() {
+            return Err(active_task_refusal(id));
+        }
+        info.ended
+    } else {
+        None
+    };
+    let mut stream = r.events(id).await?;
+    let mut events = Vec::new();
+    tokio::time::timeout(REPLAY_STREAM_TIMEOUT, async {
+        while let Some(ev) = stream.next().await? {
+            if events.len() >= MAX_REPLAY_EVENTS {
+                bail!(
+                    "{}",
+                    ictl_l10n::trf!(
+                        "远端任务事件流超过安全上限（{MAX_REPLAY_EVENTS} 条）",
+                        "Remote task event stream exceeded safety limit ({MAX_REPLAY_EVENTS} events)"
+                    )
+                );
+            }
+            let done = ev.event == "done";
+            events.push(ev);
+            if done {
+                break;
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!("{}", ictl_l10n::tr!("读取远端任务事件流超时", "Timed out reading remote task event stream"))
+    })??;
+    Ok(TaskReplayReport::from_events(&events, ended_hint)?)
+}
+
+fn print_replay(report: &TaskReplayReport, json: bool) -> anyhow::Result<()> {
+    let text = if json { format!("{}\n", serde_json::to_string_pretty(report)?) } else { report.render_text() };
+    let mut out = io::stdout().lock();
+    match out.write_all(text.as_bytes()) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        res => Ok(res?),
+    }
+}
+
+fn default_export_path(task_id: &str, raw_arg: &str) -> PathBuf {
+    let candidate = if is_valid_task_id(task_id) {
+        task_id.to_owned()
+    } else {
+        Path::new(raw_arg)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect::<String>())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "task".to_owned())
+    };
+    PathBuf::from(format!("task-{candidate}-report.html"))
+}
+
+fn write_export_html(dest: &Path, html: &str, raw: bool) -> anyhow::Result<()> {
+    let (dir, name) = crate::diagnose::validate_output_path(dest)?;
+    ictl_fs::write_atomic_with(&dir, &name, 0o600, |mut f| f.write_all(html.as_bytes()))
+        .with_context(|| format!("failed to write {}", dest.display()))?;
+    if raw {
+        println!(
+            "{}",
+            ictl_l10n::trf!(
+                "已导出未脱敏 HTML 审计报告（--raw，分享前请核对）：{}",
+                "Exported UNREDACTED HTML audit report (--raw; review before sharing): {}",
+                dest.display()
+            )
+        );
+    } else {
+        println!(
+            "{}",
+            ictl_l10n::trf!("已导出脱敏 HTML 审计报告：{}", "Exported redacted HTML audit report: {}", dest.display())
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,5 +751,203 @@ mod tests {
         assert_eq!(exit_code(None, "completed"), 0, "stopped after it completed the task");
         assert_eq!(exit_code(None, "cancelled"), 1);
         assert_eq!(exit_code(None, ""), 1);
+    }
+
+    fn sample_jsonl(id: &str) -> String {
+        format!(
+            concat!(
+                r#"{{"t":1000,"seq":1,"event":"task","data":{{"id":"{id}","title":"Check user@example.com","owner":"cli","udid":"00008130-001A2B3C4D5E6F78","started":1000,"apps":[]}}}}"#,
+                "\n",
+                r#"{{"t":1200,"seq":2,"event":"step","data":{{"id":1,"tool":"iphone_screenshot","args":{{}},"status":"running"}}}}"#,
+                "\n",
+                r#"{{"t":1400,"seq":3,"event":"step","data":{{"id":1,"status":"ok","ms":200,"result":"ok","timings_ms":{{"admit":2,"lock_wait":3,"observe":190,"dispatch":0,"settle":0,"total":200}}}}}}"#,
+                "\n",
+                r#"{{"t":1500,"seq":4,"event":"done","data":{{"ok":true,"stopped":false,"outcome":"completed","summary":"Done","ended":1500}}}}"#,
+                "\n"
+            ),
+            id = id
+        )
+    }
+
+    #[tokio::test]
+    async fn offline_replay_and_export_work_enforce_traversal_and_atomic_0600() {
+        let tmp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+        let tasks_dir = tmp.path().join("tasks");
+        std::fs::create_dir_all(&tasks_dir).unwrap();
+        let id = "aabbcc112233";
+        let log_path = tasks_dir.join(format!("{id}.jsonl"));
+        std::fs::write(&log_path, sample_jsonl(id)).unwrap();
+        let missing_sock = tmp.path().join("no-daemon.sock");
+
+        // 1. Offline fallback via `<data_dir>/tasks/<id>.jsonl`.
+        let rep = load_local_replay(&missing_sock, tmp.path(), id).await.unwrap();
+        assert_eq!(rep.task.id, id);
+        assert_eq!(rep.wall_ms, Some(500));
+        assert!(rep.has_timings);
+
+        // 2. Direct `.jsonl` file path works too.
+        let rep2 = load_local_replay(&missing_sock, tmp.path(), log_path.to_str().unwrap()).await.unwrap();
+        assert_eq!(rep2, rep);
+
+        // 3. Path traversal IDs are rejected before touching filesystem; missing explicit `.jsonl` reports file-not-found.
+        for bad in ["../escape", "a/b", r"a\b", "..", ""] {
+            assert!(load_local_replay(&missing_sock, tmp.path(), bad).await.is_err(), "must reject {bad}");
+        }
+        let missing_jsonl = tmp.path().join("does-not-exist.jsonl");
+        let missing_err = load_local_replay(&missing_sock, tmp.path(), missing_jsonl.to_str().unwrap())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing_err.contains("找不到任务日志文件") || missing_err.contains("Task log file not found"),
+            "missing .jsonl path should report file-not-found rather than invalid ID: {missing_err}"
+        );
+
+        // 3b. Kills M23: symlinked `<data_dir>/tasks/<id>.jsonl` MUST be refused.
+        #[cfg(unix)]
+        {
+            let sym_id = "symlink00001";
+            let sym_path = tasks_dir.join(format!("{sym_id}.jsonl"));
+            std::os::unix::fs::symlink(&log_path, &sym_path).unwrap();
+            let sym_err = load_local_replay(&missing_sock, tmp.path(), sym_id).await.unwrap_err().to_string();
+            assert!(
+                sym_err.contains("符号链接") || sym_err.contains("symlink"),
+                "offline symlink task log must be refused: {sym_err}"
+            );
+        }
+
+        // 4. Export writes atomically with 0o600 on Unix, redacts by default, and supports `--raw`.
+        let out_redacted = tmp.path().join("out-redacted.html");
+        run(
+            &missing_sock,
+            tmp.path(),
+            None,
+            None,
+            TaskAction::Export { id: id.into(), output: Some(out_redacted.clone()), raw: false },
+        )
+        .await
+        .unwrap();
+        let html = std::fs::read_to_string(&out_redacted).unwrap();
+        assert!(!html.contains("00008130-001A2B3C4D5E6F78"));
+        assert!(!html.contains("user@example.com"));
+        assert!(html.contains("banner-safe"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&out_redacted).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let out_raw = tmp.path().join("out-raw.html");
+        run(
+            &missing_sock,
+            tmp.path(),
+            None,
+            None,
+            TaskAction::Export { id: id.into(), output: Some(out_raw.clone()), raw: true },
+        )
+        .await
+        .unwrap();
+        let raw_html = std::fs::read_to_string(&out_raw).unwrap();
+        assert!(raw_html.contains("00008130-001A2B3C4D5E6F78"));
+        assert!(raw_html.contains("banner-warn"));
+
+        // 5. Existing directory (and Unix symlink) output target is refused upfront, even before loading the task.
+        let dir_err = run(
+            &missing_sock,
+            tmp.path(),
+            None,
+            None,
+            TaskAction::Export { id: "nonexistent99".into(), output: Some(tmp.path().to_path_buf()), raw: false },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            dir_err.contains("目录") || dir_err.contains("directory"),
+            "export must reject directory output upfront before loading task: {dir_err}"
+        );
+        #[cfg(unix)]
+        {
+            let out_link = tmp.path().join("out-link.html");
+            std::os::unix::fs::symlink(&out_redacted, &out_link).unwrap();
+            let link_err = run(
+                &missing_sock,
+                tmp.path(),
+                None,
+                None,
+                TaskAction::Export { id: "nonexistent99".into(), output: Some(out_link), raw: false },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                link_err.contains("符号链接") || link_err.contains("symlink"),
+                "export must reject symlink output upfront before loading task: {link_err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn active_task_is_rejected_by_local_replay_and_export() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = ictl_fs::short_temp_dir("tr");
+        let sock = dir.join("d.sock");
+        let listener = protocol::ipc::Listener::bind(&sock).unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (conn, _) = listener.accept().await.unwrap();
+                let (r, mut w) = conn.into_split();
+                let mut line = String::new();
+                BufReader::new(r).read_line(&mut line).await.unwrap();
+                let tasks = vec![protocol::TaskInfo {
+                    id: "running00001".into(),
+                    title: "Working".into(),
+                    owner: "claude".into(),
+                    udid: "U1".into(),
+                    state: "running".into(),
+                    started: 1000,
+                    ended: None,
+                    steps: 1,
+                    apps: vec![],
+                }];
+                let resp = Response::text(serde_json::to_string(&tasks).unwrap());
+                w.write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes()).await.unwrap();
+            }
+        });
+
+        let err1 = load_local_replay(&sock, &dir, "running00001").await.unwrap_err().to_string();
+        assert!(err1.contains("task events running00001"), "{err1}");
+        let err2 = run(
+            &sock,
+            &dir,
+            None,
+            None,
+            TaskAction::Export { id: "running00001".into(), output: Some(dir.join("out.html")), raw: false },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err2.contains("task events running00001"), "{err2}");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn replay_and_export_skip_sigpipe_and_startup_maintenance_lock() {
+        let replay = TaskAction::Replay { id: "abc123".into(), json: false };
+        let export = TaskAction::Export { id: "abc123".into(), output: None, raw: false };
+        assert!(!prints_and_exits(&replay));
+        assert!(!prints_and_exits(&export));
+        assert!(!crate::takes_startup_maintenance_lock(Some(&crate::Command::Task {
+            url: None,
+            ca: None,
+            action: replay,
+        })));
+        assert!(!crate::takes_startup_maintenance_lock(Some(&crate::Command::Task {
+            url: None,
+            ca: None,
+            action: export,
+        })));
     }
 }

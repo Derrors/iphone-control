@@ -1088,6 +1088,9 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
                 .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
                 .unwrap_or_default(),
             protected_approved: Vec::new(),
+            step_timings: std::collections::HashMap::new(),
+            step_started: std::collections::HashMap::new(),
+            nested_steps: std::collections::HashSet::new(),
         })),
         tx: broadcast::channel(16).0,
         changed: Notify::new(),
@@ -1109,7 +1112,7 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
     } else {
         let mut st = task.lock();
         st.status = Status::Ended(status);
-        st.ended = modified_ms;
+        st.ended = done.as_ref().and_then(|d| d.data["ended"].as_u64()).or(modified_ms);
     }
     RestoreResult::Restored(Box::new(task))
 }

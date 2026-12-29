@@ -476,6 +476,7 @@ fn takes_startup_maintenance_lock(command: Option<&Command>) -> bool {
                 | Command::Mcp { .. }
                 | Command::Status { .. }
                 | Command::Diagnose { .. }
+                | Command::Task { action: task::TaskAction::Replay { .. } | task::TaskAction::Export { .. }, .. }
                 | Command::Instance { .. }
                 | Command::Completions { .. }
         )
@@ -666,7 +667,7 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
                 }
             }
         }
-        Command::Task { url, ca, action } => task::run(&cli.socket, url, ca, action).await,
+        Command::Task { url, ca, action } => task::run(&cli.socket, &cli.data_dir, url, ca, action).await,
         #[cfg(feature = "debug-cmds")]
         Command::Debug(args) => {
             debug::run(&cli.data_dir, env_nonempty(ictl_protocol::env::UDID).as_deref(), args).await

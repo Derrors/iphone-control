@@ -867,6 +867,39 @@ fn app_logs_after_seq_wire_compat_and_doctor_report_summary_and_redaction() {
 }
 
 #[test]
+fn step_timings_ms_omits_zero_human_wait_and_roundtrips() {
+    let no_wait =
+        StepTimingsMs { admit: 2, human_wait: 0, lock_wait: 1, observe: 95, dispatch: 38, settle: 180, total: 320 };
+    let wire = serde_json::to_value(no_wait).unwrap();
+    assert!(wire.get("human_wait").is_none(), "zero human_wait must be omitted on the wire: {wire}");
+    assert_eq!(wire["admit"], 2);
+    assert_eq!(wire["total"], 320);
+    assert_eq!(no_wait.stage_sum(), 316);
+    assert_eq!(no_wait.auto_ms(), 320);
+    assert_eq!(serde_json::from_value::<StepTimingsMs>(wire).unwrap(), no_wait);
+
+    let with_wait = StepTimingsMs {
+        admit: 1205,
+        human_wait: 1200,
+        lock_wait: 4,
+        observe: 40,
+        dispatch: 25,
+        settle: 0,
+        total: 1280,
+    };
+    let wire = serde_json::to_value(with_wait).unwrap();
+    assert_eq!(wire["human_wait"], 1200);
+    assert_eq!(with_wait.auto_ms(), 80);
+    assert_eq!(serde_json::from_value::<StepTimingsMs>(wire).unwrap(), with_wait);
+
+    // Partial legacy object deserializes missing fields as 0.
+    let partial: StepTimingsMs = serde_json::from_str(r#"{"observe":50,"total":55}"#).unwrap();
+    assert_eq!(partial.observe, 50);
+    assert_eq!(partial.human_wait, 0);
+    assert_eq!(partial.total, 55);
+}
+
+#[test]
 fn legacy_wire_fixtures_deserialize_compatibly() {
     // Legacy client requests omitting newer optional fields.
     assert_eq!(

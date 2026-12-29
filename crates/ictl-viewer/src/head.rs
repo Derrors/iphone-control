@@ -8,7 +8,11 @@ pub(super) fn keepable(req: &Head) -> bool {
     let short = match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => true,
         ("GET" | "POST", p) => {
-            p.starts_with("/api/") && p != "/api/events" && p != "/api/agent/tasks/open" && task_events_id(p).is_none()
+            p.starts_with("/api/")
+                && p != "/api/events"
+                && p != "/api/agent/tasks/open"
+                && task_events_id(p).is_none()
+                && task_export_id(p).is_none()
         }
         _ => false,
     };
@@ -18,6 +22,11 @@ pub(super) fn keepable(req: &Head) -> bool {
 /// `/api/agent/tasks/<id>/events`: the task's id
 pub(super) fn task_events_id(path: &str) -> Option<&str> {
     path.strip_prefix("/api/agent/tasks/")?.strip_suffix("/events").filter(|id| !id.is_empty() && !id.contains('/'))
+}
+
+/// `/api/agent/tasks/<id>/export`: the task's id
+pub(super) fn task_export_id(path: &str) -> Option<&str> {
+    path.strip_prefix("/api/agent/tasks/")?.strip_suffix("/export").filter(|id| !id.is_empty() && !id.contains('/'))
 }
 
 /// Whether an `Accept-Encoding` list takes gzip (RFC 9110 §12.5.3): `gzip` named, or else `*`; either with a `q` that

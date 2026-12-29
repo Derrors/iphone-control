@@ -430,7 +430,7 @@ impl Task {
         step: Option<u64>,
         gone: &mut Option<oneshot::Receiver<()>>,
     ) -> Result<bool, Response> {
-        match self.ask_user(action, detail, gone).await {
+        match self.ask_user(action, detail, step, gone).await {
             Asked::Approved => {
                 if adds_scope.is_some() || adds_protected.is_some() {
                     let mut st = self.lock();

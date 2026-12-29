@@ -989,10 +989,12 @@ async fn tap_element_scroll_real_wiring_verifies_probe_foreground_and_overlay_gu
         let mut g = d.inner.lock().await;
         seed_native_inner(&mut g, tunnel);
 
-        let res =
-            ictl_l10n::scope(ictl_l10n::Lang::En, d.tap_element(&mut g, tap_privacy_scroll(&empty_sel), &mut || true))
-                .await
-                .expect("foreground switch must return Done(drift, true), not proceed to HID");
+        let res = ictl_l10n::scope(
+            ictl_l10n::Lang::En,
+            d.tap_element(&mut g, tap_privacy_scroll(&empty_sel), &mut || true, None),
+        )
+        .await
+        .expect("foreground switch must return Done(drift, true), not proceed to HID");
         match res {
             TapResult::Done((msg, true)) => {
                 assert!(msg.contains("foreground app changed"), "expected ForegroundChanged message, got: {msg}");
@@ -1061,10 +1063,12 @@ async fn tap_element_scroll_real_wiring_verifies_probe_foreground_and_overlay_gu
         let mut g = d.inner.lock().await;
         seed_native_inner(&mut g, tunnel);
 
-        let res =
-            ictl_l10n::scope(ictl_l10n::Lang::En, d.tap_element(&mut g, tap_privacy_scroll(&empty_sel), &mut || true))
-                .await
-                .expect("moved target re-read must return Not found without attempting HID tap");
+        let res = ictl_l10n::scope(
+            ictl_l10n::Lang::En,
+            d.tap_element(&mut g, tap_privacy_scroll(&empty_sel), &mut || true, None),
+        )
+        .await
+        .expect("moved target re-read must return Not found without attempting HID tap");
         match res {
             TapResult::Done((msg, true)) => {
                 assert!(msg.contains("Not found"), "expected Not found after fresh full read, got: {msg}");
@@ -1119,11 +1123,13 @@ async fn tap_element_scroll_real_wiring_verifies_probe_foreground_and_overlay_gu
         let mut g = d.inner.lock().await;
         seed_native_inner(&mut g, tunnel);
 
-        let err =
-            ictl_l10n::scope(ictl_l10n::Lang::En, d.tap_element(&mut g, tap_privacy_scroll(&empty_sel), &mut || true))
-                .await
-                .err()
-                .expect("Changed + failed full read must error instead of tapping stale coordinates");
+        let err = ictl_l10n::scope(
+            ictl_l10n::Lang::En,
+            d.tap_element(&mut g, tap_privacy_scroll(&empty_sel), &mut || true, None),
+        )
+        .await
+        .err()
+        .expect("Changed + failed full read must error instead of tapping stale coordinates");
         assert!(err.to_string().contains("moved or changed after scrolling"), "unexpected error message: {err}");
         assert_eq!(sb_overlay_calls.load(Ordering::SeqCst), 0, "must not attach overlays onto a provably stale tree");
         assert_eq!(rot_calls.load(Ordering::SeqCst), 0, "must not reach context check or tap");
@@ -1142,7 +1148,7 @@ async fn tap_element_scroll_real_wiring_verifies_probe_foreground_and_overlay_gu
         seed_native_inner(&mut g, tunnel);
 
         let err = d
-            .tap_element(&mut g, tap_privacy_scroll(&empty_sel), &mut || true)
+            .tap_element(&mut g, tap_privacy_scroll(&empty_sel), &mut || true, None)
             .await
             .err()
             .expect("missing overlays + failed full read must error instead of tapping overlay-free tree");

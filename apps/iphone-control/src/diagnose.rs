@@ -182,7 +182,7 @@ fn default_output_path() -> PathBuf {
 
 /// Pre-validates the archive output path before collecting any data: rejects existing directories or symlinks and
 /// normalizes bare filenames (e.g. `diag.tar.gz`) to parent `.`.
-fn validate_output_path(path: &Path) -> anyhow::Result<(PathBuf, String)> {
+pub(crate) fn validate_output_path(path: &Path) -> anyhow::Result<(PathBuf, String)> {
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())

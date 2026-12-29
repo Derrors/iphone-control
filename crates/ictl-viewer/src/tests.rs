@@ -4024,3 +4024,179 @@ async fn apps_and_elements_send_watched_flag_for_privacy_exemption() {
     assert_eq!(req_els["watched"], true, "viewer /api/elements must set watched=true: {req_els}");
     assert_eq!(req_els["expect_udid"], "phone-1");
 }
+
+#[tokio::test]
+async fn task_export_enforces_auth_active_conflict_redaction_csp_language_and_no_duplicate_headers() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let daemon = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+
+    // Seed an offline JSONL file for rotated-out fallback testing.
+    let tasks_dir = temp.path().join("tasks");
+    std::fs::create_dir_all(&tasks_dir).unwrap();
+    let offline_id = "offline00001";
+    let offline_jsonl = concat!(
+        r#"{"t":1000,"seq":1,"event":"task","data":{"id":"offline00001","title":"Offline check <script>alert(1)</script> user@example.com","owner":"cli","udid":"00008130-001A2B3C4D5E6F78","started":1000,"apps":[]}}"#,
+        "\n",
+        r#"{"t":1200,"seq":2,"event":"step","data":{"id":1,"tool":"iphone_screenshot","args":{},"status":"running"}}"#,
+        "\n",
+        r#"{"t":1500,"seq":3,"event":"step","data":{"id":1,"status":"ok","ms":300,"result":"您的验证码是 482910","timings_ms":{"admit":2,"lock_wait":1,"observe":290,"dispatch":0,"settle":0,"total":300}}}"#,
+        "\n",
+        r#"{"t":1600,"seq":4,"event":"done","data":{"ok":true,"stopped":false,"outcome":"completed","summary":"All good","ended":1600}}"#,
+        "\n"
+    );
+    std::fs::write(tasks_dir.join(format!("{offline_id}.jsonl")), offline_jsonl).unwrap();
+
+    let daemon_task = tokio::spawn(async move {
+        while let Ok((mut peer, _)) = daemon.accept().await {
+            let mut line = String::new();
+            if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            match req["op"].as_str() {
+                Some("task_check") => {
+                    let r = Response::text("running00001");
+                    let _ = peer.write_all(format!("{}\n", serde_json::to_string(&r).unwrap()).as_bytes()).await;
+                }
+                Some("task_list") => {
+                    let list = vec![
+                        protocol::TaskInfo {
+                            id: "done00000001".into(),
+                            title: "Online task user@example.com".into(),
+                            owner: "claude".into(),
+                            udid: "00008130-001A2B3C4D5E6F78".into(),
+                            state: "completed".into(),
+                            started: 2000,
+                            ended: Some(2500),
+                            steps: 1,
+                            apps: vec![],
+                        },
+                        protocol::TaskInfo {
+                            id: "running00001".into(),
+                            title: "Still working".into(),
+                            owner: "claude".into(),
+                            udid: "U".into(),
+                            state: "running".into(),
+                            started: 3000,
+                            ended: None,
+                            steps: 1,
+                            apps: vec![],
+                        },
+                    ];
+                    let r = Response::text(serde_json::to_string(&list).unwrap());
+                    let _ = peer.write_all(format!("{}\n", serde_json::to_string(&r).unwrap()).as_bytes()).await;
+                }
+                Some("task_events") if req["id"] == "done00000001" => {
+                    let mut out = format!("{}\n", serde_json::to_string(&Response::text("streaming")).unwrap());
+                    for ev in [
+                        json!({"event":"task","data":{"id":"done00000001","title":"Online task user@example.com","owner":"claude","udid":"00008130-001A2B3C4D5E6F78","started":2000,"apps":[]}}),
+                        json!({"event":"step","data":{"id":1,"tool":"iphone_tap","args":{"x":1,"y":2},"status":"running"}}),
+                        json!({"event":"step","data":{"id":1,"status":"ok","ms":100,"result":"ok","timings_ms":{"admit":1,"lock_wait":2,"observe":0,"dispatch":90,"settle":0,"total":100}}}),
+                        json!({"event":"done","data":{"ok":true,"stopped":false,"outcome":"completed","summary":"Finished","ended":2500}}),
+                    ] {
+                        out.push_str(&format!("{ev}\n"));
+                    }
+                    let _ = peer.write_all(out.as_bytes()).await;
+                }
+                _ => {
+                    let r = Response::error("not found");
+                    let _ = peer.write_all(format!("{}\n", serde_json::to_string(&r).unwrap()).as_bytes()).await;
+                }
+            }
+        }
+    });
+
+    let op_tok = "o".repeat(64);
+    let view_tok = "v".repeat(64);
+    let mut ctx = test_ctx(temp.path(), &socket);
+    ctx.port = 8202;
+    ctx.auth = Some(auth::Auth::fixed(
+        vec![
+            auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: op_tok.clone(), created: 0 },
+            auth::Entry { name: "viewer".into(), role: auth::Role::View, token: view_tok.clone(), created: 0 },
+        ],
+        8202,
+    ));
+    let ctx = Arc::new(ctx);
+
+    // keepable() must exclude `/api/agent/tasks/<id>/export`.
+    assert!(!keepable(&head("GET /api/agent/tasks/done00000001/export HTTP/1.1\r\nHost: 127.0.0.1:8202\r\n\r\n")));
+
+    let get_export = |id: &str, hdrs: &str| {
+        format!("GET /api/agent/tasks/{id}/export HTTP/1.1\r\nHost: 127.0.0.1:8202\r\n{hdrs}\r\n")
+    };
+
+    // 1. AI task token is refused (401/403; not in TASK_PATHS).
+    let task_tok_resp = exchange(&ctx, get_export("done00000001", "Iphone-Control-Task-Token: t-token\r\n")).await;
+    assert!(
+        task_tok_resp.starts_with("HTTP/1.1 401") || task_tok_resp.starts_with("HTTP/1.1 403"),
+        "task token must not access export: {task_tok_resp}"
+    );
+
+    // 2. Read-only View token succeeds on online finished task with `X-Ictl-Lang: en`, redacted HTML, strict CSP,
+    //    attachment filename, and zero duplicate Cache-Control / X-Content-Type-Options headers.
+    let view_resp =
+        exchange(&ctx, get_export("done00000001", &format!("Authorization: Bearer {view_tok}\r\nX-Ictl-Lang: en\r\n")))
+            .await;
+    assert!(view_resp.starts_with("HTTP/1.1 200"), "{view_resp}");
+    let (hdr_part, body_part) = view_resp.split_once("\r\n\r\n").unwrap();
+    let hdr_lower = hdr_part.to_ascii_lowercase();
+    assert!(hdr_lower.contains("content-type: text/html; charset=utf-8"), "{hdr_part}");
+    assert!(
+        hdr_lower.contains("content-disposition: attachment; filename=\"task-done00000001-report.html\""),
+        "{hdr_part}"
+    );
+    assert!(hdr_lower.contains("content-security-policy: default-src 'none'"), "{hdr_part}");
+    assert_eq!(hdr_lower.matches("\r\ncache-control:").count(), 1, "must not duplicate Cache-Control: {hdr_part}");
+    assert_eq!(
+        hdr_lower.matches("\r\nx-content-type-options:").count(),
+        1,
+        "must not duplicate X-Content-Type-Options: {hdr_part}"
+    );
+    assert!(body_part.contains("<html lang=\"en\">"), "X-Ictl-Lang: en must survive spawn_blocking");
+    assert!(body_part.contains("Redacted report"));
+    assert!(!body_part.contains("00008130-001A2B3C4D5E6F78"));
+    assert!(!body_part.contains("user@example.com"));
+    assert!(!body_part.to_ascii_lowercase().contains("<script"));
+
+    // 3. Operate token succeeds on rotated-out offline JSONL task with `X-Ictl-Lang: zh`.
+    let offline_resp =
+        exchange(&ctx, get_export(offline_id, &format!("Authorization: Bearer {op_tok}\r\nX-Ictl-Lang: zh\r\n"))).await;
+    assert!(offline_resp.starts_with("HTTP/1.1 200"), "{offline_resp}");
+    let (_, off_body) = offline_resp.split_once("\r\n\r\n").unwrap();
+    assert!(off_body.contains("<html lang=\"zh-CN\">"), "X-Ictl-Lang: zh must survive spawn_blocking");
+    assert!(off_body.contains("已脱敏报告"));
+    assert!(off_body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!off_body.contains("482910"), "OTP must be redacted");
+    assert!(!off_body.contains("00008130-001A2B3C4D5E6F78"), "UDID must be redacted");
+
+    // 4. Running task returns 409 Conflict.
+    let active_resp = exchange(&ctx, get_export("running00001", &format!("Authorization: Bearer {op_tok}\r\n"))).await;
+    assert!(active_resp.starts_with("HTTP/1.1 409"), "{active_resp}");
+
+    // 5. Invalid IDs return 400 Bad Request; unknown valid ID returns 404 Not Found.
+    for bad in ["..", "%2e%2e", "a%2fb", "bad.id"] {
+        let bad_resp = exchange(&ctx, get_export(bad, &format!("Authorization: Bearer {op_tok}\r\n"))).await;
+        assert!(bad_resp.starts_with("HTTP/1.1 400"), "bad id {bad}: {bad_resp}");
+    }
+    let missing_resp = exchange(&ctx, get_export("missing00001", &format!("Authorization: Bearer {op_tok}\r\n"))).await;
+    assert!(missing_resp.starts_with("HTTP/1.1 404"), "{missing_resp}");
+
+    // 6. Symlinked offline JSONL log under `<data_dir>/tasks/` is refused with 404.
+    #[cfg(unix)]
+    {
+        let sym_id = "symlink00001";
+        std::os::unix::fs::symlink(
+            tasks_dir.join(format!("{offline_id}.jsonl")),
+            tasks_dir.join(format!("{sym_id}.jsonl")),
+        )
+        .unwrap();
+        let sym_resp = exchange(&ctx, get_export(sym_id, &format!("Authorization: Bearer {op_tok}\r\n"))).await;
+        assert!(sym_resp.starts_with("HTTP/1.1 404"), "offline symlink must return 404: {sym_resp}");
+    }
+
+    daemon_task.abort();
+}

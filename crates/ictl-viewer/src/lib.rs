@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 use actions::{SHORT, post, updates};
 use head::{
     Head, Pass, TASK_PATHS, action_allowed, fetch_site_ok, https_location, keepable, percent_decode,
-    side_effect_get_allowed, task_events_id,
+    side_effect_get_allowed, task_events_id, task_export_id,
 };
 use ictl_protocol::{self as protocol, DeviceState, Request, Response};
 use serde_json::{Value, json};

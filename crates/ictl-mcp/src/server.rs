@@ -755,6 +755,7 @@ impl McpServer {
         }
         // a password or code typed with `secret`: hidden in the task's log and on the page, typed as it is
         let (secrets, logged) = (task::secrets(&request.name, &args), task::redact(&request.name, &args));
+        let t0 = std::time::Instant::now();
         let before = tokio::select! {
             b = task::before(&self.socket, &request.name, &logged) => b,
             _ = &mut cancel => {
@@ -765,7 +766,6 @@ impl McpServer {
         };
         match before {
             task::Before::Go(step, mut said) => {
-                let t0 = std::time::Instant::now();
                 let outcome = tokio::select! {
                     r = protocol::as_task(None, Some(step), self.call_tool_inner(request)) => Some(r),
                     _ = &mut cancel => None,

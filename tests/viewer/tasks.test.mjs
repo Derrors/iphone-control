@@ -561,3 +561,103 @@ test('confirm card renders bilingual timeout hint only for positive integer time
   assert.ok(!afterTimeout.includes('class="confirm"'), afterTimeout);
 });
 
+test('stepHtml renders step duration and bilingual 6-stage timings tooltip', () => {
+  const mk = (lang, trMap) => handlers(['describeStep', 'stepHtml'], {
+    LANG: lang,
+    tr: s => trMap[s] ?? s,
+    esc: s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
+    icon: n => `<i data-i="${n}"></i>`,
+    appLabel: String,
+    NOTE_STATUS: { pending: { label: 'p' }, delivered: { label: 'd' }, undelivered: { label: 'u' } },
+    STEP_STATUS: { ok: { label: 'ok', tone: 'ok', icon: 'check' }, running: { label: 'r', tone: 'accent', icon: 'loader' } },
+  }).stepHtml;
+
+  const zhStepHtml = mk('zh', {});
+  const enStepHtml = mk('en', { '准入': 'admit', '等锁': 'lock', '观察': 'obs', '执行': 'disp', '判稳': 'settle', '等待人工': 'wait', '总计': 'total' });
+
+  const step = {
+    n: 1, id: 1, tool: 'iphone_tap_element', status: 'ok', thought: 'Tap Settings', ms: 1320,
+    timings_ms: { admit: 2, lock_wait: 1, observe: 95, dispatch: 38, settle: 180, human_wait: 1000, total: 1320 },
+  };
+  const zhOut = zhStepHtml(step);
+  assert.ok(zhOut.includes('<span class="step-ms" title="准入 2ms · 等锁 1ms · 观察 95ms · 执行 38ms · 判稳 180ms · 等待人工 1.0s · 总计 1.3s">1.3s</span>'), zhOut);
+  const enOut = enStepHtml(step);
+  assert.ok(enOut.includes('<span class="step-ms" title="admit 2ms · lock 1ms · obs 95ms · disp 38ms · settle 180ms · wait 1.0s · total 1.3s">1.3s</span>'), enOut);
+
+  // Legacy step with only `ms` shows duration without a broken tooltip.
+  const legacyOut = zhStepHtml({ n: 2, id: 2, tool: 'iphone_screenshot', status: 'ok', thought: 'Look', ms: 240 });
+  assert.ok(legacyOut.includes('<span class="step-ms">240ms</span>'), legacyOut);
+  assert.ok(!legacyOut.includes('title="准入'), legacyOut);
+});
+
+test('turnHtml shows export button only on finished live tasks (including read-only) and exportTask downloads or reports errors', async () => {
+  const S = {
+    tasks: [], expanded: new Set(), agents: [], pendingDelete: null, readOnly: true,
+  };
+  const shown = [];
+  const downloads = [];
+  let fetchResponse = null;
+  let lastFetch = null;
+
+  const ctx = {
+    S, ACTIVE, LANG: 'en',
+    BUILTIN_AGENTS: { claude: 'Claude Code', codex: 'Codex' },
+    tr: s => ({ '导出报告': 'Export report', '导出离线审计报告': 'Export offline audit report', '已导出任务审计报告': 'Task audit report exported', '导出失败：': 'Export failed: ' }[s] ?? s),
+    esc: s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
+    icon: n => `<i data-i="${n}"></i>`,
+    hhmm: () => '12:00',
+    mmss: () => '00:05',
+    badge: () => '<span class="badge"></span>',
+    mdLite: String,
+    scopeText: a => a.join(','),
+    taskStatus: () => ({ label: 'ok', tone: 'ok', icon: 'check' }),
+    activeTask: () => S.tasks.find(t => ACTIVE.includes(t.status)) || null,
+    stepHtml: () => '',
+    show: (m, kind) => shown.push([m, kind || null]),
+    fetch: async (url, opts) => { lastFetch = { url, opts }; return fetchResponse(); },
+    URL: {
+      createObjectURL: b => `blob:mock/${b.size}`,
+      revokeObjectURL: () => {},
+    },
+    document: {
+      createElement: tag => ({ tag, click() { downloads.push({ href: this.href, download: this.download }); }, remove() {} }),
+      body: { appendChild() {} },
+    },
+    setTimeout: fn => { fn(); return 0; },
+  };
+
+  const { turnHtml, exportTask } = handlers(['stepCount', 'isExternal', 'agentLabel', 'turnHtml', 'exportTask'], ctx);
+  const doneLive = { id: 't1', prompt: 'Open', status: 'success', source: 'live', agent: 'claude', remoteId: 'abc123def456', startedAt: 1000, endedAt: 2000, steps: [] };
+  const activeLive = { id: 't2', prompt: 'Run', status: 'running', source: 'live', agent: 'claude', remoteId: 'run123', startedAt: 1000, steps: [] };
+  const doneDemo = { id: 't3', prompt: 'Demo', status: 'success', source: 'demo', startedAt: 1000, endedAt: 2000, steps: [] };
+  S.tasks = [doneLive, activeLive, doneDemo];
+
+  assert.ok(turnHtml(doneLive).includes('data-action="export"'), 'finished live task must show export button even in readOnly mode');
+  assert.ok(!turnHtml(activeLive).includes('data-action="export"'), 'active task must not show export button');
+  assert.ok(!turnHtml(doneDemo).includes('data-action="export"'), 'demo task must not show export button');
+
+  fetchResponse = () => ({ ok: true, status: 200, blob: async () => ({ size: 42 }) });
+  await exportTask('t1');
+  assert.equal(lastFetch.url, '/api/agent/tasks/abc123def456/export');
+  assert.equal(lastFetch.opts.headers['X-Ictl-Lang'], 'en');
+  assert.deepEqual(downloads, [{ href: 'blob:mock/42', download: 'task-abc123def456-report.html' }]);
+  assert.deepEqual(shown.pop(), ['Task audit report exported', null]);
+
+  fetchResponse = () => ({ ok: false, status: 409, json: async () => ({ message: 'Task is still running' }) });
+  await exportTask('t1');
+  assert.deepEqual(shown.pop(), ['Export failed: Task is still running', 'err']);
+});
+
+test('serializeTasks persists step timings_ms in localStorage payload', () => {
+  const S = {
+    tasks: [{
+      id: 't1', prompt: 'Check', status: 'success', source: 'live', agent: 'claude', apps: [],
+      startedAt: 1000, endedAt: 2000, summary: 'ok', remoteId: 'abc123',
+      steps: [{ id: 1, n: 1, tool: 'iphone_tap', status: 'ok', ms: 120, timings_ms: { admit: 2, lock_wait: 1, observe: 0, dispatch: 110, settle: 0, total: 120 } }],
+    }],
+  };
+  const { serializeTasks } = handlers(['serializeTasks'], { S, MAX_TASKS: 50 });
+  const parsed = JSON.parse(serializeTasks(true));
+  assert.deepEqual(parsed[0].steps[0].timings_ms, { admit: 2, lock_wait: 1, observe: 0, dispatch: 110, settle: 0, total: 120 });
+});
+

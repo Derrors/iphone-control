@@ -6,10 +6,12 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use ictl_protocol::{Request, Response, TaskEvent, TaskInfo};
+use ictl_protocol::{Request, Response, StepTimingsMs, TaskEvent, TaskInfo};
 
 use super::store::{PendingLine, encode_line, read_events_prefix};
-use super::{Asked, End, Status, Subscription, Task, TaskState, cancelled, ended_message, now_ms, refuse};
+use super::{
+    Asked, End, Status, StepTimingDelta, Subscription, Task, TaskState, cancelled, ended_message, now_ms, refuse,
+};
 
 /// A thought sent this soon after a step started belongs to that step (it comes from the agent's output, which
 /// reaches its opener slightly after the tool call reached the daemon)
@@ -47,6 +49,21 @@ impl Task {
 
     pub fn is_active(&self) -> bool {
         self.lock().status.active()
+    }
+
+    /// Accumulates sub-millisecond daemon stage timings for an in-flight step (`2A-1`).
+    ///
+    /// Ignores empty deltas and step IDs that are not currently in flight so stale or malformed `task_step` metadata
+    /// can never cause unbounded memory growth.
+    pub fn record_step_timing(&self, step: u64, delta: StepTimingDelta) {
+        if delta.is_empty() {
+            return;
+        }
+        let mut st = self.lock();
+        if !st.in_flight.contains(&step) {
+            return;
+        }
+        st.step_timings.entry(step).or_default().merge(delta);
     }
 
     pub(super) fn emit(&self, st: &mut TaskState, name: &str, data: Value) {
@@ -196,20 +213,40 @@ impl Task {
         // the steps under way end with the task, said before `done` (nothing is written after it)
         st.last = None;
         for id in std::mem::take(&mut st.in_flight) {
-            self.emit(&mut st, "step", json!({"id": id, "status": "stopped"}));
+            let elapsed =
+                st.step_started.remove(&id).map(|t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
+            let delta = st.step_timings.remove(&id);
+            let nested = st.nested_steps.remove(&id);
+            let mut d = json!({"id": id, "status": "stopped"});
+            if let Some(ms) = elapsed {
+                d["ms"] = json!(ms);
+            }
+            if !nested && (delta.is_some() || elapsed.is_some()) {
+                let timings = delta.unwrap_or_default().to_ms(elapsed.unwrap_or(0));
+                d["timings_ms"] = serde_json::to_value(timings).expect("StepTimingsMs serializes");
+            }
+            self.emit(&mut st, "step", d);
         }
+        st.step_timings.clear();
+        st.step_started.clear();
+        st.nested_steps.clear();
         // and what the user said that the agent never got
         for (id, _) in std::mem::take(&mut st.said) {
             self.emit(&mut st, "note", json!({"id": id, "status": "undelivered"}));
         }
+        let ended = now_ms();
         st.status = Status::Ended(end);
-        st.ended = Some(now_ms());
+        st.ended = Some(ended);
         if let Some((_, tx)) = st.confirm.take() {
             let _ = tx.send(false);
         }
         let ok = end == End::Completed;
         let stopped = matches!(end, End::Cancelled | End::Rejected);
-        self.emit(&mut st, "done", json!({"ok": ok, "stopped": stopped, "outcome": end.name(), "summary": summary}));
+        self.emit(
+            &mut st,
+            "done",
+            json!({"ok": ok, "stopped": stopped, "outcome": end.name(), "summary": summary, "ended": ended}),
+        );
         self.changed.notify_waiters();
         true
     }
@@ -318,18 +355,27 @@ impl Task {
         args: &Value,
         gesture: Option<Value>,
         status: &str,
+        parent_step: Option<u64>,
     ) -> u64 {
         let id = st.next_step;
         st.next_step += 1;
         let thought = st.thought.take();
-        st.last = Some((id, Instant::now(), true, thought.is_some()));
+        let now = Instant::now();
+        st.last = Some((id, now, true, thought.is_some()));
         st.in_flight.push(id);
+        st.step_started.insert(id, now);
+        if parent_step.is_some() {
+            st.nested_steps.insert(id);
+        }
         let mut d = json!({"id": id, "tool": tool, "args": args, "status": status});
         if let Some(t) = thought {
             d["thought"] = t.into();
         }
         if let Some(g) = gesture {
             d["gesture"] = g;
+        }
+        if let Some(parent) = parent_step {
+            d["parent_step"] = json!(parent);
         }
         self.emit(st, "step", d);
         id
@@ -345,9 +391,15 @@ impl Task {
         steer: bool,
         gone: &mut Option<oneshot::Receiver<()>>,
     ) -> Response {
+        let mut wait_dur = Duration::ZERO;
         let mut st = loop {
-            if let Err(r) = self.wait_running(gone).await {
-                return r;
+            let t_wait = Instant::now();
+            let waited = match self.wait_running(gone).await {
+                Ok(w) => w,
+                Err(r) => return r,
+            };
+            if waited {
+                wait_dur = wait_dur.saturating_add(t_wait.elapsed());
             }
             let st = self.lock();
             match st.status {
@@ -365,7 +417,14 @@ impl Task {
         if !looks && let Some(r) = self.refuse_with_said(&mut st) {
             return r;
         }
-        let id = self.begin_step(&mut st, tool, args, gesture(tool, args, ""), "running");
+        let id = self.begin_step(&mut st, tool, args, gesture(tool, args, ""), "running", None);
+        if !wait_dur.is_zero() {
+            st.step_timings.entry(id).or_default().merge(StepTimingDelta {
+                admit: wait_dur,
+                human_wait: wait_dur,
+                ..Default::default()
+            });
+        }
         if tool == "iphone_tap_element" {
             st.taps_by_text.push(id);
         }
@@ -437,6 +496,9 @@ impl Task {
             st.last = Some((last, at, false, th));
         }
         st.in_flight.retain(|&s| s != id);
+        st.step_started.remove(&id);
+        st.nested_steps.remove(&id);
+        let timings_ms = st.step_timings.remove(&id).unwrap_or_default().to_ms(ms);
         // the user said no to going outside the scope: that's a choice, not something that went wrong
         let declined = st.declined.iter().position(|&s| s == id).map(|i| st.declined.swap_remove(i)).is_some();
         let status = match (ok, declined) {
@@ -444,7 +506,13 @@ impl Task {
             (false, true) => "rejected",
             (false, false) => "error",
         };
-        let mut d = json!({"id": id, "status": status, "ms": ms, "result": first_lines(text)});
+        let mut d = json!({
+            "id": id,
+            "status": status,
+            "ms": ms,
+            "result": first_lines(text),
+            "timings_ms": timings_ms,
+        });
         // where iphone_tap_element tapped is only known now, from its result
         let by_text = st.taps_by_text.iter().position(|&s| s == id).map(|i| st.taps_by_text.swap_remove(i));
         let g = gesture_now
@@ -458,7 +526,14 @@ impl Task {
     /// Shows a confirmation on the page and holds until the user answers, the task ends or the caller goes away.
     /// Asks only while the task runs, like a step: a pause or takeover holds the question (it doesn't replace the
     /// user's pause), and so does another question (one at a time, each answered on its own)
-    pub(super) async fn ask_user(&self, action: &str, detail: &str, gone: &mut Option<oneshot::Receiver<()>>) -> Asked {
+    pub(super) async fn ask_user(
+        &self,
+        action: &str,
+        detail: &str,
+        parent_step: Option<u64>,
+        gone: &mut Option<oneshot::Receiver<()>>,
+    ) -> Asked {
+        let ask_started = Instant::now();
         let (mut rx, id) = loop {
             if self.wait_running(gone).await.is_err() {
                 return if self.lock().status.active() { Asked::Gone } else { Asked::Ended };
@@ -481,7 +556,7 @@ impl Task {
                 }
             }
             let args = json!({"action": action, "detail": detail});
-            let id = self.begin_step(&mut st, "iphone_confirm", &args, None, "waiting");
+            let id = self.begin_step(&mut st, "iphone_confirm", &args, None, "waiting", parent_step);
             let mut confirm_ev = json!({"step": id, "action": action, "detail": detail});
             if let Some(t) = self.confirm_timeout {
                 confirm_ev["timeout_secs"] = json!(t.as_secs());
@@ -543,10 +618,16 @@ impl Task {
                         // races with human confirm, takeover, or task stop at the timeout boundary.
                         let mut st = self.lock();
                         if !st.status.active() {
-                            return self.finish_ask(&mut st, id, WaitOutcome::Ended);
+                            return self.finish_ask(&mut st, id, parent_step, ask_started, WaitOutcome::Ended);
                         }
                         if let Ok(approved) = rx.try_recv() {
-                            return self.finish_ask(&mut st, id, WaitOutcome::Answered(Some(approved)));
+                            return self.finish_ask(
+                                &mut st,
+                                id,
+                                parent_step,
+                                ask_started,
+                                WaitOutcome::Answered(Some(approved)),
+                            );
                         }
                         if st.status != Status::Waiting {
                             // User took over just as the timer fired: do not time out; loop back to freeze.
@@ -554,9 +635,15 @@ impl Task {
                         }
                         if st.confirm.as_ref().is_some_and(|(w, _)| *w == id) {
                             st.confirm = None;
-                            return self.finish_ask(&mut st, id, WaitOutcome::TimedOut(confirm_total_secs.unwrap_or(0)));
+                            return self.finish_ask(
+                                &mut st,
+                                id,
+                                parent_step,
+                                ask_started,
+                                WaitOutcome::TimedOut(confirm_total_secs.unwrap_or(0)),
+                            );
                         }
-                        return self.finish_ask(&mut st, id, WaitOutcome::Ended);
+                        return self.finish_ask(&mut st, id, parent_step, ask_started, WaitOutcome::Ended);
                     }
                     if notify_left == Some(Duration::ZERO) {
                         notify_left = None;
@@ -568,12 +655,22 @@ impl Task {
             }
         };
         let mut st = self.lock();
-        self.finish_ask(&mut st, id, outcome)
+        self.finish_ask(&mut st, id, parent_step, ask_started, outcome)
     }
 
-    fn finish_ask(&self, st: &mut TaskState, id: u64, outcome: WaitOutcome) -> Asked {
+    fn finish_ask(
+        &self,
+        st: &mut TaskState,
+        id: u64,
+        parent_step: Option<u64>,
+        ask_started: Instant,
+        outcome: WaitOutcome,
+    ) -> Asked {
         st.last = None;
         st.in_flight.retain(|&s| s != id);
+        st.step_started.remove(&id);
+        st.step_timings.remove(&id);
+        st.nested_steps.remove(&id);
         let ended = !st.status.active();
         let (asked, status, result) = match (outcome, ended) {
             (_, true) => (Asked::Ended, "stopped", ictl_l10n::tr!("任务已停止。", "The task was stopped.").to_owned()),
@@ -611,7 +708,15 @@ impl Task {
                 (Asked::Ended, "stopped", ictl_l10n::tr!("任务已停止。", "The task was stopped.").to_owned())
             }
         };
-        self.emit(st, "step", json!({"id": id, "status": status, "result": result}));
+        let ms = u64::try_from(ask_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut d = json!({"id": id, "status": status, "ms": ms, "result": result});
+        if let Some(parent) = parent_step {
+            d["parent_step"] = json!(parent);
+        } else {
+            let timings = StepTimingsMs { admit: ms, human_wait: ms, total: ms, ..Default::default() };
+            d["timings_ms"] = serde_json::to_value(timings).expect("StepTimingsMs serializes");
+        }
+        self.emit(st, "step", d);
         if !ended && st.status == Status::Waiting {
             self.set_status(st, Status::Running);
         }
@@ -645,7 +750,7 @@ impl Task {
         if action.is_empty() {
             return refuse(ictl_l10n::tr!("action 不能为空", "action can't be empty"));
         }
-        match self.ask_user(action, detail, gone).await {
+        match self.ask_user(action, detail, None, gone).await {
             Asked::Approved => Response::text(ictl_l10n::tr!(
                 "用户同意了，继续执行这一步。",
                 "The user approved; go ahead with this step."

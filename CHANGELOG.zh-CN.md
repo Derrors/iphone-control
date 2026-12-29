@@ -8,6 +8,7 @@
 
 ### 安全
 
+- 默认开启隐私守卫（`IPHONE_CONTROL_PRIVACY_GUARD`，支持 `IPHONE_CONTROL_PROTECTED_APPS` 精确/`.*` 前缀增补与精确匹配的 `IPHONE_CONTROL_UNPROTECT_APPS` 豁免且拒绝 `*`）：保护 Apple 钱包/密码、主流密码管理器、2FA 验证器及银行/支付 App（不含微信），普通独立 MCP 预检硬拒绝（保留控制台人类观看/操作、`Takeover` 与 `PressButton`/`TerminateApp`/`Touch(Up)`/`Status`/`ForegroundApp` 逃生通道），AI 任务挂起人工确认且仅本次任务内存有效、绝不落盘（与 `--app` 合并单次弹窗）；同步新增截图 RGB8 通知横幅/多任务卡片中性灰遮罩（严格早于 `mark_last_tap`）、全量受约束 UI/日志/崩溃输出及查找入口的上下文验证码脱敏（`[OTP_REDACTED]`，先脱敏再过滤/匹配堵死枚举侧信道且不影响锁屏解锁）、`SecureTextField`/验证码框零明文输入门禁与错误原文压制，以及共享截图缓存 `CachedShot` 防跨主体泄露隔离。
 - 所有调用通道打开链接时默认在预检阶段硬拒绝危险与混淆 URL 协议（`javascript`、`data`、`file`、`blob`、`vbscript`、`shortcuts`、`workflow`、`itms-services` 及冒号前含控制字符、空白或非 RFC 3986 格式的协议），不解锁手机也不弹窗（App Store 的 `itms-apps` / `itms-appss` 正常放行）；AI 任务内无论是否限定 `--app`，打开 `tel`、`telprompt`、`sms`、`facetime`、`facetime-audio`、`mailto`、`prefs`、`app-prefs` 一律要求单次人工确认且不扩充白名单。
 - AI 任务人工确认默认启用 120 秒 fail-closed 超时自动拒绝（`IPHONE_CONTROL_CONFIRM_TIMEOUT_SECS`，正整数夹紧 `15..=3600`，设 `0` 恢复无限等待）：用户接管期间暂停倒计时，超时仅自动拒绝该步并恢复任务继续运行，不终止整个任务。
 

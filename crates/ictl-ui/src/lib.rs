@@ -22,6 +22,7 @@ mod lock;
 mod node;
 mod parse;
 mod query;
+pub mod redact;
 #[cfg(test)]
 mod tests;
 
@@ -205,6 +206,49 @@ pub struct Tree {
     pub app_pid: Option<i64>,
     /// Foreground application bundle identifier when reported by WDA `/source` XML
     pub app_bundle: Option<String>,
+}
+
+impl Tree {
+    /// Structural containers preserved during parsing (e.g. `Cell`, `Alert`, `Group`, `Sheet`), useful for expanding
+    /// a privacy mask from a matched notification child to its enclosing card without modifying the tree.
+    pub fn containers(&self) -> &[Element] {
+        &self.containers
+    }
+
+    /// Structural anchor nodes (e.g. named `Other` containers such as `NotificationShortLookView`) preserved during
+    /// parsing, useful for expanding privacy masks to full notification banners (`1A`).
+    pub fn anchors(&self) -> &[Element] {
+        &self.anchors
+    }
+
+    /// Returns a cloned copy of this tree with one-time passcodes (OTPs) redacted across `elements`, `anchors`,
+    /// `containers`, and `blockers[i].name` (preventing `TapPoint::Moved/Covered { by }` leaks), while leaving all
+    /// coordinates, structure, and the original cached tree completely untouched.
+    pub fn redacted_for_output(&self) -> Self {
+        let redact_el = |e: &Element| {
+            let mut out = e.clone();
+            out.label = redact::redact_otp(&out.label).text;
+            out.name = redact::redact_otp(&out.name).text;
+            out.value = redact::redact_otp(&out.value).text;
+            out
+        };
+        Self {
+            elements: self.elements.iter().map(redact_el).collect(),
+            blockers: self
+                .blockers
+                .iter()
+                .map(|b| Blocker { name: redact::redact_otp(&b.name).text, ..b.clone() })
+                .collect(),
+            containers: self.containers.iter().map(redact_el).collect(),
+            anchors: self.anchors.iter().map(redact_el).collect(),
+            loading: self.loading,
+            incomplete: self.incomplete,
+            incomplete_reason: self.incomplete_reason,
+            screen: self.screen,
+            app_pid: self.app_pid,
+            app_bundle: self.app_bundle.clone(),
+        }
+    }
 }
 
 /// 按名字点击时实际点哪里

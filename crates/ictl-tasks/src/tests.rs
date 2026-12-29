@@ -1959,8 +1959,8 @@ async fn witness_gate_state_machine_enforces_task_page_eval_and_sensitive_permit
     let free = admit_permit(admit(&ts, &uninstall, None).await.unwrap().0);
     assert!(free.is_free() && !free.is_actor() && !free.is_supervisor() && !free.unknown_foreground_approved());
     assert!(free.direct_page_eval().is_some());
-    assert!(matches!(free.sensitive_gate(&tap(), true), SensitiveGate::Exempt(_)));
-    assert!(matches!(free.sensitive_gate(&tap_el, true), SensitiveGate::Exempt(_)));
+    assert!(matches!(free.sensitive_gate(&tap(), true, true, false), SensitiveGate::Exempt(_)));
+    assert!(matches!(free.sensitive_gate(&tap_el, true, true, false), SensitiveGate::Exempt(_)));
 
     // 2. Unscoped task:
     //    - `InstallApp` & `Tap` are admitted directly as `TaskPermit` (which NEVER grants `direct_page_eval`);
@@ -2011,10 +2011,10 @@ async fn witness_gate_state_machine_enforces_task_page_eval_and_sensitive_permit
     let _page_eval_permit: PageEvalPermit = approved_ok.verify(&"page-1").expect("matching identity mints permit");
 
     // SensitiveGate classification & witness verification for Actor:
-    assert!(matches!(u_tap.sensitive_gate(&tap(), false), SensitiveGate::Exempt(_)));
-    assert!(matches!(u_tap.sensitive_gate(&status, true), SensitiveGate::Exempt(_)));
+    assert!(matches!(u_tap.sensitive_gate(&tap(), false, true, false), SensitiveGate::Exempt(_)));
+    assert!(matches!(u_tap.sensitive_gate(&status, true, true, false), SensitiveGate::Exempt(_)));
     assert!(matches!(
-        u_tap.sensitive_gate(&Request::Touch { phase: TouchPhase::Up, x: 0.0, y: 0.0 }, true),
+        u_tap.sensitive_gate(&Request::Touch { phase: TouchPhase::Up, x: 0.0, y: 0.0 }, true, true, false),
         SensitiveGate::Exempt(_)
     ));
     for coord_req in [
@@ -2024,12 +2024,12 @@ async fn witness_gate_state_machine_enforces_task_page_eval_and_sensitive_permit
         Request::Swipe { from: (0.0, 0.0), to: (10.0, 10.0), seconds: 0.2, hold: 0.0 },
         Request::TapSequence { points: vec![(1.0, 2.0)] },
     ] {
-        let SensitiveGate::CheckCoordinates(pending) = u_tap.sensitive_gate(&coord_req, true) else {
+        let SensitiveGate::CheckCoordinates(pending) = u_tap.sensitive_gate(&coord_req, true, true, false) else {
             panic!("expected CheckCoordinates for {coord_req:?}");
         };
         let _clean_permit: SensitivePermit = pending.allow_clean();
     }
-    let SensitiveGate::CheckNamedElement(pending_el) = u_tap.sensitive_gate(&tap_el, true) else {
+    let SensitiveGate::CheckNamedElement(pending_el) = u_tap.sensitive_gate(&tap_el, true, true, false) else {
         panic!("TapElement must yield CheckNamedElement");
     };
     answer_soon(&unscoped, false).await;
@@ -2037,7 +2037,9 @@ async fn witness_gate_state_machine_enforces_task_page_eval_and_sensitive_permit
         pending_el.confirm("fp-pay", "tap pay".into(), "detail".into(), Some(6), &mut None).await.is_err(),
         "rejected sensitive button must not mint ApprovedSensitive"
     );
-    let SensitiveGate::CheckNamedElement(pending_el2) = u_tap.sensitive_gate(&tap_el, true) else { panic!() };
+    let SensitiveGate::CheckNamedElement(pending_el2) = u_tap.sensitive_gate(&tap_el, true, true, false) else {
+        panic!()
+    };
     answer_soon(&unscoped, true).await;
     let approved_sens =
         pending_el2.confirm("fp-pay", "tap pay".into(), "detail".into(), Some(7), &mut None).await.unwrap();
@@ -2049,7 +2051,7 @@ async fn witness_gate_state_machine_enforces_task_page_eval_and_sensitive_permit
     let sup = admit_permit(admit(&ts, &tap(), None).await.unwrap().0);
     assert!(sup.is_supervisor());
     assert!(sup.direct_page_eval().is_some());
-    assert!(matches!(sup.sensitive_gate(&tap(), true), SensitiveGate::Exempt(_)));
+    assert!(matches!(sup.sensitive_gate(&tap(), true, true, false), SensitiveGate::Exempt(_)));
     unscoped.end(End::Completed, "");
 
     // 3. Scoped task: InstallApp -> AlwaysWhenScoped, OpenUrl -> Url, LaunchApp -> Launch, Tap -> Foreground (including
@@ -2070,7 +2072,7 @@ async fn witness_gate_state_machine_enforces_task_page_eval_and_sensitive_permit
         panic!("OpenUrl in scoped task must yield ScopeGate::Url");
     };
     answer_soon(&scoped, true).await;
-    let (url_permit, asked) = url_gate.confirm(None, &mut None).await.unwrap();
+    let (url_permit, asked) = url_gate.confirm(None, None, &mut None).await.unwrap();
     assert!(url_permit.is_actor() && asked);
 
     let (p_launch, _) = admit(&ts, &Request::LaunchApp { app: "Settings".into() }, Some(&scoped.token)).await.unwrap();
@@ -2259,7 +2261,7 @@ async fn url_gates_block_dangerous_and_confirm_sensitive_without_widening_scope(
             panic!("unscoped task must confirm sensitive URL {sensitive}");
         };
         answer_soon(&unscoped, true).await;
-        let (permit, asked) = gate.confirm(None, &mut None).await.unwrap();
+        let (permit, asked) = gate.confirm(None, None, &mut None).await.unwrap();
         assert!(permit.is_actor() && asked);
         assert!(unscoped.scope().is_empty(), "approving {sensitive} must not add to scope");
     }
@@ -2268,7 +2270,7 @@ async fn url_gates_block_dangerous_and_confirm_sensitive_without_widening_scope(
     let (p, _) = admit(&ts, &Request::OpenUrl { url: "tel:10086".into() }, Some(&unscoped.token)).await.unwrap();
     let GateStep::Confirm(ScopeGate::Url(gate)) = p.next_gate() else { panic!() };
     answer_soon(&unscoped, false).await;
-    let err = gate.confirm(None, &mut None).await.err().expect("rejection must fail");
+    let err = gate.confirm(None, None, &mut None).await.err().expect("rejection must fail");
     assert_eq!(unscoped.info().state, "running");
     assert!(matches!(err, Response::Error { ref message, .. } if !message.contains("超出任务范围")), "{err:?}");
     unscoped.end(End::Completed, "");
@@ -2288,7 +2290,7 @@ async fn url_gates_block_dangerous_and_confirm_sensitive_without_widening_scope(
     let (p_tel, _) = admit(&ts, &Request::OpenUrl { url: "tel:10086".into() }, Some(&scoped.token)).await.unwrap();
     let GateStep::Confirm(ScopeGate::Url(gate)) = p_tel.next_gate() else { panic!() };
     answer_soon(&scoped, true).await;
-    let (permit, asked) = gate.confirm(None, &mut None).await.unwrap();
+    let (permit, asked) = gate.confirm(None, None, &mut None).await.unwrap();
     assert!(permit.is_actor() && asked);
     assert_eq!(scoped.scope(), scope(&["com.apple.Preferences", SAFARI]), "sensitive URL must never widen task scope");
     let (log, _) = log_of(&scoped).await;
@@ -2301,7 +2303,7 @@ async fn url_gates_block_dangerous_and_confirm_sensitive_without_widening_scope(
         admit(&ts, &Request::OpenUrl { url: "prefs:root=WIFI".into() }, Some(&scoped.token)).await.unwrap();
     let GateStep::Confirm(ScopeGate::Url(gate)) = p_prefs.next_gate() else { panic!() };
     answer_soon(&scoped, false).await;
-    let err = gate.confirm(None, &mut None).await.err().expect("rejection must fail");
+    let err = gate.confirm(None, None, &mut None).await.err().expect("rejection must fail");
     assert!(
         matches!(err, Response::Error { ref message, .. } if !message.contains("超出任务范围") && !message.contains("outside the task's scope")),
         "{err:?}"
@@ -2508,4 +2510,204 @@ async fn confirm_timeout_boundary_races_never_double_write_or_misdeny() {
     let timeouts: Vec<_> =
         log.iter().filter(|e| e.event == "confirm_timeout" && e.data["step"].as_u64() == Some(step3)).collect();
     assert_eq!(timeouts.len(), 1);
+}
+
+/// 1A: verifies `PrivacyGate` subject exemptions (Actor NEVER honors `exempt_caller`, Supervisor & watched Free are
+/// exempt, standalone Free is restricted), escape-hatch exemptions, `ApprovedPrivacy::verify` drift rejection, and
+/// `SensitiveGate` text-input routing.
+#[tokio::test]
+async fn privacy_gate_and_text_input_sensitive_gate_enforce_subject_boundaries() {
+    let ts = Arc::new(tasks());
+    let policy = PrivacyPolicy::default();
+    let disabled = PrivacyPolicy::disabled();
+    let shot = Request::Screenshot { max_age_ms: 0, region: None, grid: false, mark_last_tap: false };
+    let type_req = Request::TypeText { text: "s3cr3t".into(), submit: false };
+    let home = Request::PressButton { button: "home".into() };
+    let term = Request::TerminateApp { app: "com.apple.Passbook".into() };
+    let touch_up = Request::Touch { phase: TouchPhase::Up, x: 0.0, y: 0.0 };
+
+    // 1. Standalone non-exempt MCP (`Free`, `exempt_caller = false`): restricted for protected apps & text inputs.
+    let free = admit_permit(admit(&ts, &shot, None).await.unwrap().0);
+    let PrivacyGate::Check { check: PrivacyCheck::Foreground, pending } = free.privacy_gate(&shot, &policy, false)
+    else {
+        panic!("standalone Free Screenshot must require Foreground privacy check");
+    };
+    assert!(!pending.is_actor());
+    assert!(matches!(pending.check_bundle("com.apple.Passbook"), PrivacyDecision::Deny(_)));
+    assert_eq!(pending.check_bundle("com.apple.Preferences"), PrivacyDecision::Allow);
+    let _p: PrivacyPermit = pending.allow_clean();
+
+    // Standalone watched/effective_background Free is exempt; policy disabled is exempt; escape hatches are exempt.
+    assert!(matches!(free.privacy_gate(&shot, &policy, true), PrivacyGate::Exempt(_)));
+    assert!(matches!(free.privacy_gate(&shot, &disabled, false), PrivacyGate::Exempt(_)));
+    assert!(matches!(free.privacy_gate(&home, &policy, false), PrivacyGate::Exempt(_)));
+    assert!(matches!(free.privacy_gate(&term, &policy, false), PrivacyGate::Exempt(_)));
+    assert!(matches!(free.privacy_gate(&touch_up, &policy, false), PrivacyGate::Exempt(_)));
+    assert!(matches!(free.privacy_gate(&Request::Status, &policy, false), PrivacyGate::Exempt(_)));
+
+    // TextInput SensitiveGate for Free: non-exempt -> BlockTextInput; exempt / disabled -> Exempt.
+    let SensitiveGate::BlockTextInput(guard) = free.sensitive_gate(&type_req, false, true, false) else {
+        panic!("standalone non-exempt TypeText must yield BlockTextInput even when guard_sensitive=false");
+    };
+    let denied = guard.deny(SecretFieldKind::Password, "com.example.login");
+    assert!(matches!(denied, Response::Error { .. }));
+    assert!(matches!(free.sensitive_gate(&type_req, true, true, true), SensitiveGate::Exempt(_)));
+    assert!(matches!(free.sensitive_gate(&type_req, true, false, false), SensitiveGate::Exempt(_)));
+
+    // 2. AI Task (`Actor`): NEVER honors `exempt_caller = true`, confirms protected apps, verifies drift.
+    let actor_task = open(&ts);
+    let actor = admit_permit(admit(&ts, &shot, Some(&actor_task.token)).await.unwrap().0);
+    let PrivacyGate::Check { check: PrivacyCheck::Foreground, pending } = actor.privacy_gate(&shot, &policy, true)
+    else {
+        panic!("AI actor must NEVER be exempted by exempt_caller=true");
+    };
+    assert!(pending.is_actor());
+    let PrivacyDecision::Confirm(matched) = pending.check_bundle("com.apple.Passbook") else {
+        panic!("unapproved Passbook in AI task must require confirmation");
+    };
+    answer_soon(&actor_task, true).await;
+    let approved = pending
+        .confirm_in_task(
+            &matched,
+            "com.apple.passbook".to_owned(),
+            "查看屏幕",
+            "Inspect screen",
+            true,
+            Some(1),
+            &mut None,
+        )
+        .await
+        .unwrap();
+    let approved = approved.verify(&"com.1password.1password".to_owned()).expect_err("drift must reject");
+    let _permit: PrivacyPermit = approved.verify(&"com.apple.passbook".to_owned()).expect("match mints permit");
+    assert!(actor_task.is_protected_approved("com.apple.Passbook"));
+
+    // TextInput SensitiveGate for Actor: NEVER honors `privacy_exempt = true`, controlled by `privacy_guard`.
+    assert!(matches!(actor.sensitive_gate(&type_req, false, true, true), SensitiveGate::CheckTextInput(_)));
+    assert!(matches!(actor.sensitive_gate(&type_req, true, false, false), SensitiveGate::Exempt(_)));
+
+    // 3. Supervisor (human takeover) is exempt for both privacy_gate and TextInput sensitive_gate.
+    actor_task.control("takeover", None, false, None, None).unwrap();
+    let sup = admit_permit(admit(&ts, &tap(), None).await.unwrap().0);
+    assert!(matches!(sup.privacy_gate(&shot, &policy, false), PrivacyGate::Exempt(_)));
+    assert!(matches!(sup.sensitive_gate(&type_req, true, true, false), SensitiveGate::Exempt(_)));
+    actor_task.end(End::Completed, "");
+}
+
+/// 1A: scoped (`--app`) tasks merge out-of-scope + protected-app notices into ONE prompt, read-only confirmations
+/// never widen `task.scope()`, `UninstallApp` never writes `protected_approved`, and approvals never leak to a new
+/// task or persist on disk.
+#[tokio::test]
+async fn scoped_task_merges_privacy_prompt_and_keeps_approvals_in_memory_per_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let ts = Arc::new(Tasks::load(Some(dir.path().to_path_buf())));
+    let scoped = ts.open("限定设置", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap().0;
+
+    // 1. Out-of-scope + protected LaunchApp -> single merged prompt; rejection changes neither scope nor protected_approved.
+    let (p_launch, _) = admit(&ts, &Request::LaunchApp { app: "Wallet".into() }, Some(&scoped.token)).await.unwrap();
+    let GateStep::Confirm(ScopeGate::Launch(gate)) = p_launch.next_gate() else { panic!() };
+    answer_soon(&scoped, false).await;
+    assert!(gate.confirm("com.apple.Passbook".into(), Some(1), &mut None).await.is_err());
+    assert_eq!(scoped.scope(), scope(&["com.apple.Preferences"]));
+    assert!(!scoped.is_protected_approved("com.apple.Passbook"));
+
+    // Approval atomically adds to both scope and protected_approved with ONLY ONE confirm event.
+    let (p_launch2, _) = admit(&ts, &Request::LaunchApp { app: "Wallet".into() }, Some(&scoped.token)).await.unwrap();
+    let GateStep::Confirm(ScopeGate::Launch(gate2)) = p_launch2.next_gate() else { panic!() };
+    answer_soon(&scoped, true).await;
+    let (permit, asked) = gate2.confirm("com.apple.Passbook".into(), Some(2), &mut None).await.unwrap();
+    assert!(asked && permit.is_actor());
+    assert!(scoped.scope().iter().any(|b| b.eq_ignore_ascii_case("com.apple.Passbook")));
+    assert!(scoped.is_protected_approved("com.apple.Passbook"));
+    // PrivacyGate now allows Passbook without a second prompt.
+    let PrivacyGate::Check { pending, .. } =
+        permit.privacy_gate(&Request::LaunchApp { app: "Wallet".into() }, ts.privacy_policy(), false)
+    else {
+        panic!()
+    };
+    assert_eq!(pending.check_bundle("com.apple.Passbook"), PrivacyDecision::Allow);
+
+    // 2. Read-only Screenshot on another protected app (`com.1password.1password`) updates ONLY `protected_approved`,
+    //    NEVER widens `task.scope()`.
+    let shot = Request::Screenshot { max_age_ms: 0, region: None, grid: false, mark_last_tap: false };
+    let shot_permit = admit_permit(admit(&ts, &shot, Some(&scoped.token)).await.unwrap().0);
+    let PrivacyGate::Check { pending, .. } = shot_permit.privacy_gate(&shot, ts.privacy_policy(), false) else {
+        panic!()
+    };
+    let PrivacyDecision::Confirm(m) = pending.check_bundle("com.1password.1password") else { panic!() };
+    answer_soon(&scoped, true).await;
+    let ap = pending
+        .confirm_in_task(&m, "com.1password.1password".to_owned(), "截图", "Screenshot", true, Some(3), &mut None)
+        .await
+        .unwrap();
+    let _pp = ap.verify(&"com.1password.1password".to_owned()).unwrap();
+    assert!(scoped.is_protected_approved("com.1password.1password"));
+    assert!(
+        !scoped.scope().iter().any(|b| b.eq_ignore_ascii_case("com.1password.1password")),
+        "read-only privacy approval must NEVER widen task.scope"
+    );
+
+    // 3. OpenUrl targeting a protected app (`com.alipay.iphoneclient`) merges scope + privacy into one prompt.
+    let (p_url, _) = admit(&ts, &Request::OpenUrl { url: "alipay://pay".into() }, Some(&scoped.token)).await.unwrap();
+    let GateStep::Confirm(ScopeGate::Url(url_gate)) = p_url.next_gate() else { panic!() };
+    assert_eq!(url_gate.url(), "alipay://pay");
+    answer_soon(&scoped, true).await;
+    let (_, asked) = url_gate.confirm(Some("com.alipay.iphoneclient".into()), Some(4), &mut None).await.unwrap();
+    assert!(asked);
+    assert!(scoped.is_protected_approved("com.alipay.iphoneclient"));
+    assert!(
+        !scoped.scope().iter().any(|b| b.eq_ignore_ascii_case("com.alipay.iphoneclient")),
+        "non-web OpenUrl must keep existing non-widening scope behavior"
+    );
+
+    // 4. UninstallApp on a protected bundle ID annotates category in single Always prompt and NEVER writes protected_approved.
+    let (p_un, _) =
+        admit(&ts, &Request::UninstallApp { app: "com.8bit.bitwarden".into() }, Some(&scoped.token)).await.unwrap();
+    let GateStep::Confirm(ScopeGate::Always(un_gate)) = p_un.next_gate() else { panic!() };
+    answer_soon(&scoped, true).await;
+    let (_, asked) = un_gate.confirm(Some(5), &mut None).await.unwrap();
+    assert!(asked);
+    assert!(!scoped.is_protected_approved("com.8bit.bitwarden"));
+
+    scoped.end(End::Completed, "done");
+    ts.flush();
+
+    // 5. New task does NOT inherit previous task's `protected_approved`; explicit `--app` seeds it.
+    let next = ts.open("新任务", "test", Some(PHONE), Vec::new(), None).unwrap().0;
+    assert!(!next.is_protected_approved("com.apple.Passbook"));
+    assert!(!next.is_protected_approved("com.1password.1password"));
+    next.end(End::Completed, "done");
+
+    let explicit = ts.open("钱包任务", "test", Some(PHONE), scope(&["com.apple.Passbook"]), None).unwrap().0;
+    assert!(explicit.is_protected_approved("com.apple.Passbook"));
+    explicit.end(End::Completed, "done");
+    ts.flush();
+
+    // Reload from disk: restored tasks have empty `protected_approved`.
+    let reloaded = Tasks::load(Some(dir.path().to_path_buf()));
+    for info in reloaded.infos() {
+        let task = reloaded.get(&info.id).unwrap();
+        assert!(!task.is_protected_approved("com.apple.Passbook"));
+    }
+}
+
+#[tokio::test]
+async fn auto_step_redacts_text_input_when_privacy_guard_enabled() {
+    let ts_on = Arc::new(Tasks::load(None));
+    let t_on = open(&ts_on);
+    let s1 = ts_on.auto_step(&t_on, &Request::TypeText { text: "my-secret-pw".into(), submit: false });
+    let s2 = ts_on.auto_step(&t_on, &Request::ReplaceText { text: "482910".into(), submit: true });
+    let (log, _) = log_of(&t_on).await;
+    for step_id in [s1, s2] {
+        let ev = log.iter().find(|e| e.event == "step" && e.data["id"].as_u64() == Some(step_id)).unwrap();
+        assert_eq!(ev.data["args"]["text"].as_str(), Some("••••••"));
+    }
+    t_on.end(End::Completed, "");
+
+    let ts_off = Arc::new(Tasks::load(None).with_privacy_policy(PrivacyPolicy::disabled()));
+    let t_off = open(&ts_off);
+    let s3 = ts_off.auto_step(&t_off, &Request::TypeText { text: "hello".into(), submit: false });
+    let (log_off, _) = log_of(&t_off).await;
+    let ev = log_off.iter().find(|e| e.event == "step" && e.data["id"].as_u64() == Some(s3)).unwrap();
+    assert_eq!(ev.data["args"]["text"].as_str(), Some("hello"));
 }

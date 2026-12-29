@@ -217,7 +217,7 @@ impl ictl_wda::http::Transport for &Fake {
 
 async fn replace(f: &Fake, text: &str, submit: bool) -> Result<String, String> {
     let mut w = WdaClient::new(f);
-    wda_replace(&mut w, text, submit).await.map(|(message, _)| message).map_err(|e| match e {
+    wda_replace(&mut w, text, submit, false).await.map(|(message, _)| message).map_err(|e| match e {
         WdaReplace::Untouched(e) => format!("untouched: {e}"),
         WdaReplace::Failed(e) => e.to_string(),
     })
@@ -295,14 +295,35 @@ async fn mismatch_message_explains_non_empty_field_without_contradicting_itself(
     let before = readable_focus(&mut w).await.unwrap();
     w.keys("wifi").await.unwrap();
     let mut verified = Some(false);
-    let err =
-        ictl_l10n::scope(ictl_l10n::Lang::En, finish_wda_type(&mut w, Some(&before), "wifi", false, &mut verified))
-            .await
-            .unwrap_err();
+    let err = ictl_l10n::scope(
+        ictl_l10n::Lang::En,
+        finish_wda_type(&mut w, Some(&before), "wifi", false, false, &mut verified),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(verified, Some(false));
     let msg = err.to_string();
     assert!(msg.contains("from “wi” to “wifi” instead of adding “wifi”"), "{msg}");
     assert!(!msg.contains("doesn't match “wifi”"), "{msg}");
+
+    // 1A: `secret_field = true` suppresses `{old}`, `{now}`, and `{text}` in both `mismatch_message_for` and `wda_replace`.
+    let secret_msg = mismatch_message_for(Some("old-pw"), "now-pw", "new-secret-pw", true, true);
+    assert!(secret_msg.contains("13"), "{secret_msg}");
+    assert!(
+        !secret_msg.contains("old-pw") && !secret_msg.contains("now-pw") && !secret_msg.contains("new-secret-pw"),
+        "secret mismatch must not echo plaintext: {secret_msg}"
+    );
+    let f_secret = Fake::new("TextField", "old-otp");
+    f_secret.0.lock().unwrap().mangle = |s| s.to_uppercase();
+    let mut w_secret = WdaClient::new(&f_secret);
+    let Err(WdaReplace::Failed(err_secret)) = wda_replace(&mut w_secret, "otp123", true, true).await else {
+        panic!("expected secret replace mismatch error");
+    };
+    let s = err_secret.to_string();
+    assert!(
+        !s.contains("otp123") && !s.contains("OTP123") && !s.contains("old-otp"),
+        "secret wda_replace mismatch must not echo plaintext: {s}"
+    );
 }
 
 #[tokio::test]
@@ -332,11 +353,11 @@ async fn replacement_reports_noop_and_field_mismatch_separately() {
     for (text, submit, expected) in
         [("same", false, Delivery::NotSent), ("same", true, Delivery::Sent), ("", false, Delivery::Sent)]
     {
-        let Ok((_, delivery)) = wda_replace(&mut w, text, submit).await else { panic!("replacement failed") };
+        let Ok((_, delivery)) = wda_replace(&mut w, text, submit, false).await else { panic!("replacement failed") };
         assert_eq!(delivery, expected);
     }
     f.0.lock().unwrap().mangle = |s| s.to_uppercase();
-    let Err(WdaReplace::Failed(e)) = wda_replace(&mut w, "mismatch", true).await else {
+    let Err(WdaReplace::Failed(e)) = wda_replace(&mut w, "mismatch", true, false).await else {
         panic!("expected a verification failure")
     };
     let response = e.response();
@@ -921,6 +942,7 @@ async fn tap_element_scroll_real_wiring_verifies_probe_foreground_and_overlay_gu
             scroll: Some(crate::protocol::ScrollSearch { down: true, max: 2 }),
             selector,
             sensitive_guard: TapSensitive::Exempt(ictl_tasks::SensitivePermit::test_permit()),
+            privacy_active: false,
         }
     }
 

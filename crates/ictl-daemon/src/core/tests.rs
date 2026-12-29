@@ -609,7 +609,7 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
         );
 
         let mut outcome = crate::protocol::Outcome::default();
-        let type_err = d.type_text(&mut g, "hi", false, &mut outcome).await.unwrap_err();
+        let type_err = d.type_text(&mut g, "hi", false, false, &mut outcome).await.unwrap_err();
         assert!(
             matches!(
                 &type_err,
@@ -623,7 +623,7 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
         );
 
         let mut outcome = crate::protocol::Outcome::default();
-        let rep_err = d.replace_text(&mut g, "hi", false, &mut outcome).await.unwrap_err();
+        let rep_err = d.replace_text(&mut g, "hi", false, false, &mut outcome).await.unwrap_err();
         assert!(
             matches!(
                 &rep_err,
@@ -649,7 +649,7 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
         g.conn.info.as_mut().unwrap().product_version = "27.2.1".into();
         assert_eq!(d.after_wda(&g), After::Hid);
         let mut outcome = crate::protocol::Outcome::default();
-        let rep_hid = d.replace_text(&mut g, "hi", false, &mut outcome).await.unwrap_err();
+        let rep_hid = d.replace_text(&mut g, "hi", false, false, &mut outcome).await.unwrap_err();
         assert!(
             matches!(
                 &rep_hid,
@@ -1527,6 +1527,7 @@ async fn session_caches_and_hid_state_reset_cleanly_while_preserving_recovery_le
         thumb: vec![1, 2, 3],
         png_len: 10,
         via: "CoreDevice",
+        foreground_bundle: Some("com.apple.Preferences".into()),
     });
     g.cache.swiped_tree = Some(Swiped::now(ictl_ui::Tree::default(), true));
     g.cache.swiped_snap = Some(Swiped::now(

@@ -1087,12 +1087,14 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
                 .as_array()
                 .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
                 .unwrap_or_default(),
+            protected_approved: Vec::new(),
         })),
         tx: broadcast::channel(16).0,
         changed: Notify::new(),
         // ended: asks nothing any more
         unanswered: None,
         confirm_timeout: None,
+        privacy_policy: super::PrivacyPolicy::disabled(),
         #[cfg(test)]
         test_sync: super::TestSync::default(),
     };

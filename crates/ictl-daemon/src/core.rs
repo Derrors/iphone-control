@@ -467,6 +467,9 @@ pub(crate) struct CachedShot {
     pub thumb: Vec<u8>,
     pub png_len: usize,
     pub via: &'static str,
+    /// Confirmed foreground bundle ID at capture time; `None` if unidentified. Never populated for protected apps,
+    /// and restricted callers refuse to reuse entries whose `foreground_bundle` is `None` or protected (`1A`).
+    pub foreground_bundle: Option<String>,
 }
 
 /// A read taken as a swiped list stopped ([`SessionCaches::swiped_tree`])
@@ -1199,7 +1202,9 @@ impl Daemon {
             legacy_without_handoff: false,
         };
         let (snap, _) = watch::channel(first);
-        let tasks = ictl_tasks::Tasks::load(Some(cfg.data_dir.join("tasks"))).with_confirm_timeout(cfg.confirm_timeout);
+        let tasks = ictl_tasks::Tasks::load(Some(cfg.data_dir.join("tasks")))
+            .with_confirm_timeout(cfg.confirm_timeout)
+            .with_privacy_policy(cfg.privacy_policy.clone());
         Arc::new(Self {
             cfg,
             log,

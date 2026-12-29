@@ -8,6 +8,7 @@ impl Daemon {
         g: &mut Inner,
         text: &str,
         submit: bool,
+        secret_field: bool,
         outcome: &mut crate::protocol::Outcome,
     ) -> crate::error::Result<String> {
         self.ensure_unlocked(g).await.map_err(Error::preflight)?;
@@ -36,7 +37,15 @@ impl Daemon {
                 };
                 match typed {
                     Ok(()) => {
-                        return finish_wda_type(w, before.as_ref(), text, submit, &mut outcome.field_verified).await;
+                        return finish_wda_type(
+                            w,
+                            before.as_ref(),
+                            text,
+                            submit,
+                            secret_field,
+                            &mut outcome.field_verified,
+                        )
+                        .await;
                     }
                     Err(WdaError::Unavailable(_)) if then.has_hid() => then,
                     Err(e) => return Err(Error::wda_input(e)),
@@ -73,11 +82,12 @@ impl Daemon {
         g: &mut Inner,
         text: &str,
         submit: bool,
+        secret_field: bool,
         outcome: &mut crate::protocol::Outcome,
     ) -> crate::error::Result<(String, Delivery)> {
         self.ensure_unlocked(g).await.map_err(Error::preflight)?;
         match self.route(g) {
-            Route::Wda { client: w, then } => match wda_replace(w, text, submit).await {
+            Route::Wda { client: w, then } => match wda_replace(w, text, submit, secret_field).await {
                 Ok(m) => {
                     outcome.field_verified = Some(true);
                     return Ok(m);
@@ -206,6 +216,7 @@ pub(super) async fn wda_replace<T: ictl_wda::http::Transport>(
     w: &mut WdaClient<T>,
     text: &str,
     submit: bool,
+    secret_field: bool,
 ) -> Result<(String, Delivery), WdaReplace> {
     use WdaReplace::{Failed, Untouched};
     // not sent: nothing changed
@@ -324,18 +335,35 @@ pub(super) async fn wda_replace<T: ictl_wda::http::Transport>(
             now = w.field_text(&field).await.map_err(unread)?;
         }
         if now != text {
-            return Err(Failed(Error::readback(ictl_l10n::trf!(
-                "{gone}，但输入框里现在是「{now}」，和要替换成的「{text}」对不上{not_submitted}；截图确认后再处理",
-                "{gone}, but the field now holds “{now}”, which doesn't match “{text}”{not_submitted}; check with a screenshot before going on"
-            ))));
+            let n = text.chars().count();
+            let message = if secret_field {
+                ictl_l10n::trf!(
+                    "{gone}，替换的 {n} 个字符与输入框当前内容对不上{not_submitted}（为保护隐私已隐藏内容）；截图确认后再处理",
+                    "{gone}, but the field contents didn't match the {n} replacement character(s){not_submitted} (text hidden for privacy); check with a screenshot before going on"
+                )
+            } else {
+                ictl_l10n::trf!(
+                    "{gone}，但输入框里现在是「{now}」，和要替换成的「{text}」对不上{not_submitted}；截图确认后再处理",
+                    "{gone}, but the field now holds “{now}”, which doesn't match “{text}”{not_submitted}; check with a screenshot before going on"
+                )
+            };
+            return Err(Failed(Error::readback(message)));
         }
     }
     if submit {
         w.keys("\n").await.map_err(|e| {
-            let message = ictl_l10n::trf!(
-                "已替换为「{text}」{note}，按回车失败：{e}",
-                "Replaced the field with “{text}”{note}, pressing Return failed: {e}"
-            );
+            let n = text.chars().count();
+            let message = if secret_field {
+                ictl_l10n::trf!(
+                    "已替换为 {n} 个字符{note}，按回车失败：{e}",
+                    "Replaced the field with {n} characters{note}, pressing Return failed: {e}"
+                )
+            } else {
+                ictl_l10n::trf!(
+                    "已替换为「{text}」{note}，按回车失败：{e}",
+                    "Replaced the field with “{text}”{note}, pressing Return failed: {e}"
+                )
+            };
             Failed(if old == text {
                 Error::wda_input(e).with_message(message)
             } else {
@@ -368,6 +396,7 @@ pub(super) async fn finish_wda_type<T: ictl_wda::http::Transport>(
     before: Option<&Focus>,
     text: &str,
     submit: bool,
+    secret_field: bool,
     field_verified: &mut Option<bool>,
 ) -> crate::error::Result<String> {
     let n = text.chars().count();
@@ -396,7 +425,13 @@ pub(super) async fn finish_wda_type<T: ictl_wda::http::Transport>(
             )));
         }
         Typed::Mismatch(now) => {
-            return Err(Error::readback(mismatch_message(before.map(|f| f.value.as_str()), &now, text, submit)));
+            return Err(Error::readback(mismatch_message_for(
+                before.map(|f| f.value.as_str()),
+                &now,
+                text,
+                submit,
+                secret_field,
+            )));
         }
     };
     if submit {
@@ -421,9 +456,28 @@ pub(super) async fn finish_wda_type<T: ictl_wda::http::Transport>(
 /// Explains a [`Typed::Mismatch`] error without claiming `now` fails to match `text` when the field was non-empty
 /// beforehand (e.g., typing `"wifi"` over selected `"wi"` leaves `"wifi"`, where append verification expected `"wi"` +
 /// `"wifi"`).
+#[cfg(test)]
 pub(super) fn mismatch_message(before: Option<&str>, now: &str, text: &str, submit: bool) -> String {
+    mismatch_message_for(before, now, text, submit, false)
+}
+
+/// Like [`mismatch_message`], suppressing `{old}`, `{now}`, and `{text}` plaintext echoes when `secret_field` is true
+/// (password / verification-code inputs, `1A` §3.5).
+pub(super) fn mismatch_message_for(
+    before: Option<&str>,
+    now: &str,
+    text: &str,
+    submit: bool,
+    secret_field: bool,
+) -> String {
     let n = text.chars().count();
     let not_submitted = if submit { ictl_l10n::tr!(",没有按回车", ", Return not pressed") } else { "" };
+    if secret_field {
+        return ictl_l10n::trf!(
+            "输入了 {n} 个字符，但输入框内容与预期对不上{not_submitted}（为保护隐私已隐藏内容）；截图确认后再处理",
+            "Typed {n} characters, but the field contents didn't match as expected{not_submitted} (text hidden for privacy); check with a screenshot before going on"
+        );
+    }
     match before.filter(|b| !b.is_empty()) {
         Some(old) => ictl_l10n::trf!(
             "输入了 {n} 个字符,但输入框从「{old}」变成了「{now}」,不是在原内容里追加「{text}」(可能是替换了选中内容,或 App 吞掉了部分字符){not_submitted};截图确认后再处理",

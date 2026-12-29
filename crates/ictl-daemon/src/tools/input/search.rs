@@ -128,6 +128,10 @@ pub(crate) struct TapTarget<'a> {
     pub selector: &'a crate::protocol::ElementSelector,
     /// Compile-time witness gate enforced right before submitting the tap (`A6-a`).
     pub sensitive_guard: TapSensitive<'a>,
+    /// When `true`, all element matching and output formatting run against `Tree::redacted_for_output()` so OTP codes
+    /// cannot be enumerated via `tap_element` or leaked via blocker names (`1A`), while `sensitive_guard` still inspects
+    /// the unredacted raw tree.
+    pub privacy_active: bool,
 }
 
 /// Outcome of [`Daemon::tap_element`]: either finished normally or paused to ask human confirmation before tapping.
@@ -401,19 +405,30 @@ impl Daemon {
         target: TapTarget<'_>,
         may_continue: &mut dyn FnMut() -> bool,
     ) -> crate::error::Result<TapResult> {
-        let TapTarget { text, index, max_age, scroll, selector, sensitive_guard } = target;
+        let TapTarget { text, index, max_age, scroll, selector, sensitive_guard, privacy_active } = target;
         self.ensure_unlocked(g).await.map_err(Error::preflight)?;
         let sel = ui_selector(text, selector);
         let target_desc = describe_selector(text, selector);
         // The anchor can change while the target alone still looks identical.
         let max_age = if sel.has_scope() { Duration::ZERO } else { max_age };
         // `IPHONE_CONTROL_TAP_KNOWN`: a target the last read had, checked alone and on top, is tapped by that read
-        let known = if scroll.is_none() && max_age.is_zero() { self.known_target(g, sel, index).await } else { None };
+        let known = if scroll.is_none() && max_age.is_zero() {
+            self.known_target(g, sel, index, privacy_active).await
+        } else {
+            None
+        };
         let by_known = known.is_some();
         let (mut tree, mut from_cache) = match known {
             Some(tree) => (tree, false),
             None => self.tree_with_source(g, max_age).await.map_err(Error::preflight)?,
         };
+        fn view_of<'a>(t: &'a Tree, privacy_active: bool) -> std::borrow::Cow<'a, Tree> {
+            if privacy_active {
+                std::borrow::Cow::Owned(t.redacted_for_output())
+            } else {
+                std::borrow::Cow::Borrowed(t)
+            }
+        }
         // 屏幕上没有、又要边滑边找：慢滑一小段（不带惯性，不会把要找的甩过去）、等停下再读树，
         // 找到文字完全相同的或滑到底为止。一路上记下第一次看到包含它的是滑了几次的时候
         let mut scrolled = 0;
@@ -423,8 +438,8 @@ impl Daemon {
         // The user just approved a target this search had stopped at. If it is still on this fresh read, searching for
         // a better match again would scroll it away and ask about it once more; the approval check below still
         // compares it with what was approved.
-        let approved_here =
-            matches!(&sensitive_guard, TapSensitive::Check { approved: Some(_), .. }) && reachable(&tree, sel, index);
+        let approved_here = matches!(&sensitive_guard, TapSensitive::Check { approved: Some(_), .. })
+            && reachable(&view_of(&tree, privacy_active), sel, index);
         if let Some(s) = scroll.filter(|_| !approved_here) {
             let failed_scroll = |e: Error, completed: u32| {
                 let message = ictl_l10n::trf!(
@@ -435,10 +450,11 @@ impl Daemon {
             };
             let mut partial_at = None;
             loop {
-                if reachable_exact(&tree, sel, index) {
+                let cur_view = view_of(&tree, privacy_active);
+                if reachable_exact(&cur_view, sel, index) {
                     break;
                 }
-                if partial_at.is_none() && reachable(&tree, sel, index) {
+                if partial_at.is_none() && reachable(&cur_view, sel, index) {
                     partial_at = Some(scrolled);
                 }
                 if at_end || scrolled >= s.max {
@@ -457,11 +473,11 @@ impl Daemon {
                 last_screen = screen;
             }
             // 没有文字完全相同的，包含它的又已经滑过去了：往回滑到看到它的地方（多滑一次，前后两屏有重叠）
-            if !reachable_exact(&tree, sel, index)
-                && !reachable(&tree, sel, index)
+            if !reachable_exact(&view_of(&tree, privacy_active), sel, index)
+                && !reachable(&view_of(&tree, privacy_active), sel, index)
                 && let Some(k) = partial_at
             {
-                while back <= scrolled - k && !reachable(&tree, sel, index) {
+                while back <= scrolled - k && !reachable(&view_of(&tree, privacy_active), sel, index) {
                     if !may_continue() {
                         return Err(Error::preflight(stopped_searching(scrolled + back)));
                     }
@@ -533,10 +549,11 @@ impl Daemon {
         if !by_known {
             g.cache.before_action = Some(std::mem::take(&mut g.cache.seen));
         }
-        let matches = tree.find_matching(sel);
+        let view_tree = view_of(&tree, privacy_active);
+        let matches = view_tree.find_matching(sel);
         if matches.is_empty() {
             let limited = self.snapshot_note(g, &tree);
-            let hint = if tree.scope_unsure(sel, false) {
+            let hint = if view_tree.scope_unsure(sel, false) {
                 ictl_l10n::tr!(
                     ";同一行有匹配的元素,但分不清它属不属于指定的容器,没有点击;请改用 id 或 within_kind 限定,或截图后按坐标点",
                     "; a matching element is on the same line, but whether it belongs to that container is unclear, so nothing was tapped: narrow it with id or within_kind, or tap by coordinates from a screenshot"
@@ -579,7 +596,16 @@ impl Daemon {
             )));
         }
         let e = matches[index];
-        let scope = tree.matched_scope(sel, e);
+        // Map back to the unredacted raw element at the same index so `sensitive_guard` and `ref_of` always inspect
+        // the real underlying UI element, while all user/agent-visible output (`describe`, `Moved`/`Covered` blocker
+        // names) comes strictly from `view_tree`.
+        let raw_e = view_tree
+            .elements
+            .iter()
+            .position(|x| std::ptr::eq(x, e))
+            .and_then(|idx| tree.elements.get(idx))
+            .unwrap_or(e);
+        let scope = view_tree.matched_scope(sel, e);
         if sel.has_scope() && scope.is_none() {
             return Ok(TapResult::Done((
                 ictl_l10n::tr!("无法复核目标容器，没有点击", "Could not recheck the scope, not tapped").to_owned(),
@@ -592,7 +618,7 @@ impl Daemon {
             && e.label != text
             && e.name != text;
         // 中心被悬浮栏、键盘、浮层之类盖住时，点上去会落在盖着的东西上
-        let ((x, y), moved) = match tree.tap_point(e) {
+        let ((x, y), moved) = match view_tree.tap_point(e) {
             TapPoint::Center(p) => (p, String::new()),
             TapPoint::Moved { at, by } => (
                 at,
@@ -626,7 +652,7 @@ impl Daemon {
         let permit = match sensitive_guard {
             TapSensitive::Exempt(permit) => permit,
             TapSensitive::Check { pending, approved } => {
-                match tap_element_sensitive_ask(&tree, e, x, y, &target_desc, scope.as_ref()) {
+                match tap_element_sensitive_ask(&tree, raw_e, x, y, &target_desc, scope.as_ref()) {
                     None if approved.is_some() && sel.has_scope() => {
                         return Ok(TapResult::Done((
                             ictl_l10n::tr!(
@@ -652,8 +678,8 @@ impl Daemon {
         // falling back to paste.
         if self.cfg.type_keys.is_some()
             && matches!(self.route(g), Route::Native)
-            && ictl_ax::node::is_readable_text_input(&e.kind)
-            && let Some(k) = g.cache.read.as_ref().and_then(|r| ref_of(&tree, e, &r.refs))
+            && ictl_ax::node::is_readable_text_input(&raw_e.kind)
+            && let Some(k) = g.cache.read.as_ref().and_then(|r| ref_of(&tree, raw_e, &r.refs))
         {
             g.cache.typing_into = Some((Instant::now(), k.object));
         }
@@ -708,7 +734,13 @@ impl Daemon {
     ///
     /// The target is the one the selector picked in that read: an element of the same text that appeared since
     /// isn't seen (the caller planned its taps on the screen it was shown)
-    async fn known_target(&self, g: &mut Inner, sel: elements::Selector<'_>, index: usize) -> Option<Tree> {
+    async fn known_target(
+        &self,
+        g: &mut Inner,
+        sel: elements::Selector<'_>,
+        index: usize,
+        privacy_active: bool,
+    ) -> Option<Tree> {
         // Scoped selectors (`within` / `within_kind`) must re-read the live screen so a reused list cell
         // whose label changed since the previous read can't pass a single-element check on its button alone.
         if !self.cfg.tap_known || !matches!(self.route(g), Route::Native) || sel.has_scope() {
@@ -719,10 +751,17 @@ impl Daemon {
             if read.at.elapsed() > KNOWN_READ_MAX || read.tree.app_pid != Some(read.pid) {
                 return None;
             }
-            let e = read.tree.find_matching(sel).get(index).copied()?;
+            let view = if privacy_active {
+                std::borrow::Cow::Owned(read.tree.redacted_for_output())
+            } else {
+                std::borrow::Cow::Borrowed(&read.tree)
+            };
+            let ve = view.find_matching(sel).get(index).copied()?;
             // one whose centre is covered is tapped elsewhere, by what a read says covers it
-            let TapPoint::Center(p) = read.tree.tap_point(e) else { return None };
-            (ref_of(&read.tree, e, &read.refs)?, p)
+            let TapPoint::Center(p) = view.tap_point(ve) else { return None };
+            let pos = view.elements.iter().position(|x| std::ptr::eq(x, ve))?;
+            let raw_e = read.tree.elements.get(pos)?;
+            (ref_of(&read.tree, raw_e, &read.refs)?, p)
         };
         let now = self.ax_element(g, k.object).await?;
         if !k.unchanged(&now) {

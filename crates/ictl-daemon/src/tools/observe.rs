@@ -53,6 +53,7 @@ impl Daemon {
         Ok((tree, screen))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn list_elements(
         &self,
         g: &mut Inner,
@@ -60,6 +61,8 @@ impl Daemon {
         limit: usize,
         max_age: Duration,
         keep_locked: bool,
+        privacy_active: bool,
+        approved_task: Option<&ictl_tasks::Task>,
     ) -> crate::error::Result<(String, crate::protocol::Data)> {
         if keep_locked {
             // only looking (a read-only viewer): the passcode isn't typed for it
@@ -78,8 +81,10 @@ impl Daemon {
             }
         } else {
             self.ensure_unlocked(g).await?;
+            Box::pin(self.check_foreground_after_unlock(g, privacy_active, approved_task)).await?;
         }
-        let tree = self.tree(g, max_age).await?;
+        let raw_tree = self.tree(g, max_age).await?;
+        let tree = if privacy_active { raw_tree.redacted_for_output() } else { raw_tree };
         let els = &tree.elements;
         let shown: Vec<&elements::Element> =
             if filter.is_empty() { els.iter().collect() } else { elements::filter(els, filter) };
@@ -120,9 +125,12 @@ impl Daemon {
         g: &mut Inner,
         x: f64,
         y: f64,
+        privacy_active: bool,
+        approved_task: Option<&ictl_tasks::Task>,
     ) -> crate::error::Result<(String, crate::protocol::Data)> {
         self.ensure_unlocked(g).await?;
-        let hit = match self.route(g) {
+        Box::pin(self.check_foreground_after_unlock(g, privacy_active, approved_task)).await?;
+        let mut hit = match self.route(g) {
             Route::Native => self.native_element_at(g, x, y).await?.map(|e| hit_from_ax(&e)),
             Route::Wda { .. } => {
                 let tree = self.tree(g, Duration::ZERO).await?;
@@ -130,6 +138,11 @@ impl Daemon {
             }
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
         };
+        if privacy_active && let Some(ref mut h) = hit {
+            h.element.label = ictl_ui::redact::redact_otp(&h.element.label).text;
+            h.name = ictl_ui::redact::redact_otp(&h.name).text;
+            h.value = ictl_ui::redact::redact_otp(&h.value).text;
+        }
         let text = format_element_at(x, y, hit.as_ref());
         Ok((text, crate::protocol::Data::Element { element: hit.map(Box::new) }))
     }
@@ -150,7 +163,12 @@ impl Daemon {
     ///   截图约 0.2 秒一张，两帧之间再隔一点，避免两帧落在同一段静止的过渡里
     ///
     /// 屏幕上有弹窗时在结果里提醒（读树时顺带看，不多花时间）
-    pub(crate) async fn settle(&self, g: &mut Inner, max: Duration) -> crate::error::Result<String> {
+    pub(crate) async fn settle(
+        &self,
+        g: &mut Inner,
+        max: Duration,
+        privacy_active: bool,
+    ) -> crate::error::Result<String> {
         let t0 = Instant::now();
         // 刚滑完读到的树：只作比较的起点，是不是真稳定还要看下一次读到的
         // a starting point only, confirmed or not: it still has to be read the same again
@@ -158,7 +176,7 @@ impl Daemon {
         let native_seed = g.cache.swiped_snap.take().filter(|s| s.at.elapsed() < SWIPED_TREE_FRESH).map(|s| s.read);
         let w = match self.route(g) {
             Route::Wda { client: w, .. } => w,
-            Route::Native => return Box::pin(self.settle_native(g, t0, max, native_seed)).await,
+            Route::Native => return Box::pin(self.settle_native(g, t0, max, native_seed, privacy_active)).await,
             Route::Hid | Route::Unavailable => {
                 tokio::time::sleep(max.min(Duration::from_millis(500))).await;
                 return Ok(ictl_l10n::tr!("WDA 不可用,等了 0.5 秒", "WDA unavailable, waited 0.5 s").into());
@@ -170,14 +188,14 @@ impl Daemon {
         let (msg, settled, tree) = match r? {
             Polled::FewElements(first) => {
                 // 元素很少：改看画面
-                let note = alert_note(&first);
+                let note = maybe_redact_note(alert_note(&first), privacy_active);
                 let msg = self.settle_visually(g, t0, max).await?;
                 let change = self.change_note(g, None).await;
                 return Ok(msg + &change + &note);
             }
             Polled::Done { msg, settled, tree } => (msg, settled, tree),
         };
-        let note = alert_note(&tree);
+        let note = maybe_redact_note(alert_note(&tree), privacy_active);
         // 自己画的加载圈（不是 ActivityIndicator）不在树里，树稳定了页面可能还在加载。
         // 加载中的页面中间是空的：只在这种时候多看一眼画面（约 0.5 秒），平常不多花时间
         let msg = if settled {
@@ -204,9 +222,10 @@ impl Daemon {
         t0: Instant,
         max: Duration,
         seed: Option<ictl_device::ax::AxScreen>,
+        privacy_active: bool,
     ) -> crate::error::Result<String> {
         let (msg, settled, tree) = Box::pin(self.native_settle(g, max, seed)).await?;
-        let note = alert_note(&tree);
+        let note = maybe_redact_note(alert_note(&tree), privacy_active);
         // no word from it: a screen with few elements that stay the same (a game, a map), judged by the picture
         if msg.is_empty() {
             let left = max.saturating_sub(t0.elapsed()).max(Duration::from_millis(600));
@@ -232,20 +251,32 @@ impl Daemon {
     /// Captures one raw PNG and computes its motion-comparison thumbnail. When `cache` is true, keeps the decoded
     /// image and thumbnail in [`crate::core::SessionCaches::screenshot`] for an immediately following
     /// `then=screenshot` (`motion_note` passes `false` so a frame caught mid-loading is never reused).
+    ///
+    /// Anti-leak rule (`1A`): NEVER stores a frame into shared `g.cache.screenshot` when the foreground app is
+    /// protected (even if an active AI task approved it in `protected_approved`) or unidentified (`None`).
     async fn capture_thumb(&self, g: &mut Inner, cache: bool) -> crate::error::Result<Vec<u8>> {
         let (png, via) = self.raw_png(g).await?;
         let captured_at = Instant::now();
         if cache {
-            let png_len = png.len();
-            let (img, thumb) = decode_with_thumb(png).await?;
-            g.cache.screenshot = Some(crate::core::CachedShot {
-                at: captured_at,
-                img: Arc::new(img),
-                thumb: thumb.clone(),
-                png_len,
-                via,
-            });
-            Ok(thumb)
+            let fg = Box::pin(self.front_app_for_privacy(g)).await;
+            let cacheable_fg = (!fg.is_empty() && self.cfg.privacy_policy.match_bundle(&fg).is_none()).then_some(fg);
+            if let Some(foreground_bundle) = cacheable_fg {
+                let png_len = png.len();
+                let (img, thumb) = decode_with_thumb(png).await?;
+                g.cache.screenshot = Some(crate::core::CachedShot {
+                    at: captured_at,
+                    img: Arc::new(img),
+                    thumb: thumb.clone(),
+                    png_len,
+                    via,
+                    foreground_bundle: Some(foreground_bundle),
+                });
+                Ok(thumb)
+            } else {
+                // Unknown or protected foreground: never populate shared `g.cache.screenshot`.
+                g.cache.screenshot = None;
+                thumbnail(Arc::new(png)).await
+            }
         } else {
             thumbnail(Arc::new(png)).await
         }
@@ -368,22 +399,38 @@ impl Daemon {
     /// 不带 then 的操作做完后调：弹窗挡着时点击、滑动都会落在弹窗上，WDA 却照样报成功。
     /// 只报系统弹窗；App 自有的 `UIAlertController` 弹窗由带判稳的操作经 `alert_note(&tree)` 负责报告。
     /// A system alert in front: the note for the agent, and the alert's own text
-    pub(crate) async fn alert_check(&self, g: &mut Inner) -> crate::error::Result<(String, Option<String>)> {
-        let w = match self.route(g) {
-            Route::Wda { client: w, .. } => w,
-            Route::Native => return Box::pin(self.native_alert(g)).await,
-            Route::Hid | Route::Unavailable => return Ok((String::new(), None)),
+    pub(crate) async fn alert_check(
+        &self,
+        g: &mut Inner,
+        privacy_active: bool,
+    ) -> crate::error::Result<(String, Option<String>)> {
+        let (text, alert) = match self.route(g) {
+            Route::Wda { client: w, .. } => {
+                if w.active_app().await? != SPRINGBOARD {
+                    (String::new(), None)
+                } else {
+                    match w.alert_text().await {
+                        Ok(Some(text)) => (alert_msg(&text), Some(text)),
+                        _ => (String::new(), None),
+                    }
+                }
+            }
+            Route::Native => Box::pin(self.native_alert(g)).await?,
+            Route::Hid | Route::Unavailable => (String::new(), None),
         };
-        if w.active_app().await? != SPRINGBOARD {
-            return Ok((String::new(), None));
+        if privacy_active {
+            let redacted_alert = alert.map(|a| ictl_ui::redact::redact_otp(&a).text);
+            let redacted_text = match &redacted_alert {
+                Some(a) => alert_msg(a),
+                None => ictl_ui::redact::redact_otp(&text).text,
+            };
+            return Ok((redacted_text, redacted_alert));
         }
-        Ok(match w.alert_text().await {
-            Ok(Some(text)) => (alert_msg(&text), Some(text)),
-            _ => (String::new(), None),
-        })
+        Ok((text, alert))
     }
 
     /// Wait for text (or selector match) to appear or to be absent from a successfully read screen.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn wait_for(
         &self,
         g: &mut Inner,
@@ -391,6 +438,7 @@ impl Daemon {
         selector: &crate::protocol::ElementSelector,
         timeout: Duration,
         disappeared: bool,
+        privacy_active: bool,
         may_continue: &mut dyn FnMut() -> bool,
     ) -> crate::error::Result<String> {
         self.ensure_unlocked(g).await?;
@@ -399,7 +447,16 @@ impl Daemon {
         let w = match self.route(g) {
             Route::Wda { client: w, .. } => w,
             Route::Native => {
-                return Box::pin(self.native_wait_for(g, text, selector, timeout, disappeared, may_continue)).await;
+                return Box::pin(self.native_wait_for(
+                    g,
+                    text,
+                    selector,
+                    timeout,
+                    disappeared,
+                    privacy_active,
+                    may_continue,
+                ))
+                .await;
             }
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
         };
@@ -415,7 +472,8 @@ impl Daemon {
                     view = w.view().await?;
                     view_at = Instant::now();
                 }
-                let tree = w.tree_with_view(view).await?;
+                let raw_tree = w.tree_with_view(view).await?;
+                let tree = if privacy_active { raw_tree.redacted_for_output() } else { raw_tree };
                 let why = match wait_match(&tree, sel, &desc, disappeared, t0.elapsed()) {
                     Some(result) if !disappeared => return Ok(result),
                     // the lock screen lacks the text too: asked only when it would count as gone
@@ -444,6 +502,10 @@ impl Daemon {
         w.end_polling().await;
         r
     }
+}
+
+fn maybe_redact_note(note: String, privacy_active: bool) -> String {
+    if privacy_active && !note.is_empty() { ictl_ui::redact::redact_otp(&note).text } else { note }
 }
 
 /// [`Daemon::wait_for`] stopped before it was done: the task was paused or taken over, or the caller went away

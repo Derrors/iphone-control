@@ -58,7 +58,14 @@ impl Capture {
     }
 }
 
+/// Outcome of reading a single crash report under privacy guard (`1A`).
+pub(crate) enum CrashRead {
+    Text(String),
+    Protected(ictl_tasks::ProtectedMatch),
+}
+
 impl Daemon {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn app_logs(
         &self,
         g: &mut Inner,
@@ -67,8 +74,22 @@ impl Daemon {
         since: Duration,
         limit: usize,
         errors_only: bool,
+        privacy_active: bool,
+        approved_task: Option<&ictl_tasks::Task>,
     ) -> crate::error::Result<String> {
         let device = g.conn.device().cloned().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        // Ensure installed app executables are populated when privacy filtering is active so protected third-party
+        // apps (1Password, banks, etc.) are filtered out by executable name in addition to built-in core processes.
+        if privacy_active && self.cfg.privacy_policy.enabled {
+            let _ = self.list_apps(g, false).await;
+            let _ = self.list_apps(g, true).await;
+        }
+        let protected_procs = if privacy_active {
+            crate::tools::privacy::ProtectedProcesses::from_cached(g, &self.cfg.privacy_policy, approved_task)
+        } else {
+            crate::tools::privacy::ProtectedProcesses::default()
+        };
+
         let running = g.dev.log_capture.as_ref().is_some_and(|c| c.udid == device.udid && !c.task.is_finished());
         if !running {
             let mut stream = device.log_stream().await?;
@@ -109,9 +130,17 @@ impl Daemon {
                 .iter()
                 .rev()
                 .filter(|(t, _)| from.is_none_or(|f| *t >= f))
-                .filter(|(_, e)| filter.matches(e))
+                .filter(|(_, e)| !privacy_active || protected_procs.match_process(&e.process).is_none())
+                .filter_map(|(t, e)| {
+                    // Redact OTP BEFORE matching `grep` so regex/substring grep cannot act as an enumeration oracle.
+                    let msg: std::borrow::Cow<'_, str> = if privacy_active {
+                        std::borrow::Cow::Owned(ictl_ui::redact::redact_otp(&e.message).text)
+                    } else {
+                        std::borrow::Cow::Borrowed(&e.message)
+                    };
+                    filter.matches_message(e, &msg).then(|| format_line_with(t.elapsed(), e, &msg))
+                })
                 .take(limit)
-                .map(|(t, e)| format_line(t.elapsed(), e))
                 .collect();
             hits.reverse();
             (hits, b.lines.front().map(|(t, _)| t.elapsed().as_secs()))
@@ -170,12 +199,17 @@ impl Daemon {
         process.to_owned()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn crash_reports(
         &self,
         device: &ictl_device::Device,
         filter: &str,
         name: &str,
-    ) -> crate::error::Result<String> {
+        privacy_active: bool,
+        protected_procs: &crate::tools::privacy::ProtectedProcesses,
+        approved_task: Option<&ictl_tasks::Task>,
+        allow_protected_once: bool,
+    ) -> crate::error::Result<CrashRead> {
         if !name.is_empty() {
             if name.contains('/') || name.contains("..") {
                 return Err(ictl_l10n::tr!(
@@ -184,34 +218,81 @@ impl Daemon {
                 )
                 .into());
             }
+            if privacy_active
+                && !allow_protected_once
+                && let Some(matched) = protected_procs.match_crash_filename(name)
+            {
+                return Ok(CrashRead::Protected(matched.clone()));
+            }
             let data = device.crash_report(name).await?;
-            let text = String::from_utf8_lossy(&data);
+            let raw_text = String::from_utf8_lossy(&data);
+            if privacy_active && !allow_protected_once {
+                let (header_bundle, header_proc) = crate::tools::privacy::extract_crash_report_identity(&raw_text);
+                if let Some(bid) = header_bundle
+                    && let Some(matched) = self.cfg.privacy_policy.match_bundle(&bid)
+                    && !approved_task.is_some_and(|t| t.is_protected_approved(&matched.bundle_id))
+                {
+                    return Ok(CrashRead::Protected(matched));
+                }
+                if let Some(proc_name) = header_proc
+                    && let Some(matched) = protected_procs.match_process(&proc_name)
+                {
+                    return Ok(CrashRead::Protected(matched.clone()));
+                }
+            }
+            let text: std::borrow::Cow<'_, str> = if privacy_active {
+                std::borrow::Cow::Owned(ictl_ui::redact::redact_otp(&raw_text).text)
+            } else {
+                raw_text
+            };
             let n = text.chars().count();
             if n <= MAX_REPORT_CHARS {
-                return Ok(text.into_owned());
+                return Ok(CrashRead::Text(text.into_owned()));
             }
             let head: String = text.chars().take(MAX_REPORT_CHARS).collect();
-            return Ok(head
-                + &ictl_l10n::trf!(
+            return Ok(CrashRead::Text(
+                head + &ictl_l10n::trf!(
                     "\n…(共 {n} 个字符,只返回前 {MAX_REPORT_CHARS} 个)",
                     "\n… ({n} characters in total, only the first {MAX_REPORT_CHARS} returned)"
-                ));
+                ),
+            ));
         }
         let names = device.crash_reports().await?;
-        let list = crash_list(names, filter);
+        let mut hidden = 0usize;
+        let visible_names: Vec<String> = if privacy_active {
+            names
+                .into_iter()
+                .filter(|n| {
+                    if protected_procs.match_crash_filename(n).is_some() {
+                        hidden += 1;
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect()
+        } else {
+            names
+        };
+        let list = crash_list(visible_names, filter);
+        let note = crate::tools::privacy::hidden_apps_note(hidden);
         if list.is_empty() {
-            return Ok(if filter.is_empty() {
-                ictl_l10n::tr!("没有崩溃报告", "No crash reports").into()
+            let empty = if filter.is_empty() {
+                ictl_l10n::tr!("没有崩溃报告", "No crash reports").to_owned()
             } else {
                 ictl_l10n::trf!("没有包含「{filter}」的崩溃报告", "No crash reports containing “{filter}”")
-            });
+            };
+            return Ok(CrashRead::Text(empty + &note));
         }
-        Ok(ictl_l10n::tr!(
-            "崩溃报告(新的在前;用 name 取其中一份的内容):\n",
-            "Crash reports (newest first; pass one as name to read it):\n"
-        )
-        .to_owned()
-            + &list.join("\n"))
+        Ok(CrashRead::Text(
+            ictl_l10n::tr!(
+                "崩溃报告(新的在前;用 name 取其中一份的内容):\n",
+                "Crash reports (newest first; pass one as name to read it):\n"
+            )
+            .to_owned()
+                + &list.join("\n")
+                + &note,
+        ))
     }
 
     /// Runs without holding the daemon lock (an install can take minutes), like re-signing
@@ -393,7 +474,12 @@ impl<'a> LogFilter<'a> {
         Self { process, grep: grep.to_lowercase(), errors_only }
     }
 
+    #[cfg(test)]
     fn matches(&self, e: &LogEntry) -> bool {
+        self.matches_message(e, &e.message)
+    }
+
+    fn matches_message(&self, e: &LogEntry, message: &str) -> bool {
         if self.errors_only && !matches!(e.level, LogLevel::Error | LogLevel::Fault) {
             return false;
         }
@@ -406,7 +492,7 @@ impl<'a> LogFilter<'a> {
         if !self.grep.is_empty() {
             let g = &self.grep;
             let sub = e.subsystem.as_deref().unwrap_or_default();
-            if !e.message.to_lowercase().contains(g) && !sub.to_lowercase().contains(g) {
+            if !message.to_lowercase().contains(g) && !sub.to_lowercase().contains(g) {
                 return false;
             }
         }
@@ -415,7 +501,12 @@ impl<'a> LogFilter<'a> {
 }
 
 /// `-12.3s Process[pid] <Error> subsystem:category message`, the message cut to [`MAX_LINE_CHARS`]
+#[cfg(test)]
 fn format_line(age: Duration, e: &LogEntry) -> String {
+    format_line_with(age, e, &e.message)
+}
+
+fn format_line_with(age: Duration, e: &LogEntry, message: &str) -> String {
     let name = e.process.rsplit('/').next().unwrap_or_default();
     let level = match e.level {
         LogLevel::Debug => "<Debug> ",
@@ -426,8 +517,8 @@ fn format_line(age: Duration, e: &LogEntry) -> String {
     };
     let sub = e.subsystem.as_deref().map(|s| format!("{s} ")).unwrap_or_default();
     // already cut when stored (`compact`); cut again for entries that didn't go through it
-    let mut msg: String = e.message.chars().take(MAX_LINE_CHARS).collect();
-    if msg.len() < e.message.len() {
+    let mut msg: String = message.chars().take(MAX_LINE_CHARS).collect();
+    if msg.len() < message.len() {
         msg.push('…');
     }
     format!("-{:.1}s {name}[{}] {level}{sub}{}", age.as_secs_f64(), e.pid, msg.replace('\n', " ⏎ "))

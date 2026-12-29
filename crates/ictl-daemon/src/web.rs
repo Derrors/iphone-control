@@ -44,7 +44,11 @@ impl PageIdentity {
 /// pass [`Self::Approved`] on round 2 so `ApprovedPageEval::verify(&current)` mints a single-use
 /// [`ictl_tasks::PageEvalPermit`] only when [`PageIdentity`] has not drifted.
 pub(crate) enum EvalGate<'a> {
+    /// Exempt non-task (`watched`/`Supervisor`) or disabled privacy guard: runs directly with `PageEvalPermit`.
     Direct(ictl_tasks::PageEvalPermit),
+    /// Non-exempt standalone MCP with privacy guard enabled (`1A`): must verify `identity.host_bundle` is not
+    /// protected before executing JavaScript.
+    DirectGuarded(ictl_tasks::PageEvalPermit, ictl_tasks::PendingPrivacy<'a>),
     Ask(&'a ictl_tasks::Task),
     Approved(ictl_tasks::ApprovedPageEval<PageIdentity>),
 }
@@ -94,24 +98,54 @@ impl Daemon {
         &self,
         slot: &mut Option<WebConn>,
         device: &Device,
+        privacy: Option<&ictl_tasks::PendingPrivacy<'_>>,
     ) -> crate::error::Result<String> {
+        #[cfg(test)]
+        let test_backend = self.test_web_eval.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        #[cfg(test)]
+        let (apps, pages) = match &test_backend {
+            Some(backend) => (backend.list_pages)()?,
+            None => web_pages(slot, device).await?,
+        };
+        #[cfg(not(test))]
         let (apps, pages) = web_pages(slot, device).await?;
-        if pages.is_empty() {
+
+        let mut hidden = 0usize;
+        let visible_pages: Vec<&Page> = if let Some(pending) = privacy {
+            pages
+                .iter()
+                .filter(|p| {
+                    let bid = host_bundle(p, &apps);
+                    if !bid.is_empty() && !matches!(pending.check_bundle(&bid), ictl_tasks::PrivacyDecision::Allow) {
+                        hidden += 1;
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect()
+        } else {
+            pages.iter().collect()
+        };
+        let note = crate::tools::privacy::hidden_apps_note(hidden);
+        if visible_pages.is_empty() {
             return Ok(ictl_l10n::tr!(
                 "没有可检查的页面。需要:设置 → Safari → 高级 → 网页检查器 打开;App 里的 WebView 要是调试构建或设了 isInspectable;页面所在的 App 在前台(刚打开的 App 等几秒再试)",
                 "No inspectable pages. Needed: Settings → Safari → Advanced → Web Inspector on; WebViews in apps must be debug builds or have isInspectable set; the app showing the page is in the foreground (wait a few seconds after opening it)"
             )
-            .into());
+            .to_owned()
+                + &note);
         }
         let mut out = ictl_l10n::tr!(
             "可检查的页面(id 用于 iphone_web_eval 的 target):",
             "Inspectable pages (pass the id as target to iphone_web_eval):"
         )
         .to_owned();
-        for p in &pages {
+        for p in &visible_pages {
             out.push('\n');
             out += &target_line(p, &apps);
         }
+        out.push_str(&note);
         Ok(out)
     }
 
@@ -313,6 +347,16 @@ fn check_eval_gate(
 ) -> Result<ictl_tasks::PageEvalPermit, EvalError> {
     match gate {
         EvalGate::Direct(permit) => Ok(permit),
+        EvalGate::DirectGuarded(permit, pending) => {
+            let current = PageIdentity::of(page, apps);
+            if !current.host_bundle.is_empty()
+                && let ictl_tasks::PrivacyDecision::Deny(matched) = pending.check_bundle(&current.host_bundle)
+            {
+                return Err(EvalError::Refused(pending.deny_standalone(&matched)));
+            }
+            let _privacy_permit = pending.allow_clean();
+            Ok(permit)
+        }
         EvalGate::Ask(task) => {
             let current = PageIdentity::of(page, apps);
             Err(EvalError::Ask(Box::new(build_eval_ask(task, page, apps, &current, expression))))
@@ -337,28 +381,48 @@ fn build_eval_ask(
     let scope = task.scope();
     let out_of_scope =
         !scope.is_empty() && !task.within_scope(&ictl_tasks::Target::Foreground(identity.host_bundle.clone()));
-    let action = match (out_of_scope, identity.host_bundle.is_empty()) {
-        (true, true) => ictl_l10n::tr!(
+    let protected =
+        (!identity.host_bundle.is_empty()).then(|| task.privacy_policy().match_bundle(&identity.host_bundle)).flatten();
+    let action = match (protected.as_ref(), out_of_scope, identity.host_bundle.is_empty()) {
+        (Some(pm), true, _) => ictl_l10n::trf!(
+            "在受保护{}页面执行 JavaScript（超出任务范围）：{app_label}",
+            "Run JavaScript in a protected {} page (outside task scope): {app_label}",
+            pm.category.label()
+        ),
+        (Some(pm), false, _) => ictl_l10n::trf!(
+            "在受保护{}页面执行 JavaScript：{app_label}",
+            "Run JavaScript in a protected {} page: {app_label}",
+            pm.category.label()
+        ),
+        (None, true, true) => ictl_l10n::tr!(
             "在不明 App 的页面执行 JavaScript（超出任务范围）",
             "Run JavaScript in a page of an unknown app (outside the task's scope)"
         )
         .into(),
-        (true, false) => ictl_l10n::trf!(
+        (None, true, false) => ictl_l10n::trf!(
             "在任务范围以外的页面执行 JavaScript：{app_label}",
             "Run JavaScript in a page outside the task's scope: {app_label}"
         ),
-        (false, true) => {
+        (None, false, true) => {
             ictl_l10n::tr!("在不明 App 的页面执行 JavaScript", "Run JavaScript in a page of an unknown app").into()
         }
-        (false, false) => {
+        (None, false, false) => {
             ictl_l10n::trf!("在页面执行 JavaScript：{app_label}", "Run JavaScript in a page: {app_label}")
         }
     };
     let page_desc = format_page_desc(page);
     let page_id = format!("{}/{}", page.app_id, page.id);
     let expr_summary = summarize_snippet(expression, MAX_PROMPT_EXPR_CHARS);
-    let mut lines = Vec::with_capacity(4);
+    let mut lines = Vec::with_capacity(5);
     lines.push(ictl_l10n::trf!("App：{app_label}", "App: {app_label}"));
+    if let Some(pm) = protected {
+        lines.push(ictl_l10n::trf!(
+            "隐私警告：该页面属于受保护的{}（{}）；同意仅放行这一次脚本执行，不会记住，也不会放宽隐私守卫或任务范围",
+            "Privacy warning: this page belongs to a protected {} ({}); approving allows this single script evaluation only — not remembered and does not widen privacy or task scope",
+            pm.category.label(),
+            pm.bundle_id
+        ));
+    }
     if out_of_scope {
         let joined = scope.join(", ");
         lines.push(ictl_l10n::trf!(
@@ -725,6 +789,40 @@ mod tests {
             assert!(!u_ask.action.contains("任务范围以外"), "{}", u_ask.action);
             assert!(!u_ask.detail.contains("任务范围："), "{}", u_ask.detail);
             assert!(u_ask.detail.contains("location.href"), "{}", u_ask.detail);
+
+            // 1A: WebEval against a protected app (`com.alipay.iphoneclient`) highlights protected category in the
+            // single AI-task confirmation card (without adding to scope or protected_approved), and hard-denies
+            // standalone non-exempt MCP via `EvalGate::DirectGuarded`.
+            let protected_apps = [app("PID:9", "Alipay", "com.alipay.iphoneclient", None)];
+            let protected_page = page("PID:9", 1, "https://pay.alipay.com/confirm", "Pay");
+            let Err(EvalError::Ask(prot_ask)) =
+                check_eval_gate(EvalGate::Ask(&unscoped), &protected_page, &protected_apps, "document.cookie")
+            else {
+                panic!("protected page in AI task must ask");
+            };
+            assert!(prot_ask.action.contains("受保护") && prot_ask.detail.contains("隐私警告"), "{prot_ask:?}");
+            assert!(!unscoped.is_protected_approved("com.alipay.iphoneclient"));
+
+            let policy = ictl_tasks::PrivacyPolicy::default();
+            let free = ictl_tasks::TaskPermit::test_free();
+            let req = crate::protocol::Request::WebEval {
+                target: "PID:9/1".into(),
+                expression: "document.cookie".into(),
+                timeout_ms: 1000,
+            };
+            let ictl_tasks::PrivacyGate::Check { pending, .. } = free.privacy_gate(&req, &policy, false) else {
+                panic!("standalone Free WebEval must require privacy check");
+            };
+            let direct_denied = check_eval_gate(
+                EvalGate::DirectGuarded(ictl_tasks::PageEvalPermit::test_permit(), pending),
+                &protected_page,
+                &protected_apps,
+                "document.cookie",
+            );
+            assert!(
+                matches!(direct_denied, Err(EvalError::Refused(crate::protocol::Response::Error { .. }))),
+                "standalone non-exempt WebEval on protected host_bundle must be hard-denied: {direct_denied:?}"
+            );
         });
     }
 

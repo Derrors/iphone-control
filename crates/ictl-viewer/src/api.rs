@@ -4,10 +4,11 @@
 use super::*;
 
 /// One daemon request whose answer the page needs as data ([`protocol::Data`], not the text: that is worded for
-/// people and agents and may change), scoped to `expect_udid` when provided.
+/// people and agents and may change), scoped to `expect_udid` when provided. Marked `watched` so the human viewer UI
+/// keeps full app-picker and element-inspector access under the privacy guard (`1A`).
 async fn data_of_for(socket: &Path, req: Request, expect_udid: Option<&str>) -> Result<Option<protocol::Data>, String> {
     answer_data_for(
-        protocol::call_expecting(socket, &req, Some(Duration::from_secs(60)), expect_udid).await,
+        protocol::call_watched(socket, &req, Some(Duration::from_secs(60)), expect_udid).await,
         expect_udid.unwrap_or_default(),
     )
 }

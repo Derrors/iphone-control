@@ -50,7 +50,7 @@ pub(crate) use persist::backup_corrupt_file;
 pub(crate) mod tests;
 mod unlock;
 
-pub(crate) use dispatch::{TaskCheck, checks_endpoint, in_background};
+pub(crate) use dispatch::{TaskCheck, checks_endpoint, checks_screen_gen, in_background};
 pub use ictl_protocol::DaemonSnapshot as Snapshot;
 pub(crate) use ictl_protocol::{DisplayGeometry, Elsewhere, InstanceIdentity};
 pub use persist::DeviceProfile;
@@ -73,6 +73,9 @@ pub struct CallCtx {
     /// Expected foreground app bundle ID (`iphone_batch` with `stop_on_app_change=true`): checked before the user is
     /// asked about a scoped task's action, and again under the device lock before dispatching.
     pub expect_app: Option<String>,
+    /// Expected daemon `screen_gen` (`ictl_protocol::EXPECT_SCREEN_GEN`): verified under the device lock right before
+    /// dispatching (and re-verified after interactive confirmation).
+    pub expect_screen_gen: Option<u64>,
     /// The token of the task this request belongs to ([`ictl_protocol::TASK`])
     pub task: Option<String>,
     /// The task's step it belongs to ([`ictl_protocol::TASK_STEP`])
@@ -643,12 +646,22 @@ pub(crate) struct Inner {
     pub session: SessionState,
     pub cache: SessionCaches,
     pub upkeep: UpkeepState,
+    /// Monotonically increasing screen-observation generation (starts at 1, never resets to 0).
+    /// Bumped on every state-mutating action (unless confirmed `Delivery::NotSent`), unlock/lock transition,
+    /// display/rotation geometry change, device switch, or session/tunnel reset.
+    pub(crate) screen_gen: u64,
 }
 
 impl Inner {
     /// True while switching links or holding a briefly missing wireless phone in its grace window.
     pub(crate) fn waiting(&self) -> bool {
         self.conn.handoff.is_some() || (self.conn.device().is_some() && self.conn.missing.is_some())
+    }
+
+    /// Advances [`Self::screen_gen`] monotonically and returns the new generation.
+    pub(crate) fn bump_screen_gen(&mut self) -> u64 {
+        self.screen_gen = self.screen_gen.saturating_add(1).max(1);
+        self.screen_gen
     }
 }
 
@@ -999,6 +1012,7 @@ pub(crate) async fn close_tunnel_only(g: &mut Inner) {
         None => false,
     };
     hid_closed(g, confirmed, contact);
+    g.bump_screen_gen();
 }
 
 /// Aborts or reaps a background WDA start task, closing any `Tunnel` it already returned so its TUN adapter shuts down
@@ -1189,6 +1203,7 @@ impl Daemon {
                 // 启动一分钟后再做第一次重签检查和会话验证，先让设备就绪
                 next_resign: now + Duration::from_secs(60),
             },
+            screen_gen: 1,
         };
         let first = Snapshot {
             version: Some(env!("CARGO_PKG_VERSION").into()),
@@ -1495,9 +1510,15 @@ impl Daemon {
     }
 
     pub(crate) async fn update_display(&self, g: &mut Inner, sample: Option<(ScreenSize, Rotation)>) -> bool {
+        let had_display = g.dev.display.is_some();
         g.dev.display_verified_at = sample.map(|_| Instant::now());
         if !update_display_geometry(&mut g.dev.display, sample) {
             return false;
+        }
+        // Only bump screen_gen when an already-measured display geometry changes or clears;
+        // initial lazy measurement (`None -> Some(...)`) observes the unchanged screen.
+        if had_display {
+            g.bump_screen_gen();
         }
         if g.session.hid.touch_rotation.is_some() {
             close_hid(g).await;
@@ -1523,6 +1544,7 @@ impl Daemon {
         g.dev.display_verified_at = None;
         g.cache.reset();
         g.session.wda_misses.reset();
+        g.bump_screen_gen();
     }
 
     /// 丢掉整个会话：runner、WDA 客户端、正在后台启动的任务、隧道（先停 HID 媒体流）

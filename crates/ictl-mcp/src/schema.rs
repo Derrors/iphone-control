@@ -28,6 +28,8 @@ pub(crate) fn schema(props: Value, required: &[&str]) -> Map<String, Value> {
 pub const THEN_LIMIT: usize = 80;
 /// 顺带返回界面前等界面稳定的上限
 pub const THEN_SETTLE_MS: u64 = 1500;
+/// 动作后 expect 断言等待上限的默认值（毫秒）
+pub const EXPECT_TIMEOUT_MS: u64 = 3000;
 /// 一次批量最多几步
 pub const BATCH_MAX_STEPS: usize = 20;
 /// reuse_elements 时按名字点击复用多旧的元素树（毫秒）
@@ -56,7 +58,15 @@ pub(crate) fn then_props() -> Value {
         "then_region": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4,
                         "description": ictl_l10n::tr!("then=screenshot 时只返回这块区域的放大图 [x, y, width, height](点),例如游戏棋盘", "With then=screenshot: only return this region, enlarged, as [x, y, width, height] (points), e.g. a game board")},
         "then_settle": {"type": "number", "default": 1.5,
-                        "description": ictl_l10n::tr!("顺带返回界面前最多等几秒让界面稳定(不超过 10)。游戏、地图按画面是否静止判断,消除连锁等长动画可调大,画面一静止就返回", "Maximum seconds to wait for the screen to settle before returning it (up to 10). Games and maps are judged by whether the picture is still; raise it for long animations such as chain reactions, it returns as soon as the picture is still")}
+                        "description": ictl_l10n::tr!("顺带返回界面前最多等几秒让界面稳定(不超过 10)。游戏、地图按画面是否静止判断,消除连锁等长动画可调大,画面一静止就返回", "Maximum seconds to wait for the screen to settle before returning it (up to 10). Games and maps are judged by whether the picture is still; raise it for long animations such as chain reactions, it returns as soon as the picture is still")},
+        "expect_screen_gen": {"type": "integer", "minimum": 1,
+                              "description": ictl_l10n::tr!("期望的当前界面观测代次(来自上一次截图/读元素/动作返回的 screen_gen)。若执行前屏幕已变化则拒绝发送操作并返回 stale_screen,防止点到过时坐标", "Expected screen observation generation (from the previous screenshot, element list, or action's screen_gen). If the screen changed before dispatch, the action is not sent and returns stale_screen")},
+        "expect_text": {"type": "string",
+                        "description": ictl_l10n::tr!("动作成功后断言屏幕上出现这段文字(不含输入框内刚输入的文本);超时未出现则报错但保留真实 delivery 状态", "Assert that this text appears on screen after the action (excluding text inside an editable field); fails if not seen before expect_timeout while preserving the true delivery status")},
+        "expect_disappeared": {"type": "string",
+                               "description": ictl_l10n::tr!("动作成功后断言这段文字从屏幕上消失(要求完整无遮挡的元素树);若与 expect_text 同时提供,先等消失再等出现,共享 expect_timeout", "Assert that this text disappears from the visible screen after the action (requires a complete, uncovered element tree); when combined with expect_text, checks disappearance first within the shared expect_timeout")},
+        "expect_timeout": {"type": "number", "default": 3.0, "minimum": 0.0, "maximum": 30.0,
+                           "description": ictl_l10n::tr!("等待 expect_text / expect_disappeared 成立的上限秒数(0 到 30,默认 3 秒;0 表示单次快照判定)", "Maximum seconds to wait for expect_text / expect_disappeared (0 to 30, default 3; 0 checks a single snapshot)")}
     })
 }
 

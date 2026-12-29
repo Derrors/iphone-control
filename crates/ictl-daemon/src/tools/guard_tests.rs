@@ -224,7 +224,7 @@ fn tap(x: f64, y: f64) -> Request {
 }
 
 fn assert_app_changed(r: &Response) {
-    let not_sent = crate::protocol::ActionFailure { delivery: Delivery::NotSent, stage: FailureStage::Preflight };
+    let not_sent = crate::protocol::ActionFailure::new(Delivery::NotSent, FailureStage::Preflight);
     assert!(
         matches!(r, Response::Error { message, failure: Some(f), .. }
             if *f == not_sent && message.contains(SAFARI) && message.contains(SETTINGS)),
@@ -375,8 +375,10 @@ async fn quitting_the_app_in_front_answers_what_came_after_it() {
     let o = p.done_with(quit(SETTINGS), expecting(SETTINGS)).await;
     assert_eq!((o.foreground_app.as_deref(), o.app_switch_unconfirmed), (None, true));
 
-    // nobody asked: nothing is looked up
-    assert_eq!(p.done(quit(SETTINGS)).await, Outcome::default());
+    // nobody asked: nothing is looked up (only screen_gen is stamped)
+    let o = p.done(quit(SETTINGS)).await;
+    assert!(o.screen_gen.is_some());
+    assert_eq!(Outcome { screen_gen: None, ..o }, Outcome::default());
 }
 
 /// Verifies `Request::TapElement` splits element observation (`GET /source`) and tap execution (`POST /actions`)
@@ -452,4 +454,181 @@ async fn tap_element_splits_observe_and_dispatch_step_timings() {
         tm_b.dispatch >= 50 && tm_b.dispatch > tm_b.observe + 30 && tm_b.settle == 0,
         "slow /actions must land in dispatch, not observe: {tm_b:?}"
     );
+}
+
+#[tokio::test]
+async fn screen_gen_bumps_on_mutations_skips_not_sent_and_blocks_stale_requests() {
+    let p = phone("screen-gen-lifecycle").await;
+
+    // 1. Observations return current screen_gen without advancing it (including Screenshot -> Response::Image).
+    let list_r = p
+        .ask(
+            Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false },
+            CallCtx::default(),
+        )
+        .await;
+    let g1 = list_r.screen_gen().expect("ListElements must report screen_gen");
+    assert!(g1 >= 1);
+
+    let shot_r = p
+        .ask(Request::Screenshot { region: None, max_age_ms: 0, grid: false, mark_last_tap: false }, CallCtx::default())
+        .await;
+    assert_eq!(shot_r.screen_gen(), Some(g1), "Screenshot must return unchanged screen_gen: {shot_r:?}");
+
+    // 2. Non-mutating / NotSent actions (tapped_nothing, empty TypeText submit=false) must NOT bump screen_gen.
+    let miss_r = p
+        .ask(
+            Request::TapElement {
+                text: "DoesNotExist".into(),
+                index: 0,
+                max_age_ms: 0,
+                scroll: None,
+                selector: Default::default(),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    assert_eq!(miss_r.screen_gen(), Some(g1), "tapped_nothing must not bump screen_gen: {miss_r:?}");
+
+    let empty_type = p.ask(Request::TypeText { text: String::new(), submit: false }, CallCtx::default()).await;
+    assert_eq!(
+        empty_type.delivery(&Request::TypeText { text: String::new(), submit: false }),
+        Delivery::NotSent,
+        "NotSent TypeText must report Delivery::NotSent: {empty_type:?}"
+    );
+    assert_eq!(p.d.inner.lock().await.screen_gen, g1, "NotSent TypeText must not bump screen_gen");
+
+    // 3. Matching expect_screen_gen succeeds and bumps screen_gen.
+    let ok_tap = p.ask(tap(50.0, 120.0), CallCtx { expect_screen_gen: Some(g1), ..Default::default() }).await;
+    let g2 = ok_tap.screen_gen().expect("mutating Tap must return bumped screen_gen");
+    assert_eq!(g2, g1 + 1, "Tap must increment screen_gen by 1");
+
+    // 4. Reusing stale g1 rejects at preflight with stale_screen=true, Delivery::NotSent, FailureStage::Preflight,
+    //    and sends ZERO WDA actions.
+    let acted_before = p.screen.lock().unwrap().acted.len();
+    let stale = p.ask(tap(50.0, 120.0), CallCtx { expect_screen_gen: Some(g1), ..Default::default() }).await;
+    assert!(stale.is_stale_screen(), "stale expect_screen_gen must mark stale_screen: {stale:?}");
+    assert_eq!(stale.screen_gen(), Some(g2));
+    assert_eq!(stale.delivery(&tap(50.0, 120.0)), Delivery::NotSent);
+    assert_eq!(stale.failure_stage(), Some(FailureStage::Preflight));
+    assert_eq!(p.screen.lock().unwrap().acted.len(), acted_before, "stale request must not send any device action");
+
+    // 5. Geometry/rotation change, lock, and session/tunnel reset all bump screen_gen monotonically.
+    {
+        let mut g = p.d.inner.lock().await;
+        let before = g.screen_gen;
+        let changed =
+            p.d.update_display(&mut g, Some((ScreenSize { width: 430.0, height: 932.0 }, Rotation::TopToRight))).await;
+        assert!(changed);
+        assert_eq!(g.screen_gen, before + 1, "display rotation change must bump screen_gen");
+
+        let before = g.screen_gen;
+        let _ = p.d.locked_now(&mut g);
+        assert_eq!(g.screen_gen, before + 1, "locked_now must bump screen_gen");
+
+        let before = g.screen_gen;
+        crate::core::close_tunnel_only(&mut g).await;
+        assert_eq!(g.screen_gen, before + 1, "close_tunnel_only must bump screen_gen");
+
+        let before = g.screen_gen;
+        p.d.clear_wda_session(&mut g);
+        assert_eq!(g.screen_gen, before + 1, "clear_wda_session must bump screen_gen");
+    }
+}
+
+#[tokio::test]
+async fn expect_screen_gen_rechecks_after_human_confirmation_to_prevent_toctou() {
+    let p = phone("screen-gen-confirm-toctou").await;
+    // Task scoped only to Safari; foreground is Settings -> tap triggers ScopeGate::Foreground confirmation.
+    let (task, token) = p.d.tasks.open("confirm-toctou", "test", Some(UDID), vec![SAFARI.into()], None).unwrap();
+    let mut sub = task.subscribe().await;
+    let g1 = p.d.inner.lock().await.screen_gen;
+
+    let tap_fut = p.d.handle(
+        tap(50.0, 120.0),
+        Instant::now(),
+        CallCtx { task: Some(token), expect_screen_gen: Some(g1), ..Default::default() },
+    );
+
+    let approve_fut = async {
+        // Wait for the confirmation prompt event while the lock is dropped.
+        let confirm_step = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let (_, ev) = sub.rx.recv().await.unwrap();
+                if ev.event == "confirm" {
+                    return ev.data["step"].as_u64().unwrap();
+                }
+            }
+        })
+        .await
+        .expect("must prompt user for out-of-scope foreground tap");
+
+        // Simulate screen changing while human takes time to approve!
+        let g2 = p.d.inner.lock().await.bump_screen_gen();
+        let acted_before = p.screen.lock().unwrap().acted.len();
+
+        // Approve the confirmation; on re-locking Inner, check_screen_gen must reject with stale_screen!
+        let ctrl =
+            p.d.handle(
+                Request::TaskControl {
+                    id: task.id().to_owned(),
+                    action: "confirm".into(),
+                    step: Some(confirm_step),
+                    approve: true,
+                    by: Some("user".into()),
+                    for_pid: None,
+                    text: None,
+                },
+                Instant::now(),
+                CallCtx::default(),
+            )
+            .await;
+        assert!(matches!(ctrl, Response::Text { .. }), "confirm control must succeed: {ctrl:?}");
+        (g2, acted_before)
+    };
+
+    let (resp, (g2, acted_before)) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(tap_fut, approve_fut) }).await.unwrap();
+    assert!(resp.is_stale_screen(), "post-confirmation recheck must reject stale screen: {resp:?}");
+    assert_eq!(resp.screen_gen(), Some(g2));
+    assert_eq!(resp.delivery(&tap(50.0, 120.0)), Delivery::NotSent);
+    assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));
+    assert_eq!(p.screen.lock().unwrap().acted.len(), acted_before, "stale post-confirm tap must not execute");
+    task.end(ictl_tasks::End::Completed, "done");
+}
+
+#[tokio::test]
+async fn wait_for_reuses_fresh_element_cache_and_populates_cache_on_fresh_read() {
+    let p = phone("wait-for-cache").await;
+
+    // 1. Fresh read via WaitFor (cache empty) populates g.cache.elements with the unredacted tree.
+    assert!(p.d.inner.lock().await.cache.elements.is_none());
+    let w1 = p
+        .ask(Request::WaitFor { text: "Go".into(), timeout_ms: 0, selector: Default::default() }, CallCtx::default())
+        .await;
+    assert!(matches!(&w1, Response::Text { .. }), "WaitFor(Go, 0ms) must succeed: {w1:?}");
+    assert!(w1.screen_gen().is_some());
+    assert!(p.d.inner.lock().await.cache.elements.is_some(), "WaitFor must populate g.cache.elements on match");
+
+    // 2. Subsequent WaitFor(Go, 0ms) hits the fresh cache without hitting WDA `/source` (delay would make it slow).
+    p.screen.lock().unwrap().source_delay = Duration::from_millis(250);
+    let t0 = Instant::now();
+    let w2 = p
+        .ask(Request::WaitFor { text: "Go".into(), timeout_ms: 0, selector: Default::default() }, CallCtx::default())
+        .await;
+    let elapsed = t0.elapsed();
+    assert!(matches!(&w2, Response::Text { .. }), "{w2:?}");
+    assert!(elapsed < Duration::from_millis(120), "WaitFor should hit fresh cache (0 RTT), took {elapsed:?}");
+
+    // 3. Zero-timeout WaitFor for missing text also resolves directly from fresh cache without RTT.
+    let t1 = Instant::now();
+    let w3 = p
+        .ask(
+            Request::WaitFor { text: "NoSuchLabel".into(), timeout_ms: 0, selector: Default::default() },
+            CallCtx::default(),
+        )
+        .await;
+    let elapsed3 = t1.elapsed();
+    assert!(matches!(&w3, Response::Error { .. }), "missing text must time out: {w3:?}");
+    assert!(elapsed3 < Duration::from_millis(120), "0ms missing WaitFor should hit fresh cache, took {elapsed3:?}");
 }

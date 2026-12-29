@@ -33,7 +33,7 @@ MCP 服务提供 18 个工具，开启[开发者工具](#开发者工具-显式�
 | `iphone_open_url` | 打开链接或 URL Scheme |
 | `iphone_batch` | 一次执行最多 20 步，出错就停。步骤全是坐标点击时，`one_gesture` 把它们放进一个手势里依次点完，适合在同一个键盘上连按。`stop_on_app_change` 在前台 App 意外切换（误点广告、App 闪退）时停下。MCP 客户端取消调用时，剩下的步骤不再执行；没选定设备时，执行中控制的设备变了也会停下报错 |
 
-点击、长按、滑动和输入会在 `structuredContent.delivery` 中明确报告输入的发送状态（使用 `then` 时，界面回读结果另由 `readback` 报告）：
+点击、长按、滑动、输入和 `iphone_batch` 都会在 `structuredContent.delivery` 中明确报告输入的发送状态（使用 `then` / `expect_*` 时，界面回读与断言结果另由 `readback` / `expectation` 报告；批量调用还会附带 `structuredContent.batch` 逐步状态，任何步骤出现 `unknown` 都会强制硬停不再执行后续步骤）。观测类与动作类工具同时透传单调递增的 `structuredContent.screen_gen`，配合动作上的 `expect_screen_gen` 可在屏幕已变化（含审批期间变动）时于预检阶段安全拒绝：
 
 | `delivery` 状态 | 含义 | Agent 建议动作 |
 |---|---|---|
@@ -83,6 +83,10 @@ MCP 服务提供 18 个工具，开启[开发者工具](#开发者工具-显式�
 | `then_filter` | 只列包含这段文字（或这种类型）的元素 |
 | `then_region` | 只返回截图里 `[x, y, width, height]` 这块的放大图，例如游戏棋盘 |
 | `then_settle` | 最多等几秒让界面稳定，默认 1.5，最多 10 |
+| `expect_screen_gen` | 期望执行前匹配的 `screen_gen`（正整数）；屏幕已变则预检拒绝并返回 `stale_screen: true` 与 `delivery: "not_sent"` |
+| `expect_text` | 动作成功后断言屏幕出现该文字（不含输入框内刚输入的文本）；失败时返回 `stage: "readback"` 并保留真实 `delivery` |
+| `expect_disappeared` | 动作成功后断言该文字从完整无遮挡的界面消失；与 `expect_text` 同传时先判消失再判出现，共享 `expect_timeout` |
+| `expect_timeout` | 等待 `expect_text` / `expect_disappeared` 的上限秒数（0~30，默认 3；0 表示单次快照判定） |
 
 结果里会说明等了多久、页面是否可能还在加载、有没有弹窗挡着。不带 `then` 时，如果有系统弹窗挡着也会提醒。
 

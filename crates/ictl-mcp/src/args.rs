@@ -323,6 +323,75 @@ pub fn parse_then(args: &Map<String, Value>) -> Result<ThenOpts, String> {
     Ok(ThenOpts { then, settle_ms: (secs * 1000.0) as u64 })
 }
 
+/// Post-action screen assertions (`expect_text` / `expect_disappeared` + shared `expect_timeout`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectOpts {
+    pub expect_text: Option<String>,
+    pub expect_disappeared: Option<String>,
+    pub timeout_ms: u64,
+}
+
+impl Default for ExpectOpts {
+    fn default() -> Self {
+        Self { expect_text: None, expect_disappeared: None, timeout_ms: EXPECT_TIMEOUT_MS }
+    }
+}
+
+impl ExpectOpts {
+    pub fn is_empty(&self) -> bool {
+        self.expect_text.is_none() && self.expect_disappeared.is_none()
+    }
+}
+
+/// Validates and parses the optional `expect_screen_gen` optimistic concurrency guard (>= 1).
+pub fn parse_expect_screen_gen(args: &Map<String, Value>) -> Result<Option<u64>, String> {
+    let Some(v) = args.get("expect_screen_gen") else {
+        return Ok(None);
+    };
+    let parsed = match v {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    };
+    match parsed {
+        Some(n) if n >= 1 => Ok(Some(n)),
+        _ => Err(ictl_l10n::tr!(
+            "expect_screen_gen 要是大于等于 1 的正整数",
+            "expect_screen_gen must be a positive integer (>= 1)"
+        )
+        .into()),
+    }
+}
+
+fn opt_nonblank_str(args: &Map<String, Value>, k: &str) -> Result<Option<String>, String> {
+    match args.get(k) {
+        None => Ok(None),
+        Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.to_owned())),
+        Some(Value::String(_)) => Err(ictl_l10n::trf!("{k} 不能为空", "{k} must be non-empty")),
+        Some(_) => Err(ictl_l10n::trf!("参数 {k} 要是文字", "parameter {k} must be text")),
+    }
+}
+
+/// Validates and parses post-action `expect_text`, `expect_disappeared`, and `expect_timeout` arguments.
+pub fn parse_expect(args: &Map<String, Value>) -> Result<ExpectOpts, String> {
+    let expect_text = opt_nonblank_str(args, "expect_text")?;
+    let expect_disappeared = opt_nonblank_str(args, "expect_disappeared")?;
+    let secs = match args.get("expect_timeout") {
+        None => EXPECT_TIMEOUT_MS as f64 / 1000.0,
+        Some(v) => number(v).ok_or_else(|| {
+            ictl_l10n::tr!("参数 expect_timeout 要是数字", "parameter expect_timeout must be a number").to_owned()
+        })?,
+    };
+    if !(0.0..=30.0).contains(&secs) {
+        return Err(ictl_l10n::tr!(
+            "expect_timeout 要在 0 到 30 秒之间",
+            "expect_timeout must be between 0 and 30 seconds"
+        )
+        .into());
+    }
+    Ok(ExpectOpts { expect_text, expect_disappeared, timeout_ms: (secs * 1000.0).round() as u64 })
+}
+
 /// Each tool's argument names: the properties of its input schema, the developer tools' and
 /// [`task::CONFIRM_TOOL`]'s included
 pub(crate) static ARG_NAMES: std::sync::LazyLock<std::collections::HashMap<String, Vec<String>>> =
@@ -349,7 +418,16 @@ pub(crate) static ARG_NAMES: std::sync::LazyLock<std::collections::HashMap<Strin
 /// batch's steps (the batch's own then applies). A tool this server doesn't know is left to the call to refuse
 pub fn check_args(tool: &str, args: &Map<String, Value>, extra: &[&str], then: bool) -> Result<(), String> {
     let Some(names) = ARG_NAMES.get(tool) else { return Ok(()) };
-    let then_names = ["then", "then_filter", "then_region", "then_settle"];
+    let then_names = [
+        "then",
+        "then_filter",
+        "then_region",
+        "then_settle",
+        "expect_screen_gen",
+        "expect_text",
+        "expect_disappeared",
+        "expect_timeout",
+    ];
     let takes = |k: &str| (names.iter().any(|n| n == k) && (then || !then_names.contains(&k))) || extra.contains(&k);
     let mut unknown: Vec<&str> = args.keys().map(String::as_str).filter(|k| !takes(k)).collect();
     if unknown.is_empty() {

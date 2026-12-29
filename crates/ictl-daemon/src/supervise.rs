@@ -190,6 +190,7 @@ impl Daemon {
                             close_hid(g).await;
                             self.mjpeg_route.send_modify(|_| {});
                             g.cache.reset();
+                            g.bump_screen_gen();
                         } else {
                             self.forget_device(g).await;
                         }

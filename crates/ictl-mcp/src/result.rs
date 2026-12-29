@@ -100,7 +100,8 @@ pub(crate) fn elements_output_schema() -> Map<String, Value> {
             "matched_count": {"type": "integer", "description": "how many elements matched filter in this read, before limit"},
             "truncated": {"type": "boolean", "description": "matched_count is more than limit: some weren't listed"},
             "incomplete": {"type": "boolean", "description": "the accessibility walk stopped before reading the whole screen"},
-            "incomplete_reason": {"type": "string", "description": "why the accessibility walk was incomplete (element_limit, timeout, depth_limit, unreadable, overlays_incomplete)"}
+            "incomplete_reason": {"type": "string", "description": "why the accessibility walk was incomplete (element_limit, timeout, depth_limit, unreadable, overlays_incomplete)"},
+            "screen_gen": {"type": "integer", "minimum": 1, "description": "daemon screen observation generation at this read; pass as expect_screen_gen on the next action to guard against stale screens"}
         },
         "required": ["elements"]
     });
@@ -124,16 +125,22 @@ pub(crate) fn with_element_data(mut result: CallToolResult, data: Option<protoco
 /// 守护进程响应 → MCP 结果。错误走工具错误（is_error），文字原样给客户端
 pub fn to_result(r: Response) -> CallToolResult {
     match r {
-        Response::Text { text, data, .. } => {
-            with_element_data(CallToolResult::success(vec![ContentBlock::text(text)]), data)
+        Response::Text { text, outcome, data, .. } => {
+            let screen_gen = outcome.as_deref().and_then(|o| o.screen_gen);
+            let mut result = with_element_data(CallToolResult::success(vec![ContentBlock::text(text)]), data);
+            if let Some(sg) = screen_gen {
+                let sc = result.structured_content.get_or_insert_with(|| json!({}));
+                sc["screen_gen"] = json!(sg);
+            }
+            result
         }
-        Response::Image { jpeg_base64, caption, geometry, .. } => {
+        Response::Image { jpeg_base64, caption, geometry, screen_gen, .. } => {
             let mut result = CallToolResult::success(vec![
                 ContentBlock::image(jpeg_base64, "image/jpeg"),
                 ContentBlock::text(caption),
             ]);
             if let Some(g) = geometry {
-                result.structured_content = Some(json!({
+                let mut sc = json!({
                     "type": "screenshot",
                     "width": g.width,
                     "height": g.height,
@@ -141,7 +148,13 @@ pub fn to_result(r: Response) -> CallToolResult {
                     "point_height": g.point_height,
                     "region": g.region,
                     "coordinate_scale": g.coordinate_scale,
-                }));
+                });
+                if let Some(sg) = screen_gen {
+                    sc["screen_gen"] = json!(sg);
+                }
+                result.structured_content = Some(sc);
+            } else if let Some(sg) = screen_gen {
+                result.structured_content = Some(json!({"type": "screenshot", "screen_gen": sg}));
             }
             result
         }
@@ -149,9 +162,17 @@ pub fn to_result(r: Response) -> CallToolResult {
     }
 }
 
-/// Tools that expose delivery of their primary tap, gesture, or text input.
+/// Tools that expose delivery of their primary tap, gesture, text, or batch input.
 pub fn reports_input(name: &str) -> bool {
-    matches!(name, "iphone_tap" | "iphone_tap_element" | "iphone_type_text" | "iphone_swipe" | "iphone_long_press")
+    matches!(
+        name,
+        "iphone_tap"
+            | "iphone_tap_element"
+            | "iphone_type_text"
+            | "iphone_swipe"
+            | "iphone_long_press"
+            | "iphone_batch"
+    )
 }
 
 pub(crate) fn input_error(
@@ -160,8 +181,22 @@ pub(crate) fn input_error(
     delivery: Delivery,
     stage: Option<FailureStage>,
 ) -> CallToolResult {
+    input_error_with(message, name, delivery, stage, false)
+}
+
+pub(crate) fn structured_preflight_error(message: impl Into<String>, name: &str) -> CallToolResult {
+    input_error_with(message, name, Delivery::NotSent, Some(FailureStage::Preflight), true)
+}
+
+fn input_error_with(
+    message: impl Into<String>,
+    name: &str,
+    delivery: Delivery,
+    stage: Option<FailureStage>,
+    force_structured: bool,
+) -> CallToolResult {
     let mut message = message.into();
-    if !reports_input(name) {
+    if !force_structured && !reports_input(name) {
         return to_result(Response::error(message));
     }
     if delivery == Delivery::Unknown {
@@ -171,11 +206,14 @@ pub(crate) fn input_error(
         );
     }
     let mut result = to_result(Response::error(message));
-    result.structured_content =
-        Some(json!({"delivery": delivery, "readback": {"screen": "not_requested", "settle": "not_requested"}}));
+    let mut sc = json!({"delivery": delivery, "readback": {"screen": "not_requested", "settle": "not_requested"}});
     if let Some(stage) = stage {
-        result.structured_content.as_mut().unwrap()["stage"] = json!(stage);
+        sc["stage"] = json!(stage);
     }
+    if name == "iphone_batch" {
+        sc["batch"] = BatchSummary::empty_preflight().to_json();
+    }
+    result.structured_content = Some(sc);
     result
 }
 
@@ -196,9 +234,125 @@ pub(crate) fn add_delivery_hint(message: &mut String, delivery: Delivery) {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ExpectationReport {
+    pub(crate) passed: bool,
+    pub(crate) expect_text: Option<String>,
+    pub(crate) expect_disappeared: Option<String>,
+    pub(crate) reason: Option<String>,
+    pub(crate) skipped: Option<&'static str>,
+}
+
+impl ExpectationReport {
+    pub(crate) fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("passed".into(), json!(self.passed));
+        if let Some(ref t) = self.expect_text {
+            obj.insert("expect_text".into(), json!(t));
+        }
+        if let Some(ref d) = self.expect_disappeared {
+            obj.insert("expect_disappeared".into(), json!(d));
+        }
+        if let Some(ref r) = self.reason {
+            obj.insert("reason".into(), json!(r));
+        }
+        if let Some(s) = self.skipped {
+            obj.insert("skipped".into(), json!(s));
+        }
+        Value::Object(obj)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BatchStepReport {
+    pub(crate) step: usize,
+    pub(crate) tool: String,
+    pub(crate) status: &'static str,
+    pub(crate) delivery: Delivery,
+    pub(crate) screen_gen: Option<u64>,
+}
+
+impl BatchStepReport {
+    pub(crate) fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("step".into(), json!(self.step));
+        obj.insert("tool".into(), json!(self.tool));
+        obj.insert("status".into(), json!(self.status));
+        obj.insert("delivery".into(), json!(self.delivery));
+        if let Some(sg) = self.screen_gen {
+            obj.insert("screen_gen".into(), json!(sg));
+        }
+        Value::Object(obj)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BatchSummary {
+    pub(crate) total_steps: usize,
+    pub(crate) completed_steps: usize,
+    pub(crate) skipped_steps: usize,
+    pub(crate) failed_step: Option<usize>,
+    pub(crate) stopped_reason: Option<&'static str>,
+    pub(crate) one_gesture: bool,
+    pub(crate) steps: Vec<BatchStepReport>,
+}
+
+impl BatchSummary {
+    pub(crate) fn empty_preflight() -> Self {
+        Self {
+            total_steps: 0,
+            completed_steps: 0,
+            skipped_steps: 0,
+            failed_step: None,
+            stopped_reason: None,
+            one_gesture: false,
+            steps: Vec::new(),
+        }
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("total_steps".into(), json!(self.total_steps));
+        obj.insert("completed_steps".into(), json!(self.completed_steps));
+        obj.insert("skipped_steps".into(), json!(self.skipped_steps));
+        if let Some(fs) = self.failed_step {
+            obj.insert("failed_step".into(), json!(fs));
+        }
+        if let Some(sr) = self.stopped_reason {
+            obj.insert("stopped_reason".into(), json!(sr));
+        }
+        if self.one_gesture {
+            obj.insert("one_gesture".into(), json!(true));
+        }
+        obj.insert("steps".into(), Value::Array(self.steps.iter().map(BatchStepReport::to_json).collect()));
+        Value::Object(obj)
+    }
+}
+
 pub(crate) struct InputResult {
     pub(crate) delivery: Delivery,
     pub(crate) stage: Option<FailureStage>,
     pub(crate) field: Option<&'static str>,
     pub(crate) paste_prompt_unconfirmed: bool,
+    pub(crate) stale_screen: bool,
+    pub(crate) expected_screen_gen: Option<u64>,
+    pub(crate) screen_gen: Option<u64>,
+    pub(crate) expectation: Option<ExpectationReport>,
+    pub(crate) batch: Option<BatchSummary>,
+}
+
+impl InputResult {
+    pub(crate) fn stale(current_screen_gen: Option<u64>, expected_screen_gen: Option<u64>) -> Self {
+        Self {
+            delivery: Delivery::NotSent,
+            stage: Some(FailureStage::Preflight),
+            field: None,
+            paste_prompt_unconfirmed: false,
+            stale_screen: true,
+            expected_screen_gen,
+            screen_gen: current_screen_gen,
+            expectation: None,
+            batch: None,
+        }
+    }
 }

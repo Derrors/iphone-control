@@ -33,7 +33,7 @@ With [auto-unlock](./auto-unlock) on, `iphone_screenshot`, `iphone_list_elements
 | `iphone_open_url` | Open a link or URL scheme |
 | `iphone_batch` | Run up to 20 steps in one call, stopping at the first error. When every step is a coordinate tap, `one_gesture` taps them in turn within one gesture, for pressing keys on one keyboard. `stop_on_app_change` stops it when another app unexpectedly comes to the front (a tapped ad, a crash). If the MCP client cancels the call, the remaining steps don't run; with no device selected, it also stops with an error if the controlled device changes |
 
-Taps, long presses, swipes and text input report the delivery status of the requested input in `structuredContent.delivery` (when using `then`, check `readback` separately):
+Taps, long presses, swipes, text input and `iphone_batch` report the delivery status of the requested input in `structuredContent.delivery` (when using `then` or `expect_*`, screen readback and assertion outcomes are reported in `readback` / `expectation`; batches also report per-step progress in `structuredContent.batch` and hard-stop on any `unknown` step). Screen observations and action tools also return a monotonic `structuredContent.screen_gen`; passing it as `expect_screen_gen` rejects stale actions at preflight (`stale_screen: true`, `delivery: "not_sent"`):
 
 | `delivery` value | Meaning | What the agent should do |
 |---|---|---|
@@ -83,6 +83,10 @@ The tools under *Acting* (except `iphone_scroll_collect`, which returns its coll
 | `then_filter` | Only elements containing this text (or of this type) |
 | `then_region` | Only an enlarged `[x, y, width, height]` region of the screenshot, e.g. a game board |
 | `then_settle` | How long to wait for the screen to settle, in seconds (default 1.5, max 10) |
+| `expect_screen_gen` | Positive integer `screen_gen` expected before dispatch; mismatches fail closed at preflight (`stale_screen: true`, `delivery: "not_sent"`) |
+| `expect_text` | Post-action assertion that this text appears on screen (excluding editable field values); fails with `stage: "readback"` while keeping real `delivery` |
+| `expect_disappeared` | Post-action assertion that this text disappears from a complete, uncovered screen; checked before `expect_text` within the shared `expect_timeout` |
+| `expect_timeout` | Timeout in seconds for `expect_text` / `expect_disappeared` (0 to 30, default 3; 0 checks a single snapshot) |
 
 The result says how long it waited, whether the page is probably still loading, and whether a dialog is in the way. Even without `then`, it warns when a system alert covers the screen.
 

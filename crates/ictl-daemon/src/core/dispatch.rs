@@ -294,8 +294,9 @@ impl Daemon {
         timing: &mut ictl_tasks::StepTimingDelta,
     ) -> Result<(VerifiedAdmission, bool, Duration), Response> {
         use ictl_tasks::{GateStep, ScopeGate};
-        let CallCtx { task_step, expect_endpoint, expect_app, gone, .. } = ctx;
-        let (step, endpoint, expected) = (*task_step, expect_endpoint.as_deref(), expect_app.as_deref());
+        let CallCtx { task_step, expect_endpoint, expect_app, expect_screen_gen, gone, .. } = ctx;
+        let (step, endpoint, expected, expected_screen_gen) =
+            (*task_step, expect_endpoint.as_deref(), expect_app.as_deref(), *expect_screen_gen);
         let mut standalone_confirm_dur = Duration::ZERO;
         let mut account_confirm = |res: Result<(ictl_tasks::TaskPermit, bool), Response>, dt: Duration| {
             match &res {
@@ -322,6 +323,13 @@ impl Daemon {
             GateStep::Confirm(gate) => {
                 let (permit, asked) = match gate {
                     ScopeGate::Always(g) | ScopeGate::AlwaysWhenScoped(g) => {
+                        if expected_screen_gen.is_some() {
+                            let t_lock = Instant::now();
+                            let inner_res = self.lock_counted(gone, endpoint).await;
+                            timing.lock_wait = timing.lock_wait.saturating_add(t_lock.elapsed());
+                            let inner = inner_res?;
+                            check_screen_gen(&inner, expected_screen_gen)?;
+                        }
                         let t = Instant::now();
                         let res = g.confirm(step, gone).await;
                         account_confirm(res, t.elapsed())?
@@ -332,6 +340,7 @@ impl Daemon {
                             let inner_res = self.lock_counted(gone, endpoint).await;
                             timing.lock_wait = timing.lock_wait.saturating_add(t_lock.elapsed());
                             let mut inner = inner_res?;
+                            check_screen_gen(&inner, expected_screen_gen)?;
                             let t_obs = Instant::now();
                             let check_res = self.check_expected_app(&mut inner, expected).await;
                             let resolved = match check_res {
@@ -351,6 +360,7 @@ impl Daemon {
                             let inner_res = self.lock_counted(gone, endpoint).await;
                             timing.lock_wait = timing.lock_wait.saturating_add(t_lock.elapsed());
                             let mut inner = inner_res?;
+                            check_screen_gen(&inner, expected_screen_gen)?;
                             let t_obs = Instant::now();
                             let resolved = match self.check_expected_app(&mut inner, expected).await {
                                 Ok(()) => self.resolve_app(&mut inner, g.app()).await.map_err(Response::error),
@@ -369,6 +379,7 @@ impl Daemon {
                             let inner_res = self.lock_counted(gone, endpoint).await;
                             timing.lock_wait = timing.lock_wait.saturating_add(t_lock.elapsed());
                             let mut inner = inner_res?;
+                            check_screen_gen(&inner, expected_screen_gen)?;
                             let t_obs = Instant::now();
                             let front_res = self.front_app(&mut inner).await;
                             timing.observe = timing.observe.saturating_add(t_obs.elapsed());
@@ -685,6 +696,7 @@ impl Daemon {
         long: Option<crate::admission::Long>,
     ) -> Result<(Device, Option<crate::protocol::ResponseDevice>, crate::admission::Pass), Response> {
         self.check_attachment(req, g, received_gen, ctx.expect_endpoint.as_deref())?;
+        check_screen_gen(g, ctx.expect_screen_gen)?;
         if let Err(r) = admit(req, queued_at, ctx, g.conn.device().map(|d| d.udid.as_str())) {
             return Err(r.with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
@@ -908,8 +920,14 @@ impl Daemon {
                 // Release the admission pass before potentially waiting on interactive user confirmation.
                 drop(pass);
                 match result {
-                    Ok(v) => return text(Ok(v)).with_device(resp_dev),
-                    Err(crate::web::EvalError::Failed(e)) => return text(Err(e)).with_device(resp_dev),
+                    Ok(v) => {
+                        let sg = self.inner.lock().await.bump_screen_gen();
+                        return text(Ok(v)).with_device(resp_dev).with_screen_gen(sg);
+                    }
+                    Err(crate::web::EvalError::Failed(e)) => {
+                        let _ = self.inner.lock().await.bump_screen_gen();
+                        return text(Err(e)).with_device(resp_dev);
+                    }
                     Err(crate::web::EvalError::Refused(r)) => {
                         return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
                     }
@@ -1004,7 +1022,13 @@ impl Daemon {
                         |device, _resp_dev, pass| async move {
                             // install_app clears the app lists itself once installed
                             let r = self.install_app(&device, &pass, &path).await;
-                            (device, pass, text(r))
+                            let mut resp = text(r);
+                            if !matches!(resp, Response::Error { failure: Some(f), .. } if f.delivery == Delivery::NotSent)
+                            {
+                                let sg = self.inner.lock().await.bump_screen_gen();
+                                resp = resp.with_screen_gen(sg);
+                            }
+                            (device, pass, resp)
                         },
                     )
                     .await;
@@ -1281,9 +1305,11 @@ impl Daemon {
                         g.dev.invalidate_apps();
                         g.cache.reset();
                     }
+                    let sg = g.bump_screen_gen();
                     drop(g);
                     self.record_action();
-                    return text(r.map(|()| ictl_l10n::trf!("已卸载 {bid}", "Uninstalled {bid}")).map_err(Into::into));
+                    return text(r.map(|()| ictl_l10n::trf!("已卸载 {bid}", "Uninstalled {bid}")).map_err(Into::into))
+                        .with_screen_gen(sg);
                 }
                 _ => unreachable!("lane"),
             },
@@ -1343,6 +1369,9 @@ impl Daemon {
                 && let Err(e) = self.gate.check_open()
             {
                 return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
+            }
+            if let Err(r) = check_screen_gen(g, ctx.expect_screen_gen) {
+                return r;
             }
             let t_scope = Instant::now();
             let scope_res = self.scope_recheck(g, &req, admission).await;
@@ -1675,7 +1704,22 @@ impl Daemon {
                     g.cache.screenshot = None;
                     self.record_action();
                 }
-                r
+                let did_mutate = acted
+                    && r.delivery(&req) != Delivery::NotSent
+                    && !matches!(
+                        &r,
+                        Response::Text { data: Some(crate::protocol::Data::ScrollCollection { scrolls: 0, .. }), .. }
+                    );
+                if did_mutate {
+                    g.bump_screen_gen();
+                }
+                if attaches_screen_gen(&req)
+                    && !matches!(&r, Response::Text { data: Some(crate::protocol::Data::Busy), .. })
+                {
+                    r.with_screen_gen(g.screen_gen)
+                } else {
+                    r
+                }
             };
             break (response, g_guard, invalidates, observation);
         };
@@ -2087,6 +2131,43 @@ pub(crate) fn checks_endpoint(req: &Request) -> bool {
         )
 }
 
+/// Requests that verify `expect_screen_gen` under `Inner` before executing.
+pub(crate) fn checks_screen_gen(req: &Request) -> bool {
+    checks_endpoint(req) || matches!(lane(req), Lane::Web | Lane::Install | Lane::Apart)
+}
+
+fn check_screen_gen(g: &Inner, expect: Option<u64>) -> Result<(), Response> {
+    if let Some(want) = expect
+        && g.screen_gen != want
+    {
+        let cur = g.screen_gen;
+        return Err(Response::error(ictl_l10n::trf!(
+            "界面已变化（当前 screen_gen={cur}，预期 {want}），操作未发送，请先重新查看屏幕再试",
+            "Screen changed (current screen_gen={cur}, expected {want}); action was not sent, inspect the screen again first"
+        ))
+        .with_stale_screen(cur));
+    }
+    Ok(())
+}
+
+/// Requests whose normal reply carries the daemon's current `screen_gen`.
+fn attaches_screen_gen(req: &Request) -> bool {
+    req.is_device_action()
+        || matches!(
+            req,
+            Request::Screenshot { .. }
+                | Request::ListElements { .. }
+                | Request::ElementAt { .. }
+                | Request::ScrollCollect(_)
+                | Request::Status
+                | Request::Settle { .. }
+                | Request::WaitFor { .. }
+                | Request::WaitForDisappearance { .. }
+                | Request::AlertCheck
+                | Request::ForegroundApp { .. }
+        )
+}
+
 impl Daemon {
     /// A queued input belongs to the attachment generation on which it arrived.
     pub(super) fn check_attachment(
@@ -2146,8 +2227,8 @@ pub(super) fn with_unlock_note(r: Response, unlocked: Option<Duration>) -> Respo
     };
     match r {
         Response::Text { text, outcome, data, device } => Response::Text { text: add(text), outcome, data, device },
-        Response::Image { jpeg_base64, caption, geometry, device } => {
-            Response::Image { jpeg_base64, caption: add(caption), geometry, device }
+        Response::Image { jpeg_base64, caption, geometry, device, screen_gen } => {
+            Response::Image { jpeg_base64, caption: add(caption), geometry, device, screen_gen }
         }
         Response::Error { message, retry_as_gesture, failure } => {
             Response::Error { message: add(message), retry_as_gesture, failure }

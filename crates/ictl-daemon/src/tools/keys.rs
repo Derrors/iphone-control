@@ -151,6 +151,7 @@ impl Daemon {
         g.dev.last_lock = Some(Instant::now());
         g.cache.unlocked_at = None;
         g.cache.last_tap = None;
+        g.bump_screen_gen();
         Ok(ictl_l10n::tr!("已锁屏", "Locked").into())
     }
 }

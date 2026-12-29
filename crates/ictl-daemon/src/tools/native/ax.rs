@@ -1032,6 +1032,28 @@ impl Daemon {
         let t0 = Instant::now();
         let sel = ui_selector(text, selector);
         let desc = describe_selector(text, selector);
+        // For `appeared` (`!disappeared`), check a fresh complete cached tree (e.g. just populated by `settle`) before
+        // taking another AX snapshot. Never skip `ax_snapshot` for `disappeared`, since `native_cover` needs the live
+        // snapshot and rendered XML to prevent false positives on lock/cover screens.
+        const WAIT_CACHE_MAX_AGE: Duration = Duration::from_millis(500);
+        if !disappeared
+            && let Some((at, cached)) = g.cache.elements.as_ref()
+            && at.elapsed() <= WAIT_CACHE_MAX_AGE
+            && !cached.incomplete
+        {
+            let match_tree = if privacy_active { cached.redacted_for_output() } else { cached.clone() };
+            if let Some(result) = super::observe::wait_match(&match_tree, sel, &desc, false, t0.elapsed()) {
+                return Ok(result);
+            }
+            if timeout.is_zero() {
+                return Err(super::observe::wait_timeout(
+                    &desc,
+                    !selector.is_empty(),
+                    timeout,
+                    Waited::after(&match_tree, sel, false),
+                ));
+            }
+        }
         // lockdown's last answer, and when (None: it failed)
         let mut lock: Option<(Instant, Option<bool>)> = None;
         loop {
@@ -1041,7 +1063,11 @@ impl Daemon {
             apply_ax_completeness(&mut raw_tree, &screen);
             let match_tree = if privacy_active { raw_tree.redacted_for_output() } else { raw_tree.clone() };
             let why = match super::observe::wait_match(&match_tree, sel, &desc, disappeared, t0.elapsed()) {
-                Some(result) if !disappeared => return Ok(result),
+                Some(result) if !disappeared => {
+                    g.cache.seen.saw_tree(&raw_tree);
+                    g.cache.elements = Some((Instant::now(), raw_tree));
+                    return Ok(result);
+                }
                 Some(result) => {
                     // the read first (costs nothing more), then lockdown: it says locked before the read shows the
                     // lock screen, but only on a phone with a passcode, so it can't be the only check. Asked at most
@@ -1063,7 +1089,11 @@ impl Daemon {
                     };
                     match (cover, locked) {
                         (_, Some(true)) => return Err(super::observe::wait_locked()),
-                        (Cover::None, Some(false)) => return Ok(result),
+                        (Cover::None, Some(false)) => {
+                            g.cache.seen.saw_tree(&raw_tree);
+                            g.cache.elements = Some((Instant::now(), raw_tree));
+                            return Ok(result);
+                        }
                         _ => Waited::Covered,
                     }
                 }

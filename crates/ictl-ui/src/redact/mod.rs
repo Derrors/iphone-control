@@ -159,12 +159,19 @@ fn redact_api_keys(input: &str) -> (String, usize) {
     (out, count)
 }
 
+fn is_kv_bare_stop(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b'}' | b']' | b')' | b'\\')
+}
+
 fn is_kv_sentinel(val: &str) -> bool {
     let trimmed = val.trim();
     if trimmed.is_empty() || trimmed == OTP_PLACEHOLDER {
         return true;
     }
-    if trimmed.starts_with('<') && trimmed.ends_with('>') {
+    if let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
+        && !inner.is_empty()
+        && !inner.contains(['<', '>'])
+    {
         return true;
     }
     if trimmed.chars().all(|c| c == '•' || c == '*') {
@@ -234,23 +241,30 @@ fn scan_kv_value(rest: &str) -> Option<(usize, usize, usize)> {
         }
         return None;
     }
-    // 4. Placeholder token like `<set (12 chars)>`, `<redacted>`, or `[OTP_REDACTED]`
+    // 4. Placeholder token like `<set (12 chars)>`, `<redacted>`, or `[OTP_REDACTED]`, only when cleanly terminated
+    //    (followed by EOF, whitespace, or a structural delimiter) so `token=<abc>real_secret` falls through to branch 5.
     if rest.starts_with(OTP_PLACEHOLDER) {
-        return Some((0, OTP_PLACEHOLDER.len(), OTP_PLACEHOLDER.len()));
+        let end = OTP_PLACEHOLDER.len();
+        if bytes.get(end).is_none_or(|&b| is_kv_bare_stop(b)) {
+            return Some((0, end, end));
+        }
+        let mut i = end;
+        while i < bytes.len() && !is_kv_bare_stop(bytes[i]) {
+            i += 1;
+        }
+        return Some((0, i, i));
     }
     if bytes[0] == b'<'
         && let Some(close) = rest.find('>')
-        && !rest[..close].contains('\n')
+        && close > 1
+        && !rest[1..close].contains(['\n', '\r', '<', '>'])
+        && bytes.get(close + 1).is_none_or(|&b| is_kv_bare_stop(b))
     {
         return Some((0, close + 1, close + 1));
     }
     // 5. Bare value up to whitespace or structural delimiter.
     let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b'}' | b']' | b')' | b'\\') {
-            break;
-        }
+    while i < bytes.len() && !is_kv_bare_stop(bytes[i]) {
         i += 1;
     }
     if i == 0 { None } else { Some((0, i, i)) }
@@ -369,5 +383,48 @@ email alice@example.com path /Users/alice/.config/iphone-control/env"
         let (out, count) = redact_diagnostics(safe);
         assert_eq!(count, 0, "safe input must not trigger redactions:\n{out}");
         assert_eq!(out, safe);
+    }
+
+    /// Kills mutation M04 (`is_hex64_boundary`) and verifies `<...>` / `[OTP_REDACTED]` KV sentinel bypass hardening.
+    #[test]
+    fn redact_diagnostics_enforces_hex64_and_kv_sentinel_boundaries() {
+        let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // 1. 65-char hex and alphanumeric-adjacent 64-hex MUST NOT be partially replaced.
+        for untouched in [format!("{hex64}a"), format!("abc{hex64}"), format!("{hex64}z"), format!("x{hex64}y")] {
+            let (out, count) = redact_diagnostics(&untouched);
+            assert_eq!(count, 0, "non-boundary 64-hex must stay intact: {untouched} -> {out}");
+            assert_eq!(out, untouched);
+        }
+
+        // Exact 64-hex delimited by punctuation IS redacted cleanly.
+        let delimited = format!("id={hex64}, ok");
+        let (out, count) = redact_diagnostics(&delimited);
+        assert_eq!(out, "id=<token>, ok");
+        assert_eq!(count, 1);
+
+        // 2. Angle-bracket / OTP-placeholder KV sentinel bypasses MUST be redacted in full.
+        let bypasses = concat!(
+            "password=\"<x>real_secret<y>\"\n",
+            "token=<abc>real_secret\n",
+            "token=<x>real_secret<y>\n",
+            "secret=<<nested_secret>>\n",
+            "passcode=[OTP_REDACTED]real_secret\n",
+            "safe_keep token=<redacted>, secret=<set (12 chars)>\n",
+        );
+        let (clean, c) = redact_diagnostics(bypasses);
+        assert_eq!(c, 5, "expected all 5 bypass payloads redacted:\n{clean}");
+        assert!(!clean.contains("real_secret"), "{clean}");
+        assert!(!clean.contains("nested_secret"), "{clean}");
+        assert!(clean.contains("password=\"<redacted>\"\n"), "{clean}");
+        assert!(clean.contains("token=<redacted>\n"), "{clean}");
+        assert!(clean.contains("secret=<redacted>\n"), "{clean}");
+        assert!(clean.contains("passcode=<redacted>\n"), "{clean}");
+        assert!(clean.contains("safe_keep token=<redacted>, secret=<set (12 chars)>"), "{clean}");
+
+        // Second pass remains strictly idempotent (`count == 0`).
+        let (clean2, c2) = redact_diagnostics(&clean);
+        assert_eq!(c2, 0, "second pass must perform zero redactions:\n{clean2}");
+        assert_eq!(clean2, clean);
     }
 }

@@ -167,9 +167,11 @@ impl Daemon {
         one_shot_approved_bundle: Option<&str>,
     ) -> crate::error::Result<(String, AppLogsData)> {
         let device = g.conn.device().cloned().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
-        // Ensure installed app executables are populated when privacy filtering is active so protected third-party
-        // apps (1Password, banks, etc.) are filtered out by executable name in addition to built-in core processes.
-        if privacy_active && self.cfg.privacy_policy.enabled {
+        let running = g.dev.log_capture.as_ref().is_some_and(|c| c.udid == device.udid && !c.task.is_finished());
+        // Ensure installed app executables are populated when privacy filtering is active OR when starting a fresh
+        // capture under an enabled privacy policy (even if started by a watched viewer), so early background ring
+        // evictions classify third-party protected apps accurately before any restricted caller queries.
+        if (privacy_active || !running) && self.cfg.privacy_policy.enabled {
             let _ = self.list_apps(g, false).await;
             let _ = self.list_apps(g, true).await;
         }
@@ -180,7 +182,6 @@ impl Daemon {
             ProtectedProcesses::default()
         };
 
-        let running = g.dev.log_capture.as_ref().is_some_and(|c| c.udid == device.udid && !c.task.is_finished());
         if !running {
             let mut stream = device.log_stream().await?;
             let buf = Arc::new(Mutex::new(Buffer::default()));
@@ -400,11 +401,11 @@ impl Daemon {
                     formatted_lines.len()
                 )
             } else {
+                let secs = since.as_secs();
+                let matched = formatted_lines.len();
                 ictl_l10n::trf!(
-                    "序号 > {effective_after} 且最近 {} 秒内 {} 行匹配({meta}):",
-                    "{} lines match after seq {effective_after} in the last {} s ({meta}):",
-                    since.as_secs(),
-                    formatted_lines.len()
+                    "序号 > {effective_after} 且最近 {secs} 秒内 {matched} 行匹配({meta}):",
+                    "{matched} lines match after seq {effective_after} in the last {secs} s ({meta}):"
                 )
             }
         } else if since.is_zero() {
@@ -1731,6 +1732,123 @@ mod tests {
                 assert!(!po.cursor_reset, "{po:?}");
                 assert_eq!(po.dropped, 1, "exactly 1 unprotected entry (seq 8) was evicted after cursor 2: {po:?}");
                 assert_eq!(po.cursor, 2);
+            })
+            .await;
+    }
+
+    /// Kills mutation M20 (`cursor` stays at last hit when `more == true` across interleaved non-matching logs) and
+    /// verifies bilingual (`En` / `Zh`) `after_seq + since > 0` header parameter ordering.
+    #[tokio::test]
+    async fn app_logs_cursor_filtered_more_stays_at_last_hit_and_formats_bilingual_header() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let d = crate::core::tests::test_daemon("app-logs-cursor-m20");
+                let udid = "00008020-0033445566778899";
+                let keep_alive = tokio::spawn(std::future::pending::<()>());
+                let now = Instant::now();
+                {
+                    let mut g = d.inner.lock().await;
+                    let ep = ictl_device::Endpoint {
+                        udid: udid.into(),
+                        device_id: 23,
+                        link: ictl_device::Link::Usb,
+                        network_address: None,
+                    };
+                    g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+                    g.conn.state = crate::protocol::DeviceState::Ready;
+                    // Interleaved visible entries: hit(1), other(2), hit(3).
+                    let entries = vec![
+                        (now, entry("Safari", LogLevel::Notice, "hit-alpha")),
+                        (now, entry("Safari", LogLevel::Notice, "other-noise")),
+                        (now, entry("Safari", LogLevel::Notice, "hit-beta")),
+                    ];
+                    g.dev.log_capture = Some(Capture::for_test_entries_with(
+                        udid,
+                        entries,
+                        &d.next_log_seq,
+                        10,
+                        ProtectedProcesses::default(),
+                        keep_alive,
+                    ));
+                }
+
+                // 1. M20: `grep: "hit", limit: 1` sees hit(1), scans other(2), hits hit(3) -> `more = true` and
+                //    `cursor` MUST stay at 1 (last returned hit), NOT jump to `highest_visible_scanned` (2).
+                let r1 = d
+                    .handle(
+                        crate::protocol::Request::AppLogs {
+                            process: String::new(),
+                            grep: "hit".into(),
+                            since_secs: 0,
+                            limit: 1,
+                            errors_only: false,
+                            after_seq: Some(0),
+                        },
+                        Instant::now(),
+                        crate::core::CallCtx::default(),
+                    )
+                    .await;
+                let crate::protocol::Response::Text { data: Some(crate::protocol::Data::AppLogs(p1)), .. } = r1 else {
+                    panic!("{r1:?}");
+                };
+                assert!(p1.more, "expected more=true with 2 matching hits and limit=1: {p1:?}");
+                assert_eq!(p1.cursor, 1, "cursor must stay at last returned hit (1), not non-matching seq 2: {p1:?}");
+                assert_eq!(p1.lines.iter().map(|l| l.seq).collect::<Vec<_>>(), vec![1]);
+
+                // Follow-up without `grep` from `p1.cursor` still yields seq 2 and seq 3 (no skipped entries).
+                let r_all = d
+                    .handle(
+                        crate::protocol::Request::AppLogs {
+                            process: String::new(),
+                            grep: String::new(),
+                            since_secs: 0,
+                            limit: 10,
+                            errors_only: false,
+                            after_seq: Some(p1.cursor),
+                        },
+                        Instant::now(),
+                        crate::core::CallCtx::default(),
+                    )
+                    .await;
+                let crate::protocol::Response::Text { data: Some(crate::protocol::Data::AppLogs(p_all)), .. } = r_all
+                else {
+                    panic!("{r_all:?}");
+                };
+                assert_eq!(p_all.lines.iter().map(|l| l.seq).collect::<Vec<_>>(), vec![2, 3]);
+                assert_eq!(p_all.cursor, 3);
+                assert!(!p_all.more);
+
+                // 2. Bilingual `after_seq + since > 0` header: 2 lines matching in last 30 s must NOT swap count/secs.
+                let req_windowed = crate::protocol::Request::AppLogs {
+                    process: String::new(),
+                    grep: "hit".into(),
+                    since_secs: 30,
+                    limit: 10,
+                    errors_only: false,
+                    after_seq: Some(0),
+                };
+                let r_en = ictl_l10n::scope(
+                    ictl_l10n::Lang::En,
+                    d.handle(req_windowed.clone(), Instant::now(), crate::core::CallCtx::default()),
+                )
+                .await;
+                let crate::protocol::Response::Text { text: t_en, .. } = r_en else { panic!("{r_en:?}") };
+                assert!(
+                    t_en.starts_with("2 lines match after seq 0 in the last 30 s (cursor=3):"),
+                    "English after_seq+since header swapped or malformed: {t_en}"
+                );
+
+                let r_zh = ictl_l10n::scope(
+                    ictl_l10n::Lang::Zh,
+                    d.handle(req_windowed, Instant::now(), crate::core::CallCtx::default()),
+                )
+                .await;
+                let crate::protocol::Response::Text { text: t_zh, .. } = r_zh else { panic!("{r_zh:?}") };
+                assert!(
+                    t_zh.starts_with("序号 > 0 且最近 30 秒内 2 行匹配(cursor=3):"),
+                    "Chinese after_seq+since header malformed: {t_zh}"
+                );
             })
             .await;
     }

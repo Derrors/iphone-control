@@ -262,8 +262,10 @@ async fn collect_bundle(sources: &Sources) -> (Vec<(String, Vec<u8>)>, Manifest)
     let doctor_redactions = report.redact_with_counted(redact_diagnostics);
     let doctor_json = serde_json::to_vec_pretty(&report).unwrap_or_default();
     push_file("doctor.json", doctor_json, false, doctor_redactions);
+    // `doctor.txt` renders the already-redacted `report`, so record only any additional text-pass redactions to avoid
+    // double-counting `doctor_redactions` in the manifest/CLI summary total.
     let (doctor_txt, txt_extra_redactions) = redact_diagnostics(&report.render_text());
-    push_file("doctor.txt", doctor_txt.into_bytes(), false, doctor_redactions + txt_extra_redactions);
+    push_file("doctor.txt", doctor_txt.into_bytes(), false, txt_extra_redactions);
 
     // 2. Online daemon snapshot (`status.json`) and task summary (`tasks_summary.json`).
     if daemon_reachable {
@@ -446,6 +448,7 @@ fn summarize_tasks(list: &[TaskInfo]) -> (TasksSummary, usize) {
     }
     let recent = list
         .iter()
+        .rev()
         .take(20)
         .map(|t| {
             let (owner, n) = redact_diagnostics(&t.owner);
@@ -1114,5 +1117,39 @@ mod tests {
         assert_eq!(tasks_val["by_state"]["completed"], 1);
         assert_eq!(tasks_val["recent"][0]["id"], "task-1");
         assert_eq!(tasks_val["recent"][0]["steps"], 4);
+
+        // `doctor.txt` must not double-count `doctor.json` redactions in manifest totals.
+        let doc_json_meta = manifest.files.iter().find(|f| f.path == "doctor.json").unwrap();
+        let doc_txt_meta = manifest.files.iter().find(|f| f.path == "doctor.txt").unwrap();
+        assert_eq!(doc_json_meta.redactions, 2, "device.udid + check.message redacted once");
+        assert_eq!(doc_txt_meta.redactions, 0, "doctor.txt renders already-redacted report without double-counting");
+    }
+
+    #[test]
+    fn summarize_tasks_keeps_newest_20_tasks_in_reverse_order() {
+        // `Request::TaskList` returns oldest first, newest last.
+        let list: Vec<TaskInfo> = (1..=25)
+            .map(|i| TaskInfo {
+                id: format!("task-{i:02}"),
+                title: format!("secret title {i}"),
+                owner: "claude".into(),
+                udid: "00008130-001A2B3C4D5E6F78".into(),
+                state: if i % 2 == 0 { "completed".into() } else { "failed".into() },
+                started: 1_700_000_000_000 + i * 1000,
+                ended: Some(1_700_000_000_500 + i * 1000),
+                steps: i,
+                apps: vec!["com.example.secret".into()],
+            })
+            .collect();
+
+        let (summary, redactions) = summarize_tasks(&list);
+        assert_eq!(redactions, 0);
+        assert_eq!(summary.total, 25);
+        assert_eq!(summary.by_state.get("completed"), Some(&12));
+        assert_eq!(summary.by_state.get("failed"), Some(&13));
+        assert_eq!(summary.recent.len(), 20);
+        assert_eq!(summary.recent[0].id, "task-25", "newest task must appear first");
+        assert_eq!(summary.recent[19].id, "task-06", "must keep newest 20 tasks and drop oldest 5");
+        assert!(!summary.recent.iter().any(|t| t.id == "task-01" || t.id == "task-05"));
     }
 }

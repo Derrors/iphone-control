@@ -2884,4 +2884,3 @@ async fn step_timings_accumulate_clamp_deduplicate_nested_confirm_and_clean_up()
     assert_eq!(stopped.status, "stopped");
     assert_eq!(stopped.timings_ms.expect("stopped step timings_ms").lock_wait, 12);
 }
-

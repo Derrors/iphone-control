@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
 use ictl_protocol::{StepTimingsMs, TaskEvent, TaskInfo};
@@ -263,7 +263,9 @@ impl TaskReplayReport {
 
         loop {
             buf.clear();
-            let n = reader.read_until(b'\n', &mut buf)?;
+            let remaining = MAX_REPLAY_BYTES.saturating_sub(total_bytes);
+            let budget = (remaining as u64).saturating_add(1);
+            let n = (&mut reader).take(budget).read_until(b'\n', &mut buf)?;
             if n == 0 {
                 break;
             }
@@ -302,7 +304,8 @@ impl TaskReplayReport {
     /// Loads and parses a JSONL task log from disk.
     pub fn from_jsonl_file(path: &Path) -> Result<Self, ReplayError> {
         let file = File::open(path)?;
-        Self::from_jsonl_reader(BufReader::new(file))
+        let cap = (MAX_REPLAY_BYTES as u64).saturating_add(1);
+        Self::from_jsonl_reader(BufReader::new(file.take(cap)))
     }
 
     /// Recursively applies `redact_fn` to every human/device/argument text field in this report.
@@ -382,12 +385,7 @@ impl TaskReplayReport {
         } else {
             self.task.apps.join(", ")
         };
-        out.push_str(&ictl_l10n::trf!(
-            "任务 {}  [{}]\n",
-            "Task {}  [{}]\n",
-            self.task.id,
-            self.task.state
-        ));
+        out.push_str(&ictl_l10n::trf!("任务 {}  [{}]\n", "Task {}  [{}]\n", self.task.id, self.task.state));
         out.push_str(&ictl_l10n::trf!("  标题: {}\n", "  Title: {}\n", self.task.title));
         out.push_str(&ictl_l10n::trf!(
             "  发起方: {}  |  墙钟耗时: {}  |  范围: {}\n",
@@ -482,10 +480,7 @@ impl TaskReplayReport {
                     ));
                 }
                 TimelineItem::State { state } if state != "running" => {
-                    out.push_str(&ictl_l10n::trf!(
-                        "    · 状态切换 -> {state}\n",
-                        "    · State -> {state}\n"
-                    ));
+                    out.push_str(&ictl_l10n::trf!("    · 状态切换 -> {state}\n", "    · State -> {state}\n"));
                 }
                 TimelineItem::Control { action, by, step, approve } => {
                     let actor = by.as_deref().unwrap_or("user");
@@ -539,7 +534,10 @@ impl TaskReplayReport {
         // 6-stage percentile table
         let p = &st.percentiles;
         out.push('\n');
-        out.push_str(&format!("{:<10} | {:>5} | {:>9} | {:>8} | {:>8} | {:>8}\n", "Stage", "Count", "Sum", "P50", "P90", "Max"));
+        out.push_str(&format!(
+            "{:<10} | {:>5} | {:>9} | {:>8} | {:>8} | {:>8}\n",
+            "Stage", "Count", "Sum", "P50", "P90", "Max"
+        ));
         out.push_str(&"-".repeat(62));
         out.push('\n');
         for (name, lat) in [
@@ -689,6 +687,11 @@ impl ReplayBuilder {
                         && let Ok(tm) = serde_json::from_value::<StepTimingsMs>(tm_val.clone())
                     {
                         step.timings_ms = Some(tm);
+                        // In PR-2+ logs, only standalone `iphone_confirm` emits `timings_ms` without `parent_step`;
+                        // clear any open-step heuristic flag so a prior unclosed step cannot hide a standalone confirm.
+                        if step.tool == "iphone_confirm" && step.parent_step.is_none() {
+                            step.nested_confirm = false;
+                        }
                     }
                     if let Some(&tl_idx) = self.step_timeline_idx.get(&id)
                         && let Some(TimelineItem::Step { status, ms, timings_ms, nested_confirm, .. }) =
@@ -702,12 +705,12 @@ impl ReplayBuilder {
                 } else {
                     let tool = data["tool"].as_str().unwrap_or_default().to_owned();
                     let status = incoming_status.unwrap_or("running").to_owned();
-                    let nested_confirm =
-                        tool == "iphone_confirm" && (incoming_parent.is_some() || !self.open_steps.is_empty());
                     let timings_ms = data
                         .get("timings_ms")
                         .filter(|v| !v.is_null())
                         .and_then(|v| serde_json::from_value::<StepTimingsMs>(v.clone()).ok());
+                    let nested_confirm = tool == "iphone_confirm"
+                        && (incoming_parent.is_some() || (!self.open_steps.is_empty() && timings_ms.is_none()));
                     let step = ReplayedStep {
                         id,
                         tool: tool.clone(),
@@ -841,10 +844,16 @@ impl ReplayBuilder {
             "done" => {
                 let ok = data["ok"].as_bool().unwrap_or(false);
                 let stopped = data["stopped"].as_bool().unwrap_or(false);
-                let outcome = data["outcome"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| if ok { "completed" } else if stopped { "cancelled" } else { "failed" }.into());
+                let outcome = data["outcome"].as_str().map(str::to_owned).unwrap_or_else(|| {
+                    if ok {
+                        "completed"
+                    } else if stopped {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    }
+                    .into()
+                });
                 let summary = data["summary"].as_str().unwrap_or_default().to_owned();
                 let ended = data["ended"].as_u64().or(disk_t).or(self.ended_hint);
                 if let Some(task) = self.task.as_mut() {
@@ -1098,11 +1107,7 @@ pub(crate) fn format_duration_ms(ms: u64) -> String {
 }
 
 fn format_ms_cell(ms: u64) -> String {
-    if ms < 10_000 {
-        format!("{ms}ms")
-    } else {
-        format_duration_ms(ms)
-    }
+    if ms < 10_000 { format!("{ms}ms") } else { format_duration_ms(ms) }
 }
 
 pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -1142,10 +1147,7 @@ mod tests {
                 event: "step".into(),
                 data: json!({"id": 1, "tool": "iphone_screenshot", "args": {}, "status": "running"}),
             },
-            TaskEvent {
-                event: "step".into(),
-                data: json!({"id": 1, "thought": "Check screen first"}),
-            },
+            TaskEvent { event: "step".into(), data: json!({"id": 1, "thought": "Check screen first"}) },
             TaskEvent {
                 event: "step".into(),
                 data: json!({"id": 1, "status": "ok", "ms": 120, "result": "ok", "timings_ms": {"admit": 2, "lock_wait": 3, "observe": 110, "dispatch": 0, "settle": 0, "total": 120}}),
@@ -1184,10 +1186,7 @@ mod tests {
                 event: "confirm".into(),
                 data: json!({"step": 4, "action": "Send", "detail": "Send SMS", "timeout_secs": 30}),
             },
-            TaskEvent {
-                event: "confirm_timeout".into(),
-                data: json!({"step": 4, "after_secs": 30}),
-            },
+            TaskEvent { event: "confirm_timeout".into(), data: json!({"step": 4, "after_secs": 30}) },
             TaskEvent {
                 event: "step".into(),
                 data: json!({"id": 4, "status": "rejected", "ms": 30_000, "result": "timed out", "timings_ms": {"admit": 30_000, "human_wait": 30_000, "lock_wait": 0, "observe": 0, "dispatch": 0, "settle": 0, "total": 30_000}}),
@@ -1288,5 +1287,99 @@ mod tests {
 
         // Strictly idempotent.
         assert_eq!(redacted.redacted(), redacted);
+    }
+
+    #[test]
+    fn jsonl_reader_bounds_unterminated_oversized_single_line_without_oom() {
+        struct CountingNoNewlineReader {
+            remaining: usize,
+            consumed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            chunk: [u8; 4096],
+        }
+        impl Read for CountingNoNewlineReader {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                let n = dst.len().min(self.remaining);
+                dst[..n].fill(b'a');
+                self.remaining -= n;
+                self.consumed.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                Ok(n)
+            }
+        }
+        impl BufRead for CountingNoNewlineReader {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                let n = self.chunk.len().min(self.remaining);
+                Ok(&self.chunk[..n])
+            }
+            fn consume(&mut self, amt: usize) {
+                let n = amt.min(self.remaining);
+                self.remaining -= n;
+                self.consumed.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let consumed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reader = CountingNoNewlineReader {
+            remaining: MAX_REPLAY_BYTES + 4096,
+            consumed: std::sync::Arc::clone(&consumed),
+            chunk: [b'a'; 4096],
+        };
+        let err = TaskReplayReport::from_jsonl_reader(reader).unwrap_err();
+        assert!(matches!(err, ReplayError::TooLarge { .. }), "expected TooLarge, got {err:?}");
+        let read_bytes = consumed.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            read_bytes <= MAX_REPLAY_BYTES + 1,
+            "oversized unterminated line read {read_bytes} bytes, exceeding MAX_REPLAY_BYTES + 1 ({})",
+            MAX_REPLAY_BYTES + 1
+        );
+    }
+
+    #[test]
+    fn standalone_confirm_with_timings_is_not_hidden_by_prior_unclosed_step() {
+        let events = vec![
+            TaskEvent {
+                event: "task".into(),
+                data: json!({"id": "unclosed0001", "title": "Check", "owner": "claude", "udid": "U", "started": 1000, "apps": []}),
+            },
+            // Step 1 opened and never closed (e.g. lost closing event due to log cap/crash).
+            TaskEvent {
+                event: "step".into(),
+                data: json!({"id": 1, "tool": "iphone_tap", "args": {"x": 1, "y": 2}, "status": "running"}),
+            },
+            // Step 2 is a standalone `iphone_confirm` (no `parent_step`, closes WITH `timings_ms`).
+            TaskEvent {
+                event: "step".into(),
+                data: json!({"id": 2, "tool": "iphone_confirm", "args": {"action": "Pay", "detail": "Confirm"}, "status": "waiting"}),
+            },
+            TaskEvent { event: "confirm".into(), data: json!({"step": 2, "action": "Pay", "detail": "Confirm"}) },
+            TaskEvent {
+                event: "step".into(),
+                data: json!({
+                    "id": 2,
+                    "status": "ok",
+                    "ms": 1500,
+                    "result": "ok",
+                    "timings_ms": {"admit": 1500, "human_wait": 1500, "lock_wait": 0, "observe": 0, "dispatch": 0, "settle": 0, "total": 1500}
+                }),
+            },
+            TaskEvent {
+                event: "done".into(),
+                data: json!({"ok": true, "stopped": false, "outcome": "completed", "summary": "Done", "ended": 3000}),
+            },
+        ];
+
+        let report = TaskReplayReport::from_events(&events, None).unwrap();
+        let s2 = report.steps.iter().find(|s| s.id == 2).unwrap();
+        assert!(!s2.nested_confirm, "standalone iphone_confirm with timings_ms must reset nested_confirm");
+        let tl2 = report
+            .timeline
+            .iter()
+            .find_map(|item| match item {
+                TimelineItem::Step { id: 2, nested_confirm, .. } => Some(*nested_confirm),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!tl2, "timeline entry for step 2 must also reset nested_confirm");
+        assert_eq!(report.stats.human_wait_ms, 1500);
+        assert_eq!(report.stats.step_total_ms, 1500);
     }
 }

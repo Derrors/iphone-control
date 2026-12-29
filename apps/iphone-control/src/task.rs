@@ -147,6 +147,9 @@ pub async fn run(
             return print_replay(&report, json);
         }
         TaskAction::Export { id, output, raw } => {
+            if let Some(dest) = output.as_deref() {
+                let _ = crate::diagnose::validate_output_path(dest)?;
+            }
             let report = load_local_replay(socket, data_dir, &id).await?;
             let html = ictl_tasks::report::render_html(&report, !raw);
             let dest = output.unwrap_or_else(|| default_export_path(&report.task.id, &id));
@@ -531,22 +534,30 @@ fn validate_task_id_arg(id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Checks whether `arg` names an explicit existing local `.jsonl` log file rather than a task ID.
-fn explicit_jsonl_path(arg: &str) -> Option<&Path> {
-    let p = Path::new(arg);
-    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
-        && std::fs::metadata(p).is_ok_and(|m| m.is_file())
-    {
-        Some(p)
-    } else {
-        None
-    }
+/// Returns `true` when `arg` has a `.jsonl` extension (explicit local task-log file path).
+fn has_jsonl_extension(arg: &str) -> bool {
+    Path::new(arg).extension().is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
 }
 
 async fn load_local_replay(socket: &Path, data_dir: &Path, id: &str) -> anyhow::Result<TaskReplayReport> {
-    if let Some(path) = explicit_jsonl_path(id) {
-        return TaskReplayReport::from_jsonl_file(path)
-            .with_context(|| format!("failed to parse task log {}", path.display()));
+    if has_jsonl_extension(id) {
+        let path = Path::new(id);
+        match std::fs::metadata(path) {
+            Ok(m) if m.is_file() => {
+                return TaskReplayReport::from_jsonl_file(path)
+                    .with_context(|| format!("failed to parse task log {}", path.display()));
+            }
+            Ok(_) => {
+                bail!(
+                    "{}",
+                    ictl_l10n::trf!("指定路径不是普通文件：{}", "Path is not a regular file: {}", path.display())
+                );
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                bail!("{}", ictl_l10n::trf!("找不到任务日志文件：{}", "Task log file not found: {}", path.display()));
+            }
+            Err(e) => return Err(e).with_context(|| path.display().to_string()),
+        }
     }
     validate_task_id_arg(id)?;
     let daemon_err = match protocol::task_list(socket).await {
@@ -630,10 +641,7 @@ async fn drain_local_events(socket: &Path, id: &str) -> anyhow::Result<Vec<proto
     })
     .await
     .map_err(|_| {
-        anyhow::anyhow!(
-            "{}",
-            ictl_l10n::tr!("读取任务事件流超时", "Timed out reading task event stream")
-        )
+        anyhow::anyhow!("{}", ictl_l10n::tr!("读取任务事件流超时", "Timed out reading task event stream"))
     })??;
     Ok(events)
 }
@@ -672,10 +680,7 @@ async fn load_remote_replay(r: &remote::Remote, id: &str) -> anyhow::Result<Task
     })
     .await
     .map_err(|_| {
-        anyhow::anyhow!(
-            "{}",
-            ictl_l10n::tr!("读取远端任务事件流超时", "Timed out reading remote task event stream")
-        )
+        anyhow::anyhow!("{}", ictl_l10n::tr!("读取远端任务事件流超时", "Timed out reading remote task event stream"))
     })??;
     Ok(TaskReplayReport::from_events(&events, ended_hint)?)
 }
@@ -719,11 +724,7 @@ fn write_export_html(dest: &Path, html: &str, raw: bool) -> anyhow::Result<()> {
     } else {
         println!(
             "{}",
-            ictl_l10n::trf!(
-                "已导出脱敏 HTML 审计报告：{}",
-                "Exported redacted HTML audit report: {}",
-                dest.display()
-            )
+            ictl_l10n::trf!("已导出脱敏 HTML 审计报告：{}", "Exported redacted HTML audit report: {}", dest.display())
         );
     }
     Ok(())
@@ -788,9 +789,31 @@ mod tests {
         let rep2 = load_local_replay(&missing_sock, tmp.path(), log_path.to_str().unwrap()).await.unwrap();
         assert_eq!(rep2, rep);
 
-        // 3. Path traversal IDs are rejected before touching filesystem.
+        // 3. Path traversal IDs are rejected before touching filesystem; missing explicit `.jsonl` reports file-not-found.
         for bad in ["../escape", "a/b", r"a\b", "..", ""] {
             assert!(load_local_replay(&missing_sock, tmp.path(), bad).await.is_err(), "must reject {bad}");
+        }
+        let missing_jsonl = tmp.path().join("does-not-exist.jsonl");
+        let missing_err = load_local_replay(&missing_sock, tmp.path(), missing_jsonl.to_str().unwrap())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing_err.contains("找不到任务日志文件") || missing_err.contains("Task log file not found"),
+            "missing .jsonl path should report file-not-found rather than invalid ID: {missing_err}"
+        );
+
+        // 3b. Kills M23: symlinked `<data_dir>/tasks/<id>.jsonl` MUST be refused.
+        #[cfg(unix)]
+        {
+            let sym_id = "symlink00001";
+            let sym_path = tasks_dir.join(format!("{sym_id}.jsonl"));
+            std::os::unix::fs::symlink(&log_path, &sym_path).unwrap();
+            let sym_err = load_local_replay(&missing_sock, tmp.path(), sym_id).await.unwrap_err().to_string();
+            assert!(
+                sym_err.contains("符号链接") || sym_err.contains("symlink"),
+                "offline symlink task log must be refused: {sym_err}"
+            );
         }
 
         // 4. Export writes atomically with 0o600 on Unix, redacts by default, and supports `--raw`.
@@ -829,18 +852,40 @@ mod tests {
         assert!(raw_html.contains("00008130-001A2B3C4D5E6F78"));
         assert!(raw_html.contains("banner-warn"));
 
-        // 5. Existing directory target is refused.
+        // 5. Existing directory (and Unix symlink) output target is refused upfront, even before loading the task.
+        let dir_err = run(
+            &missing_sock,
+            tmp.path(),
+            None,
+            None,
+            TaskAction::Export { id: "nonexistent99".into(), output: Some(tmp.path().to_path_buf()), raw: false },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(
-            run(
+            dir_err.contains("目录") || dir_err.contains("directory"),
+            "export must reject directory output upfront before loading task: {dir_err}"
+        );
+        #[cfg(unix)]
+        {
+            let out_link = tmp.path().join("out-link.html");
+            std::os::unix::fs::symlink(&out_redacted, &out_link).unwrap();
+            let link_err = run(
                 &missing_sock,
                 tmp.path(),
                 None,
                 None,
-                TaskAction::Export { id: id.into(), output: Some(tmp.path().to_path_buf()), raw: false },
+                TaskAction::Export { id: "nonexistent99".into(), output: Some(out_link), raw: false },
             )
             .await
-            .is_err()
-        );
+            .unwrap_err()
+            .to_string();
+            assert!(
+                link_err.contains("符号链接") || link_err.contains("symlink"),
+                "export must reject symlink output upfront before loading task: {link_err}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -879,11 +924,7 @@ mod tests {
             &dir,
             None,
             None,
-            TaskAction::Export {
-                id: "running00001".into(),
-                output: Some(dir.join("out.html")),
-                raw: false,
-            },
+            TaskAction::Export { id: "running00001".into(), output: Some(dir.join("out.html")), raw: false },
         )
         .await
         .unwrap_err()

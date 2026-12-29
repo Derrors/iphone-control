@@ -26,13 +26,7 @@ struct StepTimingFlusher<'a> {
 
 impl<'a> StepTimingFlusher<'a> {
     fn new(tasks: &'a ictl_tasks::Tasks, token: Option<&str>, step: Option<u64>) -> Self {
-        Self {
-            tasks,
-            token: token.map(str::to_owned),
-            task: None,
-            step,
-            delta: ictl_tasks::StepTimingDelta::default(),
-        }
+        Self { tasks, token: token.map(str::to_owned), task: None, step, delta: ictl_tasks::StepTimingDelta::default() }
     }
 
     fn attach_task(&mut self, task: Arc<ictl_tasks::Task>) {
@@ -152,10 +146,11 @@ impl Daemon {
         // Task action confirmation witness (`A6-a`): `PendingAdmission` must pass through `GateStep` inside
         // `ictl-tasks` (app scope, unconditional destructive `UninstallApp`, or `PendingPageEvalGate` for AI-task
         // `WebEval`) before entering any lane (docs/task-control.md §5.5).
-        let (verified, asked) = match self.complete_gate(pending, &mut ctx, &mut timing.delta).await {
-            Ok(a) => a,
-            Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
-        };
+        let (verified, asked, standalone_confirm_dur) =
+            match self.complete_gate(pending, &mut ctx, &mut timing.delta).await {
+                Ok(a) => a,
+                Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+            };
         if let Some(t) = verified.actor() {
             timing.attach_task(t.clone());
         }
@@ -178,7 +173,9 @@ impl Daemon {
         let resp = Box::pin(self.handle_admitted(req, queued_at, received_gen, ctx, verified, &mut timing.delta)).await;
         timing.flush();
         if let Some((t, step)) = auto {
-            self.tasks.auto_step_done(&t, step, &resp, t0.elapsed().as_millis() as u64);
+            let elapsed_ms =
+                u64::try_from(t0.elapsed().saturating_sub(standalone_confirm_dur).as_millis()).unwrap_or(u64::MAX);
+            self.tasks.auto_step_done(&t, step, &resp, elapsed_ms);
         }
         resp
     }
@@ -295,25 +292,39 @@ impl Daemon {
         pending: ictl_tasks::PendingAdmission,
         ctx: &mut CallCtx,
         timing: &mut ictl_tasks::StepTimingDelta,
-    ) -> Result<(VerifiedAdmission, bool), Response> {
+    ) -> Result<(VerifiedAdmission, bool, Duration), Response> {
         use ictl_tasks::{GateStep, ScopeGate};
         let CallCtx { task_step, expect_endpoint, expect_app, gone, .. } = ctx;
         let (step, endpoint, expected) = (*task_step, expect_endpoint.as_deref(), expect_app.as_deref());
+        let mut standalone_confirm_dur = Duration::ZERO;
+        let mut account_confirm = |res: Result<(ictl_tasks::TaskPermit, bool), Response>, dt: Duration| {
+            match &res {
+                Ok((_, true)) if step.is_none() => {
+                    // Without a parent step (`auto_step` hasn't been created yet), `ask_user` emitted a standalone
+                    // `iphone_confirm` step carrying its own `timings_ms`. Track its duration separately so `handle`
+                    // excludes it from the subsequent `auto_step` and avoids double-counting `human_wait` / `total`.
+                    standalone_confirm_dur = standalone_confirm_dur.saturating_add(dt);
+                }
+                Ok((_, true)) | Err(_) => {
+                    timing.admit = timing.admit.saturating_add(dt);
+                    timing.human_wait = timing.human_wait.saturating_add(dt);
+                }
+                Ok((_, false)) => {
+                    timing.admit = timing.admit.saturating_add(dt);
+                }
+            }
+            res
+        };
         match pending.next_gate() {
-            GateStep::Admitted(permit) => Ok((VerifiedAdmission::Permit(permit), false)),
+            GateStep::Admitted(permit) => Ok((VerifiedAdmission::Permit(permit), false, Duration::ZERO)),
             GateStep::Refused(resp) => Err(resp),
-            GateStep::DeferPageEval(page_gate) => Ok((VerifiedAdmission::PageEval(page_gate), false)),
+            GateStep::DeferPageEval(page_gate) => Ok((VerifiedAdmission::PageEval(page_gate), false, Duration::ZERO)),
             GateStep::Confirm(gate) => {
                 let (permit, asked) = match gate {
                     ScopeGate::Always(g) | ScopeGate::AlwaysWhenScoped(g) => {
                         let t = Instant::now();
                         let res = g.confirm(step, gone).await;
-                        let dt = t.elapsed();
-                        timing.admit = timing.admit.saturating_add(dt);
-                        if matches!(&res, Ok((_, true)) | Err(_)) {
-                            timing.human_wait = timing.human_wait.saturating_add(dt);
-                        }
-                        res?
+                        account_confirm(res, t.elapsed())?
                     }
                     ScopeGate::Url(g) => {
                         let resolved = {
@@ -332,12 +343,7 @@ impl Daemon {
                         };
                         let t = Instant::now();
                         let res = g.confirm(resolved, step, gone).await;
-                        let dt = t.elapsed();
-                        timing.admit = timing.admit.saturating_add(dt);
-                        if matches!(&res, Ok((_, true)) | Err(_)) {
-                            timing.human_wait = timing.human_wait.saturating_add(dt);
-                        }
-                        res?
+                        account_confirm(res, t.elapsed())?
                     }
                     ScopeGate::Launch(g) => {
                         let resolved = {
@@ -355,12 +361,7 @@ impl Daemon {
                         };
                         let t = Instant::now();
                         let res = g.confirm(resolved, step, gone).await;
-                        let dt = t.elapsed();
-                        timing.admit = timing.admit.saturating_add(dt);
-                        if matches!(&res, Ok((_, true)) | Err(_)) {
-                            timing.human_wait = timing.human_wait.saturating_add(dt);
-                        }
-                        res?
+                        account_confirm(res, t.elapsed())?
                     }
                     ScopeGate::Foreground(g) => {
                         let front = {
@@ -378,15 +379,10 @@ impl Daemon {
                         }
                         let t = Instant::now();
                         let res = g.confirm(front, step, gone).await;
-                        let dt = t.elapsed();
-                        timing.admit = timing.admit.saturating_add(dt);
-                        if matches!(&res, Ok((_, true)) | Err(_)) {
-                            timing.human_wait = timing.human_wait.saturating_add(dt);
-                        }
-                        res?
+                        account_confirm(res, t.elapsed())?
                     }
                 };
-                Ok((VerifiedAdmission::Permit(permit), asked))
+                Ok((VerifiedAdmission::Permit(permit), asked, standalone_confirm_dur))
             }
         }
     }
@@ -1661,7 +1657,8 @@ impl Daemon {
                         unreachable!("tap_ask is only set for guarded TapElement inside an AI task")
                     };
                     let t_wait = Instant::now();
-                    let res = pending.confirm(ask.fingerprint, ask.action, ask.detail, ctx.task_step, &mut ctx.gone).await;
+                    let res =
+                        pending.confirm(ask.fingerprint, ask.action, ask.detail, ctx.task_step, &mut ctx.gone).await;
                     let dt = t_wait.elapsed();
                     timing.admit = timing.admit.saturating_add(dt);
                     timing.human_wait = timing.human_wait.saturating_add(dt);

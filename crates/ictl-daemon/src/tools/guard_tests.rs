@@ -21,6 +21,10 @@ struct Screen {
     leaving: Option<usize>,
     /// Paths that act on the phone, in order
     acted: Vec<String>,
+    /// Optional artificial delay for `GET /source` (observe stage testing).
+    source_delay: Duration,
+    /// Optional artificial delay for `POST .../actions` (tap dispatch stage testing).
+    actions_delay: Duration,
 }
 
 struct Phone {
@@ -89,6 +93,8 @@ async fn phone(name: &str) -> Phone {
         quit_lag: Some(0),
         leaving: None,
         acted: Vec::new(),
+        source_delay: Duration::ZERO,
+        actions_delay: Duration::ZERO,
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -124,6 +130,19 @@ async fn phone(name: &str) -> Phone {
                     buf.drain(..head_end + body);
                     let mut first = head.split_whitespace();
                     let (method, path) = (first.next().unwrap(), first.next().unwrap());
+                    let delay = {
+                        let s = screen.lock().unwrap();
+                        if path.starts_with("/source") {
+                            s.source_delay
+                        } else if method == "POST" && path.ends_with("/actions") {
+                            s.actions_delay
+                        } else {
+                            Duration::ZERO
+                        }
+                    };
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
                     let (status, value) = answer(&screen, &png, method, path);
                     let value = value.to_string();
                     let http = format!(
@@ -358,4 +377,79 @@ async fn quitting_the_app_in_front_answers_what_came_after_it() {
 
     // nobody asked: nothing is looked up
     assert_eq!(p.done(quit(SETTINGS)).await, Outcome::default());
+}
+
+/// Verifies `Request::TapElement` splits element observation (`GET /source`) and tap execution (`POST /actions`)
+/// cleanly into `StepTimingsMs.observe` vs `StepTimingsMs.dispatch` on the successful tap path.
+#[tokio::test]
+async fn tap_element_splits_observe_and_dispatch_step_timings() {
+    let p = phone("tap-element-timing-split").await;
+    let (task, token) = p.d.tasks.open("tap-split", "test", Some(UDID), Vec::new(), None).unwrap();
+
+    async fn run_tap_step(p: &Phone, token: &str, source_delay: Duration, actions_delay: Duration) -> u64 {
+        let token = token.to_owned();
+        {
+            let mut s = p.screen.lock().unwrap();
+            s.source_delay = source_delay;
+            s.actions_delay = actions_delay;
+        }
+        let step_resp = p
+            .ask(
+                Request::TaskStep {
+                    tool: "iphone_tap_element".into(),
+                    args: serde_json::json!({"text": "Go"}),
+                    steer: true,
+                },
+                CallCtx { task: Some(token.clone()), ..Default::default() },
+            )
+            .await;
+        let Response::Text { text, .. } = step_resp else { panic!("{step_resp:?}") };
+        let step = crate::protocol::TaskStepGo::parse(&text).step;
+
+        let tap_resp = p
+            .ask(
+                Request::TapElement {
+                    text: "Go".into(),
+                    index: 0,
+                    max_age_ms: 0,
+                    scroll: None,
+                    selector: Default::default(),
+                },
+                CallCtx { task: Some(token.clone()), task_step: Some(step), ..Default::default() },
+            )
+            .await;
+        assert!(
+            matches!(&tap_resp, Response::Text { outcome: Some(o), .. } if !o.tapped_nothing),
+            "TapElement must succeed and tap 'Go': {tap_resp:?}"
+        );
+
+        let _ = p
+            .ask(
+                Request::TaskStepDone { step, ok: true, ms: 80, text: "tapped Go".into(), steer: true },
+                CallCtx { task: Some(token), ..Default::default() },
+            )
+            .await;
+        step
+    }
+
+    // Case A: slow observation (70 ms on `/source`), fast tap dispatch (0 ms on `/actions`).
+    let step_a = run_tap_step(&p, &token, Duration::from_millis(70), Duration::ZERO).await;
+    // Case B: fast observation (0 ms on `/source`), slow tap dispatch (70 ms on `/actions`).
+    let step_b = run_tap_step(&p, &token, Duration::ZERO, Duration::from_millis(70)).await;
+
+    task.end(ictl_tasks::End::Completed, "done");
+    let events: Vec<_> = task.subscribe().await.events.into_iter().map(|(_, e)| e).collect();
+    let report = ictl_tasks::replay::TaskReplayReport::from_events(&events, None).unwrap();
+
+    let tm_a = report.steps.iter().find(|s| s.id == step_a).unwrap().timings_ms.expect("step A timings");
+    assert!(
+        tm_a.observe >= 50 && tm_a.observe > tm_a.dispatch + 30 && tm_a.settle == 0,
+        "slow /source must land in observe, not dispatch: {tm_a:?}"
+    );
+
+    let tm_b = report.steps.iter().find(|s| s.id == step_b).unwrap().timings_ms.expect("step B timings");
+    assert!(
+        tm_b.dispatch >= 50 && tm_b.dispatch > tm_b.observe + 30 && tm_b.settle == 0,
+        "slow /actions must land in dispatch, not observe: {tm_b:?}"
+    );
 }

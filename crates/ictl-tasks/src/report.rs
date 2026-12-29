@@ -13,17 +13,14 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use crate::replay::{
-    LatencySummary, ReplayedStep, TaskReplayReport, TimelineItem, format_duration_ms, truncate_chars,
-};
+use crate::replay::{LatencySummary, ReplayedStep, TaskReplayReport, TimelineItem, format_duration_ms, truncate_chars};
 
 /// Strict `<meta http-equiv="Content-Security-Policy">` embedded in every exported HTML report.
 pub const REPORT_CSP_META: &str =
     "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
 
 /// Strict HTTP `Content-Security-Policy` header for `GET /api/agent/tasks/<id>/export` (includes `frame-ancestors`).
-pub const REPORT_CSP_HEADER: &str =
-    "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+pub const REPORT_CSP_HEADER: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /// Maximum characters rendered inside a single step's expanded `args` JSON or `result` block to bound HTML size.
 const MAX_DETAIL_CHARS: usize = 8_192;
@@ -159,12 +156,7 @@ pub fn render_html(report: &TaskReplayReport, redacted: bool) -> String {
         &mut h,
         ictl_l10n::tr!("确认与补充", "Confirms & Notes"),
         &st.confirm_count.to_string(),
-        &ictl_l10n::trf!(
-            "超时 {} 次 · 补充 {} 条",
-            "{} timeout(s) · {} note(s)",
-            st.confirm_timeouts,
-            st.notes_count
-        ),
+        &ictl_l10n::trf!("超时 {} 次 · 补充 {} 条", "{} timeout(s) · {} note(s)", st.confirm_timeouts, st.notes_count),
     );
     let _ = writeln!(h, "</section>");
 
@@ -215,21 +207,11 @@ pub fn render_html(report: &TaskReplayReport, redacted: bool) -> String {
     let _ = writeln!(h, "</section>");
 
     // Step waterfall + timeline
-    let max_step_ms = rep
-        .steps
-        .iter()
-        .filter_map(|s| s.timings_ms.map(|t| t.total).or(s.ms))
-        .max()
-        .unwrap_or(1)
-        .max(1);
+    let max_step_ms = rep.steps.iter().filter_map(|s| s.timings_ms.map(|t| t.total).or(s.ms)).max().unwrap_or(1).max(1);
     let steps_by_id: HashMap<u64, &ReplayedStep> = rep.steps.iter().map(|s| (s.id, s)).collect();
 
     let _ = writeln!(h, "<section class=\"card\">");
-    let _ = writeln!(
-        h,
-        "<h2>{}</h2>",
-        esc(ictl_l10n::tr!("执行时间线与瀑布图", "Execution Timeline & Waterfall"))
-    );
+    let _ = writeln!(h, "<h2>{}</h2>", esc(ictl_l10n::tr!("执行时间线与瀑布图", "Execution Timeline & Waterfall")));
     let _ = writeln!(h, "<ol class=\"timeline\">");
 
     for item in &rep.timeline {
@@ -340,7 +322,11 @@ fn write_kpi(h: &mut String, label: &str, value: &str, sub: &str) {
 
 fn write_percentile_row(h: &mut String, name: &str, lat: LatencySummary) {
     if lat.count == 0 {
-        let _ = writeln!(h, "<tr><td><code>{}</code></td><td>0</td><td>-</td><td>-</td><td>-</td><td>-</td></tr>", esc(name));
+        let _ = writeln!(
+            h,
+            "<tr><td><code>{}</code></td><td>0</td><td>-</td><td>-</td><td>-</td><td>-</td></tr>",
+            esc(name)
+        );
     } else {
         let _ = writeln!(
             h,
@@ -365,10 +351,7 @@ fn write_step_item(h: &mut String, step: &ReplayedStep, max_step_ms: u64) {
         .map(|t| format!("<span class=\"pill pill-wait\">wait {}</span>", esc(&format_duration_ms(t.human_wait))))
         .unwrap_or_default();
     let nested_badge = if step.nested_confirm {
-        format!(
-            "<span class=\"pill pill-muted\">{}</span>",
-            esc(ictl_l10n::tr!("嵌套确认", "nested confirm"))
-        )
+        format!("<span class=\"pill pill-muted\">{}</span>", esc(ictl_l10n::tr!("嵌套确认", "nested confirm")))
     } else {
         String::new()
     };

@@ -868,15 +868,8 @@ fn app_logs_after_seq_wire_compat_and_doctor_report_summary_and_redaction() {
 
 #[test]
 fn step_timings_ms_omits_zero_human_wait_and_roundtrips() {
-    let no_wait = StepTimingsMs {
-        admit: 2,
-        human_wait: 0,
-        lock_wait: 1,
-        observe: 95,
-        dispatch: 38,
-        settle: 180,
-        total: 320,
-    };
+    let no_wait =
+        StepTimingsMs { admit: 2, human_wait: 0, lock_wait: 1, observe: 95, dispatch: 38, settle: 180, total: 320 };
     let wire = serde_json::to_value(no_wait).unwrap();
     assert!(wire.get("human_wait").is_none(), "zero human_wait must be omitted on the wire: {wire}");
     assert_eq!(wire["admit"], 2);

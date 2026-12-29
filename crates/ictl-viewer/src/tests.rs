@@ -4138,16 +4138,17 @@ async fn task_export_enforces_auth_active_conflict_redaction_csp_language_and_no
 
     // 2. Read-only View token succeeds on online finished task with `X-Ictl-Lang: en`, redacted HTML, strict CSP,
     //    attachment filename, and zero duplicate Cache-Control / X-Content-Type-Options headers.
-    let view_resp = exchange(
-        &ctx,
-        get_export("done00000001", &format!("Authorization: Bearer {view_tok}\r\nX-Ictl-Lang: en\r\n")),
-    )
-    .await;
+    let view_resp =
+        exchange(&ctx, get_export("done00000001", &format!("Authorization: Bearer {view_tok}\r\nX-Ictl-Lang: en\r\n")))
+            .await;
     assert!(view_resp.starts_with("HTTP/1.1 200"), "{view_resp}");
     let (hdr_part, body_part) = view_resp.split_once("\r\n\r\n").unwrap();
     let hdr_lower = hdr_part.to_ascii_lowercase();
     assert!(hdr_lower.contains("content-type: text/html; charset=utf-8"), "{hdr_part}");
-    assert!(hdr_lower.contains("content-disposition: attachment; filename=\"task-done00000001-report.html\""), "{hdr_part}");
+    assert!(
+        hdr_lower.contains("content-disposition: attachment; filename=\"task-done00000001-report.html\""),
+        "{hdr_part}"
+    );
     assert!(hdr_lower.contains("content-security-policy: default-src 'none'"), "{hdr_part}");
     assert_eq!(hdr_lower.matches("\r\ncache-control:").count(), 1, "must not duplicate Cache-Control: {hdr_part}");
     assert_eq!(
@@ -4162,11 +4163,8 @@ async fn task_export_enforces_auth_active_conflict_redaction_csp_language_and_no
     assert!(!body_part.to_ascii_lowercase().contains("<script"));
 
     // 3. Operate token succeeds on rotated-out offline JSONL task with `X-Ictl-Lang: zh`.
-    let offline_resp = exchange(
-        &ctx,
-        get_export(offline_id, &format!("Authorization: Bearer {op_tok}\r\nX-Ictl-Lang: zh\r\n")),
-    )
-    .await;
+    let offline_resp =
+        exchange(&ctx, get_export(offline_id, &format!("Authorization: Bearer {op_tok}\r\nX-Ictl-Lang: zh\r\n"))).await;
     assert!(offline_resp.starts_with("HTTP/1.1 200"), "{offline_resp}");
     let (_, off_body) = offline_resp.split_once("\r\n\r\n").unwrap();
     assert!(off_body.contains("<html lang=\"zh-CN\">"), "X-Ictl-Lang: zh must survive spawn_blocking");
@@ -4176,8 +4174,7 @@ async fn task_export_enforces_auth_active_conflict_redaction_csp_language_and_no
     assert!(!off_body.contains("00008130-001A2B3C4D5E6F78"), "UDID must be redacted");
 
     // 4. Running task returns 409 Conflict.
-    let active_resp =
-        exchange(&ctx, get_export("running00001", &format!("Authorization: Bearer {op_tok}\r\n"))).await;
+    let active_resp = exchange(&ctx, get_export("running00001", &format!("Authorization: Bearer {op_tok}\r\n"))).await;
     assert!(active_resp.starts_with("HTTP/1.1 409"), "{active_resp}");
 
     // 5. Invalid IDs return 400 Bad Request; unknown valid ID returns 404 Not Found.
@@ -4185,9 +4182,21 @@ async fn task_export_enforces_auth_active_conflict_redaction_csp_language_and_no
         let bad_resp = exchange(&ctx, get_export(bad, &format!("Authorization: Bearer {op_tok}\r\n"))).await;
         assert!(bad_resp.starts_with("HTTP/1.1 400"), "bad id {bad}: {bad_resp}");
     }
-    let missing_resp =
-        exchange(&ctx, get_export("missing00001", &format!("Authorization: Bearer {op_tok}\r\n"))).await;
+    let missing_resp = exchange(&ctx, get_export("missing00001", &format!("Authorization: Bearer {op_tok}\r\n"))).await;
     assert!(missing_resp.starts_with("HTTP/1.1 404"), "{missing_resp}");
+
+    // 6. Symlinked offline JSONL log under `<data_dir>/tasks/` is refused with 404.
+    #[cfg(unix)]
+    {
+        let sym_id = "symlink00001";
+        std::os::unix::fs::symlink(
+            tasks_dir.join(format!("{offline_id}.jsonl")),
+            tasks_dir.join(format!("{sym_id}.jsonl")),
+        )
+        .unwrap();
+        let sym_resp = exchange(&ctx, get_export(sym_id, &format!("Authorization: Bearer {op_tok}\r\n"))).await;
+        assert!(sym_resp.starts_with("HTTP/1.1 404"), "offline symlink must return 404: {sym_resp}");
+    }
 
     daemon_task.abort();
 }

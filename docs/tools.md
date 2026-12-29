@@ -29,7 +29,9 @@ Coordinates are in **points**, the same unit as the pixels of a full-screen `iph
 | `iphone_terminate_app` | `app` | Force-quits, like swiping it away in the app switcher; unsaved input is lost. No error if it wasn't running |
 | `iphone_open_url` | `url` | Web pages open in the default browser; URL schemes open their app |
 
-Taps, long presses, swipes and text input report the delivery of the requested input in `structuredContent.delivery`. With `not_sent` you can reconsider the input and retry. With `unknown`, inspect the phone first because the input may already have taken effect. With `sent`, the input was dispatched. When using `then`, check `readback` separately.
+Taps, long presses, swipes, text input and `iphone_batch` report the delivery of the requested input in `structuredContent.delivery`. With `not_sent` you can reconsider the input and retry. With `unknown`, inspect the phone first because the input may already have taken effect. With `sent`, the input was dispatched. When using `then` or `expect_*`, check `readback` and `expectation` separately (an expectation failure returns an error with `stage: "readback"` while keeping the true `delivery`).
+
+Screen observations (`iphone_screenshot`, `iphone_list_elements`, `iphone_element_at`, `iphone_scroll_collect`, `iphone_status`, `iphone_wait_for`) and action tools also return a monotonic `structuredContent.screen_gen` counter that advances on mutating actions, unlock/lock transitions, display rotation/geometry changes, device switches, and session resets. Pass it as `expect_screen_gen` on the next action to guard against acting on stale coordinates: if the screen has moved on (including while waiting for interactive approval in an AI task), the daemon rejects the request at preflight without sending input (`delivery: "not_sent"`, `stage: "preflight"`, `stale_screen: true`, plus current `screen_gen` and `expected_screen_gen`).
 
 ## Several devices
 
@@ -88,6 +90,10 @@ The input tools under *Acting* and `iphone_batch` accept the following options. 
 | `then_filter` | With `elements`: only elements matching this text or type |
 | `then_region` | With `screenshot`: `[x, y, width, height]` to return only an enlarged region (for example a game board) |
 | `then_settle` | Seconds to wait for the screen to settle first (default 1.5, max 10) |
+| `expect_screen_gen` | Positive integer `screen_gen` expected under the device lock before acting; mismatches fail closed at preflight (`stale_screen: true`, `delivery: "not_sent"`) |
+| `expect_text` | Post-action assertion: wait for this text to appear on screen (excluding text typed inside an editable field); fails with `stage: "readback"` while preserving real `delivery` |
+| `expect_disappeared` | Post-action assertion: wait for this text to disappear from a complete, uncovered screen; when combined with `expect_text`, disappearance is checked first within the shared `expect_timeout` |
+| `expect_timeout` | Shared timeout in seconds for `expect_text` / `expect_disappeared` (0 to 30, default 3; 0 checks a single snapshot) |
 
 "Settled" means two consecutive element trees match and no loading spinner is shown. On screens with few elements (games, maps) it compares screenshots instead. The result says how long it waited, whether something is probably still loading, and whether a dialog is in the way.
 
@@ -106,7 +112,7 @@ Both are off by default, work on the full screen and on a region, and change nei
 
 `steps` is a list of up to 20 objects, each `{"tool": <name>, ...parameters}`. Allowed tools: `iphone_tap`, `iphone_tap_element`, `iphone_long_press`, `iphone_swipe`, `iphone_type_text`, `iphone_press_button`, `iphone_launch_app`, `iphone_terminate_app`, `iphone_open_url`, `iphone_wait_for`, and `{"tool": "wait", "seconds": n}` (n ≤ 5).
 
-Steps run in order. The batch stops at the first error or the first `iphone_tap_element` that finds nothing, and reports which step it stopped at. `then` applies once, after the last step. `reuse_elements: true` lets `iphone_tap_element` reuse the element tree from the last 10 seconds; use it only when the steps don't change the layout (for example pressing keys on the same keypad).
+Steps run in order. The batch stops at the first error, the first `iphone_tap_element` that finds nothing, or any step whose delivery is `unknown`, and reports per-step and aggregate results in `structuredContent.delivery` and `structuredContent.batch` (`total_steps`, `completed_steps`, `skipped_steps`, `failed_step`, `stopped_reason`, `steps`). `expect_screen_gen` is verified before the first device step (or via a guarded status check for all-`wait` batches); `expect_text`, `expect_disappeared` and `then` apply once at the top level after all steps succeed (and are rejected inside individual steps). `reuse_elements: true` lets `iphone_tap_element` reuse the element tree from the last 10 seconds; use it only when the steps don't change the layout (for example pressing keys on the same keypad).
 
 `one_gesture: true` is for a batch made only of `iphone_tap` steps: the points are tapped one after another in a single WDA gesture, one finger per point, about 0.04 s apart, with no wait for the interface in between. Use it to press keys on one keyboard when a field doesn't take `iphone_type_text` (some in-app web views only take key taps): on an iPhone 12 mini, 7 digit keys took 1.9 s instead of 3.6 s, 20 took 4.6 s instead of 9.6 s. Nothing is checked between the taps, so check the result afterwards with `then` or a screenshot. Any other kind of step in the batch is an error and nothing runs. Without WDA it falls back to tapping the points one by one.
 

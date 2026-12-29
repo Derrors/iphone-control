@@ -237,6 +237,7 @@ impl Daemon {
                 g.cache.screenshot = None;
                 g.cache.last_tap = None;
                 g.cache.sparse_pid = None;
+                g.bump_screen_gen();
                 self.log.log(&ictl_l10n::log_trf!(
                     "已自动解锁(用时 {:.1} 秒)",
                     "Unlocked automatically ({:.1} s)",

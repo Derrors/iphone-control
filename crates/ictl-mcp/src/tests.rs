@@ -1930,3 +1930,618 @@ fn iphone_app_logs_parses_after_seq_defaults_since_zero_and_exposes_structured_c
     assert_eq!(sc["cursor"], 11);
     assert_eq!(sc["lines"][0]["seq"], 11);
 }
+
+#[test]
+fn expect_args_validation_schema_and_batch_step_isolation() {
+    // 1. Valid & invalid `expect_screen_gen`
+    assert_eq!(parse_expect_screen_gen(&Map::new()).unwrap(), None);
+    assert_eq!(parse_expect_screen_gen(&args(json!({"expect_screen_gen": 1}))).unwrap(), Some(1));
+    assert_eq!(parse_expect_screen_gen(&args(json!({"expect_screen_gen": "7"}))).unwrap(), Some(7));
+    for bad in [json!(0), json!(-1), json!(1.5), json!("abc"), json!(""), json!(true), json!(null)] {
+        assert!(
+            parse_expect_screen_gen(&args(json!({"expect_screen_gen": bad}))).is_err(),
+            "must reject expect_screen_gen={bad}"
+        );
+    }
+
+    // 2. Valid & invalid `expect_text` / `expect_disappeared` / `expect_timeout`
+    assert_eq!(parse_expect(&Map::new()).unwrap(), ExpectOpts::default());
+    let both = parse_expect(&args(json!({
+        "expect_text": "Settings",
+        "expect_disappeared": "Loading",
+        "expect_timeout": 0
+    })))
+    .unwrap();
+    assert_eq!(both.expect_text.as_deref(), Some("Settings"));
+    assert_eq!(both.expect_disappeared.as_deref(), Some("Loading"));
+    assert_eq!(both.timeout_ms, 0);
+
+    for key in ["expect_text", "expect_disappeared"] {
+        for bad in [json!(""), json!("   "), json!(null), json!(42), json!(true)] {
+            assert!(parse_expect(&args(json!({ (key): bad }))).is_err(), "must reject {key}={bad}");
+        }
+    }
+    for bad in [json!(-0.1), json!(30.1), json!("abc"), json!(null), json!(true)] {
+        assert!(parse_expect(&args(json!({"expect_timeout": bad}))).is_err(), "must reject expect_timeout={bad}");
+    }
+
+    // 3. #158 guard: ALL 4 new top-level expect_* args MUST be rejected inside `iphone_batch` steps.
+    for (k, v) in [
+        ("expect_screen_gen", json!(3)),
+        ("expect_text", json!("Done")),
+        ("expect_disappeared", json!("Spinner")),
+        ("expect_timeout", json!(2)),
+    ] {
+        for step in [
+            json!({"tool": "iphone_tap", "x": 10, "y": 20, (k): v}),
+            json!({"tool": "iphone_tap_element", "text": "OK", (k): v}),
+            json!({"tool": "iphone_launch_app", "app": "com.apple.Preferences", (k): v}),
+        ] {
+            let err = batch_steps(&args(json!({"steps": [step]}))).unwrap_err();
+            assert!(err.contains(k), "batch step must reject {k}: {err}");
+        }
+    }
+
+    // 4. `elements_output_schema` exposes optional `screen_gen` without adding it to `required`.
+    let els_schema = elements_output_schema();
+    assert_eq!(els_schema["properties"]["screen_gen"]["type"], "integer");
+    assert_eq!(els_schema["required"], json!(["elements"]));
+
+    // 5. `to_result` attaches `screen_gen` only when present on Text / Image responses.
+    let img_sg = to_result(Response::image("AA==".into(), "cap".into(), None).with_screen_gen(9));
+    assert_eq!(img_sg.structured_content, Some(json!({"type": "screenshot", "screen_gen": 9})));
+    let txt_sg = to_result(Response::text("ready").with_screen_gen(10));
+    assert_eq!(txt_sg.structured_content, Some(json!({"screen_gen": 10})));
+    let txt_plain = to_result(Response::text("ready"));
+    assert!(txt_plain.structured_content.is_none());
+}
+
+#[tokio::test]
+async fn stale_screen_and_preflight_structured_content_cover_all_with_then_tools() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = _dir.path().join("stale.sock");
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+    let server = McpServer::new(socket, false, None);
+
+    let call = |name, arguments: Value| {
+        let req = CallToolRequestParams::new(name).with_arguments(args(arguments));
+        let server = &server;
+        async move {
+            let CallToolResponse::Complete(r) = server.call_tool_inner(req).await.unwrap() else { panic!() };
+            r
+        }
+    };
+
+    // Preflight invalid expect_* on non-input `with_then` tool (`iphone_launch_app`) and `iphone_batch`
+    let bad_launch = call("iphone_launch_app", json!({"app": "Settings", "expect_screen_gen": 0})).await;
+    assert_eq!(bad_launch.is_error, Some(true));
+    let sc = bad_launch.structured_content.unwrap();
+    assert_eq!(sc["delivery"], "not_sent");
+    assert_eq!(sc["stage"], "preflight");
+
+    let bad_batch =
+        call("iphone_batch", json!({"steps": [{"tool": "iphone_tap", "x": 1, "y": 2, "expect_text": "bad"}]})).await;
+    assert_eq!(bad_batch.is_error, Some(true));
+    let sc = bad_batch.structured_content.unwrap();
+    assert_eq!(sc["delivery"], "not_sent");
+    assert_eq!(sc["stage"], "preflight");
+    assert_eq!(sc["batch"]["total_steps"], 0);
+    assert_eq!(sc["batch"]["steps"], json!([]));
+
+    let snap = Response::text(json!({"device": {"udid": "A"}, "endpoint_id": "usb:1"}).to_string());
+    let daemon = async {
+        // 1. iphone_tap(expect_screen_gen=14, then="elements") -> stale_screen(15), ZERO then calls!
+        // 2. iphone_launch_app(expect_screen_gen=14) -> stale_screen(15) (non-input with_then tool!)
+        for (expected_inner_op, reply) in [
+            ("daemon", snap.clone()),
+            ("tap", Response::error("Screen changed (current screen_gen=15, expected 14)").with_stale_screen(15)),
+            ("daemon", snap),
+            (
+                "launch_app",
+                Response::error("Screen changed (current screen_gen=15, expected 14)").with_stale_screen(15),
+            ),
+        ] {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            if expected_inner_op == "daemon" {
+                assert_eq!(req["op"], "daemon");
+            } else {
+                assert_eq!(req["op"], protocol::SCREEN_GUARDED, "{req}");
+                assert_eq!(req["endpoint"], "usb:1");
+                assert_eq!(req["screen_gen"], 14);
+                assert_eq!(req["request"]["op"], expected_inner_op);
+                assert!(req.get(protocol::EXPECT_SCREEN_GEN).is_none(), "must not duplicate top-level key: {req}");
+            }
+            peer.write_all(format!("{}\n", json!(reply)).as_bytes()).await.unwrap();
+        }
+    };
+
+    let client = async {
+        for (tool, a) in [
+            ("iphone_tap", json!({"x": 10, "y": 20, "expect_screen_gen": 14, "then": "elements"})),
+            ("iphone_launch_app", json!({"app": "com.apple.Preferences", "expect_screen_gen": 14})),
+        ] {
+            let res = call(tool, a).await;
+            assert_eq!(res.is_error, Some(true), "{tool}");
+            let sc = res.structured_content.expect("stale_screen must include structuredContent");
+            assert_eq!(sc["delivery"], "not_sent");
+            assert_eq!(sc["stage"], "preflight");
+            assert_eq!(sc["stale_screen"], true);
+            assert_eq!(sc["screen_gen"], 15);
+            assert_eq!(sc["expected_screen_gen"], 14);
+            assert_eq!(sc["readback"], json!({"settle": "not_requested", "screen": "not_requested"}));
+        }
+    };
+
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
+}
+
+#[tokio::test]
+async fn post_action_expect_assertions_cover_pass_fail_combo_and_tapped_nothing() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = _dir.path().join("expect.sock");
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+    let server = McpServer::new(socket, false, None);
+
+    let call = |name, arguments: Value| {
+        let req = CallToolRequestParams::new(name).with_arguments(args(arguments));
+        let server = &server;
+        async move {
+            let CallToolResponse::Complete(r) = server.call_tool_inner(req).await.unwrap() else { panic!() };
+            r
+        }
+    };
+
+    let snap = Response::text(json!({"device": {"udid": "A"}, "endpoint_id": "usb:1"}).to_string());
+    let els_reply = Response::text_data(
+        "Button: Wi-Fi",
+        protocol::Outcome { screen_gen: Some(22), ..Default::default() },
+        Some(protocol::Data::Elements {
+            elements: vec![protocol::ElementData {
+                kind: "Button".into(),
+                label: "Wi-Fi".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 80.0,
+                height: 44.0,
+            }],
+            matched_count: Some(1),
+            truncated: Some(false),
+            incomplete: None,
+            incomplete_reason: None,
+        }),
+    );
+    let missed_reply = Response::text_with(
+        "No element matching Missing",
+        protocol::Outcome { tapped_nothing: true, screen_gen: Some(30), ..Default::default() },
+    );
+
+    let daemon = async {
+        // Case 1: iphone_tap + expect_disappeared + expect_text + then=elements ->
+        //   daemon -> tap(sg=21) -> wait_for_disappearance -> wait_for(sg=22) -> list_elements(max_age_ms=500) (NO settle!)
+        // Case 2: iphone_launch_app + expect_text -> fails WaitFor ->
+        //   daemon -> launch_app(sg=25) -> wait_for(Error) -> alert_check -> is_error=true, delivery="sent", stage="readback"
+        // Case 3: iphone_tap_element (tapped_nothing) + expect_text + then=elements ->
+        //   daemon -> tap_element(tapped_nothing, sg=30) -> list_elements (NO wait_for, NO settle!)
+        // Case 4: iphone_type_text(text="", submit=false) + expect_text -> fails WaitFor ->
+        //   daemon -> type_text(sg=31) -> wait_for(Error) -> alert_check -> delivery="not_sent", stage="readback"
+        let script: Vec<(&str, Response)> = vec![
+            ("daemon", snap.clone()),
+            ("tap", Response::text("Tapped").with_screen_gen(21)),
+            ("wait_for_disappearance", Response::text("Disappeared: Loading").with_screen_gen(21)),
+            ("wait_for", Response::text("Appeared: Wi-Fi").with_screen_gen(22)),
+            ("list_elements", els_reply.clone()),
+            ("daemon", snap.clone()),
+            ("launch_app", Response::text("Launched Settings").with_screen_gen(25)),
+            ("wait_for", Response::error("Timed out waiting for Settings")),
+            ("alert_check", Response::text("").with_screen_gen(25)),
+            ("daemon", snap.clone()),
+            ("tap_element", missed_reply),
+            ("list_elements", els_reply),
+            ("daemon", snap),
+            ("type_text", Response::text("Nothing typed").with_screen_gen(31)),
+            ("wait_for", Response::error("Timed out waiting for Done")),
+            ("alert_check", Response::text("").with_screen_gen(31)),
+        ];
+        for (i, (expected_op, reply)) in script.into_iter().enumerate() {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let inner = if req["op"] == protocol::ON_ENDPOINT { &req["request"] } else { &req };
+            assert_eq!(inner["op"], expected_op, "step {i}: {req}");
+            if i == 4 {
+                assert_eq!(inner["max_age_ms"], 500, "then=elements after passed expect must use max_age_ms=500");
+            }
+            if i == 2 || i == 3 {
+                assert!(inner["timeout_ms"].as_u64().unwrap() <= 2000, "shared timeout budget <= 2000ms: {inner}");
+            }
+            peer.write_all(format!("{}\n", json!(reply)).as_bytes()).await.unwrap();
+        }
+    };
+
+    let client = async {
+        // Case 1: pass combo + then=elements
+        let r1 = call(
+            "iphone_tap",
+            json!({
+                "x": 10, "y": 20,
+                "expect_disappeared": "Loading",
+                "expect_text": "Wi-Fi",
+                "expect_timeout": 2,
+                "then": "elements"
+            }),
+        )
+        .await;
+        assert_ne!(r1.is_error, Some(true), "{r1:?}");
+        let sc1 = r1.structured_content.unwrap();
+        assert_eq!(sc1["delivery"], "sent");
+        assert_eq!(sc1["screen_gen"], 22);
+        assert_eq!(
+            sc1["expectation"],
+            json!({"passed": true, "expect_text": "Wi-Fi", "expect_disappeared": "Loading"})
+        );
+        assert_eq!(sc1["readback"]["settle"], "not_requested");
+        assert_eq!(sc1["readback"]["screen"], "ok");
+
+        // Case 2: non-input `with_then` tool (`iphone_launch_app`) expect fail -> delivery="sent", stage="readback"
+        let r2 = call("iphone_launch_app", json!({"app": "com.apple.Preferences", "expect_text": "Settings"})).await;
+        assert_eq!(r2.is_error, Some(true));
+        let sc2 = r2.structured_content.unwrap();
+        assert_eq!(sc2["delivery"], "sent");
+        assert_eq!(sc2["stage"], "readback");
+        assert_eq!(sc2["screen_gen"], 25);
+        assert_eq!(sc2["expectation"]["passed"], false);
+        assert_eq!(sc2["expectation"]["expect_text"], "Settings");
+        assert!(sc2["expectation"]["reason"].as_str().unwrap().contains("Timed out"));
+
+        // Case 3: tapped_nothing + expect_text -> skips WaitFor, is_error=true, delivery="not_sent", skipped="tapped_nothing"
+        let r3 =
+            call("iphone_tap_element", json!({"text": "Missing", "expect_text": "Next", "then": "elements"})).await;
+        assert_eq!(r3.is_error, Some(true));
+        let sc3 = r3.structured_content.unwrap();
+        assert_eq!(sc3["delivery"], "not_sent");
+        assert_eq!(sc3["stage"], "preflight");
+        assert_eq!(sc3["expectation"], json!({"passed": false, "expect_text": "Next", "skipped": "tapped_nothing"}));
+        assert_eq!(sc3["readback"]["screen"], "ok");
+
+        // Case 4: empty TypeText(submit=false) + expect fail -> preserves delivery="not_sent"
+        let r4 = call("iphone_type_text", json!({"text": "", "submit": false, "expect_text": "Done"})).await;
+        assert_eq!(r4.is_error, Some(true));
+        let sc4 = r4.structured_content.unwrap();
+        assert_eq!(sc4["delivery"], "not_sent");
+        assert_eq!(sc4["stage"], "readback");
+        assert_eq!(sc4["expectation"]["passed"], false);
+    };
+
+    tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(daemon, client) }).await.unwrap();
+}
+
+#[tokio::test]
+async fn iphone_batch_unified_delivery_unknown_hard_stop_and_edge_cases() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = _dir.path().join("batch-1d.sock");
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+    let server = McpServer::new(socket, false, None);
+
+    let call_batch = |arguments: Value| {
+        let req = CallToolRequestParams::new("iphone_batch").with_arguments(args(arguments));
+        let server = &server;
+        async move {
+            let CallToolResponse::Complete(r) = server.call_tool_inner(req).await.unwrap() else { panic!() };
+            r
+        }
+    };
+
+    let snap = Response::text(json!({"device": {"udid": "A"}, "endpoint_id": "usb:1"}).to_string());
+    let daemon = async {
+        let script: Vec<(&str, Option<u64>, Response)> = vec![
+            // Batch 1: step 1 tap(Sent) -> step 2 tap(Error w/o failure -> Unknown) -> step 3 NEVER sent! -> alert_check
+            ("daemon", None, snap.clone()),
+            ("tap", None, Response::text("Tapped 1").with_screen_gen(2)),
+            ("tap", None, Response::error("WDA dropped mid-action")),
+            ("alert_check", None, Response::text("").with_screen_gen(2)),
+            // Batch 2: step 1 tap(Sent) -> step 2 ReplaceText(Text w/ delivery=Unknown) -> step 3 NEVER sent! -> alert_check
+            ("daemon", None, snap.clone()),
+            ("tap", None, Response::text("Tapped 1").with_screen_gen(3)),
+            (
+                "replace_text",
+                None,
+                Response::text_with(
+                    "Replace unknown",
+                    protocol::Outcome { delivery: Some(Delivery::Unknown), screen_gen: Some(4), ..Default::default() },
+                ),
+            ),
+            ("alert_check", None, Response::text("").with_screen_gen(4)),
+            // Batch 3: step 1 launch_app(Sent) -> step 2 wait_for(Error -> NotSent, step_error NOT delivery_unknown!) -> alert_check
+            ("daemon", None, snap.clone()),
+            ("launch_app", None, Response::text("Launched").with_screen_gen(5)),
+            ("wait_for", None, Response::error("Timed out waiting for Foo")),
+            ("alert_check", None, Response::text("").with_screen_gen(5)),
+            // Batch 4: one_gesture=true with 2 taps -> 1 TapSequence, total_steps=1, one_gesture=true
+            ("daemon", None, snap.clone()),
+            ("tap_sequence", None, Response::text("Tapped 2 points").with_screen_gen(6)),
+            ("alert_check", None, Response::text("").with_screen_gen(6)),
+            // Batch 5: all-wait batch with expect_screen_gen=5 -> guarded Status -> stale_screen(6)
+            ("daemon", None, snap.clone()),
+            ("status", Some(5), Response::error("Screen changed").with_stale_screen(6)),
+            // Batch 6a: stop_on_app_change + stale expect_screen_gen=5 -> baseline ForegroundApp rejects with
+            //           stale_screen(7) BEFORE unlocking, sending zero steps and zero `then` readback!
+            ("daemon", None, snap.clone()),
+            ("foreground_app", Some(5), Response::error("Screen changed").with_stale_screen(7)),
+            // Batch 6b: stop_on_app_change + valid expect_screen_gen=6 -> baseline ForegroundApp checks 6,
+            //           auto-unlocks (advancing screen_gen to 7), and carries 7 forward to step 1 tap!
+            ("daemon", None, snap.clone()),
+            ("foreground_app", Some(6), in_front("com.apple.Preferences").with_screen_gen(7)),
+            ("tap", Some(7), Response::text("Tapped after unlock").with_screen_gen(8)),
+            ("alert_check", None, Response::text("").with_screen_gen(8)),
+            // Batch 7: 2 steps succeed, post-batch expect_text fails -> delivery="sent", stage="readback", stopped_reason="expect_failed"
+            ("daemon", None, snap.clone()),
+            ("tap", None, Response::text("Tapped 1").with_screen_gen(8)),
+            ("tap", None, Response::text("Tapped 2").with_screen_gen(9)),
+            ("wait_for", None, Response::error("Timed out waiting for Receipt")),
+            ("alert_check", None, Response::text("").with_screen_gen(9)),
+            // Batch 8: step 1 Sent + step 2 tap_missed (NotSent) -> step 3 skipped!
+            ("daemon", None, snap.clone()),
+            ("tap", None, Response::text("Tapped 1").with_screen_gen(10)),
+            (
+                "tap_element",
+                None,
+                Response::text_with(
+                    "No element matching Missing",
+                    protocol::Outcome { tapped_nothing: true, screen_gen: Some(10), ..Default::default() },
+                ),
+            ),
+            // Batch 9 (Must-Fix #3): preflight-failed iphone_launch_app -> delivery="not_sent", stage="preflight",
+            //                        stopped_reason="step_error" (NOT delivery_unknown!)
+            ("daemon", None, snap.clone()),
+            (
+                "launch_app",
+                None,
+                Response::error("No app named \"NoSuchApp\"").with_failure(Delivery::NotSent, FailureStage::Preflight),
+            ),
+            ("alert_check", None, Response::text("").with_screen_gen(10)),
+            // Batch 10 (Must-Fix #4): step 1 tap_missed with then="elements" must skip Settle and go straight to ListElements.
+            ("daemon", None, snap),
+            (
+                "tap_element",
+                None,
+                Response::text_with(
+                    "No element matching MissingFirst",
+                    protocol::Outcome { tapped_nothing: true, screen_gen: Some(10), ..Default::default() },
+                ),
+            ),
+            (
+                "list_elements",
+                None,
+                Response::text_data(
+                    "Button \"OK\"",
+                    protocol::Outcome { screen_gen: Some(10), ..Default::default() },
+                    Some(protocol::Data::Elements {
+                        elements: vec![],
+                        matched_count: Some(0),
+                        truncated: Some(false),
+                        incomplete: None,
+                        incomplete_reason: None,
+                    }),
+                ),
+            ),
+        ];
+        for (i, (expected_op, expected_sg, reply)) in script.into_iter().enumerate() {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            if let Some(sg) = expected_sg {
+                assert_eq!(req["op"], protocol::SCREEN_GUARDED, "script {i}: {req}");
+                assert_eq!(req["screen_gen"], sg, "script {i}: {req}");
+                assert_eq!(req["request"]["op"], expected_op, "script {i}: {req}");
+            } else {
+                let inner = if req["op"] == protocol::ON_ENDPOINT { &req["request"] } else { &req };
+                assert_eq!(inner["op"], expected_op, "script {i}: {req}");
+            }
+            peer.write_all(format!("{}\n", json!(reply)).as_bytes()).await.unwrap();
+        }
+    };
+
+    let client = async {
+        // Batch 1: Delivery::Unknown on Error hard-stops at step 2
+        let r1 = call_batch(json!({
+            "steps": [
+                {"tool": "iphone_tap", "x": 1, "y": 1},
+                {"tool": "iphone_tap", "x": 2, "y": 2},
+                {"tool": "iphone_tap", "x": 3, "y": 3}
+            ]
+        }))
+        .await;
+        assert_eq!(r1.is_error, Some(true));
+        let sc1 = r1.structured_content.unwrap();
+        assert_eq!(sc1["delivery"], "unknown");
+        assert_eq!(sc1["batch"]["total_steps"], 3);
+        assert_eq!(sc1["batch"]["completed_steps"], 1);
+        assert_eq!(sc1["batch"]["failed_step"], 2);
+        assert_eq!(sc1["batch"]["skipped_steps"], 1);
+        assert_eq!(sc1["batch"]["stopped_reason"], "delivery_unknown");
+        assert_eq!(sc1["batch"]["steps"].as_array().unwrap().len(), 2);
+
+        // Batch 2: Delivery::Unknown on Response::Text (ReplaceText) also hard-stops
+        let r2 = call_batch(json!({
+            "steps": [
+                {"tool": "iphone_tap", "x": 1, "y": 1},
+                {"tool": "iphone_type_text", "text": "abc", "replace": true},
+                {"tool": "iphone_tap", "x": 3, "y": 3}
+            ]
+        }))
+        .await;
+        assert_eq!(r2.is_error, Some(true));
+        let sc2 = r2.structured_content.unwrap();
+        assert_eq!(sc2["delivery"], "unknown");
+        assert_eq!(sc2["batch"]["failed_step"], 2);
+        assert_eq!(sc2["batch"]["skipped_steps"], 1);
+        assert_eq!(sc2["batch"]["stopped_reason"], "delivery_unknown");
+
+        // Batch 3: WaitFor timeout has step delivery=not_sent & stopped_reason=step_error, aggregate delivery=sent
+        let r3 = call_batch(json!({
+            "steps": [
+                {"tool": "iphone_launch_app", "app": "com.apple.Preferences"},
+                {"tool": "iphone_wait_for", "text": "Foo"},
+                {"tool": "iphone_tap", "x": 3, "y": 3}
+            ]
+        }))
+        .await;
+        assert_eq!(r3.is_error, Some(true));
+        let sc3 = r3.structured_content.unwrap();
+        assert_eq!(sc3["delivery"], "sent");
+        assert_eq!(sc3["batch"]["stopped_reason"], "step_error");
+        assert_eq!(sc3["batch"]["steps"][0]["delivery"], "sent");
+        assert_eq!(sc3["batch"]["steps"][1]["delivery"], "not_sent");
+
+        // Batch 4: one_gesture=true reports total_steps=1 and one_gesture=true
+        let r4 = call_batch(json!({
+            "one_gesture": true,
+            "steps": [
+                {"tool": "iphone_tap", "x": 10, "y": 20},
+                {"tool": "iphone_tap", "x": 30, "y": 40}
+            ]
+        }))
+        .await;
+        assert_ne!(r4.is_error, Some(true));
+        let sc4 = r4.structured_content.unwrap();
+        assert_eq!(sc4["delivery"], "sent");
+        assert_eq!(sc4["screen_gen"], 6);
+        assert_eq!(sc4["batch"]["total_steps"], 1);
+        assert_eq!(sc4["batch"]["completed_steps"], 1);
+        assert_eq!(sc4["batch"]["one_gesture"], true);
+
+        // Batch 5: all-wait batch honors expect_screen_gen via guarded Status
+        let r5 = call_batch(json!({
+            "expect_screen_gen": 5,
+            "steps": [{"tool": "wait", "seconds": 0.01}]
+        }))
+        .await;
+        assert_eq!(r5.is_error, Some(true));
+        let sc5 = r5.structured_content.unwrap();
+        assert_eq!(sc5["delivery"], "not_sent");
+        assert_eq!(sc5["stage"], "preflight");
+        assert_eq!(sc5["stale_screen"], true);
+        assert_eq!(sc5["screen_gen"], 6);
+        assert_eq!(sc5["expected_screen_gen"], 5);
+        assert_eq!(sc5["batch"]["stopped_reason"], "stale_screen");
+        assert_eq!(sc5["batch"]["skipped_steps"], 1);
+
+        // Batch 6a (Must-Fix #4): stop_on_app_change + stale expect_screen_gen=5 rejects at baseline ForegroundApp
+        //           before unlocking, with zero steps sent and zero `then` readback.
+        let r6a = call_batch(json!({
+            "stop_on_app_change": true,
+            "expect_screen_gen": 5,
+            "then": "elements",
+            "steps": [{"tool": "iphone_tap", "x": 10, "y": 20}]
+        }))
+        .await;
+        assert_eq!(r6a.is_error, Some(true));
+        let sc6a = r6a.structured_content.unwrap();
+        assert_eq!(sc6a["delivery"], "not_sent");
+        assert_eq!(sc6a["stage"], "preflight");
+        assert_eq!(sc6a["stale_screen"], true);
+        assert_eq!(sc6a["screen_gen"], 7);
+        assert_eq!(sc6a["expected_screen_gen"], 5);
+        assert!(sc6a["batch"].get("failed_step").is_none(), "baseline stale_screen has no failed_step: {sc6a}");
+        assert_eq!(sc6a["batch"]["completed_steps"], 0);
+        assert_eq!(sc6a["batch"]["skipped_steps"], 1);
+        assert_eq!(sc6a["batch"]["stopped_reason"], "stale_screen");
+        assert_eq!(sc6a["readback"]["screen"], "not_requested");
+
+        // Batch 6b (Must-Fix #4): stop_on_app_change + valid expect_screen_gen=6 -> baseline ForegroundApp unlocks
+        //           (returning screen_gen=7) and carries 7 forward to step 1 tap!
+        let r6b = call_batch(json!({
+            "stop_on_app_change": true,
+            "expect_screen_gen": 6,
+            "steps": [{"tool": "iphone_tap", "x": 10, "y": 20}]
+        }))
+        .await;
+        assert_ne!(r6b.is_error, Some(true), "{r6b:?}");
+        let sc6b = r6b.structured_content.unwrap();
+        assert_eq!(sc6b["delivery"], "sent");
+        assert_eq!(sc6b["screen_gen"], 8);
+        assert_eq!(sc6b["batch"]["completed_steps"], 1);
+        assert_eq!(sc6b["batch"]["skipped_steps"], 0);
+
+        // Batch 7: post-batch expect_text failure sets stage="readback", stopped_reason="expect_failed", delivery="sent"
+        let r7 = call_batch(json!({
+            "expect_text": "Receipt",
+            "steps": [
+                {"tool": "iphone_tap", "x": 10, "y": 20},
+                {"tool": "iphone_tap", "x": 30, "y": 40}
+            ]
+        }))
+        .await;
+        assert_eq!(r7.is_error, Some(true));
+        let sc7 = r7.structured_content.unwrap();
+        assert_eq!(sc7["delivery"], "sent");
+        assert_eq!(sc7["stage"], "readback");
+        assert_eq!(sc7["screen_gen"], 9);
+        assert_eq!(sc7["expectation"]["passed"], false);
+        assert_eq!(sc7["batch"]["completed_steps"], 2);
+        assert_eq!(sc7["batch"]["skipped_steps"], 0);
+        assert_eq!(sc7["batch"]["stopped_reason"], "expect_failed");
+
+        // Batch 8: step 1 Sent + step 2 tap_missed (NotSent) -> aggregate delivery="sent", stopped_reason="tap_missed"
+        let r8 = call_batch(json!({
+            "steps": [
+                {"tool": "iphone_tap", "x": 1, "y": 1},
+                {"tool": "iphone_tap_element", "text": "Missing"},
+                {"tool": "iphone_tap", "x": 3, "y": 3}
+            ]
+        }))
+        .await;
+        assert_eq!(r8.is_error, Some(true));
+        let sc8 = r8.structured_content.unwrap();
+        assert_eq!(sc8["delivery"], "sent");
+        assert_eq!(sc8["stage"], "preflight");
+        assert_eq!(sc8["batch"]["completed_steps"], 1);
+        assert_eq!(sc8["batch"]["failed_step"], 2);
+        assert_eq!(sc8["batch"]["skipped_steps"], 1);
+        assert_eq!(sc8["batch"]["stopped_reason"], "tap_missed");
+        assert_eq!(sc8["batch"]["steps"][1]["status"], "missed");
+        assert_eq!(sc8["batch"]["steps"][1]["delivery"], "not_sent");
+
+        // Batch 9 (Must-Fix #3): preflight-failed iphone_launch_app -> delivery="not_sent", stage="preflight",
+        //                        stopped_reason="step_error" (NOT delivery_unknown!).
+        let r9 = call_batch(json!({
+            "steps": [{"tool": "iphone_launch_app", "app": "NoSuchApp"}]
+        }))
+        .await;
+        assert_eq!(r9.is_error, Some(true));
+        let sc9 = r9.structured_content.unwrap();
+        assert_eq!(sc9["delivery"], "not_sent");
+        assert_eq!(sc9["stage"], "preflight");
+        assert_eq!(sc9["batch"]["stopped_reason"], "step_error");
+        assert_eq!(sc9["batch"]["failed_step"], 1);
+        assert_eq!(sc9["batch"]["steps"][0]["delivery"], "not_sent");
+        let txt9 = r9.content[0].as_text().unwrap().text.as_str();
+        assert!(
+            !txt9.contains("输入可能已送达") && !txt9.contains("may have reached"),
+            "preflight launch_app failure must not warn about unknown delivery: {txt9}"
+        );
+
+        // Batch 10 (Must-Fix #4): step 1 tap_missed with then="elements" skips Settle and reads elements directly.
+        let r10 = call_batch(json!({
+            "then": "elements",
+            "steps": [{"tool": "iphone_tap_element", "text": "MissingFirst"}]
+        }))
+        .await;
+        assert_eq!(r10.is_error, Some(true));
+        let sc10 = r10.structured_content.unwrap();
+        assert_eq!(sc10["delivery"], "not_sent");
+        assert_eq!(sc10["batch"]["stopped_reason"], "tap_missed");
+        assert_eq!(sc10["readback"]["settle"], "not_requested");
+        assert_eq!(sc10["readback"]["screen"], "ok");
+    };
+
+    tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(daemon, client) }).await.unwrap();
+}

@@ -836,8 +836,16 @@ impl McpServer {
             Ok(t) => t,
             Err(e) => return Ok(input_error(e, &request.name, Delivery::NotSent, Some(FailureStage::Preflight)).into()),
         };
+        let expect_screen_gen = match parse_expect_screen_gen(&args) {
+            Ok(g) => g,
+            Err(e) => return Ok(structured_preflight_error(e, &request.name).into()),
+        };
+        let expect = match parse_expect(&args) {
+            Ok(e) => e,
+            Err(e) => return Ok(structured_preflight_error(e, &request.name).into()),
+        };
         if request.name == "iphone_batch" {
-            return Ok(self.batch(&args, then).await.into());
+            return Ok(self.batch(&args, then, expect_screen_gen, expect).await.into());
         }
         if DEV_TOOLS.contains(&&*request.name) && !dev_tools_enabled() {
             let name = &request.name;
@@ -873,7 +881,7 @@ impl McpServer {
             None
         };
         let target = target.as_ref();
-        let mut resp = self.call_on(&req, target).await;
+        let mut resp = self.call_on_guarded(&req, target, None, expect_screen_gen).await;
         if matches!(req, Request::SelectDevice { .. }) && !matches!(resp, Response::Error { .. }) {
             self.clear_session_device();
         } else if observes_controlled_device(&req) && !matches!(resp, Response::Error { .. }) {
@@ -887,27 +895,111 @@ impl McpServer {
                 prepend_switch_notice(&mut resp, &prev.label, &cur.label);
             }
         }
-        let input = req.reports_delivery().then(|| InputResult {
-            delivery: resp.delivery(&req),
-            stage: resp.failure_stage(),
-            field: resp.field_readback(&req),
-            paste_prompt_unconfirmed: resp.paste_prompt_unconfirmed(),
-        });
+        let resp_screen_gen = resp.screen_gen();
+        let input = if resp.is_stale_screen() {
+            Some(InputResult::stale(resp_screen_gen, expect_screen_gen))
+        } else if req.reports_delivery() {
+            Some(InputResult {
+                delivery: resp.delivery(&req),
+                stage: resp.failure_stage(),
+                field: resp.field_readback(&req),
+                paste_prompt_unconfirmed: resp.paste_prompt_unconfirmed(),
+                stale_screen: false,
+                expected_screen_gen: None,
+                screen_gen: resp_screen_gen,
+                expectation: None,
+                batch: None,
+            })
+        } else if !expect.is_empty() && req.is_device_action() {
+            let delivery = if matches!(resp, Response::Text { .. }) { Delivery::Sent } else { resp.delivery(&req) };
+            Some(InputResult {
+                delivery,
+                stage: resp.failure_stage(),
+                field: None,
+                paste_prompt_unconfirmed: false,
+                stale_screen: false,
+                expected_screen_gen: None,
+                screen_gen: resp_screen_gen,
+                expectation: None,
+                batch: None,
+            })
+        } else {
+            None
+        };
         if matches!(req, Request::ScrollCollect(_)) {
             return Ok(to_result(resp).into());
         }
         Ok(match (resp, input) {
             (Response::Error { mut message, .. }, Some(input)) => {
-                add_delivery_hint(&mut message, input.delivery);
-                self.finish(Err(message), then, false, false, Some(input), target).await
+                if input.stale_screen {
+                    self.finish(
+                        Err(message),
+                        ThenOpts { then: Then::None, settle_ms: 0 },
+                        ExpectOpts::default(),
+                        false,
+                        false,
+                        Some(input),
+                        resp_screen_gen,
+                        target,
+                    )
+                    .await
+                } else {
+                    add_delivery_hint(&mut message, input.delivery);
+                    self.finish(
+                        Err(message),
+                        then,
+                        ExpectOpts::default(),
+                        false,
+                        false,
+                        Some(input),
+                        resp_screen_gen,
+                        target,
+                    )
+                    .await
+                }
             }
             (Response::Text { text, outcome, .. }, input) if req.is_device_action() => {
-                // 结果里已经说了有弹窗（启动 App 被挡）、守护进程已完成完整弹窗核对且确认无弹窗，或盲贴已通过
-                // `paste_prompt_unconfirmed` 告知调用方自行确认，就不再追加阻塞式弹窗检查
-                let check = needs_alert_check(&req, outcome.as_deref());
-                // 按名字没点到东西：界面没动过，不用等它稳定，直接给界面（按名字点击刚读过的树）
-                let settle = !tap_missed(outcome.as_deref());
-                self.finish(Ok(text), then, check, settle, input, target).await
+                let missed = tap_missed(outcome.as_deref());
+                if missed && !expect.is_empty() {
+                    let mut inp = input.unwrap_or(InputResult {
+                        delivery: Delivery::NotSent,
+                        stage: Some(FailureStage::Preflight),
+                        field: None,
+                        paste_prompt_unconfirmed: false,
+                        stale_screen: false,
+                        expected_screen_gen: None,
+                        screen_gen: resp_screen_gen,
+                        expectation: None,
+                        batch: None,
+                    });
+                    inp.delivery = Delivery::NotSent;
+                    inp.stage = Some(FailureStage::Preflight);
+                    inp.expectation = Some(ExpectationReport {
+                        passed: false,
+                        expect_text: expect.expect_text,
+                        expect_disappeared: expect.expect_disappeared,
+                        reason: None,
+                        skipped: Some("tapped_nothing"),
+                    });
+                    self.finish(
+                        Err(text),
+                        then,
+                        ExpectOpts::default(),
+                        false,
+                        false,
+                        Some(inp),
+                        resp_screen_gen,
+                        target,
+                    )
+                    .await
+                } else {
+                    // 结果里已经说了有弹窗（启动 App 被挡）、守护进程已完成完整弹窗核对且确认无弹窗，或盲贴已通过
+                    // `paste_prompt_unconfirmed` 告知调用方自行确认，就不再追加阻塞式弹窗检查
+                    let check = needs_alert_check(&req, outcome.as_deref());
+                    // 按名字没点到东西：界面没动过，不用等它稳定，直接给界面（按名字点击刚读过的树）
+                    let settle = !missed;
+                    self.finish(Ok(text), then, expect, check, settle, input, resp_screen_gen, target).await
+                }
             }
             (resp, _) => to_result(resp),
         }
@@ -920,21 +1012,28 @@ impl McpServer {
 
     /// `expect_udid`：守护进程正在控制的不是这台就不执行（见 [`protocol::EXPECT_UDID`]）
     async fn call_on(&self, req: &Request, target: Option<&Target>) -> Response {
-        self.call_on_with_app(req, target, None).await
+        self.call_on_guarded(req, target, None, None).await
     }
 
-    async fn call_on_with_app(&self, req: &Request, target: Option<&Target>, expect_app: Option<&str>) -> Response {
+    async fn call_on_guarded(
+        &self,
+        req: &Request,
+        target: Option<&Target>,
+        expect_app: Option<&str>,
+        expect_screen_gen: Option<u64>,
+    ) -> Response {
         // 守护进程正忙（例如在自动解锁）时会排队；最多等 150 秒，免得 agent 一直挂着。An install uploads the package and
         // can take several minutes on its own
         // in a task the daemon holds calls while the user has paused or taken over, as long as that takes
         let wait = (!protocol::in_task()).then(|| req.client_timeout(Duration::from_secs(150)));
-        protocol::exchange_on_endpoint_with_app(
+        protocol::exchange_on_endpoint_guarded(
             &self.socket,
             req,
             wait,
             target.map(|t| t.udid.as_str()),
             None,
             expect_app,
+            expect_screen_gen,
             None,
             target.and_then(|t| t.endpoint.as_deref()),
         )
@@ -954,27 +1053,132 @@ impl McpServer {
         })
     }
 
-    /// 操作完成后：按 then 等界面稳定，再附上元素列表或截图（等稳定时顺带提醒弹窗）。
+    /// 操作完成后：按需执行 `expect` 断言，再按 `then` 等界面稳定并附上元素列表或截图（等稳定时顺带提醒弹窗）。
     /// 不带 then 时，`alert_check` 为真就查一下有没有系统弹窗挡着。`settle` 为假（什么都没点）时不等稳定
+    #[allow(clippy::too_many_arguments)]
     async fn finish(
         &self,
         result: Result<String, String>,
         opts: ThenOpts,
-        alert_check: bool,
-        settle: bool,
-        input: Option<InputResult>,
+        expect: ExpectOpts,
+        mut alert_check: bool,
+        mut settle: bool,
+        mut input: Option<InputResult>,
+        initial_screen_gen: Option<u64>,
         target: Option<&Target>,
     ) -> CallToolResult {
-        let (mut text, failed) = match result {
+        let (mut text, mut failed) = match result {
             Ok(text) => (text, false),
             Err(text) => (text, true),
         };
+        let mut latest_screen_gen = initial_screen_gen.or_else(|| input.as_ref().and_then(|i| i.screen_gen));
+        let mut expect_passed = false;
+        if !failed && !expect.is_empty() {
+            let deadline = std::time::Instant::now() + Duration::from_millis(expect.timeout_ms);
+            let mut notes = Vec::new();
+            let mut failure_reason: Option<String> = None;
+
+            if let Some(ref dis) = expect.expect_disappeared {
+                let rem_ms = deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+                let req = Request::WaitForDisappearance {
+                    text: dis.clone(),
+                    timeout_ms: rem_ms,
+                    selector: Default::default(),
+                };
+                let r = self.call_on(&req, target).await;
+                if let Some(sg) = r.screen_gen() {
+                    latest_screen_gen = Some(sg);
+                }
+                match r {
+                    Response::Text { text: msg, .. } => notes.push(msg),
+                    Response::Error { message, .. } => failure_reason = Some(message),
+                    Response::Image { .. } => {
+                        failure_reason = Some(
+                            ictl_l10n::tr!("断言检查返回了意外响应", "Expectation check returned an unexpected reply")
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+            if failure_reason.is_none()
+                && let Some(ref txt) = expect.expect_text
+            {
+                let rem_ms = deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+                let req = Request::WaitFor { text: txt.clone(), timeout_ms: rem_ms, selector: Default::default() };
+                let r = self.call_on(&req, target).await;
+                if let Some(sg) = r.screen_gen() {
+                    latest_screen_gen = Some(sg);
+                }
+                match r {
+                    Response::Text { text: msg, .. } => notes.push(msg),
+                    Response::Error { message, .. } => failure_reason = Some(message),
+                    Response::Image { .. } => {
+                        failure_reason = Some(
+                            ictl_l10n::tr!("断言检查返回了意外响应", "Expectation check returned an unexpected reply")
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+
+            if let Some(reason) = failure_reason {
+                failed = true;
+                settle = false;
+                let delivery = input.as_ref().map_or(Delivery::Sent, |i| i.delivery);
+                text += &ictl_l10n::trf!("\n后置断言失败：{reason}", "\nPost-action expectation failed: {reason}");
+                if delivery != Delivery::NotSent {
+                    text += ictl_l10n::tr!(
+                        "\n操作已发送，但后置断言未通过；请先查看当前界面，切勿盲目重复有副作用的操作。",
+                        "\nAction was sent, but the post-action expectation failed; inspect the current screen before retrying any side-effecting action."
+                    );
+                }
+                let report = ExpectationReport {
+                    passed: false,
+                    expect_text: expect.expect_text,
+                    expect_disappeared: expect.expect_disappeared,
+                    reason: Some(reason),
+                    skipped: None,
+                };
+                if let Some(inp) = input.as_mut() {
+                    inp.stage = Some(FailureStage::Readback);
+                    inp.expectation = Some(report);
+                    if let Some(b) = inp.batch.as_mut() {
+                        b.stopped_reason = Some("expect_failed");
+                    }
+                }
+            } else {
+                expect_passed = true;
+                if !notes.is_empty() {
+                    let joined = notes.join(ictl_l10n::tr!("；", "; "));
+                    text += &ictl_l10n::trf!("\n断言通过：{joined}", "\nExpectation met: {joined}");
+                }
+                if let Some(inp) = input.as_mut() {
+                    inp.expectation = Some(ExpectationReport {
+                        passed: true,
+                        expect_text: expect.expect_text,
+                        expect_disappeared: expect.expect_disappeared,
+                        reason: None,
+                        skipped: None,
+                    });
+                }
+                if opts.then == Then::None {
+                    alert_check = false;
+                } else if matches!(opts.then, Then::Elements(_)) {
+                    settle = false;
+                }
+            }
+        }
+
         let mut elements = None;
         let mut readback = json!({"settle": "not_requested", "screen": "not_requested"});
         let mut image = None;
         if opts.then == Then::None {
             if alert_check {
-                match self.call_on(&Request::AlertCheck, target).await {
+                let r = self.call_on(&Request::AlertCheck, target).await;
+                if let Some(sg) = r.screen_gen() {
+                    latest_screen_gen = Some(sg);
+                }
+                match r {
                     Response::Text { text: t, .. } => {
                         text += &t;
                         readback["alert"] = "ok".into();
@@ -988,8 +1192,17 @@ impl McpServer {
             }
         } else {
             let mut settled_ok = false;
-            if settle {
-                match self.call_on(&Request::Settle { max_ms: opts.settle_ms }, target).await {
+            let effective_settle_ms = if expect_passed && matches!(opts.then, Then::Screenshot(_)) {
+                opts.settle_ms.min(800)
+            } else {
+                opts.settle_ms
+            };
+            if settle && effective_settle_ms > 0 {
+                let r = self.call_on(&Request::Settle { max_ms: effective_settle_ms }, target).await;
+                if let Some(sg) = r.screen_gen() {
+                    latest_screen_gen = Some(sg);
+                }
+                match r {
                     Response::Text { text: t, .. } => {
                         text += &format!("\n{t}");
                         readback["settle"] = "ok".into();
@@ -1006,9 +1219,12 @@ impl McpServer {
                 }
             }
             let read = match opts.then {
-                Then::Elements(filter) => {
-                    Request::ListElements { filter, limit: THEN_LIMIT, max_age_ms: THEN_SETTLE_MS, keep_locked: false }
-                }
+                Then::Elements(filter) => Request::ListElements {
+                    filter,
+                    limit: THEN_LIMIT,
+                    max_age_ms: if expect_passed { 500 } else { THEN_SETTLE_MS },
+                    keep_locked: false,
+                },
                 Then::Screenshot(region) => Request::Screenshot {
                     region,
                     max_age_ms: if settled_ok { THEN_SETTLE_MS } else { 0 },
@@ -1017,7 +1233,11 @@ impl McpServer {
                 },
                 Then::None => unreachable!(),
             };
-            let screen = match self.call_on(&read, target).await {
+            let screen_resp = self.call_on(&read, target).await;
+            if let Some(sg) = screen_resp.screen_gen() {
+                latest_screen_gen = Some(sg);
+            }
+            let screen = match screen_resp {
                 Response::Text { text: t, data, .. } if matches!(read, Request::ListElements { .. }) => {
                     elements = data;
                     text += &ictl_l10n::trf!("\n--- 操作后的界面 ---\n{t}", "\n--- Screen after the action ---\n{t}");
@@ -1070,9 +1290,25 @@ impl McpServer {
             if input.paste_prompt_unconfirmed {
                 data["paste_prompt_unconfirmed"] = json!(true);
             }
+            if input.stale_screen {
+                data["stale_screen"] = json!(true);
+            }
+            if let Some(expected_sg) = input.expected_screen_gen {
+                data["expected_screen_gen"] = json!(expected_sg);
+            }
+            if let Some(expectation) = input.expectation {
+                data["expectation"] = expectation.to_json();
+            }
+            if let Some(batch) = input.batch {
+                data["batch"] = batch.to_json();
+            }
             if let Some(stage) = input.stage.or_else(|| (read_failed && !failed).then_some(FailureStage::Readback)) {
                 data["stage"] = json!(stage);
             }
+        }
+        if let Some(sg) = latest_screen_gen {
+            let data = result.structured_content.get_or_insert_with(|| json!({}));
+            data["screen_gen"] = json!(sg);
         }
         result
     }
@@ -1186,13 +1422,20 @@ impl McpServer {
         self.session_device.lock().unwrap_or_else(|p| p.into_inner()).clear();
     }
 
-    /// The app in front, and the daemon's line about it (which says when the phone was unlocked first)
-    async fn query_foreground_app(&self, target: &Target, keep_locked: bool) -> Result<(String, String), String> {
+    /// The app in front, the daemon's line about it (which says when the phone was unlocked first), and its `screen_gen`.
+    async fn query_foreground_app(
+        &self,
+        target: &Target,
+        keep_locked: bool,
+    ) -> Result<(String, String, Option<u64>), String> {
         match self.call_on(&Request::ForegroundApp { keep_locked }, Some(target)).await {
-            Response::Text { text, outcome, .. } => match outcome.and_then(|o| o.foreground_app) {
-                Some(app) => Ok((app, text)),
-                None => Err(ictl_l10n::tr!("无法确定当前前台 App", "Can't determine the foreground app").into()),
-            },
+            Response::Text { text, outcome, .. } => {
+                let screen_gen = outcome.as_deref().and_then(|o| o.screen_gen);
+                match outcome.and_then(|o| o.foreground_app) {
+                    Some(app) => Ok((app, text, screen_gen)),
+                    None => Err(ictl_l10n::tr!("无法确定当前前台 App", "Can't determine the foreground app").into()),
+                }
+            }
             Response::Error { message, .. } => Err(message),
             Response::Image { .. } => {
                 Err(ictl_l10n::tr!("前台 App 查询返回了意外的响应", "Unexpected response from foreground app query")
@@ -1201,49 +1444,208 @@ impl McpServer {
         }
     }
 
-    /// 按顺序执行；某一步出错就停，说明是第几步、后面几步没执行。出错时也按 then 附上当前界面，方便看停在哪
-    async fn batch(&self, args: &Map<String, Value>, then: ThenOpts) -> CallToolResult {
+    /// 按顺序执行；某一步出错或投递状态不确定就停，说明是第几步、后面几步没执行。出错时也按 then 附上当前界面，方便看停在哪
+    async fn batch(
+        &self,
+        args: &Map<String, Value>,
+        then: ThenOpts,
+        expect_screen_gen: Option<u64>,
+        expect: ExpectOpts,
+    ) -> CallToolResult {
         let steps = match batch_steps(args) {
             Ok(s) => s,
-            Err(e) => return to_result(Response::error(e)),
+            Err(e) => return input_error(e, "iphone_batch", Delivery::NotSent, Some(FailureStage::Preflight)),
+        };
+        let one_gesture = match Args(args).b_or("one_gesture", false) {
+            Ok(b) => b,
+            Err(e) => return input_error(e, "iphone_batch", Delivery::NotSent, Some(FailureStage::Preflight)),
         };
         let stop_on_app_change = match Args(args).b_or("stop_on_app_change", false) {
             Ok(b) => b,
-            Err(e) => return to_result(Response::error(e)),
+            Err(e) => return input_error(e, "iphone_batch", Delivery::NotSent, Some(FailureStage::Preflight)),
         };
         let total = steps.len();
         // 每一步都要求还是开始时控制的那台：自动选设备时拔掉它会改控另一台，剩下的步骤不能落到那台上
         let target = match self.controlled_target().await {
             Ok(t) if t.endpoint.is_some() => t,
             Ok(_) => {
-                return to_result(Response::error(ictl_l10n::tr!(
-                    "无法确定当前设备连接，请等设备就绪并确认守护进程支持连接代次后重试",
-                    "Cannot identify the current attachment. Wait for the device and use a daemon with endpoint-aware batches"
-                )));
+                return input_error(
+                    ictl_l10n::tr!(
+                        "无法确定当前设备连接，请等设备就绪并确认守护进程支持连接代次后重试",
+                        "Cannot identify the current attachment. Wait for the device and use a daemon with endpoint-aware batches"
+                    ),
+                    "iphone_batch",
+                    Delivery::NotSent,
+                    Some(FailureStage::Preflight),
+                );
             }
-            Err((message, _)) => return to_result(Response::error(message)),
+            Err((message, stage)) => return input_error(message, "iphone_batch", Delivery::NotSent, Some(stage)),
         };
         let mut lines = Vec::new();
+        let mut latest_screen_gen: Option<u64> = None;
+        let mut pending_screen_gen = expect_screen_gen;
+        let all_wait = steps.iter().all(|s| matches!(s, Step::Wait(_)));
         let starts_with_lock = matches!(steps.first(), Some(Step::Request { req, .. }) if batch::is_lock_button(req));
         let mut guard = match stop_on_app_change {
             false => None,
             // not unlocked only to be locked
             true if starts_with_lock => Some(batch::AppGuard::default()),
-            true => match self.query_foreground_app(&target, false).await {
-                Ok((app, text)) => {
-                    lines.push(text);
-                    Some(batch::AppGuard::on(app))
+            true => {
+                // Verify `expect_screen_gen` before the baseline ForegroundApp read (which may auto-unlock),
+                // so a stale screen fails closed with zero unlock side effects while a valid unlock cleanly
+                // carries the updated generation forward to step 1.
+                let resp = self
+                    .call_on_guarded(
+                        &Request::ForegroundApp { keep_locked: false },
+                        Some(&target),
+                        None,
+                        pending_screen_gen,
+                    )
+                    .await;
+                if let Some(sg) = resp.screen_gen() {
+                    latest_screen_gen = Some(sg);
                 }
-                Err(message) => {
-                    return to_result(Response::error(ictl_l10n::trf!(
-                        "无法获取基线前台 App({message}),批量操作未执行",
-                        "Failed to read baseline foreground app ({message}); batch did not run"
-                    )));
+                if resp.is_stale_screen() {
+                    let msg = match resp {
+                        Response::Error { message, .. } => message,
+                        _ => unreachable!("is_stale_screen only matches Error"),
+                    };
+                    let mut inp = InputResult::stale(latest_screen_gen, pending_screen_gen);
+                    inp.batch = Some(BatchSummary {
+                        total_steps: total,
+                        completed_steps: 0,
+                        skipped_steps: total,
+                        failed_step: None,
+                        stopped_reason: Some("stale_screen"),
+                        one_gesture,
+                        steps: Vec::new(),
+                    });
+                    return self
+                        .finish(
+                            Err(msg),
+                            ThenOpts { then: Then::None, settle_ms: 0 },
+                            ExpectOpts::default(),
+                            false,
+                            false,
+                            Some(inp),
+                            latest_screen_gen,
+                            Some(&target),
+                        )
+                        .await;
                 }
-            },
+                let parsed = match resp {
+                    Response::Text { text, outcome, .. } => {
+                        let sg = outcome.as_deref().and_then(|o| o.screen_gen);
+                        match outcome.and_then(|o| o.foreground_app) {
+                            Some(app) => Ok((app, text, sg)),
+                            None => {
+                                Err(ictl_l10n::tr!("无法确定当前前台 App", "Can't determine the foreground app").into())
+                            }
+                        }
+                    }
+                    Response::Error { message, .. } => Err(message),
+                    Response::Image { .. } => Err(ictl_l10n::tr!(
+                        "前台 App 查询返回了意外的响应",
+                        "Unexpected response from foreground app query"
+                    )
+                    .into()),
+                };
+                match parsed {
+                    Ok((app, text, sg)) => {
+                        if pending_screen_gen.is_some() {
+                            pending_screen_gen = if all_wait { None } else { sg.or(pending_screen_gen) };
+                        }
+                        lines.push(text);
+                        Some(batch::AppGuard::on(app))
+                    }
+                    Err(message) => {
+                        return input_error(
+                            ictl_l10n::trf!(
+                                "无法获取基线前台 App({message}),批量操作未执行",
+                                "Failed to read baseline foreground app ({message}); batch did not run"
+                            ),
+                            "iphone_batch",
+                            Delivery::NotSent,
+                            Some(FailureStage::Preflight),
+                        );
+                    }
+                }
+            }
         };
+        // All-wait batches have no device step to carry `expect_screen_gen`; verify it once before waiting so it is
+        // never silently ignored.
+        if pending_screen_gen.is_some() && all_wait {
+            let expected_sg = pending_screen_gen.take();
+            let resp = self.call_on_guarded(&Request::Status, Some(&target), None, expected_sg).await;
+            if let Some(sg) = resp.screen_gen() {
+                latest_screen_gen = Some(sg);
+            }
+            if resp.is_stale_screen() {
+                let msg = match resp {
+                    Response::Error { message, .. } => message,
+                    _ => unreachable!("is_stale_screen only matches Error"),
+                };
+                let mut inp = InputResult::stale(latest_screen_gen, expected_sg);
+                inp.batch = Some(BatchSummary {
+                    total_steps: total,
+                    completed_steps: 0,
+                    skipped_steps: total,
+                    failed_step: None,
+                    stopped_reason: Some("stale_screen"),
+                    one_gesture,
+                    steps: Vec::new(),
+                });
+                return self
+                    .finish(
+                        Err(msg),
+                        ThenOpts { then: Then::None, settle_ms: 0 },
+                        ExpectOpts::default(),
+                        false,
+                        false,
+                        Some(inp),
+                        latest_screen_gen,
+                        Some(&target),
+                    )
+                    .await;
+            }
+            if let Response::Error { message, failure, .. } = resp {
+                let inp = InputResult {
+                    delivery: Delivery::NotSent,
+                    stage: failure.map(|f| f.stage).or(Some(FailureStage::Preflight)),
+                    field: None,
+                    paste_prompt_unconfirmed: false,
+                    stale_screen: false,
+                    expected_screen_gen: None,
+                    screen_gen: latest_screen_gen,
+                    expectation: None,
+                    batch: Some(BatchSummary {
+                        total_steps: total,
+                        completed_steps: 0,
+                        skipped_steps: total,
+                        failed_step: None,
+                        stopped_reason: Some("step_error"),
+                        one_gesture,
+                        steps: Vec::new(),
+                    }),
+                };
+                return self
+                    .finish(
+                        Err(message),
+                        ThenOpts { then: Then::None, settle_ms: 0 },
+                        ExpectOpts::default(),
+                        false,
+                        false,
+                        Some(inp),
+                        latest_screen_gen,
+                        Some(&target),
+                    )
+                    .await;
+            }
+        }
         // 最后一步是不是需要查弹窗的操作
         let mut check = false;
+        let mut step_reports: Vec<BatchStepReport> = Vec::with_capacity(total);
+        let mut completed_steps: usize = 0;
         for (i, step) in steps.into_iter().enumerate() {
             let n = i + 1;
             match step {
@@ -1251,24 +1653,85 @@ impl McpServer {
                     if let Some(expected) = guard.as_ref().filter(|g| !g.fresh).and_then(|g| g.app.as_deref()) {
                         // looks only: a phone that locked itself meanwhile isn't unlocked for a wait
                         let stopped = match self.query_foreground_app(&target, true).await {
-                            Ok((current, _)) if current.eq_ignore_ascii_case(expected) => None,
-                            Ok((current, _)) => Some(ictl_l10n::trf!(
-                                "第 {n} 步前检测到前台 App 已变为 {current}(原为 {expected}),已中止,包括第 {n} 步在内共 {} 步没有执行",
-                                "Foreground app changed to {current} (was {expected}) before step {n}; stopped, {} remaining step(s) didn't run",
-                                total - i
-                            )),
-                            Err(message) => Some(ictl_l10n::trf!(
-                                "第 {n} 步前检查前台 App 失败({message}),已中止,包括第 {n} 步在内共 {} 步没有执行",
-                                "Failed to check foreground app before step {n} ({message}); stopped, {} remaining step(s) didn't run",
-                                total - i
+                            Ok((current, _, sg)) if current.eq_ignore_ascii_case(expected) => {
+                                if let Some(sg) = sg {
+                                    latest_screen_gen = Some(sg);
+                                }
+                                None
+                            }
+                            Ok((current, _, sg)) => {
+                                if let Some(sg) = sg {
+                                    latest_screen_gen = Some(sg);
+                                }
+                                Some((
+                                    "app_changed",
+                                    ictl_l10n::trf!(
+                                        "第 {n} 步前检测到前台 App 已变为 {current}(原为 {expected}),已中止,包括第 {n} 步在内共 {} 步没有执行",
+                                        "Foreground app changed to {current} (was {expected}) before step {n}; stopped, {} remaining step(s) didn't run",
+                                        total - i
+                                    ),
+                                ))
+                            }
+                            Err(message) => Some((
+                                "step_error",
+                                ictl_l10n::trf!(
+                                    "第 {n} 步前检查前台 App 失败({message}),已中止,包括第 {n} 步在内共 {} 步没有执行",
+                                    "Failed to check foreground app before step {n} ({message}); stopped, {} remaining step(s) didn't run",
+                                    total - i
+                                ),
                             )),
                         };
-                        if let Some(line) = stopped {
+                        if let Some((reason, line)) = stopped {
                             lines.push(line);
-                            return self.finish(Err(lines.join("\n")), then, true, true, None, Some(&target)).await;
+                            step_reports.push(BatchStepReport {
+                                step: n,
+                                tool: "wait".into(),
+                                status: "error",
+                                delivery: Delivery::NotSent,
+                                screen_gen: latest_screen_gen,
+                            });
+                            let inp = InputResult {
+                                delivery: aggregate_batch_delivery(&step_reports),
+                                stage: Some(FailureStage::Preflight),
+                                field: None,
+                                paste_prompt_unconfirmed: false,
+                                stale_screen: false,
+                                expected_screen_gen: None,
+                                screen_gen: latest_screen_gen,
+                                expectation: None,
+                                batch: Some(BatchSummary {
+                                    total_steps: total,
+                                    completed_steps,
+                                    skipped_steps: total - n,
+                                    failed_step: Some(n),
+                                    stopped_reason: Some(reason),
+                                    one_gesture,
+                                    steps: step_reports,
+                                }),
+                            };
+                            return self
+                                .finish(
+                                    Err(lines.join("\n")),
+                                    then,
+                                    ExpectOpts::default(),
+                                    true,
+                                    true,
+                                    Some(inp),
+                                    latest_screen_gen,
+                                    Some(&target),
+                                )
+                                .await;
                         }
                     }
                     tokio::time::sleep(d).await;
+                    completed_steps += 1;
+                    step_reports.push(BatchStepReport {
+                        step: n,
+                        tool: "wait".into(),
+                        status: "ok",
+                        delivery: Delivery::NotSent,
+                        screen_gen: None,
+                    });
                     lines.push(ictl_l10n::trf!("{n}. wait → 等了 {} 秒", "{n}. wait → waited {} s", d.as_secs_f64()));
                     // it gives an app time to crash or redirect
                     if let Some(g) = &mut guard {
@@ -1282,11 +1745,55 @@ impl McpServer {
                             "Cannot guarantee the foreground app for step {n} ({tool}) after locking the phone; stopped, {} remaining step(s) didn't run",
                             total - i
                         ));
-                        return self.finish(Err(lines.join("\n")), then, false, false, None, Some(&target)).await;
+                        step_reports.push(BatchStepReport {
+                            step: n,
+                            tool,
+                            status: "error",
+                            delivery: Delivery::NotSent,
+                            screen_gen: None,
+                        });
+                        let inp = InputResult {
+                            delivery: aggregate_batch_delivery(&step_reports),
+                            stage: Some(FailureStage::Preflight),
+                            field: None,
+                            paste_prompt_unconfirmed: false,
+                            stale_screen: false,
+                            expected_screen_gen: None,
+                            screen_gen: latest_screen_gen,
+                            expectation: None,
+                            batch: Some(BatchSummary {
+                                total_steps: total,
+                                completed_steps,
+                                skipped_steps: total - n,
+                                failed_step: Some(n),
+                                stopped_reason: Some("after_lock"),
+                                one_gesture,
+                                steps: step_reports,
+                            }),
+                        };
+                        return self
+                            .finish(
+                                Err(lines.join("\n")),
+                                then,
+                                ExpectOpts::default(),
+                                false,
+                                false,
+                                Some(inp),
+                                latest_screen_gen,
+                                Some(&target),
+                            )
+                            .await;
                     }
                     // checked by the daemon under the device lock the step then runs under, so nothing gets in between
                     let expect_app = guard.as_ref().and_then(|g| g.expect_for(&req, i == 0));
-                    match self.call_on_with_app(&req, Some(&target), expect_app).await {
+                    let step_expect_sg = pending_screen_gen.take();
+                    let resp = self.call_on_guarded(&req, Some(&target), expect_app, step_expect_sg).await;
+                    let step_sg = resp.screen_gen();
+                    if let Some(sg) = step_sg {
+                        latest_screen_gen = Some(sg);
+                    }
+                    let step_delivery = batch_step_delivery(&req, &resp);
+                    match resp {
                         // 按名字没点到（toolkit 兼容：单独调用时是普通结果）在批量里要停下：后面的步骤都建立在它点中的前提上
                         Response::Text { text, outcome, .. }
                             if tool == "iphone_tap_element" && tap_missed(outcome.as_deref()) =>
@@ -1299,7 +1806,93 @@ impl McpServer {
                                     total - n
                                 ));
                             }
-                            return self.finish(Err(lines.join("\n")), then, false, true, None, Some(&target)).await;
+                            step_reports.push(BatchStepReport {
+                                step: n,
+                                tool,
+                                status: "missed",
+                                delivery: Delivery::NotSent,
+                                screen_gen: step_sg,
+                            });
+                            let inp = InputResult {
+                                delivery: aggregate_batch_delivery(&step_reports),
+                                stage: Some(FailureStage::Preflight),
+                                field: None,
+                                paste_prompt_unconfirmed: false,
+                                stale_screen: false,
+                                expected_screen_gen: None,
+                                screen_gen: latest_screen_gen,
+                                expectation: None,
+                                batch: Some(BatchSummary {
+                                    total_steps: total,
+                                    completed_steps,
+                                    skipped_steps: total - n,
+                                    failed_step: Some(n),
+                                    stopped_reason: Some("tap_missed"),
+                                    one_gesture,
+                                    steps: step_reports,
+                                }),
+                            };
+                            return self
+                                .finish(
+                                    Err(lines.join("\n")),
+                                    then,
+                                    ExpectOpts::default(),
+                                    false,
+                                    completed_steps > 0,
+                                    Some(inp),
+                                    latest_screen_gen,
+                                    Some(&target),
+                                )
+                                .await;
+                        }
+                        Response::Text { mut text, .. } if step_delivery == Delivery::Unknown => {
+                            add_delivery_hint(&mut text, Delivery::Unknown);
+                            lines.push(format!("{n}. {tool} → {text}"));
+                            if n < total {
+                                lines.push(ictl_l10n::trf!(
+                                    "第 {n} 步投递结果不确定,已中止,后面 {} 步没有执行",
+                                    "Step {n} delivery is unknown; stopped, the remaining {} step(s) didn't run",
+                                    total - n
+                                ));
+                            }
+                            step_reports.push(BatchStepReport {
+                                step: n,
+                                tool,
+                                status: "error",
+                                delivery: Delivery::Unknown,
+                                screen_gen: step_sg,
+                            });
+                            let inp = InputResult {
+                                delivery: aggregate_batch_delivery(&step_reports),
+                                stage: Some(FailureStage::Unknown),
+                                field: None,
+                                paste_prompt_unconfirmed: false,
+                                stale_screen: false,
+                                expected_screen_gen: None,
+                                screen_gen: latest_screen_gen,
+                                expectation: None,
+                                batch: Some(BatchSummary {
+                                    total_steps: total,
+                                    completed_steps,
+                                    skipped_steps: total - n,
+                                    failed_step: Some(n),
+                                    stopped_reason: Some("delivery_unknown"),
+                                    one_gesture,
+                                    steps: step_reports,
+                                }),
+                            };
+                            return self
+                                .finish(
+                                    Err(lines.join("\n")),
+                                    then,
+                                    ExpectOpts::default(),
+                                    true,
+                                    true,
+                                    Some(inp),
+                                    latest_screen_gen,
+                                    Some(&target),
+                                )
+                                .await;
                         }
                         Response::Text { text, outcome, .. } => {
                             check = needs_alert_check(&req, outcome.as_deref());
@@ -1311,13 +1904,70 @@ impl McpServer {
                                     "Step {n} did not confirm switching apps (blocked by an alert or target not in foreground); stopped, the remaining {} step(s) didn't run",
                                     total - n
                                 ));
+                                step_reports.push(BatchStepReport {
+                                    step: n,
+                                    tool,
+                                    status: "error",
+                                    delivery: step_delivery,
+                                    screen_gen: step_sg,
+                                });
+                                let inp = InputResult {
+                                    delivery: aggregate_batch_delivery(&step_reports),
+                                    stage: Some(FailureStage::Readback),
+                                    field: None,
+                                    paste_prompt_unconfirmed: false,
+                                    stale_screen: false,
+                                    expected_screen_gen: None,
+                                    screen_gen: latest_screen_gen,
+                                    expectation: None,
+                                    batch: Some(BatchSummary {
+                                        total_steps: total,
+                                        completed_steps,
+                                        skipped_steps: total - n,
+                                        failed_step: Some(n),
+                                        stopped_reason: Some("app_switch_unconfirmed"),
+                                        one_gesture,
+                                        steps: step_reports,
+                                    }),
+                                };
                                 return self
-                                    .finish(Err(lines.join("\n")), then, check, true, None, Some(&target))
+                                    .finish(
+                                        Err(lines.join("\n")),
+                                        then,
+                                        ExpectOpts::default(),
+                                        check,
+                                        true,
+                                        Some(inp),
+                                        latest_screen_gen,
+                                        Some(&target),
+                                    )
                                     .await;
                             }
+                            completed_steps += 1;
+                            step_reports.push(BatchStepReport {
+                                step: n,
+                                tool,
+                                status: "ok",
+                                delivery: step_delivery,
+                                screen_gen: step_sg,
+                            });
                         }
-                        Response::Image { caption, .. } => lines.push(format!("{n}. {tool} → {caption}")),
-                        Response::Error { message, .. } => {
+                        Response::Image { caption, .. } => {
+                            completed_steps += 1;
+                            step_reports.push(BatchStepReport {
+                                step: n,
+                                tool: tool.clone(),
+                                status: "ok",
+                                delivery: step_delivery,
+                                screen_gen: step_sg,
+                            });
+                            lines.push(format!("{n}. {tool} → {caption}"));
+                        }
+                        Response::Error { mut message, failure, .. } => {
+                            let stale = failure.is_some_and(|f| f.stale_screen);
+                            if step_delivery == Delivery::Unknown {
+                                add_delivery_hint(&mut message, Delivery::Unknown);
+                            }
                             lines.push(ictl_l10n::trf!(
                                 "{n}. {tool} → 出错:{message}",
                                 "{n}. {tool} → error: {message}"
@@ -1329,13 +1979,129 @@ impl McpServer {
                                     total - n
                                 ));
                             }
-                            return self.finish(Err(lines.join("\n")), then, true, true, None, Some(&target)).await;
+                            let stopped_reason = if stale {
+                                "stale_screen"
+                            } else if step_delivery == Delivery::Unknown {
+                                "delivery_unknown"
+                            } else if expect_app.is_some()
+                                && failure.is_some_and(|f| {
+                                    f.delivery == Delivery::NotSent && f.stage == FailureStage::Preflight
+                                })
+                                && (message.contains("前台 App") || message.contains("Foreground app"))
+                            {
+                                "app_changed"
+                            } else {
+                                "step_error"
+                            };
+                            step_reports.push(BatchStepReport {
+                                step: n,
+                                tool,
+                                status: "error",
+                                delivery: step_delivery,
+                                screen_gen: step_sg,
+                            });
+                            let inp = InputResult {
+                                delivery: aggregate_batch_delivery(&step_reports),
+                                stage: failure.map(|f| f.stage).or(Some(FailureStage::Unknown)),
+                                field: None,
+                                paste_prompt_unconfirmed: false,
+                                stale_screen: stale,
+                                expected_screen_gen: stale.then_some(step_expect_sg).flatten(),
+                                screen_gen: latest_screen_gen,
+                                expectation: None,
+                                batch: Some(BatchSummary {
+                                    total_steps: total,
+                                    completed_steps,
+                                    skipped_steps: total - n,
+                                    failed_step: Some(n),
+                                    stopped_reason: Some(stopped_reason),
+                                    one_gesture,
+                                    steps: step_reports,
+                                }),
+                            };
+                            let (finish_then, finish_alert, finish_settle) = if stale {
+                                (ThenOpts { then: Then::None, settle_ms: 0 }, false, false)
+                            } else {
+                                (then, true, true)
+                            };
+                            return self
+                                .finish(
+                                    Err(lines.join("\n")),
+                                    finish_then,
+                                    ExpectOpts::default(),
+                                    finish_alert,
+                                    finish_settle,
+                                    Some(inp),
+                                    latest_screen_gen,
+                                    Some(&target),
+                                )
+                                .await;
                         }
                     }
                 }
             }
         }
-        self.finish(Ok(lines.join("\n")), then, check, true, None, Some(&target)).await
+        let delivery = aggregate_batch_delivery(&step_reports);
+        let inp = InputResult {
+            delivery,
+            stage: None,
+            field: None,
+            paste_prompt_unconfirmed: false,
+            stale_screen: false,
+            expected_screen_gen: None,
+            screen_gen: latest_screen_gen,
+            expectation: None,
+            batch: Some(BatchSummary {
+                total_steps: total,
+                completed_steps,
+                skipped_steps: 0,
+                failed_step: None,
+                stopped_reason: None,
+                one_gesture,
+                steps: step_reports,
+            }),
+        };
+        self.finish(Ok(lines.join("\n")), then, expect, check, true, Some(inp), latest_screen_gen, Some(&target)).await
+    }
+}
+
+/// Classifies delivery for a single `iphone_batch` step. Read-only waits (`WaitFor` / `WaitForDisappearance`) never
+/// mutate device state and always report [`Delivery::NotSent`] (even on timeout/error); state-changing steps outside
+/// [`Request::reports_delivery`] (`PressButton`, `LaunchApp`, `TerminateApp`, `OpenUrl`) report [`Delivery::Sent`] on
+/// `Response::Text`, and conservatively report [`Delivery::Unknown`] on `Response::Error` lacking a `failure` witness.
+fn batch_step_delivery(req: &Request, resp: &Response) -> Delivery {
+    if matches!(req, Request::WaitFor { .. } | Request::WaitForDisappearance { .. }) {
+        return Delivery::NotSent;
+    }
+    match resp {
+        Response::Text { outcome, .. } => match req {
+            Request::TapElement { .. } if outcome.as_deref().is_some_and(|o| o.tapped_nothing) => Delivery::NotSent,
+            Request::TypeText { text, submit: false } if text.is_empty() => Delivery::NotSent,
+            Request::ReplaceText { .. } => outcome.as_deref().and_then(|o| o.delivery).unwrap_or(Delivery::Unknown),
+            Request::Tap { .. }
+            | Request::TapSequence { .. }
+            | Request::TapElement { .. }
+            | Request::TypeText { .. }
+            | Request::Swipe { .. }
+            | Request::LongPress { .. }
+            | Request::PressButton { .. }
+            | Request::LaunchApp { .. }
+            | Request::TerminateApp { .. }
+            | Request::OpenUrl { .. } => Delivery::Sent,
+            _ => resp.delivery(req),
+        },
+        Response::Error { failure, .. } => failure.map_or(Delivery::Unknown, |f| f.delivery),
+        Response::Image { .. } => Delivery::NotSent,
+    }
+}
+
+fn aggregate_batch_delivery(steps: &[BatchStepReport]) -> Delivery {
+    if steps.iter().any(|s| s.delivery == Delivery::Unknown) {
+        Delivery::Unknown
+    } else if steps.iter().any(|s| s.delivery == Delivery::Sent) {
+        Delivery::Sent
+    } else {
+        Delivery::NotSent
     }
 }
 

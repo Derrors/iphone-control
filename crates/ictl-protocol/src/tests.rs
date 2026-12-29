@@ -725,7 +725,7 @@ fn protocol_enums_and_data_tolerate_unknown_future_variants() {
         Response::Error {
             message: "later".into(),
             retry_as_gesture: false,
-            failure: Some(ActionFailure { delivery: Delivery::Unknown, stage: FailureStage::Unknown }),
+            failure: Some(ActionFailure::new(Delivery::Unknown, FailureStage::Unknown)),
         }
     );
 
@@ -930,7 +930,13 @@ fn legacy_wire_fixtures_deserialize_compatibly() {
     );
     assert_eq!(
         serde_json::from_str::<Response>(r#"{"kind":"image","jpeg_base64":"AA==","caption":"cap"}"#).unwrap(),
-        Response::Image { jpeg_base64: "AA==".into(), caption: "cap".into(), geometry: None, device: None }
+        Response::Image {
+            jpeg_base64: "AA==".into(),
+            caption: "cap".into(),
+            geometry: None,
+            device: None,
+            screen_gen: None,
+        }
     );
     let legacy_status: Data = serde_json::from_str(
         r#"{"type":"status","wda_ready":true,"locked":false,"possibly_locked":false,"foreground":null,"width":393.0,"height":852.0}"#,
@@ -1269,6 +1275,7 @@ fn legacy_main_parse_request(
             expect_udid: udid,
             expect_view: view,
             expect_app: app,
+            expect_screen_gen: None,
             lang,
             task,
             task_step,
@@ -1346,6 +1353,8 @@ fn ipc_envelope_rejects_wrong_type_metadata_and_malformed_on_endpoint() {
         r#"{"op":"status","cancel_on_close":"yes"}"#,
         r#"{"op":"status","expect_udid":42}"#,
         r#"{"op":"status","expect_view":true}"#,
+        r#"{"op":"status","expect_screen_gen":"5"}"#,
+        r#"{"op":"status","expect_screen_gen":-1}"#,
         r#"{"op":"status","background":1}"#,
         r#"{"op":"status","watched":"true"}"#,
         r#"{"op":"status","low_bandwidth":0}"#,
@@ -1384,6 +1393,7 @@ fn all_request_variants_round_trip_through_envelope_with_all_meta_fields() {
         expect_udid: Some("00008130-00000000000000AA".into()),
         expect_view: Some("v:430x932:0".into()),
         expect_app: Some("com.apple.Preferences".into()),
+        expect_screen_gen: None,
         lang: Some(Lang::En),
         task: Some("tok-all".into()),
         task_step: Some(99),
@@ -1444,4 +1454,126 @@ fn scoped_requests_refuse_legacy_daemons_and_preserve_endpoint() {
         assert!(serde_json::from_str::<ElementSelector>(bad).is_err());
     }
     assert!(RequestEnvelope::from_slice(br#"{"op":"scoped","request":{"op":"status"}}"#).is_err());
+}
+
+#[test]
+fn screen_guarded_envelope_roundtrips_without_duplicate_keys_and_rejects_invalid() {
+    let req = Request::Tap { x: 10.0, y: 20.0, count: 1 };
+    let env = RequestEnvelope::on_endpoint(
+        req.clone(),
+        Some("usb:1".into()),
+        RequestMeta { expect_screen_gen: Some(7), expect_udid: Some("U1".into()), ..Default::default() },
+    );
+    let wire = env.to_json_value().unwrap();
+    assert_eq!(wire["op"], SCREEN_GUARDED);
+    assert_eq!(wire["endpoint"], "usb:1");
+    assert_eq!(wire["screen_gen"], 7);
+    assert_eq!(wire["request"]["op"], "tap");
+    assert!(
+        wire.get(EXPECT_SCREEN_GEN).is_none(),
+        "top-level expect_screen_gen must not be duplicated alongside ScreenGuarded: {wire}"
+    );
+    let decoded: RequestEnvelope = serde_json::from_value(wire).unwrap();
+    assert_eq!(decoded, env);
+
+    // Scoped selector + expect_screen_gen encodes under ScreenGuarded (older daemons still reject it cleanly).
+    let scoped = Request::TapElement {
+        text: "Delete".into(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: None,
+        selector: ElementSelector { within: Some("Row 1".into()), ..Default::default() },
+    };
+    let scoped_env = RequestEnvelope::on_endpoint(
+        scoped,
+        Some("usb:2".into()),
+        RequestMeta { expect_screen_gen: Some(12), ..Default::default() },
+    );
+    let scoped_wire = scoped_env.to_json_value().unwrap();
+    assert_eq!(scoped_wire["op"], SCREEN_GUARDED);
+    assert_eq!(scoped_wire["screen_gen"], 12);
+    assert_eq!(scoped_wire["request"]["op"], "tap_element");
+    assert_eq!(scoped_wire["request"]["selector"]["within"], "Row 1");
+    assert!(scoped_wire.get(EXPECT_SCREEN_GEN).is_none());
+    let decoded_scoped: RequestEnvelope = serde_json::from_value(scoped_wire).unwrap();
+    assert_eq!(decoded_scoped, scoped_env);
+
+    // Direct flat top-level expect_screen_gen is also accepted if >= 1.
+    let flat: RequestEnvelope = serde_json::from_str(r#"{"op":"tap","x":1.0,"y":2.0,"expect_screen_gen":4}"#).unwrap();
+    assert_eq!(flat.meta.expect_screen_gen, Some(4));
+
+    // Reject zero or conflicting screen_gen values.
+    for bad in [
+        r#"{"op":"screen_guarded","screen_gen":0,"request":{"op":"tap","x":1.0,"y":2.0}}"#,
+        r#"{"op":"screen_guarded","screen_gen":5,"expect_screen_gen":6,"request":{"op":"tap","x":1.0,"y":2.0}}"#,
+        r#"{"op":"tap","x":1.0,"y":2.0,"expect_screen_gen":0}"#,
+    ] {
+        assert!(RequestEnvelope::from_slice(bad.as_bytes()).is_err(), "expected rejection for {bad}");
+    }
+}
+
+#[test]
+fn screen_gen_and_stale_screen_response_helpers_and_wire_compat() {
+    assert!(Request::TapSequence { points: vec![(1.0, 2.0)] }.reports_delivery());
+
+    // Outcome::default() stays empty JSON object on wire.
+    assert_eq!(serde_json::to_string(&Outcome::default()).unwrap(), "{}");
+
+    let text = Response::text("ok").with_screen_gen(11);
+    assert_eq!(text.screen_gen(), Some(11));
+    assert!(!text.is_stale_screen());
+    let text_wire = serde_json::to_value(&text).unwrap();
+    assert_eq!(text_wire["outcome"]["screen_gen"], 11);
+    assert_eq!(serde_json::from_value::<Response>(text_wire).unwrap(), text);
+
+    let img = Response::image("AA==".into(), "cap".into(), None).with_screen_gen(12);
+    assert_eq!(img.screen_gen(), Some(12));
+    assert!(!img.is_stale_screen());
+    let img_wire = serde_json::to_value(&img).unwrap();
+    assert_eq!(img_wire["screen_gen"], 12);
+    assert_eq!(serde_json::from_value::<Response>(img_wire).unwrap(), img);
+
+    // Image without screen_gen omits the key.
+    let plain_img_wire = serde_json::to_value(Response::image("AA==".into(), "cap".into(), None)).unwrap();
+    assert!(plain_img_wire.get("screen_gen").is_none());
+
+    let stale = Response::error("changed").with_stale_screen(15);
+    assert!(stale.is_stale_screen());
+    assert_eq!(stale.screen_gen(), Some(15));
+    assert_eq!(stale.delivery(&Request::Tap { x: 1.0, y: 2.0, count: 1 }), Delivery::NotSent);
+    assert_eq!(stale.failure_stage(), Some(FailureStage::Preflight));
+    let stale_wire = serde_json::to_value(&stale).unwrap();
+    assert_eq!(stale_wire["failure"]["stale_screen"], true);
+    assert_eq!(stale_wire["failure"]["screen_gen"], 15);
+    assert_eq!(serde_json::from_value::<Response>(stale_wire).unwrap(), stale);
+
+    // Plain ActionFailure omits stale_screen and screen_gen for wire compatibility.
+    let plain_err = Response::error("fail").with_failure(Delivery::NotSent, FailureStage::Preflight);
+    let plain_wire = serde_json::to_value(&plain_err).unwrap();
+    assert!(plain_wire["failure"].get("stale_screen").is_none());
+    assert!(plain_wire["failure"].get("screen_gen").is_none());
+    assert!(!plain_err.is_stale_screen());
+    assert_eq!(plain_err.screen_gen(), None);
+
+    // Kills M04: `with_failure(NotSent, Preflight)` preserves an already-set `stale_screen` + `screen_gen`,
+    // whereas any other `(delivery, stage)` pair clears them.
+    let preserved =
+        Response::error("stale").with_stale_screen(7).with_failure(Delivery::NotSent, FailureStage::Preflight);
+    assert!(preserved.is_stale_screen());
+    assert_eq!(preserved.screen_gen(), Some(7));
+    assert_eq!(preserved.delivery(&Request::Tap { x: 1.0, y: 2.0, count: 1 }), Delivery::NotSent);
+    assert_eq!(preserved.failure_stage(), Some(FailureStage::Preflight));
+
+    let cleared_send =
+        Response::error("stale").with_stale_screen(7).with_failure(Delivery::Unknown, FailureStage::Send);
+    assert!(!cleared_send.is_stale_screen());
+    assert_eq!(cleared_send.screen_gen(), None);
+    assert_eq!(cleared_send.delivery(&Request::Tap { x: 1.0, y: 2.0, count: 1 }), Delivery::Unknown);
+    assert_eq!(cleared_send.failure_stage(), Some(FailureStage::Send));
+
+    let cleared_connect =
+        Response::error("stale").with_stale_screen(7).with_failure(Delivery::NotSent, FailureStage::Connect);
+    assert!(!cleared_connect.is_stale_screen());
+    assert_eq!(cleared_connect.screen_gen(), None);
+    assert_eq!(cleared_connect.failure_stage(), Some(FailureStage::Connect));
 }

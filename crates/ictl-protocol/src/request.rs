@@ -571,6 +571,7 @@ impl Request {
         matches!(
             self,
             Self::Tap { .. }
+                | Self::TapSequence { .. }
                 | Self::TapElement { .. }
                 | Self::TypeText { .. }
                 | Self::ReplaceText { .. }

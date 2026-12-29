@@ -12,17 +12,19 @@ impl Daemon {
         button: &str,
         watched: bool,
     ) -> crate::error::Result<(String, bool, bool)> {
-        let hid_button = Button::parse(button).ok_or(ictl_l10n::tr!(
-            "button 只能是 home / volume_up / volume_down / lock",
-            "button must be home / volume_up / volume_down / lock"
-        ))?;
+        let hid_button = Button::parse(button).ok_or_else(|| {
+            Error::preflight(ictl_l10n::tr!(
+                "button 只能是 home / volume_up / volume_down / lock",
+                "button must be home / volume_up / volume_down / lock"
+            ))
+        })?;
         let wda_name = match hid_button {
             Button::Lock => return self.lock_screen(g).await.map(|t| (t, false, false)),
             Button::Home => "home",
             Button::VolumeUp => "volumeUp",
             Button::VolumeDown => "volumeDown",
         };
-        self.ensure_unlocked(g).await?;
+        self.ensure_unlocked(g).await.map_err(Error::preflight)?;
         let xctest_first = ways(g).home_via_xctest;
         let fallback = match self.route(g) {
             Route::Wda { client: w, then } => {
@@ -78,7 +80,7 @@ impl Daemon {
         match fallback {
             After::Native if hid_button == Button::Home => return Box::pin(self.native_home(g, watched)).await,
             After::Native | After::Hid => {}
-            After::None => return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into()),
+            After::None => return Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref()))),
         }
         self.hid_do(g, |h| Box::pin(h.press(hid_button))).await?;
         Ok((ictl_l10n::trf!("已按 {button}", "Pressed {button}"), false, hid_button == Button::Home))
@@ -115,7 +117,7 @@ impl Daemon {
                 }
             }
             Route::Native | Route::Hid => None,
-            Route::Unavailable => return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into()),
+            Route::Unavailable => return Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref()))),
         };
         if let Some(way) = way {
             let wda = way == LockWay::Wda;
@@ -151,6 +153,7 @@ impl Daemon {
         g.dev.last_lock = Some(Instant::now());
         g.cache.unlocked_at = None;
         g.cache.last_tap = None;
+        g.bump_screen_gen();
         Ok(ictl_l10n::tr!("已锁屏", "Locked").into())
     }
 }

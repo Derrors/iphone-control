@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{ON_ENDPOINT, Request};
+use crate::{ON_ENDPOINT, Request, SCREEN_GUARDED};
 
 // An older daemon understands TapElement but would silently discard new selector fields.
 // An unknown operation is refused even if the daemon is replaced between batch steps.
@@ -62,6 +62,10 @@ pub struct RequestMeta {
     /// (`iphone_batch` with `stop_on_app_change=true`). Omitted from wire when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect_app: Option<String>,
+    /// Expected daemon `screen_gen` verified under the device lock right before dispatching.
+    /// Encoded inside the `screen_guarded` wire envelope so older daemons reject it rather than silently ignoring it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_screen_gen: Option<u64>,
     /// Wire language (`"zh"` / `"en"`). Kept as `Option<Lang>` so clients always write `Some(ictl_l10n::lang())`
     /// while older clients omitting `"lang"` (or sending an unrecognized language string) decode to `None`.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "wire_lang")]
@@ -117,6 +121,12 @@ enum WireGuardedRef<'a> {
         endpoint: Option<&'a str>,
         request: &'a Request,
     },
+    ScreenGuarded {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        endpoint: Option<&'a str>,
+        screen_gen: u64,
+        request: &'a Request,
+    },
 }
 
 #[derive(Deserialize)]
@@ -124,6 +134,7 @@ enum WireGuardedRef<'a> {
 enum WireGuardedOwned {
     OnEndpoint { endpoint: String, request: Request },
     Scoped { endpoint: Option<String>, request: Request },
+    ScreenGuarded { endpoint: Option<String>, screen_gen: u64, request: Request },
 }
 
 #[derive(Serialize)]
@@ -173,6 +184,12 @@ impl RequestEnvelope {
         endpoint: Option<&str>,
         meta: &RequestMeta,
     ) -> serde_json::Result<serde_json::Value> {
+        if let Some(screen_gen) = meta.expect_screen_gen {
+            let mut stripped = meta.clone();
+            stripped.expect_screen_gen = None;
+            let body = WireBodyRef::Guarded(WireGuardedRef::ScreenGuarded { endpoint, screen_gen, request });
+            return serde_json::to_value(RawWireRef { body, meta: &stripped });
+        }
         let body = if request.element_selector().is_some_and(|s| s.has_scope()) {
             WireBodyRef::Guarded(WireGuardedRef::Scoped { endpoint, request })
         } else if let Some(endpoint) = endpoint {
@@ -230,8 +247,14 @@ impl Serialize for RequestEnvelope {
 
 impl<'de> Deserialize<'de> for RequestEnvelope {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = RawEnvelope::deserialize(deserializer)?;
-        let is_guarded = matches!(raw.body.get("op").and_then(serde_json::Value::as_str), Some(ON_ENDPOINT | SCOPED));
+        let mut raw = RawEnvelope::deserialize(deserializer)?;
+        if raw.meta.expect_screen_gen == Some(0) {
+            return Err(serde::de::Error::custom("expect_screen_gen must be >= 1"));
+        }
+        let is_guarded = matches!(
+            raw.body.get("op").and_then(serde_json::Value::as_str),
+            Some(ON_ENDPOINT | SCOPED | SCREEN_GUARDED)
+        );
         let value = serde_json::Value::Object(raw.body);
         if is_guarded {
             let (request, endpoint) = match serde_json::from_value(value).map_err(serde::de::Error::custom)? {
@@ -240,6 +263,16 @@ impl<'de> Deserialize<'de> for RequestEnvelope {
                     if !request.element_selector().is_some_and(|s| s.has_scope()) {
                         return Err(serde::de::Error::custom("scoped request requires a scope"));
                     }
+                    (request, endpoint)
+                }
+                WireGuardedOwned::ScreenGuarded { endpoint, screen_gen, request } => {
+                    if screen_gen == 0 {
+                        return Err(serde::de::Error::custom("screen_guarded request requires screen_gen >= 1"));
+                    }
+                    if raw.meta.expect_screen_gen.is_some_and(|top| top != screen_gen) {
+                        return Err(serde::de::Error::custom("conflicting expect_screen_gen and screen_gen"));
+                    }
+                    raw.meta.expect_screen_gen = Some(screen_gen);
                     (request, endpoint)
                 }
             };
@@ -255,20 +288,21 @@ impl<'de> Deserialize<'de> for RequestEnvelope {
 mod tests {
     use super::*;
     use crate::{
-        BACKGROUND, CANCEL_ON_CLOSE, EXPECT_APP, EXPECT_UDID, EXPECT_VIEW, LANG, LOW_BANDWIDTH, TASK, TASK_STEP,
-        WATCHED,
+        BACKGROUND, CANCEL_ON_CLOSE, EXPECT_APP, EXPECT_SCREEN_GEN, EXPECT_UDID, EXPECT_VIEW, LANG, LOW_BANDWIDTH,
+        TASK, TASK_STEP, WATCHED,
     };
 
     /// Kills A7: `RawEnvelope` must declare `meta` before `body` so serde's `FlatMapDeserializer` strips all
     /// metadata keys before collecting the remaining request body keys (preventing metadata from leaking into `body`).
     #[test]
     fn raw_envelope_strips_all_meta_keys_before_body() {
-        let wire = r#"{"op":"tap","x":1.0,"y":2.0,"cancel_on_close":true,"expect_udid":"U1","expect_view":"V1","expect_app":"com.apple.Preferences","lang":"en","task":"T1","task_step":7,"background":true,"watched":true,"low_bandwidth":true,"future_key":1}"#;
+        let wire = r#"{"op":"tap","x":1.0,"y":2.0,"cancel_on_close":true,"expect_udid":"U1","expect_view":"V1","expect_app":"com.apple.Preferences","expect_screen_gen":9,"lang":"en","task":"T1","task_step":7,"background":true,"watched":true,"low_bandwidth":true,"future_key":1}"#;
         let raw: RawEnvelope = serde_json::from_str(wire).unwrap();
         assert!(raw.meta.cancel_on_close);
         assert_eq!(raw.meta.expect_udid.as_deref(), Some("U1"));
         assert_eq!(raw.meta.expect_view.as_deref(), Some("V1"));
         assert_eq!(raw.meta.expect_app.as_deref(), Some("com.apple.Preferences"));
+        assert_eq!(raw.meta.expect_screen_gen, Some(9));
         assert_eq!(raw.meta.lang, Some(ictl_l10n::Lang::En));
         assert_eq!(raw.meta.task.as_deref(), Some("T1"));
         assert_eq!(raw.meta.task_step, Some(7));
@@ -279,6 +313,7 @@ mod tests {
             EXPECT_UDID,
             EXPECT_VIEW,
             EXPECT_APP,
+            EXPECT_SCREEN_GEN,
             LANG,
             TASK,
             TASK_STEP,

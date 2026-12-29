@@ -520,6 +520,16 @@ fn parse_request(line: &[u8]) -> serde_json::Result<(protocol::Request, bool, co
     if env.meta.expect_app.is_some() && !core::checks_endpoint(&env.request) {
         return Err(<serde_json::Error as serde::de::Error>::custom("this request does not support expect_app"));
     }
+    if let Some(expected_gen) = env.meta.expect_screen_gen {
+        if expected_gen == 0 {
+            return Err(<serde_json::Error as serde::de::Error>::custom("expect_screen_gen must be >= 1"));
+        }
+        if !core::checks_screen_gen(&env.request) {
+            return Err(<serde_json::Error as serde::de::Error>::custom(
+                "this request does not support expect_screen_gen",
+            ));
+        }
+    }
     let lang = env.meta.resolved_lang();
     Ok((
         env.request,
@@ -530,6 +540,7 @@ fn parse_request(line: &[u8]) -> serde_json::Result<(protocol::Request, bool, co
             expect_endpoint: env.endpoint,
             expect_view: env.meta.expect_view,
             expect_app: env.meta.expect_app,
+            expect_screen_gen: env.meta.expect_screen_gen,
             task: env.meta.task,
             task_step: env.meta.task_step,
             peer: None,
@@ -1069,6 +1080,44 @@ mod tests {
             assert!(parse_request(format!("{{{op}}}").as_bytes()).is_ok(), "{op}");
             let guarded = format!(r#"{{{op},"expect_app":"com.apple.Preferences"}}"#);
             assert!(parse_request(guarded.as_bytes()).is_err(), "{op}");
+        }
+    }
+
+    #[test]
+    fn expect_screen_gen_is_validated_and_refused_on_unsupported_ops() {
+        // Supported: Device lane + Web/Install/Apart lanes via ScreenGuarded or flat wire key.
+        let (_, _, ctx, _) = parse_request(
+            br#"{"op":"screen_guarded","endpoint":"boot:5","screen_gen":4,"request":{"op":"tap","x":1,"y":2}}"#,
+        )
+        .unwrap();
+        assert_eq!(ctx.expect_endpoint.as_deref(), Some("boot:5"));
+        assert_eq!(ctx.expect_screen_gen, Some(4));
+
+        for supported in [
+            r#"{"op":"screen_guarded","screen_gen":2,"request":{"op":"status"}}"#,
+            r#"{"op":"screen_guarded","screen_gen":2,"request":{"op":"uninstall_app","app":"com.example.app"}}"#,
+            r#"{"op":"screen_guarded","screen_gen":2,"request":{"op":"install_app","path":"/tmp/a.ipa"}}"#,
+            r#"{"op":"screen_guarded","screen_gen":2,"request":{"op":"web_eval","target":"","expression":"1+1","timeout_ms":1000}}"#,
+            r#"{"op":"tap","x":1,"y":2,"expect_screen_gen":3}"#,
+        ] {
+            let (_, _, ctx, _) = parse_request(supported.as_bytes()).unwrap_or_else(|e| panic!("{supported}: {e}"));
+            assert!(ctx.expect_screen_gen.is_some(), "{supported}");
+        }
+
+        // Zero screen_gen and unsupported lanes (Snapshot/Select/Setup/Doctor/Resign/Streams/UnlockReset) must fail.
+        for bad in [
+            r#"{"op":"screen_guarded","screen_gen":0,"request":{"op":"tap","x":1,"y":2}}"#,
+            r#"{"op":"tap","x":1,"y":2,"expect_screen_gen":0}"#,
+            r#"{"op":"screen_guarded","screen_gen":2,"request":{"op":"daemon"}}"#,
+            r#"{"op":"screen_guarded","screen_gen":2,"request":{"op":"doctor"}}"#,
+            r#"{"op":"screen_guarded","screen_gen":2,"request":{"op":"select_device","device":"auto"}}"#,
+            r#"{"op":"screen_guarded","screen_gen":2,"request":{"op":"screen_stream"}}"#,
+            r#"{"op":"screen_guarded","screen_gen":2,"request":{"op":"mjpeg_stream"}}"#,
+            r#"{"op":"screen_guarded","screen_gen":2,"request":{"op":"unlock_reset"}}"#,
+            r#"{"op":"screen_guarded","screen_gen":2,"request":{"op":"task_list"}}"#,
+            r#"{"op":"screen_guarded","screen_gen":2,"request":{"op":"resign","force":false}}"#,
+        ] {
+            assert!(parse_request(bad.as_bytes()).is_err(), "must reject {bad}");
         }
     }
 

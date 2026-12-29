@@ -78,6 +78,9 @@ pub enum Response {
         /// Which device answered this request, when one is controlled (omitted by older daemons)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device: Option<Box<ResponseDevice>>,
+        /// Daemon screen observation generation at the time this image was captured (omitted by older daemons)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        screen_gen: Option<u64>,
     },
     Error {
         message: String,
@@ -115,6 +118,29 @@ pub enum FailureStage {
 pub struct ActionFailure {
     pub delivery: Delivery,
     pub stage: FailureStage,
+    /// True when the daemon rejected the request in preflight because `expect_screen_gen` did not match the live screen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale_screen: bool,
+    /// Current daemon `screen_gen` attached on `stale_screen` rejections (omitted otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_gen: Option<u64>,
+}
+
+impl ActionFailure {
+    /// Creates a plain [`ActionFailure`] with no stale-screen metadata.
+    pub const fn new(delivery: Delivery, stage: FailureStage) -> Self {
+        Self { delivery, stage, stale_screen: false, screen_gen: None }
+    }
+
+    /// Creates a preflight `stale_screen` rejection carrying the live daemon `screen_gen`.
+    pub const fn stale_screen(current_screen_gen: u64) -> Self {
+        Self {
+            delivery: Delivery::NotSent,
+            stage: FailureStage::Preflight,
+            stale_screen: true,
+            screen_gen: Some(current_screen_gen),
+        }
+    }
 }
 
 /// Facts about a [`Response::Text`] that clients act on
@@ -150,6 +176,9 @@ pub struct Outcome {
     /// “Allow Paste” prompt; the pasteboard stays preserved until `PASTE_RESTORE_AFTER` and Return was not pressed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paste_prompt_unconfirmed: bool,
+    /// Daemon screen observation generation at the time this response was produced (omitted by older daemons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_gen: Option<u64>,
 }
 
 /// What [`Request::Status`], [`Request::ListElements`], [`Request::ListApps`] and [`Request::AlertCheck`] report, as
@@ -754,7 +783,7 @@ impl Response {
         Self::Text { text: s.into(), outcome: Some(Box::new(outcome)), data, device: None }
     }
     pub fn image(jpeg_base64: String, caption: String, geometry: Option<ImageGeometry>) -> Self {
-        Self::Image { jpeg_base64, caption, geometry: geometry.map(Box::new), device: None }
+        Self::Image { jpeg_base64, caption, geometry: geometry.map(Box::new), device: None, screen_gen: None }
     }
     pub fn error(s: impl Into<String>) -> Self {
         Self::Error { message: s.into(), retry_as_gesture: false, failure: None }
@@ -772,9 +801,50 @@ impl Response {
             Self::Error { .. } => None,
         }
     }
+    /// Attaches the daemon's current screen observation generation to a [`Response::Text`] or [`Response::Image`].
+    pub fn with_screen_gen(mut self, generation: u64) -> Self {
+        match &mut self {
+            Self::Text { outcome, .. } => {
+                outcome.get_or_insert_with(|| Box::new(Outcome::default())).screen_gen = Some(generation);
+            }
+            Self::Image { screen_gen, .. } => *screen_gen = Some(generation),
+            Self::Error { .. } => {}
+        }
+        self
+    }
+    /// Returns the daemon screen observation generation carried by this response, if any.
+    pub fn screen_gen(&self) -> Option<u64> {
+        match self {
+            Self::Text { outcome: Some(o), .. } => o.screen_gen,
+            Self::Image { screen_gen, .. } => *screen_gen,
+            Self::Error { failure: Some(f), .. } => f.screen_gen,
+            _ => None,
+        }
+    }
+    /// Returns true when the daemon rejected this request in preflight because `expect_screen_gen` was stale.
+    pub fn is_stale_screen(&self) -> bool {
+        matches!(self, Self::Error { failure: Some(f), .. } if f.stale_screen)
+    }
     pub fn with_failure(mut self, delivery: Delivery, stage: FailureStage) -> Self {
         if let Self::Error { failure, .. } = &mut self {
-            *failure = Some(ActionFailure { delivery, stage });
+            let prev = *failure;
+            let mut next = ActionFailure::new(delivery, stage);
+            if let Some(p) = prev
+                && p.stale_screen
+                && delivery == Delivery::NotSent
+                && stage == FailureStage::Preflight
+            {
+                next.stale_screen = true;
+                next.screen_gen = p.screen_gen;
+            }
+            *failure = Some(next);
+        }
+        self
+    }
+    /// Marks a [`Response::Error`] as a preflight `stale_screen` rejection carrying the live daemon `screen_gen`.
+    pub fn with_stale_screen(mut self, current_screen_gen: u64) -> Self {
+        if let Self::Error { failure, .. } = &mut self {
+            *failure = Some(ActionFailure::stale_screen(current_screen_gen));
         }
         self
     }

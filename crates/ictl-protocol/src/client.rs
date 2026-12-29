@@ -178,10 +178,15 @@ pub const EXPECT_UDID: &str = "expect_udid";
 pub const EXPECT_VIEW: &str = "expect_view";
 /// Expected foreground app bundle ID checked under the daemon's device lock before executing a guarded batch step.
 pub const EXPECT_APP: &str = "expect_app";
+/// Expected daemon `screen_gen` verified under the device lock right before dispatching.
+pub const EXPECT_SCREEN_GEN: &str = "expect_screen_gen";
 
 /// An endpoint-guarded request uses a distinct operation. An older daemon that starts
 /// between batch steps rejects it rather than silently ignoring a new request field.
 pub const ON_ENDPOINT: &str = "on_endpoint";
+/// A `screen_gen`-guarded request uses a distinct operation so older daemons reject it rather than silently ignoring
+/// `expect_screen_gen`.
+pub const SCREEN_GUARDED: &str = "screen_guarded";
 
 /// Request key carrying a task's token (docs/task-control.md): the request is part of that task. While a task is
 /// active the daemon only lets requests with its token act on the phone (and holds them while the task is paused or
@@ -344,6 +349,23 @@ pub async fn exchange_on_endpoint_with_app(
     flag: Option<RequestFlag>,
     endpoint: Option<&str>,
 ) -> Result<Response, ExchangeError> {
+    exchange_on_endpoint_guarded(socket, req, timeout, expect_udid, expect_view, expect_app, None, flag, endpoint).await
+}
+
+/// Like [`exchange_on_endpoint_with_app`], also attaching [`EXPECT_SCREEN_GEN`] via the [`SCREEN_GUARDED`] wire
+/// envelope so the daemon verifies the screen observation generation under its device lock right before executing.
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_on_endpoint_guarded(
+    socket: &std::path::Path,
+    req: &Request,
+    timeout: Option<std::time::Duration>,
+    expect_udid: Option<&str>,
+    expect_view: Option<&str>,
+    expect_app: Option<&str>,
+    expect_screen_gen: Option<u64>,
+    flag: Option<RequestFlag>,
+    endpoint: Option<&str>,
+) -> Result<Response, ExchangeError> {
     use tokio::io::{AsyncWriteExt, BufReader};
     let mut stage = FailureStage::Connect;
     let exchange = async {
@@ -356,6 +378,7 @@ pub async fn exchange_on_endpoint_with_app(
             expect_udid: expect_udid.map(str::to_owned),
             expect_view: expect_view.map(str::to_owned),
             expect_app: expect_app.map(str::to_owned),
+            expect_screen_gen,
             lang: Some(ictl_l10n::lang()),
             task,
             task_step,
@@ -383,7 +406,7 @@ pub async fn exchange_on_endpoint_with_app(
             FailureStage::Connect | FailureStage::Preflight => Delivery::NotSent,
             _ => Delivery::Unknown,
         };
-        ExchangeError { source, failure: ActionFailure { delivery, stage } }
+        ExchangeError { source, failure: ActionFailure::new(delivery, stage) }
     })
 }
 
@@ -706,6 +729,7 @@ mod tests {
             caption: String::new(),
             geometry: None,
             device: None,
+            screen_gen: None,
         })
         .unwrap()
         .unwrap_err();

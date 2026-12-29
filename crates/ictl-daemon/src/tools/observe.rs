@@ -446,8 +446,8 @@ impl Daemon {
         Box::pin(self.check_foreground_after_unlock(g, privacy.active, privacy.approved_task)).await?;
         let t0 = Instant::now();
         let device = g.conn.device().cloned();
-        let w = match self.route(g) {
-            Route::Wda { client: w, .. } => w,
+        match self.route(g) {
+            Route::Wda { .. } => {}
             Route::Native => {
                 return Box::pin(self.native_wait_for(
                     g,
@@ -461,9 +461,49 @@ impl Daemon {
                 .await;
             }
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
-        };
+        }
         let sel = ui_selector(text, selector);
         let desc = describe_selector(text, selector);
+        // Reuse a very fresh complete element tree (e.g. written milliseconds earlier by `settle`) so post-action
+        // `expect_text` / zero-timeout checks avoid redundant WDA round trips.
+        const WAIT_CACHE_MAX_AGE: Duration = Duration::from_millis(500);
+        if let Some((at, cached)) = g.cache.elements.as_ref()
+            && at.elapsed() <= WAIT_CACHE_MAX_AGE
+            && g.cache.acted_at.is_none_or(|acted| *at >= acted)
+            && !cached.incomplete
+            && (!disappeared || timeout.is_zero())
+        {
+            let tree = if privacy_active { cached.redacted_for_output() } else { cached.clone() };
+            match wait_match(&tree, sel, &desc, disappeared, t0.elapsed()) {
+                Some(result) if !disappeared => return Ok(result),
+                Some(result) => {
+                    let Route::Wda { client: w, .. } = self.route(g) else {
+                        unreachable!("checked above");
+                    };
+                    match check_wda_lock(device.as_ref(), w, None, true).await {
+                        Ok(c) if c.locked => return Err(wait_locked()),
+                        Ok(c) if !c.uncertain => return Ok(result),
+                        Ok(_) => return Err(wait_timeout(&desc, !selector.is_empty(), timeout, Waited::Covered)),
+                        Err(e) => {
+                            tracing::debug!("lock state while waiting for {desc:?} to disappear: {e}");
+                            return Err(wait_timeout(&desc, !selector.is_empty(), timeout, Waited::Covered));
+                        }
+                    }
+                }
+                None if timeout.is_zero() => {
+                    return Err(wait_timeout(
+                        &desc,
+                        !selector.is_empty(),
+                        timeout,
+                        Waited::after(&tree, sel, disappeared),
+                    ));
+                }
+                None => {}
+            }
+        }
+        let Route::Wda { client: w, .. } = self.route(g) else {
+            unreachable!("checked above");
+        };
         // 轮询时不等界面空闲：页面还在加载、播放动画时每次读树也只要约 0.2 秒
         w.begin_polling().await?;
         let r = async {
@@ -475,13 +515,13 @@ impl Daemon {
                     view_at = Instant::now();
                 }
                 let raw_tree = w.tree_with_view(view).await?;
-                let tree = if privacy_active { raw_tree.redacted_for_output() } else { raw_tree };
+                let tree = if privacy_active { raw_tree.redacted_for_output() } else { raw_tree.clone() };
                 let why = match wait_match(&tree, sel, &desc, disappeared, t0.elapsed()) {
-                    Some(result) if !disappeared => return Ok(result),
+                    Some(result) if !disappeared => return Ok((result, raw_tree)),
                     // the lock screen lacks the text too: asked only when it would count as gone
                     Some(result) => match check_wda_lock(device.as_ref(), w, None, true).await {
                         Ok(c) if c.locked => return Err(wait_locked()),
-                        Ok(c) if !c.uncertain => return Ok(result),
+                        Ok(c) if !c.uncertain => return Ok((result, raw_tree)),
                         Ok(_) => Waited::Covered,
                         // not known whether locked: not gone yet, asked again on the next read
                         Err(e) => {
@@ -502,7 +542,14 @@ impl Daemon {
         }
         .await;
         w.end_polling().await;
-        r
+        match r {
+            Ok((result, raw_tree)) => {
+                g.cache.seen.saw_tree(&raw_tree);
+                g.cache.elements = Some((Instant::now(), raw_tree));
+                Ok(result)
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 

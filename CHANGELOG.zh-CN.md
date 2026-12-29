@@ -14,6 +14,9 @@
 
 ### 改进
 
+- 新增单调递增的观测代次 `screen_gen`（透传于观测与动作类工具的 `structuredContent`）与乐观并发守卫 `expect_screen_gen`（经 `screen_guarded` 线缆信封封装，旧守护进程安全拒绝）：若执行前或人工审批等待期间屏幕已发生变化，预检阶段即拒绝发送并返回 `delivery: "not_sent"`、`stage: "preflight"`、`stale_screen: true` 与当前 `screen_gen`。
+- 动作类工具与 `iphone_batch` 新增内置后置断言 `expect_text` / `expect_disappeared` 及共享 `expect_timeout`（默认 `3.0` 秒），安全复用新鲜元素树缓存，断言失败时在 `structuredContent.expectation` 写明原因并标记 `stage: "readback"`，同时严格保留真实 `delivery` 状态避免误重试。
+- `iphone_batch` 全面对齐统一 `Delivery` 契约（所有返回含预检报错与 `one_gesture` 均输出 `structuredContent.delivery` 与 `structuredContent.batch` 逐步汇总），任意步骤出现 `Delivery::Unknown` 时强制硬停不再执行后续步骤。
 - AI 任务日志（`tasks/<id>.jsonl`）现为每步结束事件记录 6 阶段耗时拆分 `timings_ms`（`admit`、可选 `human_wait`、`lock_wait`、`observe`、`dispatch`、`settle`、`total`，精细拆分 `TapElement` 观察与点击执行并去除嵌套确认双计），并在 `done` 事件附带 `ended` 时间戳。
 - 新增 `iphone-control task replay <id> [--json]` 回放已完成任务的执行轨迹与 6 阶段 P50/P90/Max 分位统计（剥离人工等待的纯自动化耗时与最慢 Top-3 步骤，支持本机在线、离线 JSONL 及 `--url` 远端）。
 - 新增 `iphone-control task export <id> [-o FILE] [--raw]` 与控制台 `GET /api/agent/tasks/<id>/export`（同步在控制台已结束真实任务卡片提供只读可用的「导出报告」按钮，并在步骤旁展示耗时与 6 阶段悬浮明细），生成零 `<script>`、零外链、严格 CSP 的单文件离线 HTML 审计报告（默认/控制台强制执行二次脱敏）。

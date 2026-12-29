@@ -1039,6 +1039,7 @@ impl Daemon {
         if !disappeared
             && let Some((at, cached)) = g.cache.elements.as_ref()
             && at.elapsed() <= WAIT_CACHE_MAX_AGE
+            && g.cache.acted_at.is_none_or(|acted| *at >= acted)
             && !cached.incomplete
         {
             let match_tree = if privacy_active { cached.redacted_for_output() } else { cached.clone() };

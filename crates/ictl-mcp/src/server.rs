@@ -1483,36 +1483,98 @@ impl McpServer {
         };
         let mut lines = Vec::new();
         let mut latest_screen_gen: Option<u64> = None;
+        let mut pending_screen_gen = expect_screen_gen;
+        let all_wait = steps.iter().all(|s| matches!(s, Step::Wait(_)));
         let starts_with_lock = matches!(steps.first(), Some(Step::Request { req, .. }) if batch::is_lock_button(req));
         let mut guard = match stop_on_app_change {
             false => None,
             // not unlocked only to be locked
             true if starts_with_lock => Some(batch::AppGuard::default()),
-            true => match self.query_foreground_app(&target, false).await {
-                Ok((app, text, sg)) => {
-                    if let Some(sg) = sg {
-                        latest_screen_gen = Some(sg);
+            true => {
+                // Verify `expect_screen_gen` before the baseline ForegroundApp read (which may auto-unlock),
+                // so a stale screen fails closed with zero unlock side effects while a valid unlock cleanly
+                // carries the updated generation forward to step 1.
+                let resp = self
+                    .call_on_guarded(
+                        &Request::ForegroundApp { keep_locked: false },
+                        Some(&target),
+                        None,
+                        pending_screen_gen,
+                    )
+                    .await;
+                if let Some(sg) = resp.screen_gen() {
+                    latest_screen_gen = Some(sg);
+                }
+                if resp.is_stale_screen() {
+                    let msg = match resp {
+                        Response::Error { message, .. } => message,
+                        _ => unreachable!("is_stale_screen only matches Error"),
+                    };
+                    let mut inp = InputResult::stale(latest_screen_gen, pending_screen_gen);
+                    inp.batch = Some(BatchSummary {
+                        total_steps: total,
+                        completed_steps: 0,
+                        skipped_steps: total,
+                        failed_step: None,
+                        stopped_reason: Some("stale_screen"),
+                        one_gesture,
+                        steps: Vec::new(),
+                    });
+                    return self
+                        .finish(
+                            Err(msg),
+                            ThenOpts { then: Then::None, settle_ms: 0 },
+                            ExpectOpts::default(),
+                            false,
+                            false,
+                            Some(inp),
+                            latest_screen_gen,
+                            Some(&target),
+                        )
+                        .await;
+                }
+                let parsed = match resp {
+                    Response::Text { text, outcome, .. } => {
+                        let sg = outcome.as_deref().and_then(|o| o.screen_gen);
+                        match outcome.and_then(|o| o.foreground_app) {
+                            Some(app) => Ok((app, text, sg)),
+                            None => {
+                                Err(ictl_l10n::tr!("无法确定当前前台 App", "Can't determine the foreground app").into())
+                            }
+                        }
                     }
-                    lines.push(text);
-                    Some(batch::AppGuard::on(app))
+                    Response::Error { message, .. } => Err(message),
+                    Response::Image { .. } => Err(ictl_l10n::tr!(
+                        "前台 App 查询返回了意外的响应",
+                        "Unexpected response from foreground app query"
+                    )
+                    .into()),
+                };
+                match parsed {
+                    Ok((app, text, sg)) => {
+                        if pending_screen_gen.is_some() {
+                            pending_screen_gen = if all_wait { None } else { sg.or(pending_screen_gen) };
+                        }
+                        lines.push(text);
+                        Some(batch::AppGuard::on(app))
+                    }
+                    Err(message) => {
+                        return input_error(
+                            ictl_l10n::trf!(
+                                "无法获取基线前台 App({message}),批量操作未执行",
+                                "Failed to read baseline foreground app ({message}); batch did not run"
+                            ),
+                            "iphone_batch",
+                            Delivery::NotSent,
+                            Some(FailureStage::Preflight),
+                        );
+                    }
                 }
-                Err(message) => {
-                    return input_error(
-                        ictl_l10n::trf!(
-                            "无法获取基线前台 App({message}),批量操作未执行",
-                            "Failed to read baseline foreground app ({message}); batch did not run"
-                        ),
-                        "iphone_batch",
-                        Delivery::NotSent,
-                        Some(FailureStage::Preflight),
-                    );
-                }
-            },
+            }
         };
-        let mut pending_screen_gen = expect_screen_gen;
         // All-wait batches have no device step to carry `expect_screen_gen`; verify it once before waiting so it is
         // never silently ignored.
-        if pending_screen_gen.is_some() && steps.iter().all(|s| matches!(s, Step::Wait(_))) {
+        if pending_screen_gen.is_some() && all_wait {
             let expected_sg = pending_screen_gen.take();
             let resp = self.call_on_guarded(&Request::Status, Some(&target), None, expected_sg).await;
             if let Some(sg) = resp.screen_gen() {
@@ -1776,7 +1838,7 @@ impl McpServer {
                                     then,
                                     ExpectOpts::default(),
                                     false,
-                                    true,
+                                    completed_steps > 0,
                                     Some(inp),
                                     latest_screen_gen,
                                     Some(&target),

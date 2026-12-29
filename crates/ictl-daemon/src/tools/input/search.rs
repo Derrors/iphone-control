@@ -443,6 +443,9 @@ impl Daemon {
     ) -> crate::error::Result<(Tree, Option<ictl_device::ax::AxScreen>)> {
         #[cfg(test)]
         if let Some(next) = self.test_search_scroll.lock().unwrap_or_else(|p| p.into_inner()).pop_front() {
+            if next.is_ok() {
+                g.bump_screen_gen();
+            }
             return next;
         }
         let screen = self.screen(g).await.map_err(Error::preflight)?;
@@ -458,6 +461,7 @@ impl Daemon {
             privacy,
         ))
         .await?;
+        g.bump_screen_gen();
         // the read that saw the list stop is the screen now: not read again (about 0.3 s a swipe, 8 to 15 a search)
         if let Some((tree, snap)) = self.swiped_with(g, overlays).await {
             if overlays || !matches!(self.route(g), Route::Native) {

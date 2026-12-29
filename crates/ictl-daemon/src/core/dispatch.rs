@@ -1640,6 +1640,7 @@ impl Daemon {
                     }
                 }
                 // boxed, like the request in `handle`: two of its large state machine on the stack overflowed a test thread
+                let gen_before = g.screen_gen;
                 let mut tap_timing = matches!(req, Request::TapElement { .. }).then(crate::tools::TapTiming::default);
                 let t_exec = Instant::now();
                 let r = Box::pin(self.dispatch(
@@ -1673,6 +1674,11 @@ impl Daemon {
                 }
                 if let Some(ask) = tap_ask {
                     // No tap was sent: restore pre-action markers, drop the device lock, ask the user, and re-verify.
+                    // If `dispatch` itself advanced `screen_gen` (e.g. via scroll search or auto-unlock before asking),
+                    // anchor the post-approval TOCTOU recheck to that newly observed generation.
+                    if ctx.expect_screen_gen.is_some() {
+                        ctx.expect_screen_gen = Some(g.screen_gen);
+                    }
                     g.cache.before_action = saved_before;
                     g.cache.acted_at = saved_acted_at;
                     g.cache.elements = None;
@@ -1710,7 +1716,7 @@ impl Daemon {
                         &r,
                         Response::Text { data: Some(crate::protocol::Data::ScrollCollection { scrolls: 0, .. }), .. }
                     );
-                if did_mutate {
+                if did_mutate && g.screen_gen == gen_before {
                     g.bump_screen_gen();
                 }
                 if attaches_screen_gen(&req)

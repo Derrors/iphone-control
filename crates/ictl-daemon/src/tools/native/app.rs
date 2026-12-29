@@ -239,18 +239,27 @@ impl Daemon {
         bundle_id: &str,
         url: Option<&str>,
     ) -> crate::error::Result<LaunchOutcome> {
-        let device = g.conn.device().cloned().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g
+            .conn
+            .device()
+            .cloned()
+            .ok_or_else(|| Error::preflight(ictl_l10n::tr!("手机未连接", "Phone not connected")))?;
         run_native_launch(bundle_id, DaemonNativeLaunchOps { daemon: self, g, device, bundle_id, url }).await
     }
 
     /// Ends `bundle_id`'s process (SIGKILL through CoreDevice); Ok(false) when it wasn't running
     pub(crate) async fn native_terminate(&self, g: &mut Inner, bundle_id: &str) -> crate::error::Result<bool> {
-        let device = g.conn.device().cloned().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
-        let procs = self.tunnel_processes(g, &device).await?;
+        let device = g
+            .conn
+            .device()
+            .cloned()
+            .ok_or_else(|| Error::preflight(ictl_l10n::tr!("手机未连接", "Phone not connected")))?;
+        let procs = self.tunnel_processes(g, &device).await.map_err(Error::preflight)?;
         let pids = terminate_pids_for_bundle(&mut g.dev, &procs, bundle_id, async |include_system| {
             Ok(device.list_apps(include_system).await?)
         })
-        .await?;
+        .await
+        .map_err(Error::preflight)?;
         for pid in &pids {
             self.tunnel_signal(g, &device, *pid, 9).await?;
             // the frontmost-app cache must not name a pid that may be reused

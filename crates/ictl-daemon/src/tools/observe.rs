@@ -469,6 +469,7 @@ impl Daemon {
         const WAIT_CACHE_MAX_AGE: Duration = Duration::from_millis(500);
         if let Some((at, cached)) = g.cache.elements.as_ref()
             && at.elapsed() <= WAIT_CACHE_MAX_AGE
+            && g.cache.acted_at.is_none_or(|acted| *at >= acted)
             && !cached.incomplete
             && (!disappeared || timeout.is_zero())
         {

@@ -631,4 +631,335 @@ async fn wait_for_reuses_fresh_element_cache_and_populates_cache_on_fresh_read()
     let elapsed3 = t1.elapsed();
     assert!(matches!(&w3, Response::Error { .. }), "missing text must time out: {w3:?}");
     assert!(elapsed3 < Duration::from_millis(120), "0ms missing WaitFor should hit fresh cache, took {elapsed3:?}");
+
+    // 4. Must-Fix #1 (WDA): a cached tree captured BEFORE `g.cache.acted_at` (`at < acted_at`) must NEVER be reused
+    //    even if younger than 500ms (e.g. `iphone_batch(reuse_elements=true)` followed by `expect_text`).
+    p.screen.lock().unwrap().source_delay = Duration::ZERO;
+    let pre_action_tree = elements::parse_tree(
+        r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="A" x="0" y="0" width="430" height="932"><XCUIElementTypeButton type="XCUIElementTypeButton" label="OnlyInStalePreActionCache" x="20" y="100" width="100" height="44"/></XCUIElementTypeApplication>"#,
+        ScreenSize { width: 430.0, height: 932.0 },
+    );
+    {
+        let mut g = p.d.inner.lock().await;
+        let now = Instant::now();
+        g.cache.elements = Some((now - Duration::from_millis(50), pre_action_tree.clone()));
+        g.cache.acted_at = Some(now);
+    }
+    let stale_hit = p
+        .ask(
+            Request::WaitFor { text: "OnlyInStalePreActionCache".into(), timeout_ms: 0, selector: Default::default() },
+            CallCtx::default(),
+        )
+        .await;
+    assert!(
+        matches!(&stale_hit, Response::Error { .. }),
+        "WDA wait_for must ignore pre-action cache (at < acted_at): {stale_hit:?}"
+    );
+    // Live WDA `/source` still has "Go" and succeeds despite stale pre-action cache lacking "Go".
+    {
+        let mut g = p.d.inner.lock().await;
+        let now = Instant::now();
+        g.cache.elements = Some((now - Duration::from_millis(50), pre_action_tree.clone()));
+        g.cache.acted_at = Some(now);
+    }
+    let live_hit = p
+        .ask(Request::WaitFor { text: "Go".into(), timeout_ms: 0, selector: Default::default() }, CallCtx::default())
+        .await;
+    assert!(matches!(&live_hit, Response::Text { .. }), "live WDA source must satisfy Go: {live_hit:?}");
+
+    // 5. Must-Fix #1 (Native): `native_wait_for` reuses post-action cache (`at >= acted_at`) and rejects pre-action
+    //    cache (`at < acted_at`).
+    let nd = crate::core::tests::test_daemon("native-wait-for-acted-at");
+    {
+        let mut g = nd.inner.lock().await;
+        let ep = ictl_device::Endpoint {
+            udid: "NATIVE-WAIT-TEST".into(),
+            device_id: 1,
+            link: ictl_device::Link::Usb,
+            network_address: None,
+        };
+        g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+        g.conn.info = Some(ictl_device::DeviceInfo {
+            udid: ep.udid.clone(),
+            name: "iPhone".into(),
+            product_type: "iPhone16,2".into(),
+            product_version: "27.3".into(),
+        });
+        g.conn.state = crate::machine::DeviceState::Ready;
+        g.cache.unlocked_at = Some(Instant::now());
+        let (tunnel, _peer) = ictl_device::Tunnel::for_test_duplex();
+        g.session.tunnel = Some(tunnel);
+
+        // Post-action cache (`at >= acted_at`) hits directly with 0 AX RPCs.
+        let now = Instant::now();
+        g.cache.acted_at = Some(now - Duration::from_millis(20));
+        g.cache.elements = Some((now, pre_action_tree.clone()));
+        let ok_res = nd
+            .wait_for(
+                &mut g,
+                "OnlyInStalePreActionCache",
+                &Default::default(),
+                Duration::ZERO,
+                false,
+                PrivacyCtx { active: false, approved_task: None },
+                &mut || true,
+            )
+            .await;
+        assert!(ok_res.is_ok(), "native_wait_for should reuse post-action cache (at >= acted_at): {ok_res:?}");
+
+        // Pre-action cache (`at < acted_at`) MUST NOT be reused; falls through to live AX (which fails on stub tunnel).
+        let now2 = Instant::now();
+        g.cache.elements = Some((now2 - Duration::from_millis(50), pre_action_tree));
+        g.cache.acted_at = Some(now2);
+        let stale_native = nd
+            .wait_for(
+                &mut g,
+                "OnlyInStalePreActionCache",
+                &Default::default(),
+                Duration::ZERO,
+                false,
+                PrivacyCtx { active: false, approved_task: None },
+                &mut || true,
+            )
+            .await;
+        assert!(
+            stale_native.is_err(),
+            "native_wait_for must NOT reuse pre-action cache (at < acted_at): {stale_native:?}"
+        );
+    }
+}
+
+/// Kills Must-Fix #2 (scrolled `TapElement` ending in `tapped_nothing` still bumps `screen_gen`) and M10
+/// (0-scroll `ScrollCollect` must NOT bump `screen_gen`, while >=1-scroll `ScrollCollect` DOES bump it).
+#[tokio::test]
+async fn scroll_screen_gen_bumps_on_real_scroll_even_when_missed_and_skips_zero_scroll_collect() {
+    let p = phone("scroll-screen-gen").await;
+
+    // 1. M10: `ScrollCollect` whose stop condition (`until: "Go"`) is satisfied on the first viewport (0 scrolls)
+    //    must NOT bump `screen_gen`.
+    let g_init = p.d.inner.lock().await.screen_gen;
+    let zero_scroll = p
+        .ask(
+            Request::ScrollCollect(crate::protocol::ScrollCollect {
+                down: true,
+                max_scrolls: 3,
+                filter: String::new(),
+                until: "Go".into(),
+                limit: 20,
+                x: None,
+            }),
+            CallCtx::default(),
+        )
+        .await;
+    assert!(
+        matches!(
+            &zero_scroll,
+            Response::Text { data: Some(crate::protocol::Data::ScrollCollection { scrolls: 0, .. }), .. }
+        ),
+        "expected 0-scroll ScrollCollection: {zero_scroll:?}"
+    );
+    assert_eq!(zero_scroll.screen_gen(), Some(g_init), "0-scroll ScrollCollect must not bump screen_gen");
+    assert_eq!(p.d.inner.lock().await.screen_gen, g_init);
+
+    // 2. `ScrollCollect` that actually scrolls (`scrolls >= 1`) MUST bump `screen_gen`.
+    let real_scroll = p
+        .ask(
+            Request::ScrollCollect(crate::protocol::ScrollCollect {
+                down: true,
+                max_scrolls: 2,
+                filter: String::new(),
+                until: "NeverFound".into(),
+                limit: 20,
+                x: None,
+            }),
+            CallCtx::default(),
+        )
+        .await;
+    assert!(
+        matches!(
+            &real_scroll,
+            Response::Text { data: Some(crate::protocol::Data::ScrollCollection { scrolls: s, .. }), .. } if *s >= 1
+        ),
+        "expected >=1-scroll ScrollCollection: {real_scroll:?}"
+    );
+    let g_after_collect = real_scroll.screen_gen().expect("ScrollCollect must report screen_gen");
+    assert!(g_after_collect > g_init, "real ScrollCollect must bump screen_gen ({g_after_collect} > {g_init})");
+
+    // 3. Must-Fix #2: `TapElement` with `scroll: Some(..)` that scrolls >=1 times and ends with `tapped_nothing: true`
+    //    MUST still advance `screen_gen` so stale coordinates are rejected.
+    let acted_before = p.screen.lock().unwrap().acted.len();
+    let scrolled_miss = p
+        .ask(
+            Request::TapElement {
+                text: "NeverFoundAnywhere".into(),
+                index: 0,
+                max_age_ms: 0,
+                scroll: Some(crate::protocol::ScrollSearch { down: true, max: 2 }),
+                selector: Default::default(),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    assert!(
+        matches!(&scrolled_miss, Response::Text { outcome: Some(o), .. } if o.tapped_nothing),
+        "expected tapped_nothing on scrolled miss: {scrolled_miss:?}"
+    );
+    assert!(
+        p.screen.lock().unwrap().acted.len() > acted_before,
+        "scrolled TapElement must have executed at least one swipe"
+    );
+    let g_after_miss = scrolled_miss.screen_gen().expect("scrolled miss must report updated screen_gen");
+    assert!(
+        g_after_miss > g_after_collect,
+        "scrolled TapElement miss must bump screen_gen ({g_after_miss} > {g_after_collect})"
+    );
+}
+
+/// Kills Must-Fix #3: pre-send errors in `launch_app`, `terminate_app`, `open_url`, `press_button`, and `lock_screen`
+/// must return `Delivery::NotSent` + `FailureStage::Preflight` and must NOT bump `screen_gen`.
+#[tokio::test]
+async fn launch_terminate_open_url_and_button_pre_send_errors_report_not_sent_preflight() {
+    let p = phone("action-preflight-errors").await;
+    // Seed empty cached user & system app lists so `resolve_app("NoSuchApp")` fails cleanly in preflight.
+    {
+        let mut g = p.d.inner.lock().await;
+        g.dev.insert_apps(false, Vec::new());
+        g.dev.insert_apps(true, Vec::new());
+    }
+    let g_before = p.d.inner.lock().await.screen_gen;
+
+    for req in [
+        Request::LaunchApp { app: "NoSuchAppInstalled".into() },
+        Request::TerminateApp { app: "NoSuchAppInstalled".into() },
+        Request::PressButton { button: "not_a_real_button".into() },
+    ] {
+        let resp = p.ask(req.clone(), CallCtx::default()).await;
+        assert!(
+            matches!(
+                &resp,
+                Response::Error {
+                    failure: Some(f),
+                    ..
+                } if f.delivery == Delivery::NotSent && f.stage == FailureStage::Preflight
+            ),
+            "expected NotSent/Preflight for {req:?}, got {resp:?}"
+        );
+    }
+    assert_eq!(p.d.inner.lock().await.screen_gen, g_before, "preflight errors must not bump screen_gen");
+
+    // Unavailable route (WDA down, iOS < 27 -> Route::Unavailable) also returns NotSent/Preflight for all 5 actions.
+    let ud = crate::core::tests::test_daemon("unavailable-preflight-errors");
+    {
+        let mut g = ud.inner.lock().await;
+        let ep = ictl_device::Endpoint {
+            udid: "UNAVAIL-PHONE".into(),
+            device_id: 2,
+            link: ictl_device::Link::Usb,
+            network_address: None,
+        };
+        g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+        g.conn.info = Some(ictl_device::DeviceInfo {
+            udid: ep.udid.clone(),
+            name: "Old iPhone".into(),
+            product_type: "iPhone14,2".into(),
+            product_version: "18.5".into(),
+        });
+        g.conn.state = crate::machine::DeviceState::WdaStarting { last_error: None };
+        g.cache.unlocked_at = Some(Instant::now());
+        g.dev.insert_apps(false, Vec::new());
+        g.dev.insert_apps(true, Vec::new());
+    }
+    let g_unavail = ud.inner.lock().await.screen_gen;
+    for req in [
+        Request::LaunchApp { app: "com.apple.Preferences".into() },
+        Request::TerminateApp { app: "com.apple.Preferences".into() },
+        Request::OpenUrl { url: "https://example.com".into() },
+        Request::PressButton { button: "home".into() },
+        Request::PressButton { button: "lock".into() },
+    ] {
+        let resp = ud.handle(req.clone(), Instant::now(), CallCtx::default()).await;
+        assert!(
+            matches!(
+                &resp,
+                Response::Error {
+                    failure: Some(f),
+                    ..
+                } if f.delivery == Delivery::NotSent && f.stage == FailureStage::Preflight
+            ),
+            "expected NotSent/Preflight on Unavailable for {req:?}, got {resp:?}"
+        );
+    }
+    assert_eq!(ud.inner.lock().await.screen_gen, g_unavail, "Unavailable preflight errors must not bump screen_gen");
+
+    // Native `open_url` with unregistered custom scheme (`native_app_for_url` miss) returns NotSent/Preflight.
+    let nd = crate::core::tests::test_daemon("native-open-url-preflight");
+    {
+        let mut g = nd.inner.lock().await;
+        let ep = ictl_device::Endpoint {
+            udid: "NATIVE-URL-TEST".into(),
+            device_id: 3,
+            link: ictl_device::Link::Usb,
+            network_address: None,
+        };
+        g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+        g.conn.info = Some(ictl_device::DeviceInfo {
+            udid: ep.udid.clone(),
+            name: "iPhone".into(),
+            product_type: "iPhone16,2".into(),
+            product_version: "27.3".into(),
+        });
+        g.conn.state = crate::machine::DeviceState::Ready;
+        g.cache.unlocked_at = Some(Instant::now());
+        g.dev.insert_apps(false, Vec::new());
+        g.dev.insert_apps(true, Vec::new());
+    }
+    let g_nat = nd.inner.lock().await.screen_gen;
+    let url_resp =
+        nd.handle(Request::OpenUrl { url: "nosuchscheme://item/1".into() }, Instant::now(), CallCtx::default()).await;
+    assert!(
+        matches!(
+            &url_resp,
+            Response::Error {
+                failure: Some(f),
+                ..
+            } if f.delivery == Delivery::NotSent && f.stage == FailureStage::Preflight
+        ),
+        "expected NotSent/Preflight for unhandled native URL scheme, got {url_resp:?}"
+    );
+    assert_eq!(nd.inner.lock().await.screen_gen, g_nat);
+}
+
+/// Kills M08: `ScopeGate::Always` (`UninstallApp`) with a stale `expect_screen_gen` must fail closed at `complete_gate`
+/// BEFORE emitting any human confirmation prompt.
+#[tokio::test]
+async fn scope_gate_always_rejects_stale_screen_gen_before_prompting_user() {
+    let p = phone("always-gate-stale-screen").await;
+    let (task, token) = p.d.tasks.open("always-stale", "test", Some(UDID), Vec::new(), None).unwrap();
+    let g1 = p.d.inner.lock().await.screen_gen;
+    let g2 = p.d.inner.lock().await.bump_screen_gen();
+
+    let req = Request::UninstallApp { app: "com.example.demo".into() };
+    let resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        p.d.handle(
+            req.clone(),
+            Instant::now(),
+            CallCtx { task: Some(token), expect_screen_gen: Some(g1), ..Default::default() },
+        ),
+    )
+    .await
+    .expect("stale UninstallApp must reject immediately without waiting for human confirmation");
+
+    assert!(resp.is_stale_screen(), "expected stale_screen rejection, got {resp:?}");
+    assert_eq!(resp.screen_gen(), Some(g2));
+    assert_eq!(resp.delivery(&req), Delivery::NotSent);
+    assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));
+
+    let events = task.subscribe().await.events;
+    assert_eq!(
+        events.iter().filter(|(_, e)| e.event == "confirm").count(),
+        0,
+        "stale UninstallApp must never emit a confirmation prompt"
+    );
+    task.end(ictl_tasks::End::Completed, "done");
 }

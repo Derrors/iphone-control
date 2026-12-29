@@ -1554,4 +1554,26 @@ fn screen_gen_and_stale_screen_response_helpers_and_wire_compat() {
     assert!(plain_wire["failure"].get("screen_gen").is_none());
     assert!(!plain_err.is_stale_screen());
     assert_eq!(plain_err.screen_gen(), None);
+
+    // Kills M04: `with_failure(NotSent, Preflight)` preserves an already-set `stale_screen` + `screen_gen`,
+    // whereas any other `(delivery, stage)` pair clears them.
+    let preserved =
+        Response::error("stale").with_stale_screen(7).with_failure(Delivery::NotSent, FailureStage::Preflight);
+    assert!(preserved.is_stale_screen());
+    assert_eq!(preserved.screen_gen(), Some(7));
+    assert_eq!(preserved.delivery(&Request::Tap { x: 1.0, y: 2.0, count: 1 }), Delivery::NotSent);
+    assert_eq!(preserved.failure_stage(), Some(FailureStage::Preflight));
+
+    let cleared_send =
+        Response::error("stale").with_stale_screen(7).with_failure(Delivery::Unknown, FailureStage::Send);
+    assert!(!cleared_send.is_stale_screen());
+    assert_eq!(cleared_send.screen_gen(), None);
+    assert_eq!(cleared_send.delivery(&Request::Tap { x: 1.0, y: 2.0, count: 1 }), Delivery::Unknown);
+    assert_eq!(cleared_send.failure_stage(), Some(FailureStage::Send));
+
+    let cleared_connect =
+        Response::error("stale").with_stale_screen(7).with_failure(Delivery::NotSent, FailureStage::Connect);
+    assert!(!cleared_connect.is_stale_screen());
+    assert_eq!(cleared_connect.screen_gen(), None);
+    assert_eq!(cleared_connect.failure_stage(), Some(FailureStage::Connect));
 }

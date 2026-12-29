@@ -140,8 +140,8 @@ impl Daemon {
     }
 
     pub(crate) async fn launch_app(&self, g: &mut Inner, app: &str) -> crate::error::Result<(String, LaunchFlags)> {
-        let bid = self.resolve_app(g, app).await?;
-        self.ensure_unlocked(g).await?;
+        let bid = self.resolve_app(g, app).await.map_err(Error::preflight)?;
+        self.ensure_unlocked(g).await.map_err(Error::preflight)?;
         let (outcome, already_foreground) = match self.route(g) {
             Route::Wda { client: w, .. } => {
                 let mut ops = WdaLaunchOps { client: w, bundle_id: &bid };
@@ -151,7 +151,7 @@ impl Daemon {
                 let mut ops = NativeLaunchOps { daemon: self, g, bundle_id: &bid };
                 run_launch_app(&bid, &mut ops).await?
             }
-            Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
+            Route::Hid | Route::Unavailable => return Err(Error::preflight(wda_unavailable(g))),
         };
         let flags = LaunchFlags::from_outcome(&outcome, &bid);
         let text = match outcome.launch {
@@ -176,8 +176,8 @@ impl Daemon {
 
     /// Returns the answer and the bundle ID `app` stands for
     pub(crate) async fn terminate_app(&self, g: &mut Inner, app: &str) -> crate::error::Result<(String, String)> {
-        let bid = self.resolve_app(g, app).await?;
-        self.ensure_unlocked(g).await?;
+        let bid = self.resolve_app(g, app).await.map_err(Error::preflight)?;
+        self.ensure_unlocked(g).await.map_err(Error::preflight)?;
         match self.route(g) {
             Route::Wda { client: w, .. } => w.terminate_app(&bid).await?,
             Route::Native => {
@@ -185,7 +185,7 @@ impl Daemon {
                     return Ok((ictl_l10n::trf!("{bid} 没在运行", "{bid} wasn't running"), bid));
                 }
             }
-            Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
+            Route::Hid | Route::Unavailable => return Err(Error::preflight(wda_unavailable(g))),
         }
         Ok((ictl_l10n::trf!("已结束 {bid}", "Terminated {bid}"), bid))
     }
@@ -211,7 +211,7 @@ impl Daemon {
         if let ictl_tasks::UrlSchemeClass::Blocked { scheme, malformed } = ictl_tasks::classify_url_scheme(url) {
             return Err(crate::error::Error::preflight(ictl_tasks::blocked_url_message(&scheme, malformed)));
         }
-        self.ensure_unlocked(g).await?;
+        self.ensure_unlocked(g).await.map_err(Error::preflight)?;
         let (outcome, app) = match self.route(g) {
             Route::Wda { client: w, .. } => {
                 let (launch, app) = Box::pin(w.open_url(url)).await?;
@@ -220,7 +220,7 @@ impl Daemon {
             }
             Route::Native => {
                 // the app the link is for, launched with it
-                let bid = Box::pin(self.native_app_for_url(g, url)).await?;
+                let bid = Box::pin(self.native_app_for_url(g, url)).await.map_err(Error::preflight)?;
                 let outcome = Box::pin(self.native_launch(g, &bid, Some(url))).await?;
                 let app = match outcome.launch {
                     Launch::Slow => Box::pin(self.native_foreground(g)).await.unwrap_or_default(),
@@ -228,7 +228,7 @@ impl Daemon {
                 };
                 (outcome, app)
             }
-            Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
+            Route::Hid | Route::Unavailable => return Err(Error::preflight(wda_unavailable(g))),
         };
         let flags = LaunchFlags::from_outcome(&outcome, &app);
         let text = match outcome.launch {

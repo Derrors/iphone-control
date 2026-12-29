@@ -2270,19 +2270,24 @@ async fn iphone_batch_unified_delivery_unknown_hard_stop_and_edge_cases() {
             // Batch 5: all-wait batch with expect_screen_gen=5 -> guarded Status -> stale_screen(6)
             ("daemon", None, snap.clone()),
             ("status", Some(5), Response::error("Screen changed").with_stale_screen(6)),
-            // Batch 6: stop_on_app_change + expect_screen_gen=6 -> baseline foreground_app unlocks (sg=7) ->
-            //          step 1 tap with expect_screen_gen=6 -> stale_screen(7)!
+            // Batch 6a: stop_on_app_change + stale expect_screen_gen=5 -> baseline ForegroundApp rejects with
+            //           stale_screen(7) BEFORE unlocking, sending zero steps and zero `then` readback!
             ("daemon", None, snap.clone()),
-            ("foreground_app", None, in_front("com.apple.Preferences").with_screen_gen(7)),
-            ("tap", Some(6), Response::error("Screen changed").with_stale_screen(7)),
+            ("foreground_app", Some(5), Response::error("Screen changed").with_stale_screen(7)),
+            // Batch 6b: stop_on_app_change + valid expect_screen_gen=6 -> baseline ForegroundApp checks 6,
+            //           auto-unlocks (advancing screen_gen to 7), and carries 7 forward to step 1 tap!
+            ("daemon", None, snap.clone()),
+            ("foreground_app", Some(6), in_front("com.apple.Preferences").with_screen_gen(7)),
+            ("tap", Some(7), Response::text("Tapped after unlock").with_screen_gen(8)),
+            ("alert_check", None, Response::text("").with_screen_gen(8)),
             // Batch 7: 2 steps succeed, post-batch expect_text fails -> delivery="sent", stage="readback", stopped_reason="expect_failed"
             ("daemon", None, snap.clone()),
             ("tap", None, Response::text("Tapped 1").with_screen_gen(8)),
             ("tap", None, Response::text("Tapped 2").with_screen_gen(9)),
             ("wait_for", None, Response::error("Timed out waiting for Receipt")),
             ("alert_check", None, Response::text("").with_screen_gen(9)),
-            // Batch 8: step 1 tap(Sent) -> step 2 tap_element(tapped_nothing -> NotSent) -> step 3 skipped!
-            ("daemon", None, snap),
+            // Batch 8: step 1 Sent + step 2 tap_missed (NotSent) -> step 3 skipped!
+            ("daemon", None, snap.clone()),
             ("tap", None, Response::text("Tapped 1").with_screen_gen(10)),
             (
                 "tap_element",
@@ -2290,6 +2295,40 @@ async fn iphone_batch_unified_delivery_unknown_hard_stop_and_edge_cases() {
                 Response::text_with(
                     "No element matching Missing",
                     protocol::Outcome { tapped_nothing: true, screen_gen: Some(10), ..Default::default() },
+                ),
+            ),
+            // Batch 9 (Must-Fix #3): preflight-failed iphone_launch_app -> delivery="not_sent", stage="preflight",
+            //                        stopped_reason="step_error" (NOT delivery_unknown!)
+            ("daemon", None, snap.clone()),
+            (
+                "launch_app",
+                None,
+                Response::error("No app named \"NoSuchApp\"").with_failure(Delivery::NotSent, FailureStage::Preflight),
+            ),
+            ("alert_check", None, Response::text("").with_screen_gen(10)),
+            // Batch 10 (Must-Fix #4): step 1 tap_missed with then="elements" must skip Settle and go straight to ListElements.
+            ("daemon", None, snap),
+            (
+                "tap_element",
+                None,
+                Response::text_with(
+                    "No element matching MissingFirst",
+                    protocol::Outcome { tapped_nothing: true, screen_gen: Some(10), ..Default::default() },
+                ),
+            ),
+            (
+                "list_elements",
+                None,
+                Response::text_data(
+                    "Button \"OK\"",
+                    protocol::Outcome { screen_gen: Some(10), ..Default::default() },
+                    Some(protocol::Data::Elements {
+                        elements: vec![],
+                        matched_count: Some(0),
+                        truncated: Some(false),
+                        incomplete: None,
+                        incomplete_reason: None,
+                    }),
                 ),
             ),
         ];
@@ -2395,22 +2434,42 @@ async fn iphone_batch_unified_delivery_unknown_hard_stop_and_edge_cases() {
         assert_eq!(sc5["batch"]["stopped_reason"], "stale_screen");
         assert_eq!(sc5["batch"]["skipped_steps"], 1);
 
-        // Batch 6: stop_on_app_change unlock bumps screen_gen -> step 1 rejects stale_screen
-        let r6 = call_batch(json!({
+        // Batch 6a (Must-Fix #4): stop_on_app_change + stale expect_screen_gen=5 rejects at baseline ForegroundApp
+        //           before unlocking, with zero steps sent and zero `then` readback.
+        let r6a = call_batch(json!({
+            "stop_on_app_change": true,
+            "expect_screen_gen": 5,
+            "then": "elements",
+            "steps": [{"tool": "iphone_tap", "x": 10, "y": 20}]
+        }))
+        .await;
+        assert_eq!(r6a.is_error, Some(true));
+        let sc6a = r6a.structured_content.unwrap();
+        assert_eq!(sc6a["delivery"], "not_sent");
+        assert_eq!(sc6a["stage"], "preflight");
+        assert_eq!(sc6a["stale_screen"], true);
+        assert_eq!(sc6a["screen_gen"], 7);
+        assert_eq!(sc6a["expected_screen_gen"], 5);
+        assert!(sc6a["batch"].get("failed_step").is_none(), "baseline stale_screen has no failed_step: {sc6a}");
+        assert_eq!(sc6a["batch"]["completed_steps"], 0);
+        assert_eq!(sc6a["batch"]["skipped_steps"], 1);
+        assert_eq!(sc6a["batch"]["stopped_reason"], "stale_screen");
+        assert_eq!(sc6a["readback"]["screen"], "not_requested");
+
+        // Batch 6b (Must-Fix #4): stop_on_app_change + valid expect_screen_gen=6 -> baseline ForegroundApp unlocks
+        //           (returning screen_gen=7) and carries 7 forward to step 1 tap!
+        let r6b = call_batch(json!({
             "stop_on_app_change": true,
             "expect_screen_gen": 6,
             "steps": [{"tool": "iphone_tap", "x": 10, "y": 20}]
         }))
         .await;
-        assert_eq!(r6.is_error, Some(true));
-        let sc6 = r6.structured_content.unwrap();
-        assert_eq!(sc6["delivery"], "not_sent");
-        assert_eq!(sc6["stage"], "preflight");
-        assert_eq!(sc6["stale_screen"], true);
-        assert_eq!(sc6["screen_gen"], 7);
-        assert_eq!(sc6["expected_screen_gen"], 6);
-        assert_eq!(sc6["batch"]["failed_step"], 1);
-        assert_eq!(sc6["batch"]["stopped_reason"], "stale_screen");
+        assert_ne!(r6b.is_error, Some(true), "{r6b:?}");
+        let sc6b = r6b.structured_content.unwrap();
+        assert_eq!(sc6b["delivery"], "sent");
+        assert_eq!(sc6b["screen_gen"], 8);
+        assert_eq!(sc6b["batch"]["completed_steps"], 1);
+        assert_eq!(sc6b["batch"]["skipped_steps"], 0);
 
         // Batch 7: post-batch expect_text failure sets stage="readback", stopped_reason="expect_failed", delivery="sent"
         let r7 = call_batch(json!({
@@ -2450,6 +2509,38 @@ async fn iphone_batch_unified_delivery_unknown_hard_stop_and_edge_cases() {
         assert_eq!(sc8["batch"]["stopped_reason"], "tap_missed");
         assert_eq!(sc8["batch"]["steps"][1]["status"], "missed");
         assert_eq!(sc8["batch"]["steps"][1]["delivery"], "not_sent");
+
+        // Batch 9 (Must-Fix #3): preflight-failed iphone_launch_app -> delivery="not_sent", stage="preflight",
+        //                        stopped_reason="step_error" (NOT delivery_unknown!).
+        let r9 = call_batch(json!({
+            "steps": [{"tool": "iphone_launch_app", "app": "NoSuchApp"}]
+        }))
+        .await;
+        assert_eq!(r9.is_error, Some(true));
+        let sc9 = r9.structured_content.unwrap();
+        assert_eq!(sc9["delivery"], "not_sent");
+        assert_eq!(sc9["stage"], "preflight");
+        assert_eq!(sc9["batch"]["stopped_reason"], "step_error");
+        assert_eq!(sc9["batch"]["failed_step"], 1);
+        assert_eq!(sc9["batch"]["steps"][0]["delivery"], "not_sent");
+        let txt9 = r9.content[0].as_text().unwrap().text.as_str();
+        assert!(
+            !txt9.contains("输入可能已送达") && !txt9.contains("may have reached"),
+            "preflight launch_app failure must not warn about unknown delivery: {txt9}"
+        );
+
+        // Batch 10 (Must-Fix #4): step 1 tap_missed with then="elements" skips Settle and reads elements directly.
+        let r10 = call_batch(json!({
+            "then": "elements",
+            "steps": [{"tool": "iphone_tap_element", "text": "MissingFirst"}]
+        }))
+        .await;
+        assert_eq!(r10.is_error, Some(true));
+        let sc10 = r10.structured_content.unwrap();
+        assert_eq!(sc10["delivery"], "not_sent");
+        assert_eq!(sc10["batch"]["stopped_reason"], "tap_missed");
+        assert_eq!(sc10["readback"]["settle"], "not_requested");
+        assert_eq!(sc10["readback"]["screen"], "ok");
     };
 
     tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(daemon, client) }).await.unwrap();

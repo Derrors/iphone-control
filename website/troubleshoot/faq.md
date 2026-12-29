@@ -8,7 +8,8 @@ description: "iphone-control 常见问题与排查方法：使用 status 与 doc
 
 ```bash
 iphone-control status    # 守护进程和设备的状态、最近日志
-iphone-control doctor    # 逐层检查，每项失败都给出修复办法
+iphone-control doctor    # 逐层检查，每项失败都给出修复办法（加 --json 输出结构化 JSON）
+iphone-control diagnose  # 一键生成脱敏诊断包（.tar.gz），守护进程离线也可用
 ```
 
 ## 状态说明
@@ -129,4 +130,4 @@ HID 后备路线使用时，iOS 27 及以上原生控制下的点击、滑动和
 
 ## 报告问题
 
-[提 issue](https://github.com/Derrors/iphone-control/issues/new/choose) 时请附上机型、iOS 版本、安装方式（一行命令 / `install.ps1`、Homebrew、deb 或源码）和 `iphone-control doctor` 的输出。`doctor` 默认已隐去设备 ID 和网络地址（本机排查需要看原文时加 `--raw`）；粘贴其他日志前仍请先去掉 Apple ID、通知密钥等隐私信息。
+[提 issue](https://github.com/Derrors/iphone-control/issues/new/choose) 时请附上机型、iOS 版本、安装方式（一行命令 / `install.ps1`、Homebrew、deb 或源码），以及 `iphone-control doctor` 输出或 `iphone-control diagnose` 生成的脱敏 `.tar.gz` 诊断包。`doctor` 默认已隐去设备 ID 和网络地址（本机排查需要看原文时加 `--raw`），`diagnose` 始终强制脱敏且绝不包含截图、锁屏密码、Apple ID 凭据、令牌或任务正文；如另行粘贴其他日志仍请先移除隐私信息。

@@ -393,7 +393,8 @@ pub enum Request {
         source: Option<String>,
     },
     /// Developer tools: the phone's unified log. `process` is an app (name or bundle ID) or a process name, empty for
-    /// all; `grep` matches message or subsystem; only lines from the last `since_secs` seconds
+    /// all; `grep` matches message or subsystem; only lines from the last `since_secs` seconds (or all buffered lines
+    /// strictly after `after_seq` when `after_seq` is set and `since_secs == 0`)
     AppLogs {
         #[serde(default)]
         process: String,
@@ -403,6 +404,9 @@ pub enum Request {
         limit: usize,
         #[serde(default)]
         errors_only: bool,
+        /// Only return entries with `seq > after_seq`, paginated oldest-first with `cursor`/`more`/`dropped`
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_seq: Option<u64>,
     },
     /// Developer tools: list crash reports (filtered by `filter`), or return the one called `name`
     CrashReports {

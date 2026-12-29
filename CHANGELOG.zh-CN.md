@@ -14,6 +14,9 @@
 
 ### 改进
 
+- `iphone-control doctor --json` 现可输出结构化 JSON 诊断报告（含 `summary.ok`、各分组检查项、修复建议与设备元信息；默认已脱敏，加 `--raw` 输出原文），与文本输出共用单一 `DoctorReport` 数据源（`Data::Doctor`）。
+- 新增 `iphone-control diagnose [-o FILE]` 一键收集严格白名单、始终强制脱敏的 `.tar.gz` 排障诊断包（含 `doctor` 报告、状态快照、脱敏配置与状态、剥离正文的极简任务统计及按 UTF-8 字符边界截尾的守护进程日志，绝不含截图、密码、凭据或任务正文），守护进程不可达时自动离线降级采集。
+- `iphone_app_logs` 新增单调 `after_seq` 增量游标正序分页（传 `after_seq` 且省略 `since` 时自动不按 60 秒截断），同步返回结构化 `cursor` / `more` / `dropped` / `cursor_reset` / `started_now` 字段，并在开启隐私守卫时彻底阻断受保护进程日志的游标与淘汰计数侧信道。
 - Mac 上手机从 Wi-Fi 断开、解锁后仍连不上时，`doctor` 和常见问题会说明怎么不插线恢复（#500）。
 - 因为没找到键盘而拒绝输入时，报错会提到跳过这项检查的设置，供键盘其实开着时使用（iOS 27 及以上）（#503）。
 

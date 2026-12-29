@@ -136,6 +136,7 @@ mod tests {
             for word in [
                 "iphone-control",
                 "completions",
+                "diagnose",
                 "install-app",
                 "update",
                 "policy",
@@ -147,6 +148,7 @@ mod tests {
                 "viewer",
                 "data-dir",
                 "socket",
+                "output",
                 "reconfigure",
                 "force",
                 "port",

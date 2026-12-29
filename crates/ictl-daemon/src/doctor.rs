@@ -5,9 +5,37 @@ use std::time::Duration;
 
 use crate::core::{Daemon, DeviceProfile, Inner, Route};
 use crate::machine::DeviceState;
+use crate::protocol::{DoctorCheck, DoctorDevice, DoctorReport, DoctorSection, DoctorSeverity};
 
-mod redact;
-pub use redact::redact_report;
+pub use ictl_ui::redact::redact_report;
+
+fn check(id: &str, severity: DoctorSeverity, message: impl Into<String>) -> DoctorCheck {
+    DoctorCheck { id: id.into(), severity, message: message.into(), hints: Vec::new() }
+}
+
+fn check_hints(id: &str, severity: DoctorSeverity, message: impl Into<String>, hints: Vec<String>) -> DoctorCheck {
+    DoctorCheck { id: id.into(), severity, message: message.into(), hints }
+}
+
+/// Converts a single legacy formatted check string (with optional emoji prefix and `\n     → ` hint lines) into a
+/// structured [`DoctorCheck`], preserving non-arrow indented continuation lines inside `message`.
+fn check_from_line(id: &str, raw: String) -> DoctorCheck {
+    let mut parts = raw.split("\n     → ");
+    let head = parts.next().unwrap_or_default();
+    let hints: Vec<String> = parts.map(ToOwned::to_owned).collect();
+    let (severity, msg) = if let Some(rest) = head.strip_prefix("✅ ") {
+        (DoctorSeverity::Ok, rest)
+    } else if let Some(rest) = head.strip_prefix("❌ ") {
+        (DoctorSeverity::Fail, rest)
+    } else if let Some(rest) = head.strip_prefix("⚠️") {
+        (DoctorSeverity::Warn, rest.trim_start())
+    } else if let Some(rest) = head.strip_prefix("ℹ️") {
+        (DoctorSeverity::Info, rest.trim_start())
+    } else {
+        (DoctorSeverity::Note, head)
+    };
+    check_hints(id, severity, msg, hints)
+}
 
 /// One non-controlled Wi-Fi-enabled device scheduled for off-lock probing during `Request::Doctor` (S1).
 pub(crate) struct DoctorWifiTarget {
@@ -207,35 +235,84 @@ impl Daemon {
         Some(DoctorWifiProbes { generation, results })
     }
 
+    fn doctor_device(&self, g: &Inner, native: bool) -> Option<DoctorDevice> {
+        let d = g.conn.device()?;
+        let info = g.conn.info.clone().unwrap_or_default();
+        Some(DoctorDevice {
+            udid: d.udid.clone(),
+            product_type: info.product_type,
+            ios_version: info.product_version,
+            link: Some(match d.link() {
+                ictl_device::Link::Usb => "usb".into(),
+                ictl_device::Link::Wifi => "wifi".into(),
+            }),
+            state: self.state_describe(g),
+            native,
+        })
+    }
+
+    fn finish_report(&self, g: &Inner, native: bool, sections: Vec<DoctorSection>, reconnecting: bool) -> DoctorReport {
+        let summary = DoctorReport::compute_summary(&sections, reconnecting);
+        DoctorReport {
+            schema_version: DoctorReport::SCHEMA_VERSION,
+            version: env!("CARGO_PKG_VERSION").into(),
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            instance: self.cfg.instance.clone(),
+            device: self.doctor_device(g, native),
+            sections,
+            summary,
+            redacted: false,
+        }
+    }
+
     pub(crate) async fn doctor(
         &self,
         g: &mut Inner,
         host: DoctorHost,
         off_lock_probes: Option<&DoctorWifiProbes>,
-    ) -> String {
-        let mut out: Vec<String> = Vec::new();
-        let mut fails = 0;
+    ) -> DoctorReport {
+        let native = self.native(g);
+        let mut sections: Vec<DoctorSection> = Vec::new();
+        let mut conn = DoctorSection {
+            id: "connection".into(),
+            title: ictl_l10n::tr!("设备连接", "Device connection").into(),
+            reference_only: false,
+            checks: Vec::new(),
+        };
 
-        out.push(ictl_l10n::tr!("== 设备连接", "== Device connection").into());
         match &host.usbmuxd {
             // nothing on USB: Linux's usbmuxd has exited after the last phone. A phone on USB without it is the error below
-            Ok(_) if !host.usbmuxd_up && host.usb != Some(true) => out.push(
+            Ok(_) if !host.usbmuxd_up && host.usb != Some(true) => conn.checks.push(check(
+                "usbmuxd",
+                DoctorSeverity::Info,
                 ictl_l10n::tr!(
-                    "ℹ️ usbmuxd 没在运行（Linux 上拔掉最后一台手机后它会退出），不影响经 Wi-Fi 控制",
-                    "ℹ️ usbmuxd isn't running (on Linux it exits once the last phone is unplugged); control over Wi-Fi is unaffected"
-                )
-                .into(),
-            ),
-            Ok(_) if host.usbmuxd_up => out.push(ictl_l10n::tr!("✅ usbmuxd 在运行", "✅ usbmuxd is running").into()),
-            Ok(_) => {
-                out.push(ictl_l10n::tr!(
-                    "❌ USB 上接着手机，但 usbmuxd 没在运行\n     → 用的是系统的 usbmuxd 服务（插上手机时由 udev 拉起）：确认已安装 usbmuxd，重新插一次手机",
-                    "❌ A phone is on USB but usbmuxd isn't running\n     → using the system usbmuxd service (udev starts it when the phone is plugged in): make sure usbmuxd is installed and plug the phone in again"
-                ).into());
-                fails += 1;
-            }
-            Err(e) => {
-                out.push(ictl_l10n::trf!("❌ 连不上 usbmuxd：{e}\n     → {}", "❌ Can't reach usbmuxd: {e}\n     → {}",
+                    "usbmuxd 没在运行（Linux 上拔掉最后一台手机后它会退出），不影响经 Wi-Fi 控制",
+                    "usbmuxd isn't running (on Linux it exits once the last phone is unplugged); control over Wi-Fi is unaffected"
+                ),
+            )),
+            Ok(_) if host.usbmuxd_up => conn.checks.push(check(
+                "usbmuxd",
+                DoctorSeverity::Ok,
+                ictl_l10n::tr!("usbmuxd 在运行", "usbmuxd is running"),
+            )),
+            Ok(_) => conn.checks.push(check_hints(
+                "usbmuxd",
+                DoctorSeverity::Fail,
+                ictl_l10n::tr!("USB 上接着手机，但 usbmuxd 没在运行", "A phone is on USB but usbmuxd isn't running"),
+                vec![
+                    ictl_l10n::tr!(
+                        "用的是系统的 usbmuxd 服务（插上手机时由 udev 拉起）：确认已安装 usbmuxd，重新插一次手机",
+                        "using the system usbmuxd service (udev starts it when the phone is plugged in): make sure usbmuxd is installed and plug the phone in again"
+                    )
+                    .into(),
+                ],
+            )),
+            Err(e) => conn.checks.push(check_hints(
+                "usbmuxd",
+                DoctorSeverity::Fail,
+                ictl_l10n::trf!("连不上 usbmuxd：{e}", "Can't reach usbmuxd: {e}"),
+                vec![
                     if cfg!(target_os = "macos") {
                         ictl_l10n::tr!("macOS 自带 usbmuxd，应一直在运行：sudo launchctl kickstart -k system/com.apple.usbmuxd", "macOS ships usbmuxd and it should always be running: sudo launchctl kickstart -k system/com.apple.usbmuxd")
                     } else if cfg!(windows) {
@@ -243,20 +320,36 @@ impl Daemon {
                     } else {
                         ictl_l10n::tr!("用的是系统的 usbmuxd 服务（插上手机时由 udev 拉起）：确认已安装 usbmuxd、手机已插好", "using the system usbmuxd service (udev starts it when the phone is plugged in): make sure usbmuxd is installed and the phone is plugged in")
                     }
-                ));
-                fails += 1;
-            }
+                    .into(),
+                ],
+            )),
         }
         // 判断不了（不是 Linux/macOS）就不报，免得误报「没有设备」
         match host.usb {
-            Some(true) => out.push(ictl_l10n::tr!("✅ USB 上有 iPhone/iPad", "✅ An iPhone/iPad is on USB").into()),
+            Some(true) => conn.checks.push(check(
+                "usb_device",
+                DoctorSeverity::Ok,
+                ictl_l10n::tr!("USB 上有 iPhone/iPad", "An iPhone/iPad is on USB"),
+            )),
             Some(false) if g.conn.device().is_some_and(|d| d.link() == ictl_device::Link::Wifi) => {
-                out.push(ictl_l10n::tr!("当前通过 Wi-Fi 连接", "Connected over Wi-Fi").into());
+                conn.checks.push(check(
+                    "usb_device",
+                    DoctorSeverity::Note,
+                    ictl_l10n::tr!("当前通过 Wi-Fi 连接", "Connected over Wi-Fi"),
+                ));
             }
-            Some(false) => {
-                out.push(ictl_l10n::tr!("❌ USB 上没有 iPhone/iPad\n     → 插好数据线;用 USB-C 转接头的话换一根试试", "❌ No iPhone/iPad on USB\n     → check the data cable; if you use a USB-C adapter, try another cable").into());
-                fails += 1;
-            }
+            Some(false) => conn.checks.push(check_hints(
+                "usb_device",
+                DoctorSeverity::Fail,
+                ictl_l10n::tr!("USB 上没有 iPhone/iPad", "No iPhone/iPad on USB"),
+                vec![
+                    ictl_l10n::tr!(
+                        "插好数据线;用 USB-C 转接头的话换一根试试",
+                        "check the data cable; if you use a USB-C adapter, try another cable"
+                    )
+                    .into(),
+                ],
+            )),
             None => {}
         }
         if let Ok(eps) = &host.usbmuxd {
@@ -265,8 +358,11 @@ impl Daemon {
                     continue;
                 }
                 if g.persisted.wifi_is_blocked(&udid) {
-                    out.push(format!("❌ {udid}: {}", crate::wifi::identity_message()));
-                    fails += 1;
+                    conn.checks.push(check(
+                        "wifi_device",
+                        DoctorSeverity::Fail,
+                        format!("{udid}: {}", crate::wifi::identity_message()),
+                    ));
                     continue;
                 }
                 let network =
@@ -274,14 +370,30 @@ impl Daemon {
                 let discovery = self.discovery();
                 let found = discovery.as_ref().and_then(|d| d.report(&udid));
                 if network.is_none() && self.cfg.own_wifi_discovery {
-                    out.push(discovery_line(&udid, found.as_ref()));
+                    conn.checks.push(check_from_line("wifi_device", discovery_line(&udid, found.as_ref())));
                 } else if network.is_none() {
-                    out.push(ictl_l10n::trf!("⚠️ {udid}：usbmuxd 没列出 Wi-Fi 端点。唤醒手机，确认手机和主机在同一子网且允许互访。企业或访客 Wi-Fi 可能隔离设备。",
-                        "⚠️ {udid}: no Wi-Fi endpoint in usbmuxd. Wake the phone and check that it shares a subnet with the host and that devices can reach each other. Corporate or guest Wi-Fi may isolate devices."));
+                    conn.checks.push(check(
+                        "wifi_device",
+                        DoctorSeverity::Warn,
+                        ictl_l10n::trf!(
+                            "{udid}：usbmuxd 没列出 Wi-Fi 端点。唤醒手机，确认手机和主机在同一子网且允许互访。企业或访客 Wi-Fi 可能隔离设备。",
+                            "{udid}: no Wi-Fi endpoint in usbmuxd. Wake the phone and check that it shares a subnet with the host and that devices can reach each other. Corporate or guest Wi-Fi may isolate devices."
+                        ),
+                    ));
                     if cfg!(target_os = "macos") {
-                        out.push(crate::wifi::finder_hint().into());
+                        let hints = still_missing_hint(true)
+                            .split('\n')
+                            .map(|l| l.strip_prefix("     → ").unwrap_or(l).to_owned())
+                            .collect();
+                        conn.checks.push(check_hints(
+                            "wifi_device",
+                            DoctorSeverity::Note,
+                            crate::wifi::finder_hint(),
+                            hints,
+                        ));
+                    } else {
+                        conn.checks.push(check("wifi_device", DoctorSeverity::Note, still_missing_hint(false)));
                     }
-                    out.push(still_missing_hint(cfg!(target_os = "macos")).into());
                 }
                 if let Some(ep) = network.or_else(|| eps.iter().find(|e| e.udid.eq_ignore_ascii_case(&udid))) {
                     let (link, probe_result) = if is_own_controlled(g, &udid) {
@@ -292,17 +404,25 @@ impl Daemon {
                         let d = match active_dev {
                             Some(d) if current_probe(g, ep, host.listed_gen, self.gate.generation()) => d.clone(),
                             Some(_) => {
-                                out.push(ictl_l10n::trf!(
-                                    "⚠️ {udid} 的连接在诊断期间变化，请重新运行 doctor",
-                                    "⚠️ The connection for {udid} changed during diagnostics. Run doctor again."
+                                conn.checks.push(check(
+                                    "wifi_device",
+                                    DoctorSeverity::Warn,
+                                    ictl_l10n::trf!(
+                                        "{udid} 的连接在诊断期间变化，请重新运行 doctor",
+                                        "The connection for {udid} changed during diagnostics. Run doctor again."
+                                    ),
                                 ));
                                 continue;
                             }
                             None if self.gate.generation() == host.listed_gen => self.device_from_endpoint(ep),
                             None => {
-                                out.push(ictl_l10n::trf!(
-                                    "⚠️ {udid} 的连接在诊断期间变化，请重新运行 doctor",
-                                    "⚠️ The connection for {udid} changed during diagnostics. Run doctor again."
+                                conn.checks.push(check(
+                                    "wifi_device",
+                                    DoctorSeverity::Warn,
+                                    ictl_l10n::trf!(
+                                        "{udid} 的连接在诊断期间变化，请重新运行 doctor",
+                                        "The connection for {udid} changed during diagnostics. Run doctor again."
+                                    ),
                                 ));
                                 continue;
                             }
@@ -323,25 +443,30 @@ impl Daemon {
                             Some(OffLockWifiProbe::Skipped) => continue,
                             Some(OffLockWifiProbe::Probed { link, result }) => (*link, result.clone()),
                             None => {
-                                out.push(ictl_l10n::trf!(
-                                    "⚠️ {udid} 的连接在诊断期间变化，请重新运行 doctor",
-                                    "⚠️ The connection for {udid} changed during diagnostics. Run doctor again."
+                                conn.checks.push(check(
+                                    "wifi_device",
+                                    DoctorSeverity::Warn,
+                                    ictl_l10n::trf!(
+                                        "{udid} 的连接在诊断期间变化，请重新运行 doctor",
+                                        "The connection for {udid} changed during diagnostics. Run doctor again."
+                                    ),
                                 ));
                                 continue;
                             }
                         }
                     };
                     match probe_result {
-                        Ok(enabled) => {
-                            out.push(format!(
-                                "{} {udid} · {link} · TLS ✓ · EnableWifiConnections={enabled}",
-                                if enabled { "✅" } else { "❌" },
-                            ));
-                            fails += u32::from(!enabled);
-                        }
+                        Ok(enabled) => conn.checks.push(check(
+                            "wifi_device",
+                            if enabled { DoctorSeverity::Ok } else { DoctorSeverity::Fail },
+                            format!("{udid} · {link} · TLS ✓ · EnableWifiConnections={enabled}"),
+                        )),
                         Err(e) => {
-                            out.push(format!("❌ {udid} · {link}: {e}"));
-                            fails += 1;
+                            conn.checks.push(check(
+                                "wifi_device",
+                                DoctorSeverity::Fail,
+                                format!("{udid} · {link}: {e}"),
+                            ));
                             continue;
                         }
                     }
@@ -353,62 +478,80 @@ impl Daemon {
                                 && g.conn.connected_at.elapsed() > Duration::from_secs(10);
                         // by where this endpoint comes from: usbmuxd may list network devices too (macOS, netmuxd)
                         let own = network.is_some_and(|ep| discovery.as_ref().is_some_and(|d| d.owns(ep)));
-                        out.push(
-                            match (active, own) {
-                                (true, false) => ictl_l10n::tr!(
-                                    "✅ 无线控制会话仍在线（保活由 usbmuxd 管理）",
-                                    "✅ Wireless control session remains online (heartbeat managed by usbmuxd)"
+                        let (sev, msg) = match (active, own) {
+                            (true, false) => (
+                                DoctorSeverity::Ok,
+                                ictl_l10n::tr!(
+                                    "无线控制会话仍在线（保活由 usbmuxd 管理）",
+                                    "Wireless control session remains online (heartbeat managed by usbmuxd)"
                                 ),
-                                (false, false) => ictl_l10n::tr!(
+                            ),
+                            (false, false) => (
+                                DoctorSeverity::Note,
+                                ictl_l10n::tr!(
                                     "保活由 usbmuxd 管理；持续连接尚未验证",
                                     "Heartbeat managed by usbmuxd; sustained connectivity not yet verified"
                                 ),
-                                (true, true) => ictl_l10n::tr!(
-                                    "✅ 无线控制会话仍在线（保活由守护进程管理）",
-                                    "✅ Wireless control session remains online (heartbeat held by the daemon)"
+                            ),
+                            (true, true) => (
+                                DoctorSeverity::Ok,
+                                ictl_l10n::tr!(
+                                    "无线控制会话仍在线（保活由守护进程管理）",
+                                    "Wireless control session remains online (heartbeat held by the daemon)"
                                 ),
-                                (false, true) => ictl_l10n::tr!(
+                            ),
+                            (false, true) => (
+                                DoctorSeverity::Note,
+                                ictl_l10n::tr!(
                                     "保活由守护进程管理；持续连接尚未验证",
                                     "Heartbeat held by the daemon; sustained connectivity not yet verified"
                                 ),
-                            }
-                            .into(),
-                        );
+                            ),
+                        };
+                        conn.checks.push(check("wifi_heartbeat", sev, msg));
                     }
                 }
             }
         }
         if g.conn.missing.is_some() && g.waiting() {
-            out.push(ictl_l10n::tr!("正在等待手机重新连接", "Waiting for the phone to reconnect").into());
-            return out.join("\n");
+            conn.checks.push(check(
+                "reconnecting",
+                DoctorSeverity::Note,
+                ictl_l10n::tr!("正在等待手机重新连接", "Waiting for the phone to reconnect"),
+            ));
+            sections.push(conn);
+            return self.finish_report(g, native, sections, true);
         }
         match (g.conn.device(), &g.conn.info) {
             (Some(d), info) => {
                 let i = info.clone().unwrap_or_default();
-                out.push(ictl_l10n::trf!(
-                    "✅ 已连接 {} {} iOS {}",
-                    "✅ Connected {} {} iOS {}",
-                    d.udid,
-                    i.product_type,
-                    i.product_version
+                conn.checks.push(check(
+                    "device_connection",
+                    DoctorSeverity::Ok,
+                    ictl_l10n::trf!(
+                        "已连接 {} {} iOS {}",
+                        "Connected {} {} iOS {}",
+                        d.udid,
+                        i.product_type,
+                        i.product_version
+                    ),
                 ));
                 let major = i.major_version();
                 if major > 0 && major < 17 {
-                    out.push(
-                        ictl_l10n::tr!(
-                            "⚠️  iOS 低于 17  未在此版本测试过",
-                            "⚠️  iOS below 17  not tested on this version"
-                        )
-                        .into(),
-                    );
+                    conn.checks.push(check(
+                        "ios_version",
+                        DoctorSeverity::Warn,
+                        ictl_l10n::tr!("iOS 低于 17  未在此版本测试过", "iOS below 17  not tested on this version"),
+                    ));
                 } else if major > 0 && major < 27 {
-                    out.push(
+                    conn.checks.push(check(
+                        "ios_version",
+                        DoctorSeverity::Warn,
                         ictl_l10n::tr!(
-                            "⚠️  iOS 低于 27  HID 后备路线(免签名截图/点击)不可用,只能走 WDA",
-                            "⚠️  iOS below 27  no HID fallback (screenshots/taps without signing), WDA only"
-                        )
-                        .into(),
-                    );
+                            "iOS 低于 27  HID 后备路线(免签名截图/点击)不可用,只能走 WDA",
+                            "iOS below 27  no HID fallback (screenshots/taps without signing), WDA only"
+                        ),
+                    ));
                 }
             }
             // 选定的那台没接、别的接着：usbmuxd 没问题，不是重启它能解决的
@@ -435,184 +578,285 @@ impl Daemon {
                     )),
                 };
                 let how = how.map(|h| ictl_l10n::trf!(";{h}", "; {h}")).unwrap_or_default();
-                out.push(ictl_l10n::trf!(
-                    "❌ 选定的设备 {p} 没连接\n     → 接上它{how}",
-                    "❌ The selected device {p} is not connected\n     → plug it in{how}"
+                conn.checks.push(check_hints(
+                    "device_connection",
+                    DoctorSeverity::Fail,
+                    ictl_l10n::trf!("选定的设备 {p} 没连接", "The selected device {p} is not connected"),
+                    vec![ictl_l10n::trf!("接上它{how}", "plug it in{how}")],
                 ));
-                fails += 1;
             }
             (None, _) => {
-                out.push(
-                    if cfg!(target_os = "macos") {
-                        ictl_l10n::tr!("❌ 守护进程看不到手机\n     → 重新插拔数据线;仍不行就 sudo launchctl kickstart -k system/com.apple.usbmuxd", "❌ The daemon can't see the phone\n     → replug the cable; if that doesn't help, sudo launchctl kickstart -k system/com.apple.usbmuxd")
-                    } else if cfg!(windows) {
-                        ictl_l10n::tr!("❌ 守护进程看不到手机\n     → 重新插拔数据线;仍不行就关掉再打开「Apple 设备」应用", "❌ The daemon can't see the phone\n     → replug the cable; if that doesn't help, close the Apple Devices app and open it again")
-                    } else {
-                        ictl_l10n::tr!("❌ 守护进程看不到手机\n     → 重新插拔数据线;仍不行就 sudo systemctl restart usbmuxd", "❌ The daemon can't see the phone\n     → replug the cable; if that doesn't help, sudo systemctl restart usbmuxd")
-                    }
-                    .into(),
-                );
-                fails += 1;
+                let hint = if cfg!(target_os = "macos") {
+                    ictl_l10n::tr!(
+                        "重新插拔数据线;仍不行就 sudo launchctl kickstart -k system/com.apple.usbmuxd",
+                        "replug the cable; if that doesn't help, sudo launchctl kickstart -k system/com.apple.usbmuxd"
+                    )
+                } else if cfg!(windows) {
+                    ictl_l10n::tr!(
+                        "重新插拔数据线;仍不行就关掉再打开「Apple 设备」应用",
+                        "replug the cable; if that doesn't help, close the Apple Devices app and open it again"
+                    )
+                } else {
+                    ictl_l10n::tr!(
+                        "重新插拔数据线;仍不行就 sudo systemctl restart usbmuxd",
+                        "replug the cable; if that doesn't help, sudo systemctl restart usbmuxd"
+                    )
+                };
+                conn.checks.push(check_hints(
+                    "device_connection",
+                    DoctorSeverity::Fail,
+                    ictl_l10n::tr!("守护进程看不到手机", "The daemon can't see the phone"),
+                    vec![hint.into()],
+                ));
             }
         }
-        out.push(ictl_l10n::trf!("   状态：{}", "   State: {}", self.state_describe(g)));
+        conn.checks.push(check(
+            "device_state",
+            DoctorSeverity::Note,
+            ictl_l10n::trf!("   状态：{}", "   State: {}", self.state_describe(g)),
+        ));
         if let Some(l) = self.devices_line(g) {
-            out.push(format!("   {l}"));
+            conn.checks.push(check("other_devices", DoctorSeverity::Note, format!("   {l}")));
         }
+        sections.push(conn);
 
         // 原生控制（iOS 27 起）不用 WDA：签名的事照样列出来（WDA 暂时还装着、照常重签），但不算问题
-        let native = self.native(g);
-        let (signing_lines, signing_fails) = self.doctor_signing_lines(g, &host, native).await;
-        out.extend(signing_lines);
-        if !native {
-            fails += signing_fails;
-        }
+        sections.push(self.doctor_signing_section(g, &host, native).await);
 
         if native {
-            out.push(ictl_l10n::tr!("== 原生控制", "== Native control").into());
+            let mut sec = DoctorSection {
+                id: "native".into(),
+                title: ictl_l10n::tr!("原生控制", "Native control").into(),
+                reference_only: false,
+                checks: Vec::new(),
+            };
             match Box::pin(self.ax_read(g, self.ax_wait())).await {
-                Ok(_) => out.push(
+                Ok(_) => sec.checks.push(check(
+                    "native_ax",
+                    DoctorSeverity::Ok,
                     ictl_l10n::tr!(
-                        "✅ 无障碍服务可用（读界面、按名字点击不用 WDA；触摸、按键经 HID）",
-                        "✅ Accessibility service available (reading the screen and tapping by text without WDA; touches and keys through HID)"
-                    )
-                    .into(),
-                ),
-                Err(e) => {
-                    out.push(ictl_l10n::trf!(
-                        "❌ 读不了界面：{e}\n     → 等守护进程准备好(状态见上);一直不行就设 ICTL_IOS_BACKEND=wda 改回 WDA",
-                        "❌ Can't read the screen: {e}\n     → wait for the daemon to get the phone ready (state above); if it never does, set ICTL_IOS_BACKEND=wda to go back to WDA"
-                    ));
-                    fails += 1;
-                }
+                        "无障碍服务可用（读界面、按名字点击不用 WDA；触摸、按键经 HID）",
+                        "Accessibility service available (reading the screen and tapping by text without WDA; touches and keys through HID)"
+                    ),
+                )),
+                Err(e) => sec.checks.push(check_hints(
+                    "native_ax",
+                    DoctorSeverity::Fail,
+                    ictl_l10n::trf!("读不了界面：{e}", "Can't read the screen: {e}"),
+                    vec![
+                        ictl_l10n::tr!(
+                            "等守护进程准备好(状态见上);一直不行就设 ICTL_IOS_BACKEND=wda 改回 WDA",
+                            "wait for the daemon to get the phone ready (state above); if it never does, set ICTL_IOS_BACKEND=wda to go back to WDA"
+                        )
+                        .into(),
+                    ],
+                )),
             }
-        }
-        if !native {
-            out.push("== WDA".into());
+            sections.push(sec);
+        } else {
+            let mut sec =
+                DoctorSection { id: "wda".into(), title: "WDA".into(), reference_only: false, checks: Vec::new() };
             match self.route(g) {
                 Route::Wda { client: w, .. } if w.ready().await.unwrap_or(false) => {
-                    out.push(ictl_l10n::tr!("✅ WDA 就绪", "✅ WDA ready").into())
+                    sec.checks.push(check("wda_ready", DoctorSeverity::Ok, ictl_l10n::tr!("WDA 就绪", "WDA ready")))
                 }
-                Route::Wda { .. } | Route::Native | Route::Hid | Route::Unavailable => {
-                    out.push(ictl_l10n::trf!("❌ WDA 不可用：{}", "❌ WDA unavailable: {}", self.state_describe(g)));
-                    fails += 1;
-                }
+                Route::Wda { .. } | Route::Native | Route::Hid | Route::Unavailable => sec.checks.push(check(
+                    "wda_ready",
+                    DoctorSeverity::Fail,
+                    ictl_l10n::trf!("WDA 不可用：{}", "WDA unavailable: {}", self.state_describe(g)),
+                )),
             }
+            sections.push(sec);
         }
 
-        let (lines, failed) = self.instance_lines();
-        out.extend(lines);
-        fails += failed;
+        if let Some(inst) = self.instance_section() {
+            sections.push(inst);
+        }
 
-        out.push(ictl_l10n::tr!("== 附加功能", "== Extras").into());
+        let mut extras = DoctorSection {
+            id: "extras".into(),
+            title: ictl_l10n::tr!("附加功能", "Extras").into(),
+            reference_only: false,
+            checks: Vec::new(),
+        };
         if self.cfg.notify.any() {
-            out.push(ictl_l10n::tr!("✅ 通知已配置", "✅ Notifications configured").into());
+            extras.checks.push(check(
+                "notifications",
+                DoctorSeverity::Ok,
+                ictl_l10n::tr!("通知已配置", "Notifications configured"),
+            ));
         } else {
-            out.push(ictl_l10n::tr!("⚠️  没有配置通知  重签失败、手机离线、需要输密码时不会提醒你", "⚠️  No notifications configured  you won't be alerted when re-signing fails, the phone goes offline or a passcode is needed").into());
+            extras.checks.push(check(
+                "notifications",
+                DoctorSeverity::Warn,
+                ictl_l10n::tr!(
+                    "没有配置通知  重签失败、手机离线、需要输密码时不会提醒你",
+                    "No notifications configured  you won't be alerted when re-signing fails, the phone goes offline or a passcode is needed"
+                ),
+            ));
         }
         let unlock = self.unlock_cfg(g.conn.device().map(|d| d.udid.as_str()));
         if self.cfg.legacy_passcode_file().is_file() {
-            out.push(
-                ictl_l10n::tr!("⚠️  旧版锁屏密码还没有绑定设备。请确认目标设备的 UDID，再运行 iphone-control passcode set --device <UDID>", "⚠️  The legacy passcode is still unassigned. Confirm the intended device's UDID and run iphone-control passcode set --device <UDID>.")
-                    .into(),
-            );
+            extras.checks.push(check(
+                "legacy_passcode",
+                DoctorSeverity::Warn,
+                ictl_l10n::tr!(
+                    "旧版锁屏密码还没有绑定设备。请确认目标设备的 UDID，再运行 iphone-control passcode set --device <UDID>",
+                    "The legacy passcode is still unassigned. Confirm the intended device's UDID and run iphone-control passcode set --device <UDID>."
+                ),
+            ));
         }
         if unlock.disabled_by_failure() {
-            out.push(
-                ictl_l10n::tr!("❌ 自动解锁已停用(之前输错过或输入中途出错)\n     → 核对密码后 iphone-control unlock-reset", "❌ Auto-unlock is disabled (a wrong passcode or an error while entering it)\n     → check the passcode, then iphone-control unlock-reset").into(),
-            );
-            fails += 1;
-        } else if unlock.enabled() {
-            out.push(ictl_l10n::tr!("✅ 自动解锁已启用(这台设备)", "✅ Auto-unlock enabled (this device)").into());
-        } else if g.conn.device().is_some() {
-            out.push(ictl_l10n::tr!("⚠️  这台设备没设自动解锁密码  锁屏时需要人工解锁(可选:iphone-control passcode set)", "⚠️  No auto-unlock passcode for this device  unlock it by hand when locked (optional: iphone-control passcode set)").into());
-        } else {
-            out.push(
-                ictl_l10n::tr!("⚠️  没接设备,看不了自动解锁", "⚠️  No device connected, can't check auto-unlock")
+            extras.checks.push(check_hints(
+                "auto_unlock",
+                DoctorSeverity::Fail,
+                ictl_l10n::tr!(
+                    "自动解锁已停用(之前输错过或输入中途出错)",
+                    "Auto-unlock is disabled (a wrong passcode or an error while entering it)"
+                ),
+                vec![
+                    ictl_l10n::tr!(
+                        "核对密码后 iphone-control unlock-reset",
+                        "check the passcode, then iphone-control unlock-reset"
+                    )
                     .into(),
-            );
+                ],
+            ));
+        } else if unlock.enabled() {
+            extras.checks.push(check(
+                "auto_unlock",
+                DoctorSeverity::Ok,
+                ictl_l10n::tr!("自动解锁已启用(这台设备)", "Auto-unlock enabled (this device)"),
+            ));
+        } else if g.conn.device().is_some() {
+            extras.checks.push(check(
+                "auto_unlock",
+                DoctorSeverity::Warn,
+                ictl_l10n::tr!(
+                    "这台设备没设自动解锁密码  锁屏时需要人工解锁(可选:iphone-control passcode set)",
+                    "No auto-unlock passcode for this device  unlock it by hand when locked (optional: iphone-control passcode set)"
+                ),
+            ));
+        } else {
+            extras.checks.push(check(
+                "auto_unlock",
+                DoctorSeverity::Warn,
+                ictl_l10n::tr!("没接设备,看不了自动解锁", "No device connected, can't check auto-unlock"),
+            ));
         }
         let store = self.cfg.unlock_disabled();
         if store.legacy() {
-            out.push(
-                ictl_l10n::tr!("⚠️  旧版本停用过自动解锁、没记是哪台设备:还没解除的设备都停用着,逐台核对密码后各运行一次 unlock-reset(别的设备加 --device)", "⚠️  An older version disabled auto-unlock without saying for which device: every device not yet re-enabled stays disabled; check each one's passcode and run unlock-reset for each (--device for another one)").into(),
-            );
+            extras.checks.push(check(
+                "auto_unlock",
+                DoctorSeverity::Warn,
+                ictl_l10n::tr!(
+                    "旧版本停用过自动解锁、没记是哪台设备:还没解除的设备都停用着,逐台核对密码后各运行一次 unlock-reset(别的设备加 --device)",
+                    "An older version disabled auto-unlock without saying for which device: every device not yet re-enabled stays disabled; check each one's passcode and run unlock-reset for each (--device for another one)"
+                ),
+            ));
         } else if !store.settled() {
-            out.push(
-                ictl_l10n::tr!("⚠️  自动解锁的停用记录没整理好(上次中断或数据目录不可写),所有设备暂时停用;看 daemon.log,修好后重启守护进程", "⚠️  The auto-unlock disabled records aren't in order (cut short last time, or the data directory isn't writable), so every device is disabled for now; see daemon.log and restart the daemon once fixed").into(),
-            );
+            extras.checks.push(check(
+                "auto_unlock",
+                DoctorSeverity::Warn,
+                ictl_l10n::tr!(
+                    "自动解锁的停用记录没整理好(上次中断或数据目录不可写),所有设备暂时停用;看 daemon.log,修好后重启守护进程",
+                    "The auto-unlock disabled records aren't in order (cut short last time, or the data directory isn't writable), so every device is disabled for now; see daemon.log and restart the daemon once fixed"
+                ),
+            ));
         }
-        out.push(host.picture);
-        out.extend(format_removed_env_notices(&host.removed_env));
-        out.push(String::new());
-        out.push(if fails == 0 {
-            ictl_l10n::tr!("全部正常", "All good").into()
-        } else {
-            ictl_l10n::trf!("{fails} 项需要处理", "{fails} item(s) need attention")
-        });
-        out.join("\n")
+        extras.checks.push(check_from_line("viewer_picture", host.picture));
+        for notice in format_removed_env_notices(&host.removed_env) {
+            extras.checks.push(check_from_line("removed_env", notice));
+        }
+        sections.push(extras);
+
+        self.finish_report(g, native, sections, false)
     }
 }
 
 impl Daemon {
-    /// Renders the "Apple ID and signing" section of `doctor`.
+    /// Builds the "Apple ID and signing" section of [`DoctorReport`].
     ///
     /// In native mode (`native == true`), skips `refresh_device_profile` (a 0.3–1.0 s `misagent` TLS round-trip held
     /// under `inner` lock) and the device-side provisioning-profile / WDA-certificate-ownership lines that depend on
     /// it, while keeping host-side Apple ID login, Anisette, WDA signed status, `own_cert`, and `last_resign_text()`
     /// as reference for dual-device users.
-    async fn doctor_signing_lines(&self, g: &mut Inner, host: &DoctorHost, native: bool) -> (Vec<String>, u32) {
-        let mut out = Vec::new();
-        let mut fails = 0u32;
-        out.push(if native {
-            ictl_l10n::tr!(
-                "== Apple ID 与签名(原生控制用不到,仅供参考)",
-                "== Apple ID and signing (not needed for native control, for reference)"
-            )
-            .into()
-        } else {
-            ictl_l10n::tr!("== Apple ID 与签名", "== Apple ID and signing").into()
-        });
-        match host.signed_in {
-            true => out.push(ictl_l10n::tr!("✅ 已登录 Apple ID", "✅ Signed in to an Apple ID").into()),
-            false => {
-                out.push(
-                    ictl_l10n::tr!(
-                        "❌ 没有登录 Apple ID\n     → iphone-control login",
-                        "❌ Not signed in to an Apple ID\n     → iphone-control login"
-                    )
-                    .into(),
-                );
-                fails += 1;
+    async fn doctor_signing_section(&self, g: &mut Inner, host: &DoctorHost, native: bool) -> DoctorSection {
+        let mut sec = DoctorSection {
+            id: "signing".into(),
+            title: if native {
+                ictl_l10n::tr!(
+                    "Apple ID 与签名(原生控制用不到,仅供参考)",
+                    "Apple ID and signing (not needed for native control, for reference)"
+                )
+            } else {
+                ictl_l10n::tr!("Apple ID 与签名", "Apple ID and signing")
             }
+            .into(),
+            reference_only: native,
+            checks: Vec::new(),
+        };
+        match host.signed_in {
+            true => sec.checks.push(check(
+                "apple_id",
+                DoctorSeverity::Ok,
+                ictl_l10n::tr!("已登录 Apple ID", "Signed in to an Apple ID"),
+            )),
+            false => sec.checks.push(check_hints(
+                "apple_id",
+                DoctorSeverity::Fail,
+                ictl_l10n::tr!("没有登录 Apple ID", "Not signed in to an Apple ID"),
+                vec!["iphone-control login".into()],
+            )),
         }
         if host.signed_in {
             use ictl_sign::account::OriginCheck;
             match &host.anisette {
                 Ok(OriginCheck::Fresh | OriginCheck::Known) => {}
-                Ok(OriginCheck::Unknown) => out.push(
+                Ok(OriginCheck::Unknown) => sec.checks.push(check_hints(
+                    "anisette",
+                    DoctorSeverity::Warn,
                     ictl_l10n::tr!(
-                        "⚠️  Anisette 状态是旧版本生成的，没记是用哪个地址生成的（单实例照旧能用；要加命名实例时先处理）\n     → iphone-control login --reprovision-anisette（确知就是现在的地址：--confirm-anisette-origin）",
-                        "⚠️  The anisette state was made by an older version, without recording with which address (fine for a single instance; deal with it before adding a named instance)\n     → iphone-control login --reprovision-anisette (or --confirm-anisette-origin if you know it was the current address)"
-                    )
-                    .into(),
-                ),
-                Ok(OriginCheck::Mismatch { recorded, configured }) => {
-                    out.push(ictl_l10n::trf!(
-                        "❌ Anisette 状态是用 {recorded} 生成的，现在配置的是 {configured}：会话检查和签名都不会用它\n     → 改回原来的地址，或 iphone-control login --reprovision-anisette",
-                        "❌ The anisette state was made with {recorded}, but {configured} is configured: session checks and signing won't use it\n     → set the old address again, or iphone-control login --reprovision-anisette"
-                    ));
-                    fails += 1;
-                }
-                Err(e) => {
-                    out.push(ictl_l10n::trf!("❌ 读不了 Anisette 状态：{e}", "❌ Can't read the anisette state: {e}"));
-                    fails += 1;
-                }
+                        "Anisette 状态是旧版本生成的，没记是用哪个地址生成的（单实例照旧能用；要加命名实例时先处理）",
+                        "The anisette state was made by an older version, without recording with which address (fine for a single instance; deal with it before adding a named instance)"
+                    ),
+                    vec![
+                        ictl_l10n::tr!(
+                            "iphone-control login --reprovision-anisette（确知就是现在的地址：--confirm-anisette-origin）",
+                            "iphone-control login --reprovision-anisette (or --confirm-anisette-origin if you know it was the current address)"
+                        )
+                        .into(),
+                    ],
+                )),
+                Ok(OriginCheck::Mismatch { recorded, configured }) => sec.checks.push(check_hints(
+                    "anisette",
+                    DoctorSeverity::Fail,
+                    ictl_l10n::trf!(
+                        "Anisette 状态是用 {recorded} 生成的，现在配置的是 {configured}：会话检查和签名都不会用它",
+                        "The anisette state was made with {recorded}, but {configured} is configured: session checks and signing won't use it"
+                    ),
+                    vec![
+                        ictl_l10n::tr!(
+                            "改回原来的地址，或 iphone-control login --reprovision-anisette",
+                            "set the old address again, or iphone-control login --reprovision-anisette"
+                        )
+                        .into(),
+                    ],
+                )),
+                Err(e) => sec.checks.push(check(
+                    "anisette",
+                    DoctorSeverity::Fail,
+                    ictl_l10n::trf!("读不了 Anisette 状态：{e}", "Can't read the anisette state: {e}"),
+                )),
             }
         }
         match &g.persisted.wda_bundle {
             Some(b) => {
-                out.push(ictl_l10n::trf!("✅ WDA 已签名 {b}", "✅ WDA signed {b}"));
+                sec.checks.push(check(
+                    "wda_signed",
+                    DoctorSeverity::Ok,
+                    ictl_l10n::trf!("WDA 已签名 {b}", "WDA signed {b}"),
+                ));
                 if !native {
                     // 接着手机时看手机上装的那份：最近一次签名可能是给别的手机签的
                     if g.conn.device().is_some() {
@@ -623,153 +867,233 @@ impl Daemon {
                             ictl_l10n::tr!("这台手机上的描述文件", "The provisioning profile on this phone")
                         }
                         DeviceProfile::Unknown(e) => {
-                            out.push(ictl_l10n::trf!("⚠️  读不到手机上的描述文件({e}),下面按上次签名的记录", "⚠️  Can't read the provisioning profiles on the phone ({e}), going by the last signing record"));
+                            sec.checks.push(check(
+                                "provisioning_profile",
+                                DoctorSeverity::Warn,
+                                ictl_l10n::trf!(
+                                    "读不到手机上的描述文件({e}),下面按上次签名的记录",
+                                    "Can't read the provisioning profiles on the phone ({e}), going by the last signing record"
+                                ),
+                            ));
                             ictl_l10n::tr!("描述文件", "The provisioning profile")
                         }
                         _ => ictl_l10n::tr!("描述文件", "The provisioning profile"),
                     };
                     match g.dev.device_profile.left_with_fallback(g.persisted.profile_expires) {
-                        _ if g.dev.device_profile == DeviceProfile::Missing => {
-                            out.push(
-                                ictl_l10n::tr!("❌ 这台手机上没有装当前 Apple ID 签的 WDA\n     → iphone-control setup(会把这台手机注册到 Apple ID 并装上 WDA)", "❌ No WDA signed by the current Apple ID on this phone\n     → iphone-control setup (registers this phone with the Apple ID and installs WDA)")
-                                    .into(),
-                            );
-                            fails += 1;
-                        }
-                        Some(left) if left.is_zero() => {
-                            out.push(ictl_l10n::trf!(
-                                "❌ {whose}已过期\n     → iphone-control resign --force",
-                                "❌ {whose} has expired\n     → iphone-control resign --force"
-                            ));
-                            fails += 1;
-                        }
-                        Some(left) if left < Duration::from_secs(48 * 3600) => {
-                            out.push(ictl_l10n::trf!(
-                                "⚠️  {whose}只剩 {} 小时  守护进程会自动重签",
-                                "⚠️  {whose} has only {} hours left  the daemon re-signs automatically",
-                                left.as_secs() / 3600
-                            ));
-                        }
-                        Some(left) => out.push(ictl_l10n::trf!(
-                            "✅ {whose}有效  还剩 {} 天",
-                            "✅ {whose} is valid  {} days left",
-                            left.as_secs() / 86400
-                        )),
-                        None => out.push(
+                        _ if g.dev.device_profile == DeviceProfile::Missing => sec.checks.push(check_hints(
+                            "provisioning_profile",
+                            DoctorSeverity::Fail,
                             ictl_l10n::tr!(
-                                "⚠️  不知道描述文件什么时候到期",
-                                "⚠️  Unknown when the provisioning profile expires"
-                            )
-                            .into(),
-                        ),
+                                "这台手机上没有装当前 Apple ID 签的 WDA",
+                                "No WDA signed by the current Apple ID on this phone"
+                            ),
+                            vec![
+                                ictl_l10n::tr!(
+                                    "iphone-control setup(会把这台手机注册到 Apple ID 并装上 WDA)",
+                                    "iphone-control setup (registers this phone with the Apple ID and installs WDA)"
+                                )
+                                .into(),
+                            ],
+                        )),
+                        Some(left) if left.is_zero() => sec.checks.push(check_hints(
+                            "provisioning_profile",
+                            DoctorSeverity::Fail,
+                            ictl_l10n::trf!("{whose}已过期", "{whose} has expired"),
+                            vec!["iphone-control resign --force".into()],
+                        )),
+                        Some(left) if left < Duration::from_secs(48 * 3600) => sec.checks.push(check(
+                            "provisioning_profile",
+                            DoctorSeverity::Warn,
+                            ictl_l10n::trf!(
+                                "{whose}只剩 {} 小时  守护进程会自动重签",
+                                "{whose} has only {} hours left  the daemon re-signs automatically",
+                                left.as_secs() / 3600
+                            ),
+                        )),
+                        Some(left) => sec.checks.push(check(
+                            "provisioning_profile",
+                            DoctorSeverity::Ok,
+                            ictl_l10n::trf!(
+                                "{whose}有效  还剩 {} 天",
+                                "{whose} is valid  {} days left",
+                                left.as_secs() / 86400
+                            ),
+                        )),
+                        None => sec.checks.push(check(
+                            "provisioning_profile",
+                            DoctorSeverity::Warn,
+                            ictl_l10n::tr!(
+                                "不知道描述文件什么时候到期",
+                                "Unknown when the provisioning profile expires"
+                            ),
+                        )),
                     }
                     // 描述文件有效不代表能启动：签 WDA 的证书一被吊销（同一个 Apple ID 在别处新建证书、满了吊销旧的），
                     // 每台设备上用它签的 WDA 都起不来
                     match (g.conn.device().is_some(), g.dev.foreign_wda) {
-                        (true, Some(true)) if g.conn.state == DeviceState::Ready => out.push(ictl_l10n::tr!(
-                            "⚠️  这台设备上的 WDA 不是本机的签名证书签的(别的机器或旧的数据目录签的)  现在能用;签它的证书一被吊销就起不来,那时守护进程会自动重签",
-                            "⚠️  The WDA on this device wasn't signed with this machine's certificate (another machine or an old data directory signed it)  works now; once that certificate is revoked it won't start, and the daemon re-signs it then"
-                        ).into()),
-                        (true, Some(true)) => {
-                            out.push(ictl_l10n::tr!(
-                                "❌ 这台设备上的 WDA 不是本机的签名证书签的(别的机器或旧的数据目录签的,签它的证书多半已被吊销)\n     → iphone-control sign",
-                                "❌ The WDA on this device wasn't signed with this machine's certificate (another machine or an old data directory signed it, and that certificate was most likely revoked)\n     → iphone-control sign"
-                            ).into());
-                            fails += 1;
-                        }
-                        (true, Some(false)) => out.push(
+                        (true, Some(true)) if g.conn.state == DeviceState::Ready => sec.checks.push(check(
+                            "wda_cert",
+                            DoctorSeverity::Warn,
                             ictl_l10n::tr!(
-                                "✅ 这台设备上的 WDA 是本机的签名证书签的",
-                                "✅ The WDA on this device was signed with this machine's certificate"
-                            )
-                            .into(),
-                        ),
+                                "这台设备上的 WDA 不是本机的签名证书签的(别的机器或旧的数据目录签的)  现在能用;签它的证书一被吊销就起不来,那时守护进程会自动重签",
+                                "The WDA on this device wasn't signed with this machine's certificate (another machine or an old data directory signed it)  works now; once that certificate is revoked it won't start, and the daemon re-signs it then"
+                            ),
+                        )),
+                        (true, Some(true)) => sec.checks.push(check_hints(
+                            "wda_cert",
+                            DoctorSeverity::Fail,
+                            ictl_l10n::tr!(
+                                "这台设备上的 WDA 不是本机的签名证书签的(别的机器或旧的数据目录签的,签它的证书多半已被吊销)",
+                                "The WDA on this device wasn't signed with this machine's certificate (another machine or an old data directory signed it, and that certificate was most likely revoked)"
+                            ),
+                            vec!["iphone-control sign".into()],
+                        )),
+                        (true, Some(false)) => sec.checks.push(check(
+                            "wda_cert",
+                            DoctorSeverity::Ok,
+                            ictl_l10n::tr!(
+                                "这台设备上的 WDA 是本机的签名证书签的",
+                                "The WDA on this device was signed with this machine's certificate"
+                            ),
+                        )),
                         _ => {}
                     }
                 }
                 match g.upkeep.own_cert {
-                    Some((at, true)) => out.push(ictl_l10n::trf!(
-                        "✅ 本机的签名证书还在 Apple ID 的团队里  {}前查过",
-                        "✅ This machine's signing certificate is still in the Apple ID's team  checked {} ago",
-                        ago(at.elapsed())
-                    )),
-                    Some((at, false)) => {
-                        out.push(ictl_l10n::trf!(
-                            "❌ 本机的签名证书已不在 Apple ID 的团队里({}前查的):别处新建证书时把它吊销了,用它签的 WDA 都起不来\n     → iphone-control sign(新建证书并重签这台;其他设备切过去时会自动重签)",
-                            "❌ This machine's signing certificate is no longer in the Apple ID's team (checked {} ago): it was revoked when a certificate was created elsewhere, so WDA signed with it won't start\n     → iphone-control sign (creates a new certificate and re-signs this device; other devices are re-signed automatically when you switch to them)",
+                    Some((at, true)) => sec.checks.push(check(
+                        "own_cert",
+                        DoctorSeverity::Ok,
+                        ictl_l10n::trf!(
+                            "本机的签名证书还在 Apple ID 的团队里  {}前查过",
+                            "This machine's signing certificate is still in the Apple ID's team  checked {} ago",
                             ago(at.elapsed())
-                        ));
-                        fails += 1;
-                    }
+                        ),
+                    )),
+                    Some((at, false)) => sec.checks.push(check_hints(
+                        "own_cert",
+                        DoctorSeverity::Fail,
+                        ictl_l10n::trf!(
+                            "本机的签名证书已不在 Apple ID 的团队里({}前查的):别处新建证书时把它吊销了,用它签的 WDA 都起不来",
+                            "This machine's signing certificate is no longer in the Apple ID's team (checked {} ago): it was revoked when a certificate was created elsewhere, so WDA signed with it won't start",
+                            ago(at.elapsed())
+                        ),
+                        vec![
+                            ictl_l10n::tr!(
+                                "iphone-control sign(新建证书并重签这台;其他设备切过去时会自动重签)",
+                                "iphone-control sign (creates a new certificate and re-signs this device; other devices are re-signed automatically when you switch to them)"
+                            )
+                            .into(),
+                        ],
+                    )),
                     // 守护进程启动约 90 秒后的会话检查才第一次查
                     None => {}
                 }
             }
-            None => {
-                out.push(
-                    ictl_l10n::tr!(
-                        "❌ WDA 还没签名安装\n     → iphone-control sign",
-                        "❌ WDA not signed and installed yet\n     → iphone-control sign"
-                    )
-                    .into(),
-                );
-                fails += 1;
-            }
+            None => sec.checks.push(check_hints(
+                "wda_signed",
+                DoctorSeverity::Fail,
+                ictl_l10n::tr!("WDA 还没签名安装", "WDA not signed and installed yet"),
+                vec!["iphone-control sign".into()],
+            )),
         }
         if let Some(r) = g.persisted.last_resign_text() {
-            out.push(ictl_l10n::trf!("   上次重签：{r}", "   Last re-sign: {r}"));
+            sec.checks.push(check(
+                "last_resign",
+                DoctorSeverity::Note,
+                ictl_l10n::trf!("   上次重签：{r}", "   Last re-sign: {r}"),
+            ));
         }
-        (out, fails)
+        sec
+    }
+
+    #[cfg(test)]
+    async fn doctor_signing_lines(&self, g: &mut Inner, host: &DoctorHost, native: bool) -> (Vec<String>, u32) {
+        let sec = self.doctor_signing_section(g, host, native).await;
+        let fails = sec.checks.iter().filter(|c| c.severity == DoctorSeverity::Fail).count() as u32;
+        let report = DoctorReport {
+            schema_version: DoctorReport::SCHEMA_VERSION,
+            version: env!("CARGO_PKG_VERSION").into(),
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            instance: None,
+            device: None,
+            sections: vec![sec],
+            summary: crate::protocol::DoctorSummary {
+                ok: fails == 0,
+                failures: fails,
+                warnings: 0,
+                reconnecting: true,
+            },
+            redacted: false,
+        };
+        (report.render_text().lines().map(ToOwned::to_owned).collect(), fails)
     }
 
     /// The instances' part (docs/dev/multi-instance-plan.md 5.5), only when there are named ones: the output of a
     /// lone default instance stays as it was
-    fn instance_lines(&self) -> (Vec<String>, u32) {
-        let (mut out, mut fails) = (Vec::new(), 0);
+    fn instance_section(&self) -> Option<DoctorSection> {
+        let mut sec = DoctorSection {
+            id: "instances".into(),
+            title: ictl_l10n::tr!("实例", "Instances").into(),
+            reference_only: false,
+            checks: Vec::new(),
+        };
         let registry = self.cfg.registry_dir();
         let scan: crate::registry::FreshScan = match self.registry.fresh_scan(&registry) {
             Ok(s) => s,
             Err(e) => {
-                out.push(ictl_l10n::tr!("== 实例", "== Instances").into());
-                out.push(ictl_l10n::trf!(
-                    "❌ 读不了实例登记（{}）：{e}",
-                    "❌ The instance registry can't be read ({}): {e}",
-                    registry.display()
+                sec.checks.push(check(
+                    "instance_registry",
+                    DoctorSeverity::Fail,
+                    ictl_l10n::trf!(
+                        "读不了实例登记（{}）：{e}",
+                        "The instance registry can't be read ({}): {e}",
+                        registry.display()
+                    ),
                 ));
-                return (out, 1);
+                return Some(sec);
             }
         };
         if !scan.any() && self.cfg.instance.is_none() {
-            return (out, 0);
+            return None;
         }
-        out.push(ictl_l10n::tr!("== 实例", "== Instances").into());
         let names: Vec<&str> = scan.registered.iter().map(|r| r.name.as_str()).collect();
-        out.push(ictl_l10n::trf!(
-            "✅ 这是实例 {}；登记的命名实例：{}",
-            "✅ This is the instance {}; named instances registered: {}",
-            self.cfg.instance_name(),
-            if names.is_empty() { "-".into() } else { names.join(", ") }
+        sec.checks.push(check(
+            "instance_registry",
+            DoctorSeverity::Ok,
+            ictl_l10n::trf!(
+                "这是实例 {}；登记的命名实例：{}",
+                "This is the instance {}; named instances registered: {}",
+                self.cfg.instance_name(),
+                if names.is_empty() { "-".into() } else { names.join(", ") }
+            ),
         ));
         let mut seen_udid: Vec<(String, &str)> = Vec::new();
         let mut seen_port: Vec<(u16, &str)> = Vec::new();
         for r in &scan.registered {
             let u = r.managed.udid.to_ascii_uppercase();
             if let Some((_, other)) = seen_udid.iter().find(|(x, _)| *x == u) {
-                out.push(ictl_l10n::trf!(
-                    "❌ 实例 {} 和 {other} 登记了同一台设备 {u}",
-                    "❌ The instances {} and {other} have the same device {u}",
-                    r.name
+                sec.checks.push(check(
+                    "instance_conflict",
+                    DoctorSeverity::Fail,
+                    ictl_l10n::trf!(
+                        "实例 {} 和 {other} 登记了同一台设备 {u}",
+                        "The instances {} and {other} have the same device {u}",
+                        r.name
+                    ),
                 ));
-                fails += 1;
             }
             if let Some((_, other)) = seen_port.iter().find(|(p, _)| *p == r.managed.port) {
-                out.push(ictl_l10n::trf!(
-                    "❌ 实例 {} 和 {other} 登记了同一个端口 {}",
-                    "❌ The instances {} and {other} have the same port {}",
-                    r.name,
-                    r.managed.port
+                sec.checks.push(check(
+                    "instance_conflict",
+                    DoctorSeverity::Fail,
+                    ictl_l10n::trf!(
+                        "实例 {} 和 {other} 登记了同一个端口 {}",
+                        "The instances {} and {other} have the same port {}",
+                        r.name,
+                        r.managed.port
+                    ),
                 ));
-                fails += 1;
             }
             seen_udid.push((u, &r.name));
             seen_port.push((r.managed.port, &r.name));
@@ -778,54 +1102,84 @@ impl Daemon {
             && let Some(u) = &self.cfg.udid
             && let Some(by) = scan.reserved_by(u)
         {
-            out.push(ictl_l10n::trf!(
-                "❌ 共用设置里的 IPHONE_UDID={u} 是实例 {by} 的设备\n     → 从 ~/.config/iphone-control/env 删掉它，用 iphone-control select 给默认实例选另一台",
-                "❌ IPHONE_UDID={u} in the shared settings is the instance {by}'s device\n     → remove it from ~/.config/iphone-control/env and select another device for the default instance with iphone-control select"
+            sec.checks.push(check_hints(
+                "instance_conflict",
+                DoctorSeverity::Fail,
+                ictl_l10n::trf!(
+                    "共用设置里的 IPHONE_UDID={u} 是实例 {by} 的设备",
+                    "IPHONE_UDID={u} in the shared settings is the instance {by}'s device"
+                ),
+                vec![
+                    ictl_l10n::tr!(
+                        "从 ~/.config/iphone-control/env 删掉它，用 iphone-control select 给默认实例选另一台",
+                        "remove it from ~/.config/iphone-control/env and select another device for the default instance with iphone-control select"
+                    )
+                    .into(),
+                ],
             ));
-            fails += 1;
         }
         for p in &scan.pending {
-            out.push(ictl_l10n::trf!(
-                "⚠️  实例 {} 的添加没做完\n     → iphone-control instance add --resume {} 继续，或 instance remove {} 清掉",
-                "⚠️  Adding the instance {} didn't finish\n     → continue with iphone-control instance add --resume {}, or clear it with instance remove {}",
-                p.name, p.name, p.name
+            sec.checks.push(check_hints(
+                "instance_conflict",
+                DoctorSeverity::Warn,
+                ictl_l10n::trf!("实例 {} 的添加没做完", "Adding the instance {} didn't finish", p.name),
+                vec![ictl_l10n::trf!(
+                    "iphone-control instance add --resume {} 继续，或 instance remove {} 清掉",
+                    "continue with iphone-control instance add --resume {}, or clear it with instance remove {}",
+                    p.name,
+                    p.name
+                )],
             ));
         }
         for (udid, r) in crate::adopt::all(&self.cfg.adopt_dir()) {
             if r.cleanup_pending {
-                out.push(ictl_l10n::trf!(
-                    "⚠️  {udid} 上的后台 WDA（进程 {}）该结束而没结束：下一个控制这台的实例会结束它",
-                    "⚠️  The background WDA on {udid} (pid {}) was to be ended and wasn't: the next instance to control the device ends it",
-                    r.pid
+                sec.checks.push(check(
+                    "detached_wda",
+                    DoctorSeverity::Warn,
+                    ictl_l10n::trf!(
+                        "{udid} 上的后台 WDA（进程 {}）该结束而没结束：下一个控制这台的实例会结束它",
+                        "The background WDA on {udid} (pid {}) was to be ended and wasn't: the next instance to control the device ends it",
+                        r.pid
+                    ),
                 ));
             }
         }
         if self.cfg.unlock_disabled().legacy() {
-            out.push(
+            sec.checks.push(check_hints(
+                "legacy_unlock_disabled",
+                DoctorSeverity::Warn,
                 ictl_l10n::tr!(
-                    "⚠️  有旧版本的自动解锁停用记录，不知道是哪台：所有设备都停用\n     → 核对每台的密码后 iphone-control unlock-reset --device <UDID>",
-                    "⚠️  There is an older version's auto-unlock disabled record, of no known device: every device is disabled\n     → check each device's passcode, then iphone-control unlock-reset --device <UDID>"
-                )
-                .into(),
-            );
+                    "有旧版本的自动解锁停用记录，不知道是哪台：所有设备都停用",
+                    "There is an older version's auto-unlock disabled record, of no known device: every device is disabled"
+                ),
+                vec![
+                    ictl_l10n::tr!(
+                        "核对每台的密码后 iphone-control unlock-reset --device <UDID>",
+                        "check each device's passcode, then iphone-control unlock-reset --device <UDID>"
+                    )
+                    .into(),
+                ],
+            ));
         }
         if !crate::protocol::running_as_root() && std::path::Path::new("/run/iphone-control/ctl.sock").exists() {
-            out.push(
+            sec.checks.push(check(
+                "root_daemon_conflict",
+                DoctorSeverity::Warn,
                 ictl_l10n::tr!(
-                    "⚠️  root 的守护进程也在运行：它和本用户的实例会争同一批设备",
-                    "⚠️  A daemon of root's is running too: it and this user's instances would compete for the same devices"
-                )
-                .into(),
-            );
+                    "root 的守护进程也在运行：它和本用户的实例会争同一批设备",
+                    "A daemon of root's is running too: it and this user's instances would compete for the same devices"
+                ),
+            ));
         }
-        out.push(
+        sec.checks.push(check(
+            "downgrade_notice",
+            DoctorSeverity::Info,
             ictl_l10n::tr!(
-                "ℹ️  有命名实例时不要降级到 0.3.2：先 instance remove 掉所有命名实例",
-                "ℹ️  With named instances don't downgrade to 0.3.2: instance remove every named instance first"
-            )
-            .into(),
-        );
-        (out, fails)
+                "有命名实例时不要降级到 0.3.2：先 instance remove 掉所有命名实例",
+                "With named instances don't downgrade to 0.3.2: instance remove every named instance first"
+            ),
+        ));
+        Some(sec)
     }
 }
 
@@ -1764,7 +2118,10 @@ mod tests {
             product_version: "27.3".into(),
         });
         assert!(daemon.native(&g));
-        let native_out = ictl_l10n::scope(ictl_l10n::Lang::En, daemon.doctor(&mut g, make_host(), None)).await;
+        let native_report = ictl_l10n::scope(ictl_l10n::Lang::En, daemon.doctor(&mut g, make_host(), None)).await;
+        let native_out = native_report.render_text();
+        assert_eq!(native_report.summary.failures, 1);
+        assert!(!native_report.summary.ok);
         assert!(
             native_out.ends_with("1 item(s) need attention"),
             "native doctor must exclude 2 signing fails (expect 1 fail from unavailable AX only):\n{native_out}"
@@ -1778,10 +2135,80 @@ mod tests {
             product_version: "26.7.4".into(),
         });
         assert!(!daemon.native(&g));
-        let wda_out = ictl_l10n::scope(ictl_l10n::Lang::En, daemon.doctor(&mut g, make_host(), None)).await;
+        let wda_report = ictl_l10n::scope(ictl_l10n::Lang::En, daemon.doctor(&mut g, make_host(), None)).await;
+        let wda_out = wda_report.render_text();
+        assert_eq!(wda_report.summary.failures, 3);
+        assert!(!wda_report.summary.ok);
         assert!(
             wda_out.ends_with("3 item(s) need attention"),
             "non-native doctor must include 2 signing fails + 1 WDA fail = 3:\n{wda_out}"
         );
+    }
+
+    #[tokio::test]
+    async fn doctor_report_single_source_rendering_redaction_and_reconnecting_summary() {
+        use ictl_sign::account::OriginCheck;
+
+        let daemon = crate::core::tests::test_daemon("doctor-structured-report");
+        let ep = usb_endpoint("00008130-00AA00AA00AA00AA", 12);
+        let make_host = || DoctorHost {
+            listed_gen: 0,
+            usbmuxd: Ok(vec![ep.clone()]),
+            usbmuxd_up: true,
+            usb: Some(true),
+            signed_in: true,
+            // Unknown anisette is a Warn inside `signing`; in native mode (`reference_only`), it must NOT count toward
+            // `summary.warnings`.
+            anisette: Ok(OriginCheck::Unknown),
+            picture: "✅ picture ok".into(),
+            removed_env: Vec::new(),
+        };
+
+        let mut g = daemon.inner.lock().await;
+        g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+        g.conn.info = Some(crate::protocol::DeviceInfo {
+            udid: ep.udid.clone(),
+            name: "iPhone".into(),
+            product_type: "iPhone16,2".into(),
+            product_version: "27.3".into(),
+        });
+        g.persisted.wda_bundle = Some("com.example.wda".into());
+
+        // 1. Native mode: `signing` section is `reference_only`, so its `Warn` is excluded from `summary.warnings`.
+        let mut report = ictl_l10n::scope(ictl_l10n::Lang::En, daemon.doctor(&mut g, make_host(), None)).await;
+        let signing = report.sections.iter().find(|s| s.id == "signing").expect("signing section");
+        assert!(signing.reference_only);
+        assert!(signing.checks.iter().any(|c| c.id == "anisette" && c.severity == DoctorSeverity::Warn));
+        let non_ref_warns = report
+            .sections
+            .iter()
+            .filter(|s| !s.reference_only)
+            .flat_map(|s| &s.checks)
+            .filter(|c| c.severity == DoctorSeverity::Warn)
+            .count() as u32;
+        assert_eq!(report.summary.warnings, non_ref_warns);
+        assert!(!report.redacted);
+        assert_eq!(report.device.as_ref().unwrap().udid, ep.udid);
+
+        // 2. Structured redaction scrubs `device.udid` and check messages and sets `redacted = true`.
+        assert!(report.redact_with(redact_report));
+        assert!(report.redacted);
+        assert_eq!(report.device.as_ref().unwrap().udid, "0000…00AA");
+        let rendered = report.render_text();
+        assert!(!rendered.contains(&ep.udid), "{rendered}");
+        assert!(rendered.contains("0000…00AA"), "{rendered}");
+
+        // 3. Reconnecting early return sets `summary.reconnecting == true` and `summary.ok == false` even with 0 fails.
+        g.conn.missing = Some(crate::devices::Missing {
+            udid: ep.udid.clone(),
+            link: ictl_device::Link::Usb,
+            since: std::time::Instant::now(),
+            was_ready: true,
+        });
+        let reconn = ictl_l10n::scope(ictl_l10n::Lang::En, daemon.doctor(&mut g, make_host(), None)).await;
+        assert!(reconn.summary.reconnecting);
+        assert_eq!(reconn.summary.failures, 0);
+        assert!(!reconn.summary.ok, "reconnecting must never report summary.ok = true");
+        assert!(reconn.render_text().contains("Waiting for the phone to reconnect"));
     }
 }

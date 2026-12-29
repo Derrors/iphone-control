@@ -439,7 +439,14 @@ fn all_request_variant_samples() -> Vec<Request> {
         Request::Wifi { udid: Some("PHONE-1".into()), on: true },
         Request::WifiList,
         Request::SelectDevice { device: "PHONE-1".into(), source: Some("cli".into()) },
-        Request::AppLogs { process: "Safari".into(), grep: "err".into(), since_secs: 60, limit: 50, errors_only: true },
+        Request::AppLogs {
+            process: "Safari".into(),
+            grep: "err".into(),
+            since_secs: 60,
+            limit: 50,
+            errors_only: true,
+            after_seq: Some(42),
+        },
         Request::CrashReports { filter: "WDA".into(), name: String::new() },
         Request::InstallApp { path: "/tmp/app.ipa".into() },
         Request::UninstallApp { app: "com.example.app".into() },
@@ -559,6 +566,8 @@ fn all_data_variants_round_trip_and_never_fall_into_unknown() {
             Data::ScrollCollection { .. } => "scroll_collection",
             Data::Apps { .. } => "apps",
             Data::Alert { .. } => "alert",
+            Data::Doctor(_) => "doctor",
+            Data::AppLogs(_) => "app_logs",
             Data::Busy => "busy",
             Data::Unknown(_) => panic!("golden cases must not include Data::Unknown"),
         }
@@ -632,6 +641,50 @@ fn all_data_variants_round_trip_and_never_fall_into_unknown() {
         },
         Data::Apps { apps: vec![AppData { name: "Settings".into(), bundle_id: "com.apple.Preferences".into() }] },
         Data::Alert { text: Some("Allow?".into()) },
+        Data::Doctor(Box::new(DoctorReport {
+            schema_version: DoctorReport::SCHEMA_VERSION,
+            version: "0.7.0".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            instance: None,
+            device: Some(DoctorDevice {
+                udid: "00008130-001A2B3C4D5E6F78".into(),
+                product_type: "iPhone16,2".into(),
+                ios_version: "27.3".into(),
+                link: Some("usb".into()),
+                state: "Ready".into(),
+                native: true,
+            }),
+            sections: vec![DoctorSection {
+                id: "connection".into(),
+                title: "Device connection".into(),
+                reference_only: false,
+                checks: vec![DoctorCheck {
+                    id: "usbmuxd".into(),
+                    severity: DoctorSeverity::Ok,
+                    message: "usbmuxd is running".into(),
+                    hints: Vec::new(),
+                }],
+            }],
+            summary: DoctorSummary { ok: true, failures: 0, warnings: 0, reconnecting: false },
+            redacted: false,
+        })),
+        Data::AppLogs(Box::new(AppLogsData {
+            cursor: 12,
+            dropped: 0,
+            more: true,
+            cursor_reset: false,
+            started_now: false,
+            lines: vec![AppLogLine {
+                seq: 12,
+                age_secs: 3,
+                process: "Safari".into(),
+                pid: 421,
+                level: "error".into(),
+                subsystem: Some("com.apple.WebKit".into()),
+                message: "timeout".into(),
+            }],
+        })),
         Data::Busy,
     ];
 
@@ -645,7 +698,7 @@ fn all_data_variants_round_trip_and_never_fall_into_unknown() {
         assert!(!matches!(roundtrip, Data::Unknown(_)), "known Data variant {want_tag} fell into Data::Unknown");
         assert_eq!(&roundtrip, case, "round-trip mismatch for Data type={want_tag}");
     }
-    assert_eq!(tags.len(), 8, "update golden test list whenever Data variants change");
+    assert_eq!(tags.len(), 10, "update golden test list whenever Data variants change");
     // Also verify empty hit-test round-trips cleanly.
     let empty_hit = Data::Element { element: None };
     let val = serde_json::to_value(&empty_hit).unwrap();
@@ -706,6 +759,111 @@ fn protocol_enums_and_data_tolerate_unknown_future_variants() {
     assert!(serde_json::from_str::<Data>(r#"{"type":"apps","apps":"not_an_array"}"#).is_err());
     assert!(serde_json::from_str::<Data>(r#"{"apps":[]}"#).is_err());
     assert!(serde_json::from_str::<Data>(r#"42"#).is_err());
+}
+
+#[test]
+fn app_logs_after_seq_wire_compat_and_doctor_report_summary_and_redaction() {
+    // Older callers omit `after_seq`; deserializing must default to `None` and serializing `None` omits the key.
+    let legacy_req: Request = serde_json::from_str(
+        r#"{"op":"app_logs","process":"Safari","grep":"","since_secs":60,"limit":50,"errors_only":false}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        legacy_req,
+        Request::AppLogs {
+            process: "Safari".into(),
+            grep: String::new(),
+            since_secs: 60,
+            limit: 50,
+            errors_only: false,
+            after_seq: None,
+        }
+    );
+    let wire_without_cursor: serde_json::Value = serde_json::to_value(&legacy_req).unwrap();
+    assert!(wire_without_cursor.get("after_seq").is_none(), "{wire_without_cursor}");
+
+    // `DoctorReport::compute_summary`: reference_only sections exclude both Fail and Warn; reconnecting forces ok=false.
+    let sections = vec![
+        DoctorSection {
+            id: "connection".into(),
+            title: "Device connection".into(),
+            reference_only: false,
+            checks: vec![
+                DoctorCheck { id: "usbmuxd".into(), severity: DoctorSeverity::Ok, message: "ok".into(), hints: vec![] },
+                DoctorCheck {
+                    id: "wifi".into(),
+                    severity: DoctorSeverity::Warn,
+                    message: "warn".into(),
+                    hints: vec![],
+                },
+            ],
+        },
+        DoctorSection {
+            id: "signing".into(),
+            title: "Signing (reference)".into(),
+            reference_only: true,
+            checks: vec![
+                DoctorCheck {
+                    id: "apple_id".into(),
+                    severity: DoctorSeverity::Fail,
+                    message: "fail".into(),
+                    hints: vec![],
+                },
+                DoctorCheck {
+                    id: "anisette".into(),
+                    severity: DoctorSeverity::Warn,
+                    message: "warn".into(),
+                    hints: vec![],
+                },
+            ],
+        },
+    ];
+    let normal = DoctorReport::compute_summary(&sections, false);
+    assert_eq!(normal, DoctorSummary { ok: true, failures: 0, warnings: 1, reconnecting: false });
+    let reconn = DoctorReport::compute_summary(&sections, true);
+    assert_eq!(reconn, DoctorSummary { ok: false, failures: 0, warnings: 1, reconnecting: true });
+
+    // `DoctorReport::redact_with` redacts device UDID, messages, and hints and sets `redacted = true`.
+    let mut report = DoctorReport {
+        schema_version: DoctorReport::SCHEMA_VERSION,
+        version: "0.7.0".into(),
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        instance: Some("phone-1".into()),
+        device: Some(DoctorDevice {
+            udid: "SECRET_UDID".into(),
+            product_type: "iPhone16,2".into(),
+            ios_version: "27.3".into(),
+            link: Some("usb".into()),
+            state: "Ready at SECRET_IP".into(),
+            native: true,
+        }),
+        sections: vec![DoctorSection {
+            id: "connection".into(),
+            title: "Connection SECRET_IP".into(),
+            reference_only: false,
+            checks: vec![DoctorCheck {
+                id: "usbmuxd".into(),
+                severity: DoctorSeverity::Warn,
+                message: "See SECRET_UDID".into(),
+                hints: vec!["Check SECRET_IP".into()],
+            }],
+        }],
+        summary: normal,
+        redacted: false,
+    };
+    let changed = report.redact_with(|s| {
+        let out = s.replace("SECRET_UDID", "<udid>").replace("SECRET_IP", "<ip>");
+        let c = out != s;
+        (out, c)
+    });
+    assert!(changed);
+    assert!(report.redacted);
+    assert_eq!(report.device.as_ref().unwrap().udid, "<udid>");
+    assert_eq!(report.device.as_ref().unwrap().state, "Ready at <ip>");
+    assert_eq!(report.sections[0].title, "Connection <ip>");
+    assert_eq!(report.sections[0].checks[0].message, "See <udid>");
+    assert_eq!(report.sections[0].checks[0].hints, vec!["Check <ip>"]);
 }
 
 #[test]

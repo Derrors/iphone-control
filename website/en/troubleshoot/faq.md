@@ -8,7 +8,8 @@ Start with these two commands; they explain most problems:
 
 ```bash
 iphone-control status    # daemon and device state, recent log
-iphone-control doctor    # checks each layer and prints a fix for every failure
+iphone-control doctor    # checks each layer and prints a fix for every failure (--json for scripts)
+iphone-control diagnose  # collects a redacted .tar.gz bundle for bug reports (works offline too)
 ```
 
 ## States
@@ -129,4 +130,4 @@ If `~/.config/iphone-control/env` or the environment still has a non-empty value
 
 ## Reporting a problem
 
-[Open an issue](https://github.com/Derrors/iphone-control/issues/new/choose) with the phone model, iOS version, how you installed it (one command / `install.ps1`, Homebrew, `.deb` or source), and the `iphone-control doctor` output. `doctor` redacts device IDs and network addresses by default (pass `--raw` locally when full output is needed); still remove any other private data (Apple ID, notification keys) before pasting.
+[Open an issue](https://github.com/Derrors/iphone-control/issues/new/choose) with the phone model, iOS version, how you installed it (one command / `install.ps1`, Homebrew, `.deb` or source), and either `iphone-control doctor` output or the redacted `.tar.gz` archive produced by `iphone-control diagnose`. `doctor` redacts device IDs and network addresses by default (pass `--raw` locally when full output is needed), and `diagnose` always redacts sensitive data and never includes screenshots, passcodes, Apple ID credentials, tokens, or task payloads; still remove any private data before pasting extra logs by hand.

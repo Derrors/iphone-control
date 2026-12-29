@@ -2726,6 +2726,7 @@ async fn one_shot_privacy_confirm_does_not_add_to_protected_approved() {
         since_secs: 60,
         limit: 50,
         errors_only: false,
+        after_seq: None,
     };
     let permit = admit_permit(admit(&ts, &req, Some(&task.token)).await.unwrap().0);
     let PrivacyGate::Check { check: PrivacyCheck::Logs, pending } = permit.privacy_gate(&req, &policy, false) else {

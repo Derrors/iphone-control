@@ -109,7 +109,8 @@ Cancellation preserves saved settings and discards unsaved changes. In the full 
 |---|---|
 | `status` | State, phone, how the device was chosen, time left on the profile, auto-unlock, notifications, recent log |
 | `status --all` | Every instance, one line each |
-| `doctor [--raw]` | Layer-by-layer checks with a fix for each failure; redacts device IDs and network addresses by default so output is safe to paste, pass `--raw` for unredacted output |
+| `doctor [--json] [--raw]` | Layer-by-layer checks with a fix for each failure; redacts device IDs and network addresses by default so output is safe to paste, pass `--json` for structured JSON (`summary.ok`), pass `--raw` for unredacted output |
+| `diagnose [-o <file>]` | Collect a strictly whitelisted, always-redacted diagnostic bundle (`.tar.gz` containing doctor output, daemon snapshot, sanitized config/state, stripped task summary, and log tails; never screenshots, passcodes, credentials, or task payloads); falls back offline if the daemon is unreachable |
 
 ## Several devices
 

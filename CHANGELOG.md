@@ -14,6 +14,9 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### Improvements
 
+- `iphone-control doctor --json` now outputs a structured, machine-readable diagnostic report (`summary.ok`, sections, checks, hints, and device metadata; redacted by default, pass `--raw` for unredacted output) backed by a single-source `DoctorReport` model (`Data::Doctor`).
+- Added `iphone-control diagnose [-o FILE]` to collect a strictly whitelisted, always-redacted `.tar.gz` troubleshooting bundle (doctor output, daemon snapshot, redacted config/state, stripped task summary, and UTF-8-bounded log tails — never screenshots, passcodes, credentials, or task payloads) with automatic offline fallback when the daemon is unreachable.
+- `iphone_app_logs` now supports monotonic `after_seq` incremental cursor pagination (oldest-first, omitting `since` disables the 60 s cutoff) and returns structured `cursor` / `more` / `dropped` / `cursor_reset` / `started_now` fields while blocking privacy side channels under `IPHONE_CONTROL_PRIVACY_GUARD`.
 - When a phone drops off Wi-Fi on a Mac and stays unreachable after unlocking it, `doctor` and the FAQ now explain how to get it back without a cable (#500).
 - When typing is refused because no keyboard was found, the message now names the setting that skips the check, for when the keyboard is in fact open (iOS 27 and later) (#503).
 

@@ -1852,3 +1852,81 @@ fn explicit_invalid_scopes_never_become_global_searches() {
         }
     }
 }
+
+#[test]
+fn iphone_app_logs_parses_after_seq_defaults_since_zero_and_exposes_structured_content() {
+    // 1. Omitting `after_seq` keeps default `since_secs = 60`.
+    let req_window = to_request("iphone_app_logs", &args(json!({}))).unwrap();
+    assert_eq!(
+        req_window,
+        Request::AppLogs {
+            process: String::new(),
+            grep: String::new(),
+            since_secs: 60,
+            limit: 100,
+            errors_only: false,
+            after_seq: None,
+        }
+    );
+
+    // 2. Passing `after_seq` without `since` sets `since_secs = 0` and preserves full u64 precision (> 2^53).
+    let big_seq: u64 = 9_007_199_254_740_993;
+    let req_cursor = to_request("iphone_app_logs", &args(json!({"after_seq": big_seq, "limit": 25}))).unwrap();
+    assert_eq!(
+        req_cursor,
+        Request::AppLogs {
+            process: String::new(),
+            grep: String::new(),
+            since_secs: 0,
+            limit: 25,
+            errors_only: false,
+            after_seq: Some(big_seq),
+        }
+    );
+
+    // 3. Explicit `since` alongside `after_seq` is respected.
+    let req_both = to_request("iphone_app_logs", &args(json!({"after_seq": 10, "since": 30}))).unwrap();
+    assert_eq!(
+        req_both,
+        Request::AppLogs {
+            process: String::new(),
+            grep: String::new(),
+            since_secs: 30,
+            limit: 100,
+            errors_only: false,
+            after_seq: Some(10),
+        }
+    );
+
+    // 4. Negative or fractional `after_seq` is rejected.
+    assert!(to_request("iphone_app_logs", &args(json!({"after_seq": -1}))).is_err());
+    assert!(to_request("iphone_app_logs", &args(json!({"after_seq": 1.5}))).is_err());
+
+    // 5. `to_result` attaches `Data::AppLogs` as `structured_content`.
+    let resp = Response::Text {
+        text: "1 lines match after seq 10 (cursor=11):".into(),
+        outcome: None,
+        data: Some(protocol::Data::AppLogs(Box::new(protocol::AppLogsData {
+            cursor: 11,
+            dropped: 0,
+            more: false,
+            cursor_reset: false,
+            started_now: false,
+            lines: vec![protocol::AppLogLine {
+                seq: 11,
+                age_secs: 1,
+                process: "Safari".into(),
+                pid: 42,
+                level: "error".into(),
+                subsystem: Some("com.apple.WebKit".into()),
+                message: "timeout".into(),
+            }],
+        }))),
+        device: None,
+    };
+    let result = to_result(resp);
+    let sc = result.structured_content.expect("structuredContent for Data::AppLogs");
+    assert_eq!(sc["type"], "app_logs");
+    assert_eq!(sc["cursor"], 11);
+    assert_eq!(sc["lines"][0]["seq"], 11);
+}

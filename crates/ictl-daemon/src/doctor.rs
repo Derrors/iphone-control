@@ -281,13 +281,7 @@ impl Daemon {
                     if cfg!(target_os = "macos") {
                         out.push(crate::wifi::finder_hint().into());
                     }
-                    out.push(
-                        ictl_l10n::tr!(
-                            "若持续缺失，可重启 usbmuxd。",
-                            "If the endpoint is still missing, you can restart usbmuxd."
-                        )
-                        .into(),
-                    );
+                    out.push(still_missing_hint(cfg!(target_os = "macos")).into());
                 }
                 if let Some(ep) = network.or_else(|| eps.iter().find(|e| e.udid.eq_ignore_ascii_case(&udid))) {
                     let (link, probe_result) = if is_own_controlled(g, &udid) {
@@ -839,6 +833,19 @@ fn current_probe(g: &Inner, listed: &ictl_device::Endpoint, listed_gen: u64, cur
     !g.waiting() && current_gen == listed_gen && g.conn.device().is_some_and(|d| d.is_endpoint(listed))
 }
 
+/// What to do when usbmuxd keeps not listing a Wi-Fi phone that is awake and on the same network. macOS's may not list
+/// it again for a long time once it dropped off (issue #483); the daemon's own discovery doesn't depend on that
+fn still_missing_hint(macos: bool) -> &'static str {
+    if macos {
+        ictl_l10n::tr!(
+            "     → 手机已解锁、和 Mac 在同一 Wi-Fi，30 秒后仍没列出：macOS 的 usbmuxd 可能在断开后很久不再列出它。在 ~/.config/iphone-control/env 里加一行 ICTL_WIFI_DISCOVERY=self，再运行 iphone-control service restart，改由守护进程自己找手机\n     → 不想改设置，可以试试重启 usbmuxd：sudo launchctl kickstart -k system/com.apple.usbmuxd",
+            "     → still not listed 30 seconds after unlocking the phone on the Mac's Wi-Fi: macOS's usbmuxd may not list a phone again for a long time once it dropped off. Add the line ICTL_WIFI_DISCOVERY=self to ~/.config/iphone-control/env and run iphone-control service restart, so the daemon finds the phone itself\n     → to keep the settings as they are, try restarting usbmuxd: sudo launchctl kickstart -k system/com.apple.usbmuxd"
+        )
+    } else {
+        ictl_l10n::tr!("若持续缺失，可重启 usbmuxd。", "If the endpoint is still missing, you can restart usbmuxd.")
+    }
+}
+
 /// What the daemon's own discovery says of a Wi-Fi phone it doesn't reach now
 fn discovery_line(udid: &str, report: Option<&ictl_device::discovery::Report>) -> String {
     let Some(r) = report else {
@@ -1109,6 +1116,16 @@ mod tests {
             endpoints: std::sync::Arc::new(move || Ok(endpoints.clone())),
             wifi_connections: std::sync::Arc::new(probe),
         });
+    }
+
+    #[test]
+    fn a_mac_whose_usbmuxd_stops_listing_the_phone_is_told_of_the_daemons_own_discovery() {
+        let mac = still_missing_hint(true);
+        assert!(mac.contains(&format!("{}=self", crate::protocol::env::WIFI_DISCOVERY)), "{mac}");
+        assert!(mac.contains("iphone-control service restart"), "{mac}");
+        // the setting it names turns it on
+        assert!(crate::config::own_wifi_discovery(Some("self")));
+        assert!(!still_missing_hint(false).contains(crate::protocol::env::WIFI_DISCOVERY));
     }
 
     /// S1: slow non-controlled Wi-Fi endpoints are probed off-lock (allowing concurrent `Request::Status` and

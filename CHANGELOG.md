@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### Improvements
+
+- When a phone drops off Wi-Fi on a Mac and stays unreachable after unlocking it, `doctor` and the FAQ now explain how to get it back without a cable (#500).
+
 ## [0.6.1] - 2026-12-29
 
 Fixes WebDriverAgent freezing after a few minutes of use on iOS 17–26.

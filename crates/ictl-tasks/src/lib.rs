@@ -29,6 +29,7 @@ mod store;
 mod task;
 #[cfg(test)]
 mod tests;
+mod url;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -53,10 +54,16 @@ use store::{
     quarantine_corrupt, restore,
 };
 use task::request_gesture;
+pub use url::{UrlSchemeClass, blocked_url_message, classify_url_scheme};
 
 /// How long a task's question (`iphone_confirm`, going outside its scope) goes unanswered before the user is told
 /// where they may not be watching the viewer ([`Tasks::unanswered`]): a user in front of the page answers sooner
 pub const UNANSWERED_AFTER: Duration = Duration::from_secs(30);
+
+/// Default fail-closed timeout for a task confirmation prompt (`IPHONE_CONTROL_CONFIRM_TIMEOUT_SECS`): after 120 s
+/// in `Status::Waiting` (countdown pauses during `Status::Takeover`), the step is automatically denied without
+/// terminating the task.
+pub const DEFAULT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// A question the user hasn't answered after [`UNANSWERED_AFTER`], while the task still waits for it
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,6 +251,8 @@ pub struct Task {
     changed: Notify,
     /// Where a question left unanswered is told ([`Tasks::unanswered`]); none for tasks from before this daemon
     unanswered: Option<mpsc::UnboundedSender<Unanswered>>,
+    /// Fail-closed confirmation timeout (`None`: wait indefinitely)
+    confirm_timeout: Option<Duration>,
     #[cfg(test)]
     test_sync: TestSync,
 }
@@ -419,6 +428,8 @@ pub struct Tasks {
     list: Mutex<Vec<Arc<Task>>>,
     /// Given to the tasks opened from now on, once someone listens ([`Self::unanswered`])
     unanswered: Mutex<Option<mpsc::UnboundedSender<Unanswered>>>,
+    /// Fail-closed confirmation timeout applied to newly opened tasks (`None`: wait indefinitely)
+    confirm_timeout: Option<Duration>,
 }
 
 impl Drop for Tasks {
@@ -477,6 +488,8 @@ pub(crate) fn tool_looks(tool: &str) -> bool {
 enum Asked {
     Approved,
     Rejected,
+    /// No answer arrived within the configured confirmation timeout (seconds)
+    TimedOut(u64),
     /// The task ended meanwhile
     Ended,
     /// The caller went away before the answer
@@ -567,7 +580,20 @@ impl Tasks {
                 w.flush(Duration::from_secs(5));
             }
         }
-        Self { dir, writer, list: Mutex::new(list), unanswered: Mutex::new(None) }
+        Self {
+            dir,
+            writer,
+            list: Mutex::new(list),
+            unanswered: Mutex::new(None),
+            confirm_timeout: Some(DEFAULT_CONFIRM_TIMEOUT),
+        }
+    }
+
+    /// Configures the fail-closed confirmation timeout for newly opened tasks (`None` disables timeout and waits
+    /// indefinitely).
+    pub fn with_confirm_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.confirm_timeout = timeout;
+        self
     }
 
     /// Questions left unanswered for [`UNANSWERED_AFTER`] in the tasks opened from now on, for the daemon to notify
@@ -705,6 +731,7 @@ impl Tasks {
             tx: broadcast::channel(4096).0,
             changed: Notify::new(),
             unanswered: self.unanswered.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            confirm_timeout: self.confirm_timeout,
             #[cfg(test)]
             test_sync: TestSync::default(),
         });

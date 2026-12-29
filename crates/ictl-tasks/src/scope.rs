@@ -7,7 +7,10 @@ use tokio::sync::oneshot;
 
 use ictl_protocol::{Request, Response, TouchPhase};
 
-use super::{AdmissionKind, Asked, Task, TaskPermit, cancelled, ended_message, refuse};
+use super::{
+    AdmissionKind, Asked, Task, TaskPermit, UrlSchemeClass, blocked_url_message, cancelled, classify_url_scheme,
+    ended_message, refuse,
+};
 
 /// The home screen, the lock screen and notifications: always in a task's scope (getting back from elsewhere)
 pub(super) const SPRINGBOARD: &str = "com.apple.springboard";
@@ -19,7 +22,8 @@ pub(super) const SAFARI: &str = "com.apple.mobilesafari";
 pub enum Check {
     /// Launches this app (a name or a bundle ID, to resolve; scoped tasks only)
     Launch(String),
-    /// Opens this URL (scoped tasks only)
+    /// Opens this URL (blocked schemes hard-denied in all tasks; sensitive schemes confirmed in all tasks;
+    /// web/other schemes checked against scope in scoped tasks)
     Url(String),
     /// Acts on whatever app is in front (scoped tasks only)
     Foreground,
@@ -127,16 +131,36 @@ fn in_scope(scope: &[String], bundle: &str) -> bool {
     bundle.eq_ignore_ascii_case(SPRINGBOARD) || scope.iter().any(|s| s.eq_ignore_ascii_case(bundle))
 }
 
-/// `None` when `target` needs no confirmation under `scope` (`Target::Always` asks even when `scope` is empty);
-/// otherwise what to ask the user `(action, detail)` and the app that approving lets the task into for the rest of it
+/// `None` when `target` needs no confirmation under `scope` (`Target::Always` and `ConfirmInTask` URLs ask even when
+/// `scope` is empty); otherwise what to ask the user `(action, detail)` and the app that approving lets the task into
+/// for the rest of it.
 pub(super) fn out_of_scope(scope: &[String], target: &Target) -> Option<(String, String, Option<String>)> {
     if let Target::Always { action, detail } = target {
         return Some((action.clone(), detail.clone(), None));
     }
+    let within = || ictl_l10n::trf!("任务范围：{}", "Task scope: {}", scope.join(", "));
+    if let Target::Url(u) = target
+        && let UrlSchemeClass::ConfirmInTask(scheme) = classify_url_scheme(u)
+    {
+        let action = ictl_l10n::trf!("打开敏感链接（{scheme}:）：{u}", "Open a sensitive link ({scheme}:): {u}");
+        let detail = if scope.is_empty() {
+            ictl_l10n::tr!(
+                "此类链接可能触发拨号、短信、通话、邮件或系统设置跳转；批准仅放行本次。",
+                "Links with this scheme can trigger calls, messages, FaceTime, email, or system Settings navigation; approving allows this step only."
+            )
+            .into()
+        } else {
+            ictl_l10n::trf!(
+                "此类链接可能触发拨号、短信、通话、邮件或系统设置跳转；批准仅放行本次，不会加入任务范围。{}",
+                "Links with this scheme can trigger calls, messages, FaceTime, email, or system Settings navigation; approving allows this step only and won't widen the task's scope. {}",
+                within()
+            )
+        };
+        return Some((action, detail, None));
+    }
     if scope.is_empty() {
         return None;
     }
-    let within = || ictl_l10n::trf!("任务范围：{}", "Task scope: {}", scope.join(", "));
     match target {
         Target::Launch(b) if !in_scope(scope, b) => Some((
             ictl_l10n::trf!("打开任务范围以外的 App：{b}", "Open an app outside the task's scope: {b}"),
@@ -153,29 +177,25 @@ pub(super) fn out_of_scope(scope: &[String], target: &Target) -> Option<(String,
             within(),
             Some(b.clone()),
         )),
-        Target::Url(u) => {
-            let web = u
-                .split_once(':')
-                .is_some_and(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"));
-            match (web, in_scope(scope, SAFARI)) {
-                (true, true) => None,
-                (true, false) => Some((
-                    ictl_l10n::trf!("在 Safari 里打开链接：{u}", "Open a link in Safari: {u}"),
-                    within(),
-                    Some(SAFARI.into()),
-                )),
-                // tel:, sms:, an app's own scheme…: which app it opens, and what it starts there, isn't known
-                (false, _) => Some((
-                    ictl_l10n::trf!("打开链接：{u}", "Open the link {u}"),
-                    ictl_l10n::trf!(
-                        "不知道它会打开哪个 App、在那里做什么。{}",
-                        "Which app it opens, and what it does there, isn't known. {}",
-                        within()
-                    ),
-                    None,
-                )),
-            }
-        }
+        Target::Url(u) => match classify_url_scheme(u) {
+            UrlSchemeClass::Web if in_scope(scope, SAFARI) => None,
+            UrlSchemeClass::Web => Some((
+                ictl_l10n::trf!("在 Safari 里打开链接：{u}", "Open a link in Safari: {u}"),
+                within(),
+                Some(SAFARI.into()),
+            )),
+            UrlSchemeClass::ConfirmInTask(_) => unreachable!("handled above"),
+            // An app's own scheme…: which app it opens, and what it starts there, isn't known
+            UrlSchemeClass::Other(_) | UrlSchemeClass::Blocked { .. } => Some((
+                ictl_l10n::trf!("打开链接：{u}", "Open the link {u}"),
+                ictl_l10n::trf!(
+                    "不知道它会打开哪个 App、在那里做什么。{}",
+                    "Which app it opens, and what it does there, isn't known. {}",
+                    within()
+                ),
+                None,
+            )),
+        },
         Target::AlwaysWhenScoped { action, detail } => Some((action.clone(), detail.clone(), None)),
         Target::Always { .. } => unreachable!("handled above"),
         Target::Launch(_) | Target::Foreground(_) => None,
@@ -199,10 +219,11 @@ impl Task {
     }
 
     /// Before an action of a task: allowed actions go on; out-of-scope actions (for scoped tasks) and always-confirm
-    /// destructive actions (`Target::Always`, even for unscoped tasks) wait for the user. Approving an out-of-scope app
-    /// lets the task into that app for the rest of it; rejecting refuses this action only, so the agent can continue
-    /// another way (unlike a rejected `Self::confirm`, the task doesn't end as rejected). `step`: the tool call the
-    /// action belongs to, shown as rejected when the user says no. Returns whether it waited.
+    /// destructive actions (`Target::Always`, sensitive URLs, even for unscoped tasks) wait for the user. Approving an
+    /// out-of-scope app lets the task into that app for the rest of it; rejecting or timing out refuses this action
+    /// only, so the agent can continue another way (unlike a rejected `Self::confirm`, the task doesn't end as
+    /// rejected). `step`: the tool call the action belongs to, shown as rejected when the user says no or times out.
+    /// Returns whether it waited.
     ///
     /// Restricted to `pub(crate)` (`A6-a`) so downstream callers must obtain a verified [`TaskPermit`] /
     /// [`PageEvalPermit`] / [`SensitivePermit`] through the compile-time witness gates rather than calling this raw.
@@ -212,11 +233,20 @@ impl Task {
         step: Option<u64>,
         gone: &mut Option<oneshot::Receiver<()>>,
     ) -> Result<bool, Response> {
+        // Defense-in-depth: never prompt for or admit a blocked/obfuscated URL scheme even if called directly.
+        if let Target::Url(u) = target
+            && let UrlSchemeClass::Blocked { scheme, malformed } = classify_url_scheme(u)
+        {
+            return Err(refuse(&blocked_url_message(&scheme, malformed)));
+        }
         let ask = {
             let st = self.lock();
             out_of_scope(&st.scope, target).map(|a| (a, st.scope.join(", ")))
         };
         let Some(((action, detail, adds), scope)) = ask else { return Ok(false) };
+        let action_gate = scope.is_empty()
+            || matches!(target, Target::Always { .. } | Target::AlwaysWhenScoped { .. })
+            || matches!(target, Target::Url(u) if matches!(classify_url_scheme(u), UrlSchemeClass::ConfirmInTask(_)));
         match self.ask_user(&action, &detail, gone).await {
             Asked::Approved => {
                 if let Some(a) = adds {
@@ -231,9 +261,7 @@ impl Task {
                 if let Some(s) = step {
                     self.lock().declined.push(s);
                 }
-                let msg = if scope.is_empty()
-                    || matches!(target, Target::Always { .. } | Target::AlwaysWhenScoped { .. })
-                {
+                let msg = if action_gate {
                     ictl_l10n::trf!(
                         "用户不同意执行（{action}），这一步没有执行。不要再尝试这一步，改用其他办法继续，或结束任务并说明原因",
                         "The user didn't allow this action ({action}); this step wasn't done. Don't retry it — continue another way, or finish the task and say why"
@@ -242,6 +270,23 @@ impl Task {
                     ictl_l10n::trf!(
                         "用户不同意超出任务范围（{action}），这一步没有执行。回到任务范围内的 App（{scope}）再继续，做不到就结束任务并说明原因",
                         "The user didn't allow going outside the task's scope ({action}); this step wasn't done. Go back to an app within the scope ({scope}) and carry on there, or if you can't, finish and say why"
+                    )
+                };
+                refuse(&msg)
+            }),
+            Asked::TimedOut(secs) => Err({
+                if let Some(s) = step {
+                    self.lock().declined.push(s);
+                }
+                let msg = if action_gate {
+                    ictl_l10n::trf!(
+                        "确认超时（{secs} 秒无人回复），已自动拒绝执行（{action}），这一步没有执行。不要自动重试，向用户说明原因或改用其他办法继续",
+                        "Confirmation timed out after {secs} s with no answer; automatically denied ({action}), and this step wasn't done. Don't retry automatically — explain to the user or continue another way"
+                    )
+                } else {
+                    ictl_l10n::trf!(
+                        "确认超时（{secs} 秒无人回复），已自动拒绝超出任务范围（{action}），这一步没有执行。不要自动重试，回到任务范围内的 App（{scope}）继续，做不到就结束任务并说明原因",
+                        "Confirmation timed out after {secs} s with no answer; going outside the task's scope ({action}) was automatically denied, and this step wasn't done. Don't retry automatically — return to an app within the scope ({scope}), or finish and say why"
                     )
                 };
                 refuse(&msg)
@@ -382,8 +427,9 @@ impl PendingAdmission {
     }
 
     /// Consumes this pending token and returns either an immediately verified [`TaskPermit`] (for non-task, exempt, or
-    /// unscoped non-unconditional requests) or the mandatory confirmation obligation that must complete before a
-    /// [`TaskPermit`] or [`PageEvalPermit`] witness is minted.
+    /// unscoped non-unconditional requests), an immediate hard refusal (`GateStep::Refused`, e.g. blocked/obfuscated
+    /// URL schemes), or the mandatory confirmation obligation that must complete before a [`TaskPermit`] or
+    /// [`PageEvalPermit`] witness is minted.
     pub fn next_gate(self) -> GateStep {
         let AdmissionKind::Actor(task) = self.kind else {
             return GateStep::Admitted(TaskPermit::new(self.kind, false));
@@ -396,12 +442,24 @@ impl PendingAdmission {
                 GateStep::Confirm(ScopeGate::Always(AlwaysGate { task, target: Target::Always { action, detail } }))
             }
             Check::Page => GateStep::DeferPageEval(PendingPageEvalGate { kind: AdmissionKind::Actor(task) }),
+            Check::Url(url) => match classify_url_scheme(&url) {
+                UrlSchemeClass::Blocked { scheme, malformed } => {
+                    GateStep::Refused(refuse(&blocked_url_message(&scheme, malformed)))
+                }
+                UrlSchemeClass::ConfirmInTask(_) => GateStep::Confirm(ScopeGate::Url(UrlGate { task, url })),
+                UrlSchemeClass::Web | UrlSchemeClass::Other(_) => {
+                    if task.scoped() {
+                        GateStep::Confirm(ScopeGate::Url(UrlGate { task, url }))
+                    } else {
+                        GateStep::Admitted(TaskPermit::new(AdmissionKind::Actor(task), false))
+                    }
+                }
+            },
             _ if !task.scoped() => GateStep::Admitted(TaskPermit::new(AdmissionKind::Actor(task), false)),
             Check::AlwaysWhenScoped { action, detail } => GateStep::Confirm(ScopeGate::AlwaysWhenScoped(AlwaysGate {
                 task,
                 target: Target::AlwaysWhenScoped { action, detail },
             })),
-            Check::Url(url) => GateStep::Confirm(ScopeGate::Url(UrlGate { task, url })),
             Check::Launch(app) => GateStep::Confirm(ScopeGate::Launch(LaunchGate { task, app })),
             Check::Foreground => GateStep::Confirm(ScopeGate::Foreground(ForegroundGate { task })),
         }
@@ -413,6 +471,8 @@ impl PendingAdmission {
 pub enum GateStep {
     /// Request needs no pre-execution scope/destructive confirmation; already minted as a verified [`TaskPermit`].
     Admitted(TaskPermit),
+    /// Request is hard-denied preflight without showing a confirmation prompt (e.g. dangerous/obfuscated URL scheme).
+    Refused(Response),
     /// Request must complete [`ScopeGate`] confirmation before a [`TaskPermit`] witness is minted.
     Confirm(ScopeGate),
     /// `Request::WebEval` inside an AI task (`D31`): NEVER mints a regular [`TaskPermit`]; must resolve page identity
@@ -431,7 +491,7 @@ pub enum ScopeGate {
     Always(AlwaysGate),
     /// Scoped unconditional confirmation (`InstallApp`), required whenever the task has an app scope.
     AlwaysWhenScoped(AlwaysGate),
-    /// Scoped URL navigation confirmation (`OpenUrl`).
+    /// URL navigation confirmation (`OpenUrl`): sensitive schemes in any task, or scope-checked URLs in scoped tasks.
     Url(UrlGate),
     /// Scoped app launch confirmation (`LaunchApp`): resolve [`LaunchGate::app`] to a bundle ID, then confirm.
     Launch(LaunchGate),

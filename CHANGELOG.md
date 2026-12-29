@@ -6,6 +6,11 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### Security
+
+- Dangerous or obfuscated URL schemes (`javascript`, `data`, `file`, `blob`, `vbscript`, `shortcuts`, `workflow`, `itms-services`, and schemes with control characters, whitespace, or non-RFC-3986 syntax) are now hard-denied at preflight across all callers without unlocking the phone (`itms-apps` / `itms-appss` remain allowed); high-risk system/communication schemes (`tel`, `telprompt`, `sms`, `facetime`, `facetime-audio`, `mailto`, `prefs`, `app-prefs`) now require single-shot human confirmation in all AI tasks without widening `--app` scope.
+- AI task confirmation prompts now fail closed after 120 seconds by default (`IPHONE_CONTROL_CONFIRM_TIMEOUT_SECS`; positive integers clamp to `15..=3600`, `0` waits indefinitely), pausing the countdown during `Takeover`, auto-denying only that step and returning the task to `Running`.
+
 ### Improvements
 
 - When a phone drops off Wi-Fi on a Mac and stays unreachable after unlocking it, `doctor` and the FAQ now explain how to get it back without a cable (#500).

@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 安全
+
+- 所有调用通道打开链接时默认在预检阶段硬拒绝危险与混淆 URL 协议（`javascript`、`data`、`file`、`blob`、`vbscript`、`shortcuts`、`workflow`、`itms-services` 及冒号前含控制字符、空白或非 RFC 3986 格式的协议），不解锁手机也不弹窗（App Store 的 `itms-apps` / `itms-appss` 正常放行）；AI 任务内无论是否限定 `--app`，打开 `tel`、`telprompt`、`sms`、`facetime`、`facetime-audio`、`mailto`、`prefs`、`app-prefs` 一律要求单次人工确认且不扩充白名单。
+- AI 任务人工确认默认启用 120 秒 fail-closed 超时自动拒绝（`IPHONE_CONTROL_CONFIRM_TIMEOUT_SECS`，正整数夹紧 `15..=3600`，设 `0` 恢复无限等待）：用户接管期间暂停倒计时，超时仅自动拒绝该步并恢复任务继续运行，不终止整个任务。
+
 ### 改进
 
 - Mac 上手机从 Wi-Fi 断开、解锁后仍连不上时，`doctor` 和常见问题会说明怎么不插线恢复（#500）。

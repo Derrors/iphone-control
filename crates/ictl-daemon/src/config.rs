@@ -65,6 +65,9 @@ pub struct Config {
     /// AI task guard: pause for human confirmation before tapping, long-pressing, or starting a swipe/drag on a
     /// sensitive payment, deletion, or send button (`IPHONE_CONTROL_GUARD_SENSITIVE`, on by default)
     pub guard_sensitive: bool,
+    /// Fail-closed timeout for AI task confirmation prompts (`IPHONE_CONTROL_CONFIRM_TIMEOUT_SECS`; default 120 s,
+    /// `None` when set to `0` to wait indefinitely)
+    pub confirm_timeout: Option<Duration>,
     /// Native control: the layout text is typed in as keys, read back and pasted if it doesn't show as typed
     /// (`IPHONE_CONTROL_TYPE_KEYS`); None: all text is pasted
     pub type_keys: Option<KeyLayout>,
@@ -224,6 +227,8 @@ fn passcode_name(udid: &str) -> String {
 
 const MIN_HID_IDLE_SECS: u64 = 10;
 const MAX_HID_IDLE_SECS: u64 = 3600;
+const MIN_CONFIRM_TIMEOUT_SECS: u64 = 15;
+const MAX_CONFIRM_TIMEOUT_SECS: u64 = 3600;
 const MIN_AX_TIMEOUT_MS: u64 = 1_000;
 const MAX_AX_TIMEOUT_MS: u64 = 60_000;
 const MAX_RESIGN_MIN_DAYS: u64 = 3650;
@@ -295,6 +300,37 @@ pub fn parse_ax_timeout_ms(v: Option<&str>) -> Duration {
     }
 }
 
+/// Parses `IPHONE_CONTROL_CONFIRM_TIMEOUT_SECS`: defaults to [`ictl_tasks::DEFAULT_CONFIRM_TIMEOUT`] (120 s) when
+/// unset or invalid, returns `None` on `"0"` (wait indefinitely), and clamps positive integers to `15..=3600` seconds
+/// (logging a warning on invalid or out-of-range values).
+pub(crate) fn parse_confirm_timeout_secs(v: Option<&str>) -> Option<Duration> {
+    let default = ictl_tasks::DEFAULT_CONFIRM_TIMEOUT;
+    let Some(raw) = v.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(default);
+    };
+    match raw.parse::<u64>() {
+        Ok(0) => None,
+        Ok(n) => {
+            let clamped = n.clamp(MIN_CONFIRM_TIMEOUT_SECS, MAX_CONFIRM_TIMEOUT_SECS);
+            if clamped != n {
+                tracing::warn!(
+                    "{}={raw} out of range ({MIN_CONFIRM_TIMEOUT_SECS}..={MAX_CONFIRM_TIMEOUT_SECS}), clamped to {clamped}s",
+                    crate::protocol::env::CONFIRM_TIMEOUT_SECS
+                );
+            }
+            Some(Duration::from_secs(clamped))
+        }
+        Err(_) => {
+            tracing::warn!(
+                "{}={raw} is not a valid integer, using default {}s",
+                crate::protocol::env::CONFIRM_TIMEOUT_SECS,
+                default.as_secs()
+            );
+            Some(default)
+        }
+    }
+}
+
 fn env_num<T: std::str::FromStr>(k: &str, default: T) -> T {
     env(k).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
@@ -348,6 +384,7 @@ impl Config {
             ax_request_timeout: parse_ax_timeout_ms(env(crate::protocol::env::AX_TIMEOUT_MS).as_deref()),
             tap_known: switched_on(env(crate::protocol::env::TAP_KNOWN).as_deref()),
             guard_sensitive: !switched_off(env(crate::protocol::env::GUARD_SENSITIVE).as_deref()),
+            confirm_timeout: parse_confirm_timeout_secs(env(crate::protocol::env::CONFIRM_TIMEOUT_SECS).as_deref()),
             type_keys: KeyLayout::parse(env(crate::protocol::env::TYPE_KEYS).as_deref()),
             skip_keyboard_check: switched_on(env(crate::protocol::env::SKIP_KEYBOARD_CHECK).as_deref()),
             unlock_merge_digits: !switched_off(env(crate::protocol::env::UNLOCK_MERGE_DIGITS).as_deref()),
@@ -400,6 +437,7 @@ impl Config {
             ax_request_timeout: ictl_ax::session::REQUEST_TIMEOUT,
             tap_known: false,
             guard_sensitive: true,
+            confirm_timeout: Some(ictl_tasks::DEFAULT_CONFIRM_TIMEOUT),
             type_keys: None,
             skip_keyboard_check: false,
             unlock_merge_digits: true,
@@ -938,6 +976,24 @@ mod tests {
         assert_eq!(parse_ax_timeout_ms(Some("0")), Duration::from_millis(MIN_AX_TIMEOUT_MS));
         assert_eq!(parse_ax_timeout_ms(Some("500")), Duration::from_millis(MIN_AX_TIMEOUT_MS));
         assert_eq!(parse_ax_timeout_ms(Some("120000")), Duration::from_millis(MAX_AX_TIMEOUT_MS));
+    }
+
+    #[test]
+    fn confirm_timeout_secs_defaults_disables_and_clamps() {
+        let default = Some(ictl_tasks::DEFAULT_CONFIRM_TIMEOUT);
+        assert_eq!(default, Some(Duration::from_secs(120)));
+        assert_eq!(parse_confirm_timeout_secs(None), default);
+        assert_eq!(parse_confirm_timeout_secs(Some("")), default);
+        assert_eq!(parse_confirm_timeout_secs(Some("   ")), default);
+        assert_eq!(parse_confirm_timeout_secs(Some("abc")), default);
+        assert_eq!(parse_confirm_timeout_secs(Some("-1")), default);
+        assert_eq!(parse_confirm_timeout_secs(Some("0")), None);
+        assert_eq!(parse_confirm_timeout_secs(Some(" 0 ")), None);
+        assert_eq!(parse_confirm_timeout_secs(Some("10")), Some(Duration::from_secs(MIN_CONFIRM_TIMEOUT_SECS)));
+        assert_eq!(parse_confirm_timeout_secs(Some("15")), Some(Duration::from_secs(15)));
+        assert_eq!(parse_confirm_timeout_secs(Some(" 90 ")), Some(Duration::from_secs(90)));
+        assert_eq!(parse_confirm_timeout_secs(Some("3600")), Some(Duration::from_secs(3600)));
+        assert_eq!(parse_confirm_timeout_secs(Some("5000")), Some(Duration::from_secs(MAX_CONFIRM_TIMEOUT_SECS)));
     }
 
     #[test]

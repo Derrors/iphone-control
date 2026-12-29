@@ -52,6 +52,9 @@ Object.assign(EN, {
   '正在直通物理键盘到手机：按 Esc 或点击此处退出；支持 Ctrl/Cmd+V 粘贴电脑剪贴板，保留浏览器标签页快捷键，中文输入法请用下方文字输入框': 'Physical keyboard is active for the phone: press Esc or click here to exit; Ctrl/Cmd+V pastes your computer clipboard, browser tab shortcuts stay with the browser, and CJK IME uses the text box below.',
   '输入法组字请使用下方文字输入框': 'Use the text box below for IME composition'
 });
+Object.assign(EN, {
+  '超时 {s} 秒未回复将自动拒绝（接管期间暂停计时）': 'Auto-denied if unanswered after {s} s (paused during takeover)'
+});
 function tr(zh) { return LANG === 'en' ? (EN[zh] ?? zh) : zh; }
 /* 静态标记里的文字和提示（aria-label、title、placeholder、alt）开始时译一次 */
 (function translateStatic() {

@@ -452,9 +452,14 @@ function stepHtml(s) {
   }
   const st = STEP_STATUS[s.status] || STEP_STATUS.running;
   const text = s.thought || describeStep(s);
+  const timeoutSecs = s.confirm?.timeout_secs;
+  const timeoutNote = Number.isInteger(timeoutSecs) && timeoutSecs > 0
+    ? `<p class="confirm-timeout">${esc(tr('超时 {s} 秒未回复将自动拒绝（接管期间暂停计时）').replace('{s}', String(timeoutSecs)))}</p>`
+    : '';
   const confirm = s.status === 'waiting' && s.confirm ? `<div class="confirm" role="group" aria-labelledby="cf-${s.n}">
       <p class="confirm-title" id="cf-${s.n}">${icon('alert')}<span>${tr('需要你确认：')}${esc(s.confirm.action)}</span></p>
       <p class="confirm-detail">${esc(s.confirm.detail)}</p>
+      ${timeoutNote}
       <div class="od-cluster"><button type="button" class="btn btn-primary" data-action="approve" data-focus="approve">${icon('check')}<span>${tr('批准并执行')}</span></button><button type="button" class="btn" data-action="reject" data-focus="reject">${tr('拒绝')}</button></div></div>` : '';
   return `<li class="step"><div class="step-rail"><span class="step-dot tone-${st.tone}" title="${st.label}">${icon(st.icon, st.icon === 'loader' ? 'spin' : '')}<span class="sr-only">${st.label}</span></span><span class="step-line"></span></div>
     <div class="step-body"><p class="step-thought">${esc(text)}</p>${s.status === 'error' ? `<p class="step-result err">${tr('这一步没成功')}</p>` : ''}${confirm}</div></li>`;

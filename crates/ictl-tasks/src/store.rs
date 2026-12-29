@@ -1092,6 +1092,7 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
         changed: Notify::new(),
         // ended: asks nothing any more
         unanswered: None,
+        confirm_timeout: None,
         #[cfg(test)]
         test_sync: super::TestSync::default(),
     };

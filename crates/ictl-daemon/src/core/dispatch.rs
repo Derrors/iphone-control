@@ -177,6 +177,7 @@ impl Daemon {
         let (step, endpoint, expected) = (*task_step, expect_endpoint.as_deref(), expect_app.as_deref());
         match pending.next_gate() {
             GateStep::Admitted(permit) => Ok((VerifiedAdmission::Permit(permit), false)),
+            GateStep::Refused(resp) => Err(resp),
             GateStep::DeferPageEval(page_gate) => Ok((VerifiedAdmission::PageEval(page_gate), false)),
             GateStep::Confirm(gate) => {
                 let (permit, asked) = match gate {
@@ -1766,6 +1767,11 @@ pub(super) fn check_request(req: &Request) -> Result<(), String> {
                 "since can be at most 3600 seconds, and limit must be between 1 and 1000"
             )
             .into());
+        }
+        Request::OpenUrl { url } => {
+            if let ictl_tasks::UrlSchemeClass::Blocked { scheme, malformed } = ictl_tasks::classify_url_scheme(url) {
+                return Err(ictl_tasks::blocked_url_message(&scheme, malformed));
+            }
         }
         _ => {}
     }

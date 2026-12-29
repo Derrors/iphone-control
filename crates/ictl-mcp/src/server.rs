@@ -2133,6 +2133,7 @@ fn observes_controlled_device(req: &Request) -> bool {
             | Request::ElementAt { .. }
             | Request::WaitFor { .. }
             | Request::WaitForDisappearance { .. }
+            | Request::WaitAuth { .. }
             | Request::ListApps { .. }
             | Request::AppLogs { .. }
             | Request::CrashReports { .. }

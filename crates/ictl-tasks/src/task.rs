@@ -262,9 +262,47 @@ impl Task {
         );
     }
 
+    /// The task's display title (safe to carry in system notifications without action details or PII).
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
     /// The agent saw the screen (an observation that succeeded): it may act again (`TaskState::recheck`)
     pub fn observed(&self) {
         self.lock().recheck = false;
+    }
+
+    /// System-initiated pause (for example `call_guard` detecting an incoming or active phone call).
+    /// Atomically transitions `Running -> Paused` (strictly idempotent no-op returning `false` in any other state),
+    /// marks `recheck = true` so the agent re-observes the screen after resuming, and emits both `"state"` (updating
+    /// the live Web Viewer UI and waking waiters) and `"control"` (`{"action": "pause", "by": by}`) for JSONL replay
+    /// and HTML audit reports.
+    pub fn pause_by_system(&self, by: &str) -> bool {
+        let mut st = self.lock();
+        if st.status != Status::Running {
+            return false;
+        }
+        st.recheck = true;
+        self.set_status(&mut st, Status::Paused);
+        self.emit(&mut st, "control", json!({"action": "pause", "by": by}));
+        true
+    }
+
+    /// Current control state for off-lock wait loops ([`ictl_protocol::Request::WaitAuth`]), read under a single lock.
+    pub fn wait_state(&self) -> super::TaskWaitState {
+        let st = self.lock();
+        match st.status {
+            Status::Running if !st.said.is_empty() => super::TaskWaitState::Said,
+            Status::Running => super::TaskWaitState::Running,
+            Status::Paused | Status::Takeover | Status::Waiting => super::TaskWaitState::Held,
+            Status::Ended(_) => super::TaskWaitState::Ended,
+        }
+    }
+
+    /// Returns a future woken whenever task status changes or a user `say` note arrives.
+    /// Pin and call `.enable()` before inspecting [`Self::wait_state`] to guarantee no lost wakeups.
+    pub fn change_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.changed.notified()
     }
 
     /// Holds until the task runs; `Err` when it ended or the caller went away
@@ -897,6 +935,7 @@ impl Task {
             d["by"] = by;
         }
         self.emit(st, "note", d);
+        self.changed.notify_waiters();
         Ok(())
     }
 }

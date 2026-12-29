@@ -62,6 +62,12 @@ pub const PRIVACY_GUARD: &str = "IPHONE_CONTROL_PRIVACY_GUARD";
 pub const PROTECTED_APPS: &str = "IPHONE_CONTROL_PROTECTED_APPS";
 /// Comma-separated exact bundle IDs exempted from the default/custom protected app list (wildcards `*` are refused)
 pub const UNPROTECT_APPS: &str = "IPHONE_CONTROL_UNPROTECT_APPS";
+/// `0` (or false/no/off): disable automatic incoming-call / active-call guard that blocks actions and pauses AI tasks
+/// when `com.apple.InCallService` is frontmost or a top incoming-call banner is present; enabled by default
+pub const CALL_GUARD: &str = "IPHONE_CONTROL_CALL_GUARD";
+/// Top notification banner guard mode (`off`, `block`, or `dismiss`; default `block`): blocks or automatically swipes
+/// away top push notification banners before coordinate/element actions in the top 30% of the screen
+pub const BANNER_GUARD: &str = "IPHONE_CONTROL_BANNER_GUARD";
 /// `us` or `de`: the hardware keyboard layout the active non-composing keyboard reads keys by. Under native control,
 /// text whose characters all have a key there (excluding straight quotes) is typed as keys and read back, falling back
 /// to a paste on composing keyboards or read-back mismatches; unset: all text is pasted
@@ -156,6 +162,8 @@ pub const ALL: &[Var] = &[
     var(PRIVACY_GUARD, Kind::Setting, true),
     var(PROTECTED_APPS, Kind::Setting, true),
     var(UNPROTECT_APPS, Kind::Setting, true),
+    var(CALL_GUARD, Kind::Setting, true),
+    var(BANNER_GUARD, Kind::Setting, true),
     var(TYPE_KEYS, Kind::Setting, true),
     var(SKIP_KEYBOARD_CHECK, Kind::Setting, true),
     var(UNLOCK_MERGE_DIGITS, Kind::Setting, true),

@@ -943,6 +943,7 @@ async fn tap_element_scroll_real_wiring_verifies_probe_foreground_and_overlay_gu
             selector,
             sensitive_guard: TapSensitive::Exempt(ictl_tasks::SensitivePermit::test_permit()),
             privacy: PrivacyCtx::default(),
+            env_guard_active: false,
         }
     }
 

@@ -127,7 +127,7 @@ pub fn dev_tools_enabled() -> bool {
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
-/// The tools this server lists: the 18 standard ones, plus the developer tools when switched on
+/// The tools this server lists: the 19 standard ones, plus the developer tools when switched on
 pub fn tools() -> Vec<Tool> {
     tools_with(dev_tools_enabled())
 }
@@ -261,7 +261,7 @@ pub(crate) fn dev_tools() -> Vec<Tool> {
     ]
 }
 
-/// 18 个工具的定义（toolkit 的 13 个 + iphone_wait_for、iphone_batch、iphone_list_devices、iphone_select_device、iphone_scroll_collect）。
+/// 19 个工具的定义（toolkit 的 13 个 + iphone_wait_for、iphone_wait_auth、iphone_batch、iphone_list_devices、iphone_select_device、iphone_scroll_collect）。
 /// 描述可以改写，但工具名、参数、默认返回不改（docs/decisions.md D10）
 pub(crate) fn standard_tools() -> Vec<Tool> {
     let t = |name: &'static str, desc: String, s: Map<String, Value>, a: ToolAnnotations| {
@@ -549,6 +549,22 @@ iOS 27+ 原生控制经剪贴板粘贴,守护进程自动点「允许粘贴」�
                 &["text"],
             ),
             looking(ictl_l10n::tr!("等文字出现", "Wait for text")),
+        ),
+        t(
+            "iphone_wait_auth",
+            ictl_l10n::tr!("暂停自动化并通知用户直接在手机上完成人工认证（Face ID、Touch ID、密码、短信验证码、图形验证码、登录等），等待认证完成后自动继续。超时报错。\n\n\
+何时用:遇到生物识别弹窗、密码/验证码输入、银行或账号登录等必须由人介入的步骤时调用，不要尝试反复点击或自行输入密码。\n\n\
+行为:只读等待，不向手机发送触摸或输入；原生控制下若当前无人看画面会先释放空闲 HID 会话以便系统正常弹出软键盘与 Face ID；通知经脱敏后推送（最多 120 字）；等待期间用户可随时接管（takeover）或发补充指令（say）；完成后返回最新 screen_gen。", "Pause automation and notify a human to complete an interactive authentication step (Face ID, Touch ID, password, SMS/2FA code, CAPTCHA, sign-in) directly on the phone, resuming automatically once done. Returns an error on timeout.\n\nWhen to use: call this whenever biometric prompts, password/OTP entry, or sign-in screens require human input instead of retrying taps or attempting to type secrets.\n\nBehavior: read-only wait that sends no touches or keystrokes; under native control with no active screen viewer it closes any idle HID session so iOS displays the software keyboard and Face ID normally; sends a redacted notification (up to 120 chars); tolerates human takeover/pause and wakes immediately on stop or user messages; returns the updated screen_gen when finished.")
+                .into(),
+            schema(
+                json!({
+                    "reason": {"type": "string", "description": ictl_l10n::tr!("需要人工认证的原因说明（必填，非空，最多 200 字符；严禁包含密码、验证码等明文敏感信息）", "Short explanation of the authentication step needed (required, non-empty, up to 200 chars; never include plaintext passwords or codes)")},
+                    "timeout": {"type": "number", "default": 120, "description": ictl_l10n::tr!("最多等待多少秒（默认 120，范围 10 到 600）", "Maximum seconds to wait (default 120, range 10 to 600)")},
+                    "expect_text": {"type": "string", "description": ictl_l10n::tr!("可选：认证完成后页面预期出现的文字；提供后匹配到即立刻结束等待（非空）", "Optional: visible text expected on screen once authentication succeeds; returns immediately when matched (non-empty)")}
+                }),
+                &["reason"],
+            ),
+            looking(ictl_l10n::tr!("等待人工认证", "Wait for authentication")),
         ),
         t(
             "iphone_list_devices",

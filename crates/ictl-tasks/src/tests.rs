@@ -2884,3 +2884,80 @@ async fn step_timings_accumulate_clamp_deduplicate_nested_confirm_and_clean_up()
     assert_eq!(stopped.status, "stopped");
     assert_eq!(stopped.timings_ms.expect("stopped step timings_ms").lock_wait, 12);
 }
+
+#[tokio::test]
+async fn pause_by_system_emits_state_and_control_and_is_idempotent() {
+    let tasks = Tasks::load(None);
+    let (task, _) = tasks.open("t-call", "claude", Some("UDID-1"), vec![], None).unwrap();
+    let mut sub = task.subscribe().await;
+
+    // Running -> Paused emits BOTH `state` and `control` (with `by: "call_guard"`) and sets recheck.
+    assert!(task.pause_by_system("call_guard"));
+    assert_eq!(task.wait_state(), TaskWaitState::Held);
+
+    let mut saw_state = false;
+    let mut saw_control = false;
+    while let Ok((_, ev)) = sub.rx.try_recv() {
+        if ev.event == "state" && ev.data["state"] == "paused" {
+            saw_state = true;
+        }
+        if ev.event == "control" && ev.data["action"] == "pause" && ev.data["by"] == "call_guard" {
+            saw_control = true;
+        }
+    }
+    assert!(saw_state, "pause_by_system must emit state=paused for Web Viewer");
+    assert!(saw_control, "pause_by_system must emit control(action=pause, by=call_guard) for replay/report");
+
+    // Idempotent no-op when already Paused, Takeover, or Ended.
+    assert!(!task.pause_by_system("call_guard"));
+    assert!(sub.rx.try_recv().is_err(), "idempotent pause_by_system must not emit duplicate events");
+
+    task.control("takeover", None, false, Some("viewer"), None).unwrap();
+    assert!(!task.pause_by_system("call_guard"));
+
+    // After resuming, recheck must still be required until an observation succeeds.
+    task.control("handback", None, false, Some("viewer"), None).unwrap();
+    assert_eq!(task.wait_state(), TaskWaitState::Running);
+    task.observed();
+    // Pause again after resume works once more.
+    assert!(task.pause_by_system("call_guard"));
+    task.end(End::Completed, "done");
+    assert!(!task.pause_by_system("call_guard"));
+    assert_eq!(task.wait_state(), TaskWaitState::Ended);
+}
+
+#[tokio::test]
+async fn task_say_wakes_change_notified_and_wait_auth_classification() {
+    let tasks = Tasks::load(None);
+    let (task, _) = tasks.open("t-auth", "claude", Some("UDID-1"), vec![], None).unwrap();
+    assert_eq!(task.wait_state(), TaskWaitState::Running);
+
+    let waiter = {
+        let t = task.clone();
+        tokio::spawn(async move {
+            let notified = t.change_notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if t.wait_state() == TaskWaitState::Running {
+                notified.await;
+            }
+            t.wait_state()
+        })
+    };
+    tokio::task::yield_now().await;
+    task.control("say", None, false, Some("viewer"), Some("use another account")).unwrap();
+    let st = tokio::time::timeout(Duration::from_secs(2), waiter).await.expect("say must wake waiter").unwrap();
+    assert_eq!(st, TaskWaitState::Said);
+
+    let mut gone = None;
+    let refusal = task.said_refusal(&mut gone).expect("said_refusal should drain note");
+    assert!(matches!(refusal, Response::Error { .. }));
+    assert_eq!(task.wait_state(), TaskWaitState::Running);
+
+    let wait_auth = Request::WaitAuth { reason: "Face ID".into(), timeout_ms: 120_000, expect_text: None };
+    assert!(observes(&wait_auth));
+    assert!(!tool_looks("iphone_wait_auth"));
+    assert!(scope_check(&wait_auth).is_none());
+    assert!(sensitive_check(&wait_auth).is_none());
+    assert!(privacy_check(&wait_auth).is_none());
+}

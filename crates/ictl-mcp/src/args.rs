@@ -265,6 +265,37 @@ pub fn to_request(name: &str, args: &Map<String, Value>) -> Result<Request, Stri
                 }
             }
         }
+        "iphone_wait_auth" => {
+            let reason = a.s("reason")?;
+            let secs = a.f_or("timeout", (ictl_protocol::DEFAULT_WAIT_AUTH_TIMEOUT_MS / 1000) as f64)?;
+            let min_secs = (ictl_protocol::MIN_WAIT_AUTH_TIMEOUT_MS / 1000) as f64;
+            let max_secs = (ictl_protocol::MAX_WAIT_AUTH_TIMEOUT_MS / 1000) as f64;
+            if !(min_secs..=max_secs).contains(&secs) {
+                return Err(ictl_l10n::trf!(
+                    "timeout 要在 {} 到 {} 秒之间",
+                    "timeout must be between {} and {} seconds",
+                    min_secs as u64,
+                    max_secs as u64
+                ));
+            }
+            let expect_text = match a.0.get("expect_text") {
+                None => None,
+                Some(Value::String(s)) => {
+                    if s.trim().is_empty() {
+                        return Err(ictl_l10n::tr!("expect_text 不能为空", "expect_text can't be empty").into());
+                    }
+                    Some(s.clone())
+                }
+                Some(_) => {
+                    return Err(
+                        ictl_l10n::tr!("参数 expect_text 要是文字", "parameter expect_text must be text").into()
+                    );
+                }
+            };
+            let req = Request::WaitAuth { reason, timeout_ms: (secs * 1000.0).round() as u64, expect_text };
+            req.check_required_text()?;
+            req
+        }
         other => return Err(ictl_l10n::trf!("未知工具 {other}", "unknown tool {other}")),
     })
 }

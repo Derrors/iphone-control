@@ -427,6 +427,7 @@ fn all_request_variant_samples() -> Vec<Request> {
             timeout_ms: 3000,
             selector: ElementSelector::default(),
         },
+        Request::WaitAuth { reason: "Face ID login".into(), timeout_ms: 120_000, expect_text: Some("Home".into()) },
         Request::Daemon,
         Request::Doctor,
         Request::Resign { force: true },
@@ -506,6 +507,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
             Request::ForegroundApp { .. } => "foreground_app",
             Request::WaitFor { .. } => "wait_for",
             Request::WaitForDisappearance { .. } => "wait_for_disappearance",
+            Request::WaitAuth { .. } => "wait_auth",
             Request::Daemon => "daemon",
             Request::Doctor => "doctor",
             Request::Resign { .. } => "resign",
@@ -550,7 +552,45 @@ fn all_request_variants_keep_stable_wire_op_names() {
         let roundtrip: Request = serde_json::from_str(&wire).unwrap();
         assert_eq!(&roundtrip, req, "round-trip mismatch for op={want_op}");
     }
-    assert_eq!(ops.len(), 55, "update golden test list whenever Request variants change");
+    assert_eq!(ops.len(), 56, "update golden test list whenever Request variants change");
+}
+
+#[test]
+fn wait_auth_request_timeout_classification_and_validation() {
+    let req = Request::WaitAuth {
+        reason: "Complete Face ID payment".into(),
+        timeout_ms: 180_000,
+        expect_text: Some("Paid".into()),
+    };
+    assert!(!req.is_device_action());
+    assert!(!req.reports_delivery());
+    assert_eq!(req.client_timeout(std::time::Duration::from_secs(150)), std::time::Duration::from_secs(210));
+    assert!(req.check_required_text().is_ok());
+
+    let no_expect = Request::WaitAuth { reason: "2FA".into(), timeout_ms: 120_000, expect_text: None };
+    let wire = serde_json::to_string(&no_expect).unwrap();
+    assert!(!wire.contains("expect_text"), "None expect_text should be omitted: {wire}");
+    assert_eq!(serde_json::from_str::<Request>(&wire).unwrap(), no_expect);
+
+    assert!(
+        Request::WaitAuth { reason: "   ".into(), timeout_ms: 120_000, expect_text: None }
+            .check_required_text()
+            .is_err()
+    );
+    assert!(
+        Request::WaitAuth {
+            reason: "x".repeat(MAX_WAIT_AUTH_REASON_CHARS + 1),
+            timeout_ms: 120_000,
+            expect_text: None
+        }
+        .check_required_text()
+        .is_err()
+    );
+    assert!(
+        Request::WaitAuth { reason: "OK".into(), timeout_ms: 120_000, expect_text: Some("  ".into()) }
+            .check_required_text()
+            .is_err()
+    );
 }
 
 #[test]
@@ -1403,7 +1443,7 @@ fn all_request_variants_round_trip_through_envelope_with_all_meta_fields() {
     };
 
     let cases = all_request_variant_samples();
-    assert_eq!(cases.len(), 55);
+    assert_eq!(cases.len(), 56);
 
     for req in cases {
         let env = RequestEnvelope::new(req.clone(), full_meta.clone());

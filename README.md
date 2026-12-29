@@ -39,12 +39,12 @@ https://github.com/user-attachments/assets/c30c1eff-f016-4837-b8bc-9b90bc41b01a
 ## Highlights
 
 <p align="center">
-  <img src="docs/images/features.svg" alt="Device control (core): native on iOS 27+, USB &amp; Wi-Fi control, 18 MCP tools &amp; batch, multi-device &amp; parallel, human in control, runs unattended. Access: on this machine, remotely. Control page (optional): 60 fps control page" width="900">
+  <img src="docs/images/features.svg" alt="Device control (core): native on iOS 27+, USB &amp; Wi-Fi control, 19 MCP tools &amp; batch, multi-device &amp; parallel, human in control, runs unattended. Access: on this machine, remotely. Control page (optional): 60 fps control page" width="900">
 </p>
 
 - **Nothing to install on the phone (iOS 27+).** The phone is controlled natively: its accessibility service reads the screen, HID sends touches and keys, and CoreDevice launches apps. It is ready in seconds. iOS 17–26 uses WebDriverAgent, which is signed with a free Apple ID and re-signed automatically before it expires.
 - **USB or Wi-Fi.** Run `wifi on` once over USB, then unplug. The same MCP session continues over Wi-Fi within seconds.
-- **Built for agents.** There are 18 MCP tools. Elements can be tapped by their text, and typed text is read back to check it. Any action can return the settled screen. `iphone_batch` runs up to 20 steps in one call.
+- **Built for agents.** There are 19 MCP tools. Elements can be tapped by their text, and typed text is read back to check it. Any action can return the settled screen. `iphone_batch` runs up to 20 steps in one call.
 - **A person stays in charge.** You can pause, take over or redirect a running task. The agent has to wait for your approval before it pays, deletes or sends anything, and it can't approve its own task.
 - **Runs unattended.** It recovers from replugs, reboots, lost connections and USB/Wi-Fi handoffs. It can send Telegram or Bark alerts and run a health check on every layer (`doctor`).
 - **Scales out.** Switch between devices, or give each device its own named instance so several agents work at the same time.
@@ -132,7 +132,7 @@ The guide walks you through pairing, Developer Mode, the background service and 
 
 | Group | Tools |
 | --- | --- |
-| Look | `iphone_status` · `iphone_screenshot` (with region zoom) · `iphone_list_elements` · `iphone_wait_for` |
+| Look | `iphone_status` · `iphone_screenshot` (with region zoom) · `iphone_list_elements` · `iphone_wait_for` · `iphone_wait_auth` |
 | Act | `iphone_tap` · `iphone_tap_element` · `iphone_swipe` · `iphone_long_press` · `iphone_type_text` · `iphone_press_button` |
 | Apps | `iphone_list_apps` · `iphone_launch_app` · `iphone_terminate_app` · `iphone_open_url` |
 | Flow | `iphone_batch` (up to 20 steps) · `iphone_scroll_collect` |

@@ -42,7 +42,7 @@ pub const MAX_WEB_EVAL_MS: u64 = 60_000;
 pub(crate) mod conn;
 pub(crate) use conn::ConnectionState;
 mod dispatch;
-pub(crate) use dispatch::admit as dispatch_admit;
+pub(crate) use dispatch::{acquire_inner, admit as dispatch_admit, response_device_pub};
 pub(crate) mod locks;
 mod persist;
 pub(crate) use persist::backup_corrupt_file;

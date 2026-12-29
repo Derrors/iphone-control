@@ -304,8 +304,14 @@ impl Drop for ShutdownGuard {
 }
 
 pub(crate) fn test_daemon(_tag: &str) -> TestDaemon {
+    test_daemon_with(_tag, |_| {})
+}
+
+pub(crate) fn test_daemon_with(_tag: &str, f: impl FnOnce(&mut Config)) -> TestDaemon {
     let dir = tempfile::Builder::new().prefix("ic-").tempdir_in(ictl_fs::tmp_root()).unwrap();
-    let daemon = Daemon::new(Config::for_test(dir.path()));
+    let mut cfg = Config::for_test(dir.path());
+    f(&mut cfg);
+    let daemon = Daemon::new(cfg);
     TestDaemon { daemon, dir }
 }
 
@@ -992,19 +998,23 @@ async fn a_scoped_action_is_checked_again_with_the_lock_held() {
     let tap = Request::Tap { x: 1.0, y: 1.0, count: 1 };
     let mut g = d.inner.lock().await;
     let actor = ictl_tasks::TaskPermit::test_actor(scoped.clone());
-    let r = d.scope_recheck(&mut g, &tap, &actor).await;
+    let mut probe = crate::tools::env_guard::LockProbeCache::default();
+    let r = d.scope_recheck(&mut g, &tap, &actor, &mut probe).await;
     assert!(
         matches!(&r, Err(Response::Error { message, .. }) if message.contains("看不出前台") || message.contains("Can't tell")),
         "{r:?}"
     );
     let home = Request::PressButton { button: "home".into() };
-    assert!(d.scope_recheck(&mut g, &home, &actor).await.is_ok(), "the way back is never held");
+    assert!(d.scope_recheck(&mut g, &home, &actor, &mut probe).await.is_ok(), "the way back is never held");
     let eval = Request::WebEval { target: String::new(), expression: "1".into(), timeout_ms: 1000 };
-    assert!(d.scope_recheck(&mut g, &eval, &actor).await.is_ok(), "the page's app is checked in the Web lane");
-    assert!(d.scope_recheck(&mut g, &tap, &ictl_tasks::TaskPermit::test_free()).await.is_ok());
+    assert!(
+        d.scope_recheck(&mut g, &eval, &actor, &mut probe).await.is_ok(),
+        "the page's app is checked in the Web lane"
+    );
+    assert!(d.scope_recheck(&mut g, &tap, &ictl_tasks::TaskPermit::test_free(), &mut probe).await.is_ok());
     scoped.end(ictl_tasks::End::Cancelled, "");
     let (open, _) = d.tasks.open("y", "test", Some("phone"), Vec::new(), None).unwrap();
-    let r = d.scope_recheck(&mut g, &tap, &ictl_tasks::TaskPermit::test_actor(open)).await;
+    let r = d.scope_recheck(&mut g, &tap, &ictl_tasks::TaskPermit::test_actor(open), &mut probe).await;
     assert!(r.is_ok(), "no scope: nothing to look up");
     drop(g);
 }

@@ -28,7 +28,7 @@ features:
     details: Enable once over USB, then unplug. Linux discovers Wi-Fi phones itself, without needing network-capable usbmuxd.
   - icon: 🤖
     title: Built for AI agents
-    details: 18 MCP tools (+ 6 dev) with 20-step batching, scroll-collect and post-action screen readback.
+    details: 19 MCP tools (+ 6 dev) with 20-step batching, scroll-collect and post-action screen readback.
   - icon: 📱
     title: Multi-device & parallel
     details: Switch USB/Wi-Fi devices on the fly, or run isolated instances for parallel agents.

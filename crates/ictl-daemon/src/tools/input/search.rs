@@ -194,6 +194,8 @@ pub(crate) struct TapTarget<'a> {
     /// Privacy guard context (`1A`): enforces post-unlock foreground protection and runs element matching/output
     /// against `Tree::redacted_for_output()` when `privacy.active`, while `sensitive_guard` still inspects the raw tree.
     pub privacy: PrivacyCtx<'a>,
+    /// Whether `call_guard` (Condition B) and `banner_guard` apply to this caller (`!env_guard_exempt`).
+    pub env_guard_active: bool,
 }
 
 /// Outcome of [`Daemon::tap_element`]: either finished normally or paused to ask human confirmation before tapping.
@@ -500,7 +502,7 @@ impl Daemon {
         mut timing: Option<&mut TapTiming>,
     ) -> crate::error::Result<TapResult> {
         let obs_guard = ObserveGuard::new(timing.as_deref_mut().map(|t| &mut t.observe));
-        let TapTarget { text, index, max_age, scroll, selector, sensitive_guard, privacy } = target;
+        let TapTarget { text, index, max_age, scroll, selector, sensitive_guard, privacy, env_guard_active } = target;
         let privacy_active = privacy.active;
         self.ensure_unlocked(g).await.map_err(Error::preflight)?;
         Box::pin(self.check_foreground_after_unlock(g, privacy.active, privacy.approved_task)).await?;
@@ -514,7 +516,7 @@ impl Daemon {
         } else {
             None
         };
-        let by_known = known.is_some();
+        let mut by_known = known.is_some();
         let (mut tree, mut from_cache) = match known {
             Some(tree) => (tree, false),
             None => self.tree_with_source(g, max_age).await.map_err(Error::preflight)?,
@@ -648,184 +650,218 @@ impl Daemon {
         if !by_known {
             g.cache.before_action = Some(std::mem::take(&mut g.cache.seen));
         }
-        let view_tree = view_of(&tree, privacy_active);
-        let matches = view_tree.find_matching(sel);
-        if matches.is_empty() {
-            let limited = self.snapshot_note(g, &tree);
-            let hint = if view_tree.scope_unsure(sel, false) {
-                ictl_l10n::tr!(
-                    ";同一行有匹配的元素,但分不清它属不属于指定的容器,没有点击;请改用 id 或 within_kind 限定,或截图后按坐标点",
-                    "; a matching element is on the same line, but whether it belongs to that container is unclear, so nothing was tapped: narrow it with id or within_kind, or tap by coordinates from a screenshot"
-                )
-                .to_owned()
-            } else if scroll.is_some() {
-                String::new()
-            } else {
-                ictl_l10n::tr!(
-                    ";可能在屏幕外,可带 scroll 边滑边找",
-                    "; it may be off screen: pass scroll to look further"
-                )
-                .to_owned()
-            };
-            return Ok(TapResult::Done((
-                if selector.is_empty() {
-                    ictl_l10n::trf!(
-                        "没找到包含 \"{text}\" 的元素{searched},先用 iphone_list_elements 或截图看看屏幕{limited}{hint}",
-                        "Not found: no element contains \"{text}\"{searched}; look at the screen with iphone_list_elements or a screenshot first{limited}{hint}",
+        let mut allow_banner_dismiss = true;
+        loop {
+            let view_tree = view_of(&tree, privacy_active);
+            let matches = view_tree.find_matching(sel);
+            if matches.is_empty() {
+                let limited = self.snapshot_note(g, &tree);
+                let hint = if view_tree.scope_unsure(sel, false) {
+                    ictl_l10n::tr!(
+                        ";同一行有匹配的元素,但分不清它属不属于指定的容器,没有点击;请改用 id 或 within_kind 限定,或截图后按坐标点",
+                        "; a matching element is on the same line, but whether it belongs to that container is unclear, so nothing was tapped: narrow it with id or within_kind, or tap by coordinates from a screenshot"
                     )
+                    .to_owned()
+                } else if scroll.is_some() {
+                    String::new()
                 } else {
-                    ictl_l10n::trf!(
-                        "没找到匹配 {target_desc} 的元素{searched},先用 iphone_list_elements 或截图看看屏幕{limited}{hint}",
-                        "Not found: no element matches {target_desc}{searched}; look at the screen with iphone_list_elements or a screenshot first{limited}{hint}",
+                    ictl_l10n::tr!(
+                        ";可能在屏幕外,可带 scroll 边滑边找",
+                        "; it may be off screen: pass scroll to look further"
                     )
-                },
-                true,
-            )));
-        }
-        if index >= matches.len() {
-            let list: Vec<_> = matches.iter().map(|e| e.describe()).collect();
-            return Ok(TapResult::Done((
-                ictl_l10n::trf!(
-                    "只匹配到 {} 个:\n{}",
-                    "Only matched {} (index out of range):\n{}",
-                    matches.len(),
-                    list.join("\n")
-                ),
-                true,
-            )));
-        }
-        let e = matches[index];
-        // Map back to the unredacted raw element at the same index so `sensitive_guard` and `ref_of` always inspect
-        // the real underlying UI element, while all user/agent-visible output (`describe`, `Moved`/`Covered` blocker
-        // names) comes strictly from `view_tree`.
-        let raw_e = view_tree
-            .elements
-            .iter()
-            .position(|x| std::ptr::eq(x, e))
-            .and_then(|idx| tree.elements.get(idx))
-            .unwrap_or(e);
-        let scope = view_tree.matched_scope(sel, e);
-        if sel.has_scope() && scope.is_none() {
-            return Ok(TapResult::Done((
-                ictl_l10n::tr!("无法复核目标容器，没有点击", "Could not recheck the scope, not tapped").to_owned(),
-                true,
-            )));
-        }
-        let partial_only = scroll.is_some()
-            && sel.mode == elements::MatchMode::Auto
-            && !text.is_empty()
-            && e.label != text
-            && e.name != text;
-        // 中心被悬浮栏、键盘、浮层之类盖住时，点上去会落在盖着的东西上
-        let ((x, y), moved) = match view_tree.tap_point(e) {
-            TapPoint::Center(p) => (p, String::new()),
-            TapPoint::Moved { at, by } => (
-                at,
-                ictl_l10n::trf!(
-                    ";它的中心被「{by}」盖住,改点没被盖住的 ({},{})",
-                    "; its center is covered by “{by}”, tapped an uncovered part at ({},{}) instead",
-                    fmt_g(at.0),
-                    fmt_g(at.1)
-                ),
-            ),
-            TapPoint::Covered { by } => {
+                    .to_owned()
+                };
+                return Ok(TapResult::Done((
+                    if selector.is_empty() {
+                        ictl_l10n::trf!(
+                            "没找到包含 \"{text}\" 的元素{searched},先用 iphone_list_elements 或截图看看屏幕{limited}{hint}",
+                            "Not found: no element contains \"{text}\"{searched}; look at the screen with iphone_list_elements or a screenshot first{limited}{hint}",
+                        )
+                    } else {
+                        ictl_l10n::trf!(
+                            "没找到匹配 {target_desc} 的元素{searched},先用 iphone_list_elements 或截图看看屏幕{limited}{hint}",
+                            "Not found: no element matches {target_desc}{searched}; look at the screen with iphone_list_elements or a screenshot first{limited}{hint}",
+                        )
+                    },
+                    true,
+                )));
+            }
+            if index >= matches.len() {
+                let list: Vec<_> = matches.iter().map(|e| e.describe()).collect();
                 return Ok(TapResult::Done((
                     ictl_l10n::trf!(
-                        "被挡住:{} 整个被「{by}」盖住,没有点;先滑动让它露出来,或截图后按坐标点",
-                        "Covered: {} is completely covered by “{by}”, not tapped; scroll to reveal it first, or tap by coordinates from a screenshot",
-                        e.describe()
+                        "只匹配到 {} 个:\n{}",
+                        "Only matched {} (index out of range):\n{}",
+                        matches.len(),
+                        list.join("\n")
                     ),
                     true,
                 )));
             }
-        };
-        // paused, taken over or left while the tree was read or the list moved: nothing is tapped
-        if !may_continue() {
-            return Err(Error::preflight(stopped_searching(scrolled + back)));
-        }
-        let (drift, measured_rot) = self.check_tap_target_context(g, &tree, from_cache, verify_foreground, x, y).await;
-        if let Some(drift) = drift {
-            g.cache.elements = None;
-            return Ok(TapResult::Done((drift, true)));
-        }
-        let permit = match sensitive_guard {
-            TapSensitive::Exempt(permit) => permit,
-            TapSensitive::Check { pending, approved } => {
-                match tap_element_sensitive_ask(&tree, raw_e, x, y, &target_desc, scope.as_ref()) {
-                    None if approved.is_some() && sel.has_scope() => {
-                        return Ok(TapResult::Done((
-                            ictl_l10n::tr!(
-                                "确认期间目标已变化，没有点击",
-                                "Target changed during confirmation, not tapped"
-                            )
-                            .to_owned(),
-                            true,
-                        )));
-                    }
-                    None => pending.allow_clean(),
-                    Some(ask) => match approved.and_then(|a| a.verify(&ask.fingerprint).ok()) {
-                        Some(permit) => permit,
-                        None => return Ok(TapResult::Ask(ask)),
-                    },
+            let e = matches[index];
+            // Map back to the unredacted raw element at the same index so `sensitive_guard` and `ref_of` always inspect
+            // the real underlying UI element, while all user/agent-visible output (`describe`, `Moved`/`Covered` blocker
+            // names) comes strictly from `view_tree`.
+            let raw_e = view_tree
+                .elements
+                .iter()
+                .position(|x| std::ptr::eq(x, e))
+                .and_then(|idx| tree.elements.get(idx))
+                .unwrap_or(e);
+            let scope = view_tree.matched_scope(sel, e);
+            if sel.has_scope() && scope.is_none() {
+                return Ok(TapResult::Done((
+                    ictl_l10n::tr!("无法复核目标容器，没有点击", "Could not recheck the scope, not tapped").to_owned(),
+                    true,
+                )));
+            }
+            let partial_only = scroll.is_some()
+                && sel.mode == elements::MatchMode::Auto
+                && !text.is_empty()
+                && e.label != text
+                && e.name != text;
+            // 中心被悬浮栏、键盘、浮层之类盖住时，点上去会落在盖着的东西上
+            let ((x, y), moved) = match view_tree.tap_point(e) {
+                TapPoint::Center(p) => (p, String::new()),
+                TapPoint::Moved { at, by } => (
+                    at,
+                    ictl_l10n::trf!(
+                        ";它的中心被「{by}」盖住,改点没被盖住的 ({},{})",
+                        "; its center is covered by “{by}”, tapped an uncovered part at ({},{}) instead",
+                        fmt_g(at.0),
+                        fmt_g(at.1)
+                    ),
+                ),
+                TapPoint::Covered { by } => {
+                    return Ok(TapResult::Done((
+                        ictl_l10n::trf!(
+                            "被挡住:{} 整个被「{by}」盖住,没有点;先滑动让它露出来,或截图后按坐标点",
+                            "Covered: {} is completely covered by “{by}”, not tapped; scroll to reveal it first, or tap by coordinates from a screenshot",
+                            e.describe()
+                        ),
+                        true,
+                    )));
+                }
+            };
+            // paused, taken over or left while the tree was read or the list moved: nothing is tapped
+            if !may_continue() {
+                return Err(Error::preflight(stopped_searching(scrolled + back)));
+            }
+            let (drift, measured_rot) =
+                self.check_tap_target_context(g, &tree, from_cache, verify_foreground, x, y).await;
+            if let Some(drift) = drift {
+                g.cache.elements = None;
+                return Ok(TapResult::Done((drift, true)));
+            }
+            // Real-device environment guards (`1E`): Condition B incoming-call banner + top notification banner guard
+            // strictly BEFORE `sensitive_guard` and tapping. On `Dismissed`, re-read once and re-resolve target.
+            match Box::pin(self.check_tap_element_guards(
+                g,
+                &tree,
+                x,
+                y,
+                from_cache || by_known,
+                env_guard_active,
+                privacy.approved_task,
+                allow_banner_dismiss,
+            ))
+            .await?
+            {
+                crate::tools::env_guard::TapElementGuardOutcome::Clean => {}
+                crate::tools::env_guard::TapElementGuardOutcome::Dismissed => {
+                    allow_banner_dismiss = false;
+                    by_known = false;
+                    from_cache = false;
+                    verify_foreground = false;
+                    tree = self.tree(g, Duration::ZERO).await.map_err(Error::preflight)?;
+                    g.cache.before_action = Some(std::mem::take(&mut g.cache.seen));
+                    continue;
                 }
             }
-        };
-        obs_guard.finish();
-        let t_disp = Instant::now();
-        let tap_res = self.tap_at_with_rotation(g, x, y, measured_rot, permit).await;
-        if let Some(t) = timing {
-            t.dispatch = t.dispatch.saturating_add(t_disp.elapsed());
-        }
-        tap_res?;
-        g.cache.last_tap = Some((x, y));
-        // `IPHONE_CONTROL_TYPE_KEYS`: typing that follows asks this field alone whether it is being edited yet.
-        // Password fields (`SecureTextField`) are skipped here so typing doesn't spin for `EDITING_WAIT` before
-        // falling back to paste.
-        if self.cfg.type_keys.is_some()
-            && matches!(self.route(g), Route::Native)
-            && ictl_ax::node::is_readable_text_input(&raw_e.kind)
-            && let Some(k) = g.cache.read.as_ref().and_then(|r| ref_of(&tree, raw_e, &r.refs))
-        {
-            g.cache.typing_into = Some((Instant::now(), k.object));
-        }
-        let mut note = if matches.len() > 1 {
-            ictl_l10n::trf!("(共匹配 {} 个,点的是第 {index} 个)", " ({} matches, tapped number {index})", matches.len())
-        } else {
-            String::new()
-        };
-        if let Some(scope) = scope.filter(|s| s.partial) {
-            let title = scope.description;
-            note.push_str(&ictl_l10n::trf!("（容器为部分匹配「{title}」）", " (partial scope match “{title}”)"));
-        }
-        let found = match (scrolled, partial_only) {
-            (0, false) => String::new(),
-            (0, true) => {
-                ictl_l10n::tr!("(没有文字完全相同的,点的是包含它的)", " (no exact match, tapped one that contains it)")
-                    .to_owned()
+            let permit = match sensitive_guard {
+                TapSensitive::Exempt(permit) => permit,
+                TapSensitive::Check { pending, approved } => {
+                    match tap_element_sensitive_ask(&tree, raw_e, x, y, &target_desc, scope.as_ref()) {
+                        None if approved.is_some() && sel.has_scope() => {
+                            return Ok(TapResult::Done((
+                                ictl_l10n::tr!(
+                                    "确认期间目标已变化，没有点击",
+                                    "Target changed during confirmation, not tapped"
+                                )
+                                .to_owned(),
+                                true,
+                            )));
+                        }
+                        None => pending.allow_clean(),
+                        Some(ask) => match approved.and_then(|a| a.verify(&ask.fingerprint).ok()) {
+                            Some(permit) => permit,
+                            None => return Ok(TapResult::Ask(ask)),
+                        },
+                    }
+                }
+            };
+            obs_guard.finish();
+            let t_disp = Instant::now();
+            let tap_res = self.tap_at_with_rotation(g, x, y, measured_rot, permit).await;
+            if let Some(t) = timing {
+                t.dispatch = t.dispatch.saturating_add(t_disp.elapsed());
             }
-            (_, true) => ictl_l10n::trf!(
-                "{searched}(没有文字完全相同的,点的是包含它的)",
-                "{searched} (no exact match, tapped one that contains it)"
-            ),
-            (n, false) => ictl_l10n::trf!("(滑了 {n} 次后找到)", " (found after {n} scrolls)"),
-        };
-        // a caller can tell this path from a read when something goes wrong
-        let by_read = if by_known {
-            ictl_l10n::tr!(
-                "(按上次读到的界面:目标和点击处最上层的元素已核对,没有重读屏幕)",
-                " (by the last read: the target and the element on top at the tap point checked, the screen not read again)"
-            )
-        } else {
-            ""
-        };
-        Ok(TapResult::Done((
-            ictl_l10n::trf!(
-                "已点击 {}{found}{note}{moved}{by_read}",
-                "Tapped {}{found}{note}{moved}{by_read}",
-                e.describe()
-            ),
-            false,
-        )))
+            tap_res?;
+            g.cache.last_tap = Some((x, y));
+            // `IPHONE_CONTROL_TYPE_KEYS`: typing that follows asks this field alone whether it is being edited yet.
+            // Password fields (`SecureTextField`) are skipped here so typing doesn't spin for `EDITING_WAIT` before
+            // falling back to paste.
+            if self.cfg.type_keys.is_some()
+                && matches!(self.route(g), Route::Native)
+                && ictl_ax::node::is_readable_text_input(&raw_e.kind)
+                && let Some(k) = g.cache.read.as_ref().and_then(|r| ref_of(&tree, raw_e, &r.refs))
+            {
+                g.cache.typing_into = Some((Instant::now(), k.object));
+            }
+            let mut note = if matches.len() > 1 {
+                ictl_l10n::trf!(
+                    "(共匹配 {} 个,点的是第 {index} 个)",
+                    " ({} matches, tapped number {index})",
+                    matches.len()
+                )
+            } else {
+                String::new()
+            };
+            if let Some(scope) = scope.filter(|s| s.partial) {
+                let title = scope.description;
+                note.push_str(&ictl_l10n::trf!("（容器为部分匹配「{title}」）", " (partial scope match “{title}”)"));
+            }
+            let found = match (scrolled, partial_only) {
+                (0, false) => String::new(),
+                (0, true) => ictl_l10n::tr!(
+                    "(没有文字完全相同的,点的是包含它的)",
+                    " (no exact match, tapped one that contains it)"
+                )
+                .to_owned(),
+                (_, true) => ictl_l10n::trf!(
+                    "{searched}(没有文字完全相同的,点的是包含它的)",
+                    "{searched} (no exact match, tapped one that contains it)"
+                ),
+                (n, false) => ictl_l10n::trf!("(滑了 {n} 次后找到)", " (found after {n} scrolls)"),
+            };
+            // a caller can tell this path from a read when something goes wrong
+            let by_read = if by_known {
+                ictl_l10n::tr!(
+                    "(按上次读到的界面:目标和点击处最上层的元素已核对,没有重读屏幕)",
+                    " (by the last read: the target and the element on top at the tap point checked, the screen not read again)"
+                )
+            } else {
+                ""
+            };
+            return Ok(TapResult::Done((
+                ictl_l10n::trf!(
+                    "已点击 {}{found}{note}{moved}{by_read}",
+                    "Tapped {}{found}{note}{moved}{by_read}",
+                    e.describe()
+                ),
+                false,
+            )));
+        }
     }
 
     /// `IPHONE_CONTROL_TAP_KNOWN`, under native control: the last read's tree when the tap's target is in it and

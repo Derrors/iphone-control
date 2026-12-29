@@ -273,7 +273,7 @@ fn active_protected_names(g: &Inner, policy: &PrivacyPolicy, approved_task: Opti
     names
 }
 
-fn contains_rect(outer: Rect, inner: Rect) -> bool {
+pub(super) fn contains_rect(outer: Rect, inner: Rect) -> bool {
     const TOL: f64 = 2.0;
     outer.x <= inner.x + TOL
         && outer.y <= inner.y + TOL
@@ -553,7 +553,7 @@ pub(crate) fn detect_privacy_masks_from_tree(
 
 /// Classifies one raw native AX element for password/OTP input gating (`1A` §3.5), explicitly including
 /// `SecureTextField` and `#503` cross-process sheet active editing fields.
-fn classify_ax_secret_input(e: &ictl_ax::Element) -> Option<SecretFieldKind> {
+pub(super) fn classify_ax_secret_input(e: &ictl_ax::Element) -> Option<SecretFieldKind> {
     let kind = ictl_ax::node::kind(e);
     if !e.focused || !e.enabled || !ictl_ax::node::is_text_input(kind) {
         return None;
@@ -1684,6 +1684,7 @@ mod tests {
                         selector: &empty_sel,
                         sensitive_guard: crate::tools::TapSensitive::Exempt(ictl_tasks::SensitivePermit::test_permit()),
                         privacy: pctx,
+                        env_guard_active: false,
                     };
                     assert_preflight_err(d.tap_element(&mut g, target, &mut || true, None).await, "tap_element");
                     arm_unlocked(&mut g);

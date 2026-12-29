@@ -335,6 +335,14 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "ElementSelector::is_empty")]
         selector: ElementSelector,
     },
+    /// Pause automation and notify a human to complete an interactive authentication step (Face ID, Touch ID, 2FA,
+    /// login, CAPTCHA) directly on the phone, polling without holding the device lock until auth finishes or times out
+    WaitAuth {
+        reason: String,
+        timeout_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect_text: Option<String>,
+    },
     /// 运维：守护进程和设备的状态快照（JSON 文本）
     Daemon,
     /// 运维：逐层诊断，返回多行文字
@@ -555,13 +563,26 @@ impl TaskStepGo {
     }
 }
 
+/// Maximum character length of [`Request::WaitAuth::reason`].
+pub const MAX_WAIT_AUTH_REASON_CHARS: usize = 200;
+/// Minimum allowed [`Request::WaitAuth::timeout_ms`] (10 seconds).
+pub const MIN_WAIT_AUTH_TIMEOUT_MS: u64 = 10_000;
+/// Maximum allowed [`Request::WaitAuth::timeout_ms`] (10 minutes).
+pub const MAX_WAIT_AUTH_TIMEOUT_MS: u64 = 600_000;
+/// Default [`Request::WaitAuth::timeout_ms`] (2 minutes).
+pub const DEFAULT_WAIT_AUTH_TIMEOUT_MS: u64 = 120_000;
+
 impl Request {
-    /// Leave time for the daemon to finish a wireless upload (20 min) or re-sign (30 min)
-    /// and deliver its result. Other requests keep the calling client's usual deadline.
+    /// Leave time for the daemon to finish a wireless upload (20 min), re-sign (30 min), or human-in-the-loop
+    /// authentication wait (`timeout_ms + 30 s`) and deliver its result. Other requests keep the calling client's
+    /// usual deadline.
     pub fn client_timeout(&self, usual: std::time::Duration) -> std::time::Duration {
         match self {
             Self::InstallApp { .. } => std::time::Duration::from_secs(21 * 60),
             Self::Resign { .. } => std::time::Duration::from_secs(31 * 60),
+            Self::WaitAuth { timeout_ms, .. } => {
+                std::time::Duration::from_millis(*timeout_ms).saturating_add(std::time::Duration::from_secs(30))
+            }
             _ => usual,
         }
     }
@@ -607,6 +628,22 @@ impl Request {
                 ictl_l10n::tr!("text 不能为空(或指定 kind / id)", "text can't be empty (unless kind or id is given)")
                     .into(),
             ),
+            Self::WaitAuth { reason, expect_text, .. } => {
+                let trimmed = reason.trim();
+                if trimmed.is_empty() {
+                    return Err(ictl_l10n::tr!("reason 不能为空", "reason can't be empty").into());
+                }
+                if trimmed.chars().count() > MAX_WAIT_AUTH_REASON_CHARS {
+                    return Err(ictl_l10n::trf!(
+                        "reason 最多 {MAX_WAIT_AUTH_REASON_CHARS} 个字符",
+                        "reason must be at most {MAX_WAIT_AUTH_REASON_CHARS} characters"
+                    ));
+                }
+                if expect_text.as_deref().is_some_and(|t| t.trim().is_empty()) {
+                    return Err(ictl_l10n::tr!("expect_text 不能为空", "expect_text can't be empty").into());
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -648,6 +685,7 @@ impl Request {
             | Self::ForegroundApp { .. }
             | Self::WaitFor { .. }
             | Self::WaitForDisappearance { .. }
+            | Self::WaitAuth { .. }
             | Self::Daemon
             | Self::Doctor
             | Self::Resign { .. }

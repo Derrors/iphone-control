@@ -1,5 +1,6 @@
 //! 各工具请求的实现：优先 WDA，WDA 连不上时坐标类操作退到 HID。调用方持有设备锁。
 
+pub(crate) mod env_guard;
 pub(crate) mod feed_settle;
 mod input;
 mod keys;

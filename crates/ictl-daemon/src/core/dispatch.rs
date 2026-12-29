@@ -342,10 +342,15 @@ impl Daemon {
                             let mut inner = inner_res?;
                             check_screen_gen(&inner, expected_screen_gen)?;
                             let t_obs = Instant::now();
-                            let check_res = self.check_expected_app(&mut inner, expected).await;
-                            let resolved = match check_res {
-                                Ok(()) => Ok(Box::pin(self.resolve_url_bundle_best_effort(&mut inner, g.url())).await),
+                            let call_res = self.check_call_guard_in_complete_gate(&mut inner, g.task(), None).await;
+                            let resolved = match call_res {
                                 Err(r) => Err(r),
+                                Ok(()) => match self.check_expected_app(&mut inner, expected, None).await {
+                                    Ok(()) => {
+                                        Ok(Box::pin(self.resolve_url_bundle_best_effort(&mut inner, g.url())).await)
+                                    }
+                                    Err(r) => Err(r),
+                                },
                             };
                             timing.observe = timing.observe.saturating_add(t_obs.elapsed());
                             resolved?
@@ -362,9 +367,13 @@ impl Daemon {
                             let mut inner = inner_res?;
                             check_screen_gen(&inner, expected_screen_gen)?;
                             let t_obs = Instant::now();
-                            let resolved = match self.check_expected_app(&mut inner, expected).await {
-                                Ok(()) => self.resolve_app(&mut inner, g.app()).await.map_err(Response::error),
+                            let call_res = self.check_call_guard_in_complete_gate(&mut inner, g.task(), None).await;
+                            let resolved = match call_res {
                                 Err(r) => Err(r),
+                                Ok(()) => match self.check_expected_app(&mut inner, expected, None).await {
+                                    Ok(()) => self.resolve_app(&mut inner, g.app()).await.map_err(Response::error),
+                                    Err(r) => Err(r),
+                                },
                             };
                             timing.observe = timing.observe.saturating_add(t_obs.elapsed());
                             resolved?
@@ -382,6 +391,13 @@ impl Daemon {
                             check_screen_gen(&inner, expected_screen_gen)?;
                             let t_obs = Instant::now();
                             let front_res = self.front_app(&mut inner).await;
+                            let front_res = match front_res {
+                                Ok(front) => self
+                                    .check_call_guard_in_complete_gate(&mut inner, g.task(), Some(&front))
+                                    .await
+                                    .map(|()| front),
+                                Err(r) => Err(r),
+                            };
                             timing.observe = timing.observe.saturating_add(t_obs.elapsed());
                             front_res?
                         };
@@ -525,6 +541,7 @@ impl Daemon {
         check: &ictl_tasks::PrivacyCheck,
         pending: &ictl_tasks::PendingPrivacy<'_>,
         req: &Request,
+        probe: &mut crate::tools::env_guard::LockProbeCache,
     ) -> PrivacyGateOutcome {
         let map_decision = |decision: ictl_tasks::PrivacyDecision,
                             action_zh: &'static str,
@@ -549,7 +566,10 @@ impl Daemon {
                 map_decision(pending.check_bundle(&bid), "打开链接", "Open link", true)
             }
             ictl_tasks::PrivacyCheck::Foreground => {
-                let fg = Box::pin(self.front_app_for_privacy(g)).await;
+                let fg = match probe.foreground_live.as_ref() {
+                    Some(cached) => cached.clone(),
+                    None => Box::pin(self.front_app_for_privacy(g)).await,
+                };
                 if fg.is_empty() {
                     return PrivacyGateOutcome::Clean;
                 }
@@ -606,14 +626,27 @@ impl Daemon {
     }
 
     /// Refuses a request whose [`CallCtx::expect_app`] isn't the app in front; nothing is read without one
-    async fn check_expected_app(&self, g: &mut Inner, expected: Option<&str>) -> Result<(), Response> {
+    async fn check_expected_app(
+        &self,
+        g: &mut Inner,
+        expected: Option<&str>,
+        probe: Option<&mut crate::tools::env_guard::LockProbeCache>,
+    ) -> Result<(), Response> {
         let Some(expected) = expected else { return Ok(()) };
-        let current = self.foreground_app_now(g).await.map_err(|e| {
-            Response::error(ictl_l10n::trf!(
-                "检查前台 App 失败({e}),操作未执行",
-                "Failed to check foreground app ({e}); action not sent"
-            ))
-        })?;
+        let current = if let Some(fg) = probe.as_deref().and_then(|p| p.foreground_live.as_ref()) {
+            fg.clone()
+        } else {
+            let fg = self.foreground_app_now(g).await.map_err(|e| {
+                Response::error(ictl_l10n::trf!(
+                    "检查前台 App 失败({e}),操作未执行",
+                    "Failed to check foreground app ({e}); action not sent"
+                ))
+            })?;
+            if let Some(p) = probe {
+                p.foreground_live = Some(fg.clone());
+            }
+            fg
+        };
         same_app(&current, expected)
     }
 
@@ -627,13 +660,48 @@ impl Daemon {
         g: &mut Inner,
         req: &Request,
         permit: &ictl_tasks::TaskPermit,
+        probe: &mut crate::tools::env_guard::LockProbeCache,
     ) -> Result<(), Response> {
         let Some(t) = permit.actor() else { return Ok(()) };
         if !t.scoped() || !matches!(ictl_tasks::scope_check(req), Some(ictl_tasks::Check::Foreground)) {
             return Ok(());
         }
-        let app = self.front_app(g).await?;
+        let app = if let Some(fg) = probe.foreground_live.as_ref() {
+            fg.clone()
+        } else {
+            let fg = self.front_app(g).await?;
+            if !fg.is_empty() {
+                probe.foreground_live = Some(fg.clone());
+            }
+            fg
+        };
         recheck_front(t, &app, permit.unknown_foreground_approved())
+    }
+
+    /// Shared lock-held preflight checks used on every short lock probe inside `Lane::WaitAuth`.
+    pub(crate) fn preflight_wait_auth_lock(
+        &self,
+        g: &Inner,
+        req: &Request,
+        queued_at: Instant,
+        received_gen: u64,
+        ctx: &CallCtx,
+        check_gen: bool,
+    ) -> Result<(), Response> {
+        if let Err(r) = admit(req, queued_at, ctx, g.conn.device().map(|d| d.udid.as_str())) {
+            return Err(r.with_failure(Delivery::NotSent, FailureStage::Preflight));
+        }
+        self.check_attachment(req, g, received_gen, ctx.expect_endpoint.as_deref())?;
+        if let Err(e) = self.gate.check_open() {
+            return Err(Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight));
+        }
+        if let Err(e) = self.route_valid(g) {
+            return Err(Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight));
+        }
+        if check_gen {
+            check_screen_gen(g, ctx.expect_screen_gen)?;
+        }
+        Ok(())
     }
 }
 
@@ -1313,6 +1381,24 @@ impl Daemon {
                 }
                 _ => unreachable!("lane"),
             },
+            Lane::WaitAuth => {
+                let Request::WaitAuth { ref reason, timeout_ms, ref expect_text } = req else { unreachable!("lane") };
+                return self
+                    .run_wait_auth(
+                        &req,
+                        reason,
+                        Duration::from_millis(timeout_ms),
+                        crate::tools::env_guard::WAIT_AUTH_POLL_INTERVAL,
+                        expect_text.as_deref(),
+                        queued_at,
+                        received_gen,
+                        &mut ctx,
+                        admission,
+                        privacy_exempt_caller,
+                        timing,
+                    )
+                    .await;
+            }
             Lane::Device => {}
         }
 
@@ -1373,8 +1459,15 @@ impl Daemon {
             if let Err(r) = check_screen_gen(g, ctx.expect_screen_gen) {
                 return r;
             }
+            let mut probe = crate::tools::env_guard::LockProbeCache::default();
+            let t_call = Instant::now();
+            let call_res = self.check_call_guard_in_lock(g, &req, admission, ctx.watched, background, &mut probe).await;
+            timing.observe = timing.observe.saturating_add(t_call.elapsed());
+            if let Err(r) = call_res {
+                return r;
+            }
             let t_scope = Instant::now();
-            let scope_res = self.scope_recheck(g, &req, admission).await;
+            let scope_res = self.scope_recheck(g, &req, admission, &mut probe).await;
             timing.observe = timing.observe.saturating_add(t_scope.elapsed());
             if let Err(r) = scope_res {
                 return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
@@ -1382,7 +1475,7 @@ impl Daemon {
             // `iphone_batch(stop_on_app_change=true)`: checked with the lock the action then runs under, so the app can't
             // change in between
             let t_exp = Instant::now();
-            let exp_res = self.check_expected_app(g, ctx.expect_app.as_deref()).await;
+            let exp_res = self.check_expected_app(g, ctx.expect_app.as_deref(), Some(&mut probe)).await;
             timing.observe = timing.observe.saturating_add(t_exp.elapsed());
             if let Err(r) = exp_res {
                 return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
@@ -1393,7 +1486,7 @@ impl Daemon {
                 ictl_tasks::PrivacyGate::Exempt(permit) => permit,
                 ictl_tasks::PrivacyGate::Check { check, pending } => {
                     let t_priv = Instant::now();
-                    let priv_out = Box::pin(self.check_privacy_gate(g, &check, &pending, &req)).await;
+                    let priv_out = Box::pin(self.check_privacy_gate(g, &check, &pending, &req, &mut probe)).await;
                     timing.observe = timing.observe.saturating_add(t_priv.elapsed());
                     match priv_out {
                         PrivacyGateOutcome::Clean => pending.allow_clean(),
@@ -1444,6 +1537,23 @@ impl Daemon {
                     }
                 }
             };
+            // Top notification banner guard (`1E`): strictly BEFORE `sensitive_gate` so `Block` fails fast without
+            // prompting and `Dismiss` clears the banner before `sensitive_gate` evaluates the real underlying UI.
+            let t_banner = Instant::now();
+            let banner_res =
+                self.check_banner_guard_coords(g, &req, admission, ctx.watched, background, &mut probe).await;
+            timing.observe = timing.observe.saturating_add(t_banner.elapsed());
+            match banner_res {
+                Ok(true) => {
+                    // Dismiss advanced `screen_gen`; anchor `expect_screen_gen` so a subsequent `sensitive_gate`
+                    // confirmation loop does not self-reject with `stale_screen`.
+                    if ctx.expect_screen_gen.is_some() {
+                        ctx.expect_screen_gen = Some(g.screen_gen);
+                    }
+                }
+                Ok(false) => {}
+                Err(r) => return r,
+            }
             // Execution-time sensitive guard witness (`A6-a`, `1A`): coordinate gestures, `TapElement`, and password/OTP
             // text inputs clear against live UI state (or verify a human-approved fingerprint) before entering dispatch.
             let mut secret_field_active = false;
@@ -1848,6 +1958,11 @@ impl Daemon {
                     selector,
                     sensitive_guard: sensitive.into_tap_sensitive(),
                     privacy: pctx,
+                    env_guard_active: !crate::tools::env_guard::env_guard_exempt(
+                        permit,
+                        watched,
+                        crate::core::in_background(),
+                    ),
                 };
                 match self.tap_element(g, target, &mut || may_continue(&req), tap_timing).await {
                     Ok(crate::tools::TapResult::Done((t, missed))) => {
@@ -1980,6 +2095,7 @@ impl Daemon {
                 })
                 .await
             }
+            Request::WaitAuth { .. } => unreachable!("handled in Lane::WaitAuth"),
             // answered before the device lock is waited for (`Daemon::unlock_reset_now`)
             Request::UnlockReset | Request::UnlockResetDevice { .. } => unreachable!("unlock_reset_now"),
             Request::ListDevices { links } => {
@@ -2059,6 +2175,8 @@ pub(super) enum Lane {
     Doctor,
     /// lockdown services of their own (crash reports, uninstalling), without the device lock
     Apart,
+    /// human-in-the-loop authentication wait (`Request::WaitAuth`): off-lock polling with short probes
+    WaitAuth,
     /// the device lock
     Device,
     /// tasks: the streams are served by the connection (`lib::serve_conn`), the rest before any lane
@@ -2077,6 +2195,7 @@ pub(super) fn lane(req: &Request) -> Lane {
         Request::InstallApp { .. } => Lane::Install,
         Request::Doctor => Lane::Doctor,
         Request::CrashReports { .. } | Request::UninstallApp { .. } => Lane::Apart,
+        Request::WaitAuth { .. } => Lane::WaitAuth,
         Request::TaskOpen { .. }
         | Request::TaskEvents { .. }
         | Request::TaskList
@@ -2130,7 +2249,7 @@ pub(super) fn lane(req: &Request) -> Lane {
 
 /// These requests reach the endpoint check under Inner before they execute.
 pub(crate) fn checks_endpoint(req: &Request) -> bool {
-    matches!(lane(req), Lane::Device)
+    matches!(lane(req), Lane::Device | Lane::WaitAuth)
         && !matches!(
             req,
             Request::UnlockReset | Request::UnlockResetDevice { .. } | Request::ScreenStream | Request::MjpegStream
@@ -2169,6 +2288,7 @@ fn attaches_screen_gen(req: &Request) -> bool {
                 | Request::Settle { .. }
                 | Request::WaitFor { .. }
                 | Request::WaitForDisappearance { .. }
+                | Request::WaitAuth { .. }
                 | Request::AlertCheck
                 | Request::ForegroundApp { .. }
         )
@@ -2242,6 +2362,10 @@ pub(super) fn with_unlock_note(r: Response, unlocked: Option<Duration>) -> Respo
     }
 }
 
+pub(crate) fn response_device_pub(g: &Inner) -> Option<crate::protocol::ResponseDevice> {
+    response_device(g)
+}
+
 fn response_device(g: &Inner) -> Option<crate::protocol::ResponseDevice> {
     let dev = g.conn.device()?;
     let name = g.conn.info.as_ref().map(|i| i.name.clone()).unwrap_or_default();
@@ -2253,6 +2377,14 @@ fn cancelled() -> Response {
         "调用方已取消,请求没有执行",
         "The caller cancelled; the request was not carried out"
     ))
+}
+
+/// Crate-visible wrapper over [`acquire`] for `Lane::WaitAuth` short lock probes.
+pub(crate) async fn acquire_inner<'a>(
+    lock: &'a Mutex<Inner>,
+    gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<tokio::sync::MutexGuard<'a, Inner>, Response> {
+    acquire(lock, gone).await
 }
 
 /// Takes `lock`, unless the caller goes away first (see [`CallCtx::gone`])
@@ -2452,6 +2584,17 @@ pub(super) fn check_request(req: &Request) -> Result<(), String> {
                 "timeout 不能超过 {} 秒",
                 "timeout can't exceed {} seconds",
                 MAX_WAIT_MS / 1000
+            ));
+        }
+        Request::WaitAuth { timeout_ms, .. }
+            if !(crate::protocol::MIN_WAIT_AUTH_TIMEOUT_MS..=crate::protocol::MAX_WAIT_AUTH_TIMEOUT_MS)
+                .contains(timeout_ms) =>
+        {
+            return Err(ictl_l10n::trf!(
+                "timeout 要在 {} 到 {} 秒之间",
+                "timeout must be between {} and {} seconds",
+                crate::protocol::MIN_WAIT_AUTH_TIMEOUT_MS / 1000,
+                crate::protocol::MAX_WAIT_AUTH_TIMEOUT_MS / 1000
             ));
         }
         Request::Touch { x, y, .. }

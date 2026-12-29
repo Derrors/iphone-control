@@ -70,6 +70,11 @@ pub struct Config {
     pub confirm_timeout: Option<Duration>,
     /// Privacy guard policy for sensitive apps, screenshot masking, OTP redaction, and password/OTP input gating (`1A`)
     pub privacy_policy: ictl_tasks::PrivacyPolicy,
+    /// Incoming / active phone call guard (`IPHONE_CONTROL_CALL_GUARD`, on by default): blocks device actions and
+    /// pauses AI tasks when `com.apple.InCallService` is frontmost or a top incoming-call banner is detected
+    pub call_guard: bool,
+    /// Top notification banner guard mode (`IPHONE_CONTROL_BANNER_GUARD`, default `block`): `off`, `block`, or `dismiss`
+    pub banner_guard: BannerGuardMode,
     /// Native control: the layout text is typed in as keys, read back and pasted if it doesn't show as typed
     /// (`IPHONE_CONTROL_TYPE_KEYS`); None: all text is pasted
     pub type_keys: Option<KeyLayout>,
@@ -91,6 +96,35 @@ pub struct Config {
     /// touching the host's `HOME/.local/share/iphone-control/maintenance.lock`.
     #[cfg(test)]
     pub(crate) maintenance_dir: Option<PathBuf>,
+}
+
+/// Top notification banner guard mode (`IPHONE_CONTROL_BANNER_GUARD`): `off`, `block` (default), or `dismiss`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BannerGuardMode {
+    Off,
+    #[default]
+    Block,
+    Dismiss,
+}
+
+impl BannerGuardMode {
+    pub fn parse(v: Option<&str>) -> Self {
+        let Some(raw) = v.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::Block;
+        };
+        match raw.to_ascii_lowercase().as_str() {
+            "off" | "0" | "false" | "no" => Self::Off,
+            "block" | "1" | "true" | "yes" | "on" => Self::Block,
+            "dismiss" => Self::Dismiss,
+            _ => {
+                tracing::warn!(
+                    "{}={raw} is not a recognized mode (off, block, dismiss): falling back to block",
+                    crate::protocol::env::BANNER_GUARD
+                );
+                Self::Block
+            }
+        }
+    }
 }
 
 /// The layout the phone reads a hardware keyboard by (`IPHONE_CONTROL_TYPE_KEYS`): which key gives a character
@@ -392,6 +426,8 @@ impl Config {
                 env(crate::protocol::env::PROTECTED_APPS).as_deref(),
                 env(crate::protocol::env::UNPROTECT_APPS).as_deref(),
             ),
+            call_guard: !switched_off(env(crate::protocol::env::CALL_GUARD).as_deref()),
+            banner_guard: BannerGuardMode::parse(env(crate::protocol::env::BANNER_GUARD).as_deref()),
             type_keys: KeyLayout::parse(env(crate::protocol::env::TYPE_KEYS).as_deref()),
             skip_keyboard_check: switched_on(env(crate::protocol::env::SKIP_KEYBOARD_CHECK).as_deref()),
             unlock_merge_digits: !switched_off(env(crate::protocol::env::UNLOCK_MERGE_DIGITS).as_deref()),
@@ -446,6 +482,8 @@ impl Config {
             guard_sensitive: true,
             confirm_timeout: Some(ictl_tasks::DEFAULT_CONFIRM_TIMEOUT),
             privacy_policy: ictl_tasks::PrivacyPolicy::default(),
+            call_guard: true,
+            banner_guard: BannerGuardMode::Block,
             type_keys: None,
             skip_keyboard_check: false,
             unlock_merge_digits: true,
@@ -1525,5 +1563,35 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr),
             );
         }
+    }
+
+    #[test]
+    fn call_guard_and_banner_guard_parsing() {
+        let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+        let cfg = Config::for_test(dir.path());
+        assert!(cfg.call_guard, "call_guard defaults to on");
+        assert_eq!(cfg.banner_guard, BannerGuardMode::Block, "banner_guard defaults to block");
+
+        // CALL_GUARD uses switched_off (on by default).
+        assert!(!switched_off(None));
+        assert!(!switched_off(Some("1")));
+        assert!(!switched_off(Some("on")));
+        for off in ["0", "false", "NO", " Off "] {
+            assert!(switched_off(Some(off)), "{off}");
+        }
+
+        // BANNER_GUARD parses off / block / dismiss and safely falls back to block on unknown values.
+        assert_eq!(BannerGuardMode::parse(None), BannerGuardMode::Block);
+        assert_eq!(BannerGuardMode::parse(Some("")), BannerGuardMode::Block);
+        assert_eq!(BannerGuardMode::parse(Some("block")), BannerGuardMode::Block);
+        assert_eq!(BannerGuardMode::parse(Some("ON")), BannerGuardMode::Block);
+        assert_eq!(BannerGuardMode::parse(Some("dismiss")), BannerGuardMode::Dismiss);
+        assert_eq!(BannerGuardMode::parse(Some(" DISMISS ")), BannerGuardMode::Dismiss);
+        for off in ["off", "OFF", "0", "false", "no"] {
+            assert_eq!(BannerGuardMode::parse(Some(off)), BannerGuardMode::Off, "{off}");
+        }
+        assert_eq!(BannerGuardMode::parse(Some("bogus-mode")), BannerGuardMode::Block);
+        assert!(!crate::protocol::env::CALL_GUARD.is_empty());
+        assert!(!crate::protocol::env::BANNER_GUARD.is_empty());
     }
 }

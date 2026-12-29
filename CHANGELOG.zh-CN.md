@@ -14,6 +14,10 @@
 
 ### 改进
 
+- 新增真实设备环境守卫与人机协作认证交接（`IPHONE_CONTROL_CALL_GUARD`、`IPHONE_CONTROL_BANNER_GUARD` 与 `iphone_wait_auth`）：
+  - 来电 / 通话自动保护（`IPHONE_CONTROL_CALL_GUARD`，默认开启）：前台为 `com.apple.InCallService` 或顶部浮层出现成对来电应答控件时，在预检与作用域确认之前即阻断设备操作（`delivery: "not_sent"`），幂等暂停活跃 AI 任务（同步写入 `state: "paused"`、`control(by: "call_guard")` 并置 `recheck`），推送去 PII 的 `call-paused` 通知（60 秒冷却），同时豁免控制台人工操作、`Takeover` 与 `Touch(Up)`。
+  - 顶部推送横幅防误触（`IPHONE_CONTROL_BANNER_GUARD`，默认 `block`，可选 `dismiss` / `off`）：仅在落点位于旋后屏幕顶部 30% 热区时触发（`Swipe` 仅校起点，屏幕中下部零额外开销；显式排除系统 `Alert`/`Sheet` 弹窗与导航/状态栏），支持无泄露阻断或自动快速上滑收起并复检浮层/前台与更新 `screen_gen` 后继续。
+  - 新增 `iphone_wait_auth` 工具（核心 MCP 工具增至 19 个）：不长持设备锁的人工认证等待通道，无人看画面时先释放空闲原生 HID 会话以便弹出软键盘与 Face ID，发送脱敏截断的 `auth-required` 通知，等待期间容忍 `Takeover`/`Paused`、对 `stop`/`say`/断连零延迟唤醒，严格隔离未批准受保护 App，并在完成后更新 `screen_gen` 与 `Task::observed()`。
 - 新增单调递增的观测代次 `screen_gen`（透传于观测与动作类工具的 `structuredContent`）与乐观并发守卫 `expect_screen_gen`（经 `screen_guarded` 线缆信封封装，旧守护进程安全拒绝）：若执行前或人工审批等待期间屏幕已发生变化，预检阶段即拒绝发送并返回 `delivery: "not_sent"`、`stage: "preflight"`、`stale_screen: true` 与当前 `screen_gen`。
 - 动作类工具与 `iphone_batch` 新增内置后置断言 `expect_text` / `expect_disappeared` 及共享 `expect_timeout`（默认 `3.0` 秒），安全复用新鲜元素树缓存，断言失败时在 `structuredContent.expectation` 写明原因并标记 `stage: "readback"`，同时严格保留真实 `delivery` 状态避免误重试。
 - `iphone_batch` 全面对齐统一 `Delivery` 契约（所有返回含预检报错与 `one_gesture` 均输出 `structuredContent.delivery` 与 `structuredContent.batch` 逐步汇总），任意步骤出现 `Delivery::Unknown` 时强制硬停不再执行后续步骤。

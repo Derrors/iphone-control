@@ -13,6 +13,10 @@ const PAGE: &str = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplicati
 
 struct Screen {
     front: String,
+    /// Optional override for `GET /source` XML (defaults to `PAGE` when `None`).
+    page: Option<String>,
+    /// `/wda/locked` reply.
+    locked: bool,
     /// `/rotation`'s z
     rotation: f64,
     /// Ending an app: how many more reads still name it (`None`: it never leaves the front)
@@ -21,6 +25,10 @@ struct Screen {
     leaving: Option<usize>,
     /// Paths that act on the phone, in order
     acted: Vec<String>,
+    /// When set, the next `POST .../actions` replaces `page` with this XML (simulates dismissing a banner).
+    page_after_actions: Option<String>,
+    /// When set, the next `POST .../actions` switches `front` to this bundle ID (simulates app switch on dismiss).
+    front_after_actions: Option<String>,
     /// Optional artificial delay for `GET /source` (observe stage testing).
     source_delay: Duration,
     /// Optional artificial delay for `POST .../actions` (tap dispatch stage testing).
@@ -45,13 +53,21 @@ fn answer(screen: &std::sync::Mutex<Screen>, png: &str, method: &str, path: &str
     let ends = |p: &str| path.ends_with(p);
     if method == "POST" && path != "/session" {
         s.acted.push(path.rsplit('/').next().unwrap_or_default().to_owned());
+        if ends("/actions") {
+            if let Some(next_page) = s.page_after_actions.take() {
+                s.page = Some(next_page);
+            }
+            if let Some(next_front) = s.front_after_actions.take() {
+                s.front = next_front;
+            }
+        }
     }
     let value = if path == "/status" {
         return (200, json!({"value": {"ready": true}, "sessionId": "s"}));
     } else if path == "/session" {
         json!({"sessionId": "s"})
     } else if ends("/wda/locked") {
-        json!(false)
+        json!(s.locked)
     } else if ends("/wda/screen") {
         json!({"screenSize": {"width": 430, "height": 932}})
     } else if ends("/rotation") {
@@ -59,7 +75,7 @@ fn answer(screen: &std::sync::Mutex<Screen>, png: &str, method: &str, path: &str
     } else if ends("/screenshot") {
         json!(png)
     } else if path.starts_with("/source") {
-        json!(PAGE)
+        json!(s.page.as_deref().unwrap_or(PAGE))
     } else if ends("/wda/activeAppInfo") {
         match s.leaving {
             Some(0) => {
@@ -85,14 +101,22 @@ fn answer(screen: &std::sync::Mutex<Screen>, png: &str, method: &str, path: &str
 }
 
 async fn phone(name: &str) -> Phone {
+    phone_with_cfg(name, |_| {}).await
+}
+
+async fn phone_with_cfg(name: &str, f: impl FnOnce(&mut crate::config::Config)) -> Phone {
     let png =
         base64::engine::general_purpose::STANDARD.encode(imaging::solid_png_for_test(430, 932, [40, 80, 120, 255]));
     let screen = Arc::new(std::sync::Mutex::new(Screen {
         front: SETTINGS.into(),
+        page: None,
+        locked: false,
         rotation: 0.0,
         quit_lag: Some(0),
         leaving: None,
         acted: Vec::new(),
+        page_after_actions: None,
+        front_after_actions: None,
         source_delay: Duration::ZERO,
         actions_delay: Duration::ZERO,
     }));
@@ -156,7 +180,7 @@ async fn phone(name: &str) -> Phone {
             });
         }
     });
-    let d = crate::core::tests::test_daemon(name);
+    let d = crate::core::tests::test_daemon_with(name, f);
     let (runner, wda, _) =
         ictl_wda::WdaRunner::attach(DeviceTransport::for_test_tcp(addr), Duration::from_secs(2), None).await.unwrap();
     {
@@ -962,4 +986,458 @@ async fn scope_gate_always_rejects_stale_screen_gen_before_prompting_user() {
         "stale UninstallApp must never emit a confirmation prompt"
     );
     task.end(ictl_tasks::End::Completed, "done");
+}
+
+async fn task_ctrl(
+    tasks: &ictl_tasks::Tasks,
+    id: &str,
+    action: &str,
+    step: Option<u64>,
+    approve: bool,
+    text: Option<&str>,
+) {
+    let req = Request::TaskControl {
+        id: id.into(),
+        action: action.into(),
+        step,
+        approve,
+        by: Some("viewer".into()),
+        for_pid: None,
+        text: text.map(str::to_owned),
+    };
+    let resp = tasks.handle(&req, None, None, &mut None).await.expect("TaskControl handled");
+    assert!(matches!(resp, Response::Text { .. }), "TaskControl({action}) failed: {resp:?}");
+}
+
+#[tokio::test]
+async fn call_guard_blocks_incall_pauses_scoped_task_before_confirm_and_respects_exemptions() {
+    let p = phone("call-guard-e2e").await;
+    p.screen.lock().unwrap().front = crate::tools::env_guard::INCALL_SERVICE_BUNDLE.into();
+
+    // 1. Scoped AI task (`--app com.apple.Preferences`): `Tap`, `LaunchApp`, and `OpenUrl` MUST be blocked by
+    //    `call_guard` BEFORE `complete_gate` pops an out-of-scope confirmation for `InCallService`, and the task
+    //    must atomically pause with both `state: paused` and `control(action=pause, by=call_guard)`.
+    let (task, token) = p.d.tasks.open("Call Test", "claude", Some(UDID), vec![SETTINGS.into()], None).unwrap();
+
+    for (idx, req) in [
+        Request::Tap { x: 200.0, y: 500.0, count: 1 },
+        Request::LaunchApp { app: SAFARI.into() },
+        Request::OpenUrl { url: "https://example.com".into() },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Ensure task is Running before each gate check (`Foreground`, `Launch`, `Url`), and verify `pause_by_system`
+        // set `recheck = true` (after resuming, agent must observe before acting).
+        if task.wait_state() == ictl_tasks::TaskWaitState::Held {
+            task_ctrl(&p.d.tasks, task.id(), "resume", None, false, None).await;
+            if idx == 1 {
+                let need_look = p.ask(req.clone(), CallCtx { task: Some(token.clone()), ..Default::default() }).await;
+                assert!(matches!(&need_look, Response::Error { .. }), "resume must require recheck: {need_look:?}");
+                assert_eq!(task.wait_state(), ictl_tasks::TaskWaitState::Running);
+            }
+            task.observed();
+        }
+        p.acted();
+        let resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            p.ask(req.clone(), CallCtx { task: Some(token.clone()), ..Default::default() }),
+        )
+        .await
+        .expect("call_guard must refuse immediately without hanging on scope confirmation");
+        assert!(matches!(&resp, Response::Error { .. }), "expected call_guard refusal for {req:?}: {resp:?}");
+        assert_eq!(resp.delivery(&req), Delivery::NotSent, "call_guard must report NotSent");
+        assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));
+        assert_eq!(task.wait_state(), ictl_tasks::TaskWaitState::Held, "task must be paused by call_guard");
+        assert!(p.acted().is_empty(), "zero WDA actions must be sent during call_guard block");
+    }
+
+    let events = task.subscribe().await.events;
+    assert_eq!(
+        events.iter().filter(|(_, e)| e.event == "confirm").count(),
+        0,
+        "call_guard must intercept BEFORE ScopeGate::Foreground/Launch/Url emits any confirm prompt"
+    );
+    assert!(
+        events.iter().any(|(_, e)| e.event == "state" && e.data["state"] == "paused"),
+        "pause_by_system must emit state=paused"
+    );
+    assert!(
+        events.iter().any(|(_, e)| e.event == "control" && e.data["action"] == "pause" && e.data["by"] == "call_guard"),
+        "pause_by_system must emit control(action=pause, by=call_guard)"
+    );
+    assert!(p.screen.lock().unwrap().acted.is_empty(), "zero WDA actions must be sent during call_guard block");
+    task.end(ictl_tasks::End::Completed, "done");
+
+    // 2. Non-exempt standalone MCP `Tap` is blocked with Delivery::NotSent, while read-only `Status` & watched
+    //    human viewer `Tap` are allowed.
+    let tap = Request::Tap { x: 200.0, y: 500.0, count: 1 };
+    let r_standalone = p.ask(tap.clone(), CallCtx::default()).await;
+    assert!(matches!(&r_standalone, Response::Error { .. }), "{r_standalone:?}");
+    assert_eq!(r_standalone.delivery(&tap), Delivery::NotSent);
+    assert!(p.screen.lock().unwrap().acted.is_empty());
+
+    let r_status = p.ask(Request::Status, CallCtx::default()).await;
+    assert!(matches!(&r_status, Response::Text { .. }), "read-only Status must pass during call: {r_status:?}");
+
+    let r_watched = p.ask(tap.clone(), CallCtx { watched: true, ..Default::default() }).await;
+    assert!(matches!(&r_watched, Response::Text { .. }), "watched human viewer tap must be exempt: {r_watched:?}");
+    assert!(!p.screen.lock().unwrap().acted.is_empty());
+
+    // 3. When `IPHONE_CONTROL_CALL_GUARD` is disabled (`call_guard = false`), standalone `Tap` passes through.
+    let p_off = phone_with_cfg("call-guard-off", |cfg| cfg.call_guard = false).await;
+    p_off.screen.lock().unwrap().front = crate::tools::env_guard::INCALL_SERVICE_BUNDLE.into();
+    let r_off = p_off.ask(tap, CallCtx::default()).await;
+    assert!(matches!(&r_off, Response::Text { .. }), "call_guard=false must allow tap: {r_off:?}");
+}
+
+#[tokio::test]
+async fn banner_guard_block_dismiss_swipe_from_only_tap_element_and_sensitive_screen_gen() {
+    const WITH_BANNER: &str = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="A" x="0" y="0" width="430" height="932">
+        <XCUIElementTypeOther type="XCUIElementTypeOther" name="NotificationShortLookView" label="SecretMsg from Bank now" x="16" y="54" width="398" height="86"/>
+        <XCUIElementTypeButton type="XCUIElementTypeButton" label="Go" x="20" y="70" width="100" height="44"/>
+        <XCUIElementTypeButton type="XCUIElementTypeButton" label="Bottom" x="20" y="600" width="100" height="44"/>
+    </XCUIElementTypeApplication>"#;
+    const WITHOUT_BANNER: &str = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="A" x="0" y="0" width="430" height="932">
+        <XCUIElementTypeButton type="XCUIElementTypeButton" label="Go" x="20" y="70" width="100" height="44"/>
+        <XCUIElementTypeButton type="XCUIElementTypeButton" label="Bottom" x="20" y="600" width="100" height="44"/>
+    </XCUIElementTypeApplication>"#;
+    const SENSITIVE_UNDER_BANNER: &str = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="A" x="0" y="0" width="430" height="932">
+        <XCUIElementTypeButton type="XCUIElementTypeButton" label="立即支付" x="20" y="70" width="140" height="44"/>
+    </XCUIElementTypeApplication>"#;
+
+    // --- Mode A: BannerGuardMode::Block (default) ---
+    let p_block = phone("banner-block").await;
+    p_block.screen.lock().unwrap().page = Some(WITH_BANNER.into());
+    p_block.acted();
+
+    // 1. Top tap hitting banner -> blocked without leaking banner text!
+    let top_tap = Request::Tap { x: 100.0, y: 90.0, count: 1 };
+    let r1 = p_block.ask(top_tap.clone(), CallCtx::default()).await;
+    assert!(matches!(&r1, Response::Error { message, .. } if !message.contains("SecretMsg")), "{r1:?}");
+    assert_eq!(r1.delivery(&top_tap), Delivery::NotSent);
+    assert_eq!(r1.failure_stage(), Some(FailureStage::Preflight));
+    assert!(!p_block.acted().iter().any(|a| a == "actions"), "banner_guard Block must never send WDA tap actions");
+
+    // 2. Lower-screen tap (y=620 >= 0.30*932) -> succeeds!
+    let r2 = p_block.ask(Request::Tap { x: 100.0, y: 620.0, count: 1 }, CallCtx::default()).await;
+    assert!(matches!(&r2, Response::Text { .. }), "lower-screen tap must succeed: {r2:?}");
+
+    // 3. Swipe starting in lower screen (`from_y=700`) and ending inside top banner (`to_y=80`) -> SUCCEEDS!
+    //    Proves `Swipe` inspects `from` ONLY (iOS binds touch targets on touch-down).
+    let swipe_up = Request::Swipe { from: (215.0, 700.0), to: (215.0, 80.0), seconds: 0.3, hold: 0.0 };
+    let r3 = p_block.ask(swipe_up, CallCtx::default()).await;
+    assert!(matches!(&r3, Response::Text { .. }), "Swipe from lower screen to top must NOT be blocked: {r3:?}");
+
+    // 4. Swipe starting INSIDE top banner (`from_y=80`) -> BLOCKED!
+    let swipe_from_banner = Request::Swipe { from: (215.0, 80.0), to: (215.0, 400.0), seconds: 0.3, hold: 0.0 };
+    let r4 = p_block.ask(swipe_from_banner.clone(), CallCtx::default()).await;
+    assert!(matches!(&r4, Response::Error { .. }), "Swipe starting on banner must be blocked: {r4:?}");
+    assert_eq!(r4.delivery(&swipe_from_banner), Delivery::NotSent);
+
+    // 5. TapElement("Go") resolving inside top banner -> BLOCKED!
+    let tap_el =
+        Request::TapElement { text: "Go".into(), index: 0, max_age_ms: 0, scroll: None, selector: Default::default() };
+    let r5 = p_block.ask(tap_el.clone(), CallCtx::default()).await;
+    assert!(matches!(&r5, Response::Error { .. }), "TapElement hitting banner must be blocked: {r5:?}");
+    assert_eq!(r5.delivery(&tap_el), Delivery::NotSent);
+
+    // 6. Watched human viewer tap on banner -> ALLOWED!
+    let r6 = p_block.ask(top_tap.clone(), CallCtx { watched: true, ..Default::default() }).await;
+    assert!(matches!(&r6, Response::Text { .. }), "watched tap must be exempt from banner_guard: {r6:?}");
+
+    // --- Mode B: BannerGuardMode::Dismiss ---
+    let p_dis = phone_with_cfg("banner-dismiss", |cfg| {
+        cfg.banner_guard = crate::config::BannerGuardMode::Dismiss;
+    })
+    .await;
+
+    // 1. Successful dismiss on TapElement("Go"): swipes banner away, re-reads fresh tree, then taps "Go"!
+    {
+        let mut s = p_dis.screen.lock().unwrap();
+        s.page = Some(WITH_BANNER.into());
+        s.page_after_actions = Some(WITHOUT_BANNER.into());
+        s.acted.clear();
+    }
+    let g_before = p_dis.d.inner.lock().await.screen_gen;
+    let rd1 = p_dis.ask(tap_el.clone(), CallCtx::default()).await;
+    assert!(matches!(&rd1, Response::Text { .. }), "Dismiss + TapElement must succeed: {rd1:?}");
+    assert!(rd1.screen_gen().unwrap() > g_before);
+    assert_eq!(
+        p_dis.screen.lock().unwrap().acted.iter().filter(|a| a.as_str() == "actions").count(),
+        2,
+        "expected 1 dismiss swipe + 1 target tap"
+    );
+
+    // 2. Dismiss + sensitive_gate + expect_screen_gen anchoring: dismissing the banner bumps `screen_gen` and reveals
+    //    a sensitive "立即支付" button; after the human approves, the re-entered loop MUST NOT self-reject as stale!
+    {
+        let mut s = p_dis.screen.lock().unwrap();
+        s.page = Some(WITH_BANNER.into());
+        s.page_after_actions = Some(SENSITIVE_UNDER_BANNER.into());
+        s.acted.clear();
+    }
+    let (task, token) = p_dis.d.tasks.open("Pay", "claude", Some(UDID), vec![], None).unwrap();
+    let g_snap = p_dis.d.inner.lock().await.screen_gen;
+    let mut sub = task.subscribe().await;
+    let approver = {
+        let d_arc = Arc::clone(&p_dis.d);
+        let tid = task.id().to_owned();
+        tokio::spawn(async move {
+            while let Ok((_, ev)) = sub.rx.recv().await {
+                if ev.event == "confirm" {
+                    let step = ev.data["step"].as_u64();
+                    task_ctrl(&d_arc.tasks, &tid, "confirm", step, true, None).await;
+                    break;
+                }
+            }
+        })
+    };
+    let rd_sens = tokio::time::timeout(
+        Duration::from_secs(3),
+        p_dis
+            .ask(top_tap.clone(), CallCtx { task: Some(token), expect_screen_gen: Some(g_snap), ..Default::default() }),
+    )
+    .await
+    .expect("Dismiss + sensitive confirmation must complete without deadlock");
+    approver.await.unwrap();
+    assert!(
+        matches!(&rd_sens, Response::Text { .. }),
+        "Dismiss + sensitive confirmation with expect_screen_gen must NOT self-reject as stale: {rd_sens:?}"
+    );
+    task.end(ictl_tasks::End::Completed, "done");
+
+    // 3. Dismiss fails when banner remains covering target -> Delivery::NotSent, only 1 swipe sent (no target tap).
+    {
+        let mut s = p_dis.screen.lock().unwrap();
+        s.page = Some(WITH_BANNER.into());
+        s.page_after_actions = None;
+        s.acted.clear();
+    }
+    let rd_stuck = p_dis.ask(top_tap.clone(), CallCtx::default()).await;
+    assert!(matches!(&rd_stuck, Response::Error { .. }), "still-covered banner must fail: {rd_stuck:?}");
+    assert_eq!(rd_stuck.delivery(&top_tap), Delivery::NotSent);
+    assert_eq!(p_dis.screen.lock().unwrap().acted.iter().filter(|a| a.as_str() == "actions").count(), 1);
+
+    // 4. Dismiss fails when foreground app changes after swipe -> Delivery::NotSent, target tap NOT sent.
+    {
+        let mut s = p_dis.screen.lock().unwrap();
+        s.front = SETTINGS.into();
+        s.page = Some(WITH_BANNER.into());
+        s.page_after_actions = Some(WITHOUT_BANNER.into());
+        s.front_after_actions = Some(SAFARI.into());
+        s.acted.clear();
+    }
+    let rd_fg = p_dis.ask(top_tap.clone(), CallCtx::default()).await;
+    assert!(matches!(&rd_fg, Response::Error { .. }), "app jump during dismiss must fail: {rd_fg:?}");
+    assert_eq!(rd_fg.delivery(&top_tap), Delivery::NotSent);
+    assert_eq!(p_dis.screen.lock().unwrap().acted.iter().filter(|a| a.as_str() == "actions").count(), 1);
+}
+
+#[tokio::test]
+async fn wait_auth_expect_text_takeover_say_stop_cancel_privacy_and_timeout() {
+    const LOGIN_PAGE: &str = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="App" x="0" y="0" width="430" height="932"><XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Please sign in" x="20" y="200" width="200" height="40"/></XCUIElementTypeApplication>"#;
+    const DONE_PAGE: &str = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="App" x="0" y="0" width="430" height="932"><XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Welcome Home" x="20" y="200" width="200" height="40"/></XCUIElementTypeApplication>"#;
+
+    let p = phone("wait-auth-e2e").await;
+
+    // 1. CoreAuthUI -> Welcome Home with `expect_text`: completes, bumps `screen_gen`, calls `Task::observed()`
+    //    (clearing `recheck`), and records `human_wait` in `StepTimingDelta`.
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.front = crate::tools::env_guard::CORE_AUTH_UI_BUNDLE.into();
+        s.page = Some(LOGIN_PAGE.into());
+    }
+    let (task, token) = p.d.tasks.open("Auth Flow", "claude", Some(UDID), vec![], None).unwrap();
+    // Force `recheck = true` via Takeover -> Handback to verify WaitAuth clears it via `Task::observed()`.
+    task_ctrl(&p.d.tasks, task.id(), "takeover", None, false, None).await;
+    task_ctrl(&p.d.tasks, task.id(), "handback", None, false, None).await;
+
+    let screen_clone = Arc::clone(&p.screen);
+    let shifter = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mut s = screen_clone.lock().unwrap();
+        s.front = SETTINGS.into();
+        s.page = Some(DONE_PAGE.into());
+    });
+    let req = Request::WaitAuth {
+        reason: "Complete Face ID".into(),
+        timeout_ms: 10_000,
+        expect_text: Some("Welcome Home".into()),
+    };
+    let g_before = p.d.inner.lock().await.screen_gen;
+    let mut ctx = CallCtx { task: Some(token.clone()), ..Default::default() };
+    let admission = ictl_tasks::TaskPermit::test_actor(task.clone());
+    let mut timing = ictl_tasks::StepTimingDelta::default();
+    let resp =
+        p.d.run_wait_auth(
+            &req,
+            "Complete Face ID",
+            Duration::from_secs(3),
+            Duration::from_millis(25),
+            Some("Welcome Home"),
+            Instant::now(),
+            p.d.gate.generation(),
+            &mut ctx,
+            &admission,
+            false,
+            &mut timing,
+        )
+        .await;
+    shifter.await.unwrap();
+    assert!(matches!(&resp, Response::Text { .. }), "WaitAuth must succeed on expect_text: {resp:?}");
+    assert!(resp.screen_gen().unwrap() > g_before, "WaitAuth must bump screen_gen");
+    assert!(timing.human_wait > Duration::ZERO && timing.admit >= timing.human_wait, "{timing:?}");
+    // Because `Task::observed()` ran, a subsequent `Tap` is NOT refused with `look_first`.
+    let after_tap = p
+        .ask(Request::Tap { x: 200.0, y: 500.0, count: 1 }, CallCtx { task: Some(token.clone()), ..Default::default() })
+        .await;
+    assert!(matches!(&after_tap, Response::Text { .. }), "recheck must be cleared by WaitAuth: {after_tap:?}");
+
+    // 2. `Takeover` -> `handback` without `expect_text`: skips probing while held, completes after 2 clean ticks.
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.front = SETTINGS.into();
+        s.page = Some(LOGIN_PAGE.into());
+    }
+    let d_takeover = Arc::clone(&p.d);
+    let tid_takeover = task.id().to_owned();
+    let sc_takeover = Arc::clone(&p.screen);
+    let human = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        task_ctrl(&d_takeover.tasks, &tid_takeover, "takeover", None, false, None).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        sc_takeover.lock().unwrap().page = Some(DONE_PAGE.into());
+        task_ctrl(&d_takeover.tasks, &tid_takeover, "handback", None, false, None).await;
+    });
+    let req_no_exp = Request::WaitAuth { reason: "Enter password".into(), timeout_ms: 10_000, expect_text: None };
+    let r_takeover =
+        p.d.run_wait_auth(
+            &req_no_exp,
+            "Enter password",
+            Duration::from_secs(3),
+            Duration::from_millis(25),
+            None,
+            Instant::now(),
+            p.d.gate.generation(),
+            &mut ctx,
+            &admission,
+            false,
+            &mut timing,
+        )
+        .await;
+    human.await.unwrap();
+    assert!(matches!(&r_takeover, Response::Text { .. }), "WaitAuth must survive Takeover/handback: {r_takeover:?}");
+
+    // 3. `task say` wakes `run_wait_auth` with ZERO sleep delay (even with 5 s poll interval!) and consumes note.
+    let d_say = Arc::clone(&p.d);
+    let tid_say = task.id().to_owned();
+    let sayer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        task_ctrl(&d_say.tasks, &tid_say, "say", None, false, Some("use backup email")).await;
+    });
+    let t0 = Instant::now();
+    let r_say =
+        p.d.run_wait_auth(
+            &req_no_exp,
+            "Wait for 2FA",
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+            None,
+            Instant::now(),
+            p.d.gate.generation(),
+            &mut ctx,
+            &admission,
+            false,
+            &mut timing,
+        )
+        .await;
+    sayer.await.unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(1), "task say must wake WaitAuth immediately, took {:?}", t0.elapsed());
+    assert!(
+        matches!(&r_say, Response::Error { message, .. } if message.contains("use backup email")),
+        "WaitAuth must surface user say message: {r_say:?}"
+    );
+    assert_eq!(task.wait_state(), ictl_tasks::TaskWaitState::Running, "say note must be consumed once");
+
+    // 4. Client disconnect (`ctx.gone`) wakes `run_wait_auth` immediately.
+    let (tx_gone, rx_gone) = tokio::sync::oneshot::channel();
+    let mut ctx_gone = CallCtx { task: Some(token.clone()), gone: Some(rx_gone), ..Default::default() };
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = tx_gone.send(());
+    });
+    let t_cancel = Instant::now();
+    let r_cancel =
+        p.d.run_wait_auth(
+            &req_no_exp,
+            "Wait for 2FA",
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+            None,
+            Instant::now(),
+            p.d.gate.generation(),
+            &mut ctx_gone,
+            &admission,
+            false,
+            &mut timing,
+        )
+        .await;
+    canceller.await.unwrap();
+    assert!(t_cancel.elapsed() < Duration::from_secs(1));
+    assert!(matches!(&r_cancel, Response::Error { .. }), "{r_cancel:?}");
+
+    // 5. `1A` privacy isolation: unapproved protected app (`com.agilebits.onepassword-ios`) containing `expect_text`
+    //    MUST NOT match `expect_text`, MUST NOT echo bundle ID, and times out cleanly!
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.front = "com.agilebits.onepassword-ios".into();
+        s.page = Some(DONE_PAGE.into());
+    }
+    let r_priv =
+        p.d.run_wait_auth(
+            &req,
+            "Unlock vault",
+            Duration::from_millis(120),
+            Duration::from_millis(25),
+            Some("Welcome Home"),
+            Instant::now(),
+            p.d.gate.generation(),
+            &mut ctx,
+            &admission,
+            false,
+            &mut timing,
+        )
+        .await;
+    assert!(
+        matches!(&r_priv, Response::Error { message, .. } if !message.contains("onepassword")),
+        "unapproved protected app must never match expect_text or leak bundle ID: {r_priv:?}"
+    );
+
+    // 6. `task stop` wakes `run_wait_auth` immediately and returns ended refusal.
+    let d_stop = Arc::clone(&p.d);
+    let tid_stop = task.id().to_owned();
+    let stopper = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        task_ctrl(&d_stop.tasks, &tid_stop, "stop", None, false, None).await;
+    });
+    let t_st = Instant::now();
+    let r_stop =
+        p.d.run_wait_auth(
+            &req_no_exp,
+            "Wait for 2FA",
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+            None,
+            Instant::now(),
+            p.d.gate.generation(),
+            &mut ctx,
+            &admission,
+            false,
+            &mut timing,
+        )
+        .await;
+    stopper.await.unwrap();
+    assert!(t_st.elapsed() < Duration::from_secs(1));
+    assert!(matches!(&r_stop, Response::Error { .. }), "{r_stop:?}");
 }

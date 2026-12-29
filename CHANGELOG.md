@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-29
+
+Fixes WebDriverAgent freezing after a few minutes of use on iOS 17–26.
+
 ### Fixes
 
 - On iOS 17–26, WebDriverAgent no longer freezes after a few minutes of use, which made the phone unavailable for up to a minute and often asked for the passcode again on the device. A WebDriverAgent that was already running before the update is replaced the next time it restarts (#497).
@@ -786,7 +790,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/Derrors/iphone-control/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/Derrors/iphone-control/compare/v0.5.5...v0.6.0
 [0.5.5]: https://github.com/Derrors/iphone-control/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/Derrors/iphone-control/compare/v0.5.3...v0.5.4

@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-29
+
+修复 iOS 17–26 上 WebDriverAgent 用几分钟就卡死的问题。
+
 ### 修复
 
 - iOS 17–26 上连续使用几分钟后，WebDriverAgent 不再卡死；以前会有近一分钟不能用，还常要在设备上再输一次密码。更新前就在运行的 WebDriverAgent，等它下次重启时换成新的启动方式（#497）。
@@ -786,7 +790,8 @@ Linux 上也能经 Wi-Fi 控制；iOS 17–26 的 iPhone 和 iPad 也能经 Wi-F
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/Derrors/iphone-control/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/Derrors/iphone-control/compare/v0.5.5...v0.6.0
 [0.5.5]: https://github.com/Derrors/iphone-control/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/Derrors/iphone-control/compare/v0.5.3...v0.5.4

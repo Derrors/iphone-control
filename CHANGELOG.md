@@ -37,6 +37,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 ### Fixes
 
 - Typing now works in sheets shown by another process, such as the App Store's “Write a Review”: it was refused with “No keyboard on screen” although the keyboard was open (iOS 27 and later) (#502, #503).
+- Stopping the daemon (SIGTERM, `iphone-control service stop`) while a request is still watching the screen (settling after an action, `iphone_wait_for`, waiting for a launched app to come to the front) now ends that wait at once, so the phone's screen media stream stops right away instead of 0.5 to 1 s later (up to 2.8 s after `iphone_launch_app`). While that stream is up, iOS blackens camera frames. The action itself is never cut short (#510).
 
 ## [0.6.1] - 2026-12-29
 

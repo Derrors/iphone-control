@@ -83,7 +83,7 @@ pub enum DeviceError {
     /// Preparing the pasteboard failed before the paste shortcut was sent.
     #[error("{0}")]
     PasteNotSent(ictl_l10n::Text),
-    /// 手机拒绝启动 App（[`crate::Tunnel::launch_in_background_with_start`] 回了 NSError）。签名证书被吊销时就是这样：
+    /// 手机拒绝启动 App（[`crate::Tunnel::launch_in_background_with_start`] 收到手机的报错）。签名证书被吊销时就是这样：
     /// 手机日志里 amfid 报 `The identity used to sign the executable is no longer valid`
     #[error("{}", ictl_l10n::trf!("手机拒绝启动（{0}）", "The phone refused to launch it ({0})", .0))]
     LaunchRefused(String),

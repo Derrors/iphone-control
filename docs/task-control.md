@@ -129,7 +129,7 @@
 | 操作类别 | 检查目标 |
 |---|---|
 | 启动 App | 有范围限制时检查目标 App 的 Bundle ID |
-| 打开链接 | 有范围限制时：`http(s)` 视作 Safari；其余自定义 scheme（`tel:`、`sms:` 等）一律询问，同意仅放行本次 |
+| 打开链接 | **危险与混淆协议全模式硬拒绝**：`javascript`、`data`、`file`、`blob`、`vbscript`、`shortcuts`、`workflow`、`itms-services` 及冒号前含 ASCII 控制字符/空白或违反 RFC 3986 语法的混淆链接在无锁预检、任务门禁与 `open_url` 入口均直接硬拒绝（零弹窗、不解锁手机、返回 `Delivery::NotSent` + `FailureStage::Preflight`；App Store 的 `itms-apps` / `itms-appss` 不误伤）。**敏感系统/通信协议任务内无条件单次确认**：`tel`、`telprompt`、`sms`、`facetime`、`facetime-audio`、`mailto`、`prefs`、`app-prefs` 在 AI 任务内无论是否限定 `--app` 一律单次人工确认，批准仅放行本次、绝不扩充白名单。其余链接在有范围限制时：`http(s)` 视作 Safari，普通自定义 scheme 一律询问且不扩充白名单 |
 | 点击、按名点、长按、滑动、输入、触控 | 有范围限制时检查当前前台 App（iOS 27+ 经 `remoteAXService`，iOS 17–26 经 WDA `activeAppInfo`） |
 | 网页 JS（`WebEval`） | **任务内无论有无范围限制，一律先定位唯一页面并询问单次人工确认**（释放 `self.web`、`self.inner` 与准入 `Pass` 后展示宿主 App、越界提示、页面标题/URL 与表达式摘要；目标缺失或歧义直接报错不白弹窗；获批后复跑 `preflight_task_check` 与重新选页并核对 `app_id`、`id`、`host_bundle`、`url` 未漂移再执行；同意不扩充 `--app` 白名单；非任务调用照常直接执行，见 [D31](decisions.md#d31ai-任务内-webeval-强制人工确认门禁与编译期-witness-收口2026-12-26)） |
 | 卸载 App | **任务内无论有无范围限制，一律先询问人工确认**（不可逆删除 App 数据；非任务调用照旧由客户端确认） |
@@ -139,7 +139,7 @@
 - 主屏幕（`com.apple.springboard`，含锁屏与通知中心）始终在允许范围内。
 - **高危按钮门禁（`IPHONE_CONTROL_GUARD_SENSITIVE`，默认开启）**：在任务执行点击（`Tap` / `TapElement` / `TapSequence`）、长按（`LongPress`）、触摸按下（`Touch::Down`）及滑动/拖拽起点（`Swipe`）前，守护进程结合实时元素树与 `ictl_tasks::sensitive` 分类器检查命中目标；若匹配支付/购买、删除/清空、发送/发布类高危按钮（或此时无法读树核验），释放设备锁挂起等待人工确认，确认后绑定目标指纹放行，防止确认与执行间页面漂移（TOCTOU）。该检查为启发式兜底，纯图形无标签按钮等场景仍需配合 `iphone_confirm`。
 - 越界、命中敏感按钮、触发卸载确认或网页 JS 确认时进入 `Waiting`：越界同意后该 App 加入本任务白名单（卸载、安装、网页 JS 与敏感按钮确认均不修改白名单）；拒绝仅拒该步而不终止任务，让 Agent 退回范围内或改用其他办法继续。查不到前台 App 时拒绝盲点。等待确认期间不持设备锁、Web Inspector 锁或准入 `Pass`，允许人随时接管。
-- 确认（含 `iphone_confirm`）30 秒没人答复时，配置了 Bark / Telegram 的话推送一次「AI 任务在等你确认」（只含任务标题与要做的事，不含详情），人不在控制台前也能知道任务卡在哪；期间暂停或接管则不推。任务仍一直等到有人答复。
+- 确认（含 `iphone_confirm`）默认设 **120 秒 fail-closed 超时**（`IPHONE_CONTROL_CONFIRM_TIMEOUT_SECS`，正整数夹紧 `15..=3600`，设为 `0` 恢复无限等待）：第 30 秒无人答复时，配置了 Bark / Telegram 的话推送一次「AI 任务在等你确认」（只含任务标题与要做的事，不含详情；若超时配置为 `<= 30s` 则优先超时不发过期推送）；用户点击「接管（`Takeover`）」期间冻结倒计时与未答提醒并在交还后继续计时；超时后自动拒绝该步（记 `confirm_timeout` 与 `step(rejected)` 事件、控制台自动关闭确认卡片）并恢复 `Running`，不终止整个任务（`iphone_confirm` 超时亦不置 `rejected` 终态）。
 - 任务记录里的密码：`iphone_type_text`（含 `iphone_batch` 里的这一步）带 `secret: true` 时，MCP 服务上报步骤前把 `text` 换成 `••••••`，结果摘要里出现的原文同样替换，`tasks/<id>.jsonl` 与控制台（包括只读令牌）都看不到原文；手机照常输入原文。
 
 ### 5.6 执行方不能控制自己的任务（2.5 的落地版）

@@ -482,60 +482,138 @@ impl Task {
             }
             let args = json!({"action": action, "detail": detail});
             let id = self.begin_step(&mut st, "iphone_confirm", &args, None, "waiting");
-            self.emit(&mut st, "confirm", json!({"step": id, "action": action, "detail": detail}));
+            let mut confirm_ev = json!({"step": id, "action": action, "detail": detail});
+            if let Some(t) = self.confirm_timeout {
+                confirm_ev["timeout_secs"] = json!(t.as_secs());
+            }
+            self.emit(&mut st, "confirm", confirm_ev);
             let (tx, rx) = oneshot::channel();
             st.confirm = Some((id, tx));
             self.set_status(&mut st, Status::Waiting);
             break (rx, id);
         };
-        // a sender dropped without an answer isn't the user saying no: nothing to carry out either way
-        let answer = async {
-            match gone {
-                Some(g) => tokio::select! {
-                    a = &mut rx => a.ok(),
-                    _ = g => None,
-                },
-                None => (&mut rx).await.ok(),
+        let confirm_total_secs = self.confirm_timeout.map(|d| d.as_secs());
+        let mut confirm_left = self.confirm_timeout;
+        let mut notify_left = self.unanswered.as_ref().map(|_| super::UNANSWERED_AFTER);
+
+        let outcome = loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let status = self.lock().status;
+            if !status.active() {
+                break WaitOutcome::Ended;
             }
-        };
-        let answer = match &self.unanswered {
-            Some(tx) => {
-                let mut answer = std::pin::pin!(answer);
+            if status != Status::Waiting {
+                // Takeover (or another active non-Waiting state): freeze countdowns and skip unanswered notifications.
                 tokio::select! {
-                    a = &mut answer => a,
-                    () = tokio::time::sleep(super::UNANSWERED_AFTER) => {
-                        self.tell_unanswered(tx, id, action);
-                        answer.await
+                    biased;
+                    a = &mut rx => break WaitOutcome::Answered(a.ok()),
+                    () = wait_gone(gone) => break WaitOutcome::Gone,
+                    () = &mut notified => continue,
+                }
+            }
+            let next_wake = min_opt(notify_left, confirm_left);
+            let start = tokio::time::Instant::now();
+            tokio::select! {
+                biased;
+                a = &mut rx => break WaitOutcome::Answered(a.ok()),
+                () = wait_gone(gone) => break WaitOutcome::Gone,
+                () = &mut notified => {
+                    let elapsed = start.elapsed();
+                    if let Some(left) = confirm_left.as_mut() {
+                        *left = left.saturating_sub(elapsed);
+                    }
+                    if let Some(left) = notify_left.as_mut() {
+                        *left = left.saturating_sub(elapsed);
+                    }
+                }
+                () = sleep_opt(next_wake) => {
+                    let elapsed = start.elapsed();
+                    if let Some(left) = confirm_left.as_mut() {
+                        *left = left.saturating_sub(elapsed);
+                    }
+                    if let Some(left) = notify_left.as_mut() {
+                        *left = left.saturating_sub(elapsed);
+                    }
+                    // When confirm_timeout == UNANSWERED_AFTER (30 s), check timeout first so we never emit a
+                    // stale "waiting for confirmation" push at the exact instant the prompt auto-denies.
+                    if confirm_left == Some(Duration::ZERO) {
+                        // Re-verify state, confirm slot, and `rx.try_recv()` inside one critical section to close
+                        // races with human confirm, takeover, or task stop at the timeout boundary.
+                        let mut st = self.lock();
+                        if !st.status.active() {
+                            return self.finish_ask(&mut st, id, WaitOutcome::Ended);
+                        }
+                        if let Ok(approved) = rx.try_recv() {
+                            return self.finish_ask(&mut st, id, WaitOutcome::Answered(Some(approved)));
+                        }
+                        if st.status != Status::Waiting {
+                            // User took over just as the timer fired: do not time out; loop back to freeze.
+                            continue;
+                        }
+                        if st.confirm.as_ref().is_some_and(|(w, _)| *w == id) {
+                            st.confirm = None;
+                            return self.finish_ask(&mut st, id, WaitOutcome::TimedOut(confirm_total_secs.unwrap_or(0)));
+                        }
+                        return self.finish_ask(&mut st, id, WaitOutcome::Ended);
+                    }
+                    if notify_left == Some(Duration::ZERO) {
+                        notify_left = None;
+                        if let Some(tx) = &self.unanswered {
+                            self.tell_unanswered(tx, id, action);
+                        }
                     }
                 }
             }
-            None => answer.await,
         };
         let mut st = self.lock();
+        self.finish_ask(&mut st, id, outcome)
+    }
+
+    fn finish_ask(&self, st: &mut TaskState, id: u64, outcome: WaitOutcome) -> Asked {
         st.last = None;
         st.in_flight.retain(|&s| s != id);
         let ended = !st.status.active();
-        let (asked, status, result) = match (answer, ended) {
-            (_, true) => (Asked::Ended, "stopped", ictl_l10n::tr!("任务已停止。", "The task was stopped.")),
-            (None, false) => {
+        let (asked, status, result) = match (outcome, ended) {
+            (_, true) => (Asked::Ended, "stopped", ictl_l10n::tr!("任务已停止。", "The task was stopped.").to_owned()),
+            (WaitOutcome::Gone | WaitOutcome::Answered(None), false) => {
                 // nobody waits for the answer any more: take the question off the page
                 if st.confirm.as_ref().is_some_and(|(waiting, _)| *waiting == id) {
                     st.confirm = None;
                 }
-                (Asked::Gone, "stopped", ictl_l10n::tr!("调用方已取消，没有执行。", "The caller cancelled; not done."))
+                (
+                    Asked::Gone,
+                    "stopped",
+                    ictl_l10n::tr!("调用方已取消，没有执行。", "The caller cancelled; not done.").to_owned(),
+                )
             }
-            (Some(true), false) => {
-                (Asked::Approved, "ok", ictl_l10n::tr!("你同意了，继续执行。", "You approved; carrying on."))
+            (WaitOutcome::Answered(Some(true)), false) => {
+                (Asked::Approved, "ok", ictl_l10n::tr!("你同意了，继续执行。", "You approved; carrying on.").to_owned())
             }
-            (Some(false), false) => (
+            (WaitOutcome::Answered(Some(false)), false) => (
                 Asked::Rejected,
                 "rejected",
-                ictl_l10n::tr!("你拒绝了这一步，没有执行。", "You rejected this step; it wasn't done."),
+                ictl_l10n::tr!("你拒绝了这一步，没有执行。", "You rejected this step; it wasn't done.").to_owned(),
             ),
+            (WaitOutcome::TimedOut(secs), false) => {
+                self.emit(st, "confirm_timeout", json!({"step": id, "after_secs": secs}));
+                (
+                    Asked::TimedOut(secs),
+                    "rejected",
+                    ictl_l10n::trf!(
+                        "确认超时（{secs} 秒无人回复），已自动拒绝，没有执行。",
+                        "Confirmation timed out after {secs} s with no answer; denied automatically and not executed."
+                    ),
+                )
+            }
+            (WaitOutcome::Ended, false) => {
+                (Asked::Ended, "stopped", ictl_l10n::tr!("任务已停止。", "The task was stopped.").to_owned())
+            }
         };
-        self.emit(&mut st, "step", json!({"id": id, "status": status, "result": result}));
+        self.emit(st, "step", json!({"id": id, "status": status, "result": result}));
         if !ended && st.status == Status::Waiting {
-            self.set_status(&mut st, Status::Running);
+            self.set_status(st, Status::Running);
         }
         asked
     }
@@ -582,6 +660,11 @@ impl Task {
                     "The user rejected this step: don't do it, and don't do it another way. Stop and say it wasn't done"
                 ))
             }
+            // Fail-closed without setting `st.rejected`: the step is denied, while the task stays Running.
+            Asked::TimedOut(secs) => refuse(&ictl_l10n::trf!(
+                "确认超时（{secs} 秒无人回复），已自动拒绝这一步：不要执行该敏感操作，也不要自动重试。向用户说明或改用其他办法继续",
+                "Confirmation timed out after {secs} s with no answer; this step was automatically denied: don't perform the sensitive action and don't retry automatically. Explain to the user or continue another way"
+            )),
         }
     }
 
@@ -716,6 +799,38 @@ impl Task {
 /// The caller of a request went away (`CallCtx::gone`)
 pub(super) fn left(gone: &mut Option<oneshot::Receiver<()>>) -> bool {
     gone.as_mut().is_some_and(|g| g.try_recv().is_ok())
+}
+
+enum WaitOutcome {
+    Answered(Option<bool>),
+    Gone,
+    Ended,
+    TimedOut(u64),
+}
+
+async fn wait_gone(gone: &mut Option<oneshot::Receiver<()>>) {
+    match gone {
+        Some(g) => {
+            let _ = g.await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn sleep_opt(d: Option<Duration>) {
+    match d {
+        Some(dur) => tokio::time::sleep(dur).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn min_opt(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
 }
 
 /// The user's messages, one numbered line each (a message's own line breaks kept, indented)

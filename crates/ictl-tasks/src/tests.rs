@@ -33,6 +33,7 @@ async fn admit(ts: &Tasks, req: &Request, token: Option<&str>) -> Result<(Pendin
 fn admit_permit(pending: PendingAdmission) -> TaskPermit {
     match pending.next_gate() {
         GateStep::Admitted(permit) => permit,
+        GateStep::Refused(r) => panic!("expected GateStep::Admitted, got Refused({r:?})"),
         GateStep::Confirm(_) => panic!("expected GateStep::Admitted, got Confirm"),
         GateStep::DeferPageEval(_) => panic!("expected GateStep::Admitted, got DeferPageEval"),
     }
@@ -335,21 +336,43 @@ fn ask(ts: &Arc<Tasks>, t: &Task) -> tokio::task::JoinHandle<Response> {
 }
 
 /// A question nobody answers for [`UNANSWERED_AFTER`] is told once (for a notification), with the action but not
-/// its detail; the task keeps waiting for the answer
+/// its detail; when confirmation timeout is disabled (`None` / `0`), the task keeps waiting for the answer
 #[tokio::test(start_paused = true)]
 async fn a_question_left_unanswered_is_told_once() {
-    let ts = Arc::new(tasks());
+    let ts = Arc::new(Tasks::load(None).with_confirm_timeout(None));
     let mut told = ts.unanswered();
     let t = open(&ts);
     let asked = ask(&ts, &t);
     let step = t.wait_waiting(0).await;
     let u = told.recv().await.unwrap();
     assert_eq!(u, Unanswered { task: t.id.clone(), title: "看看设置".into(), step, action: "发送消息".into() });
+    let (log, _) = log_of(&t).await;
+    let confirm_ev = log.iter().find(|e| e.event == "confirm").expect("confirm event emitted");
+    assert!(
+        confirm_ev.data.get("timeout_secs").is_none(),
+        "timeout_secs must be omitted when disabled: {confirm_ev:?}"
+    );
     tokio::time::sleep(UNANSWERED_AFTER * 4).await;
     assert!(told.try_recv().is_err(), "once per question");
     assert_eq!(t.info().state, "waiting");
     t.control("confirm", Some(step), true, None, None).unwrap();
     assert!(matches!(asked.await.unwrap(), Response::Text { .. }));
+
+    // `Some(Duration::ZERO)` normalizes to `None` (wait indefinitely, no `timeout_secs: 0`, no immediate self-deny).
+    let ts_zero = Arc::new(Tasks::load(None).with_confirm_timeout(Some(Duration::ZERO)));
+    let t_zero = open(&ts_zero);
+    let asked_zero = ask(&ts_zero, &t_zero);
+    let step_zero = t_zero.wait_waiting(0).await;
+    tokio::time::sleep(UNANSWERED_AFTER * 2).await;
+    assert_eq!(t_zero.info().state, "waiting", "Duration::ZERO must normalize to infinite wait");
+    let (log_zero, _) = log_of(&t_zero).await;
+    let confirm_zero = log_zero.iter().find(|e| e.event == "confirm").expect("confirm event emitted");
+    assert!(
+        confirm_zero.data.get("timeout_secs").is_none(),
+        "timeout_secs must be omitted for Duration::ZERO: {confirm_zero:?}"
+    );
+    t_zero.control("confirm", Some(step_zero), true, None, None).unwrap();
+    assert!(matches!(asked_zero.await.unwrap(), Response::Text { .. }));
 }
 
 /// Nothing is told for a question answered in time, or while the user is at the task (took over or paused)
@@ -2072,4 +2095,417 @@ async fn witness_gate_state_machine_enforces_task_page_eval_and_sensitive_permit
     let GateStep::Confirm(ScopeGate::Foreground(fg_gate2)) = p_fg2.next_gate() else { panic!() };
     let (fg_known_permit, asked) = fg_gate2.confirm("com.apple.Preferences".into(), None, &mut None).await.unwrap();
     assert!(!asked && !fg_known_permit.unknown_foreground_approved());
+}
+
+#[test]
+fn url_scheme_classifier_blocks_dangerous_and_obfuscated_and_preserves_safe() {
+    // 1. Hard-denied schemes (case-insensitive, allowing leading/trailing ASCII spaces).
+    for (url, expected_scheme) in [
+        ("javascript:alert(1)", "javascript"),
+        ("JaVaScRiPt:1", "javascript"),
+        ("  javascript:alert(1)  ", "javascript"),
+        ("data:text/html,<script>alert(1)</script>", "data"),
+        ("file:///etc/passwd", "file"),
+        ("blob:https://example.com/uuid", "blob"),
+        ("vbscript:msgbox(1)", "vbscript"),
+        ("shortcuts://run-shortcut?name=x", "shortcuts"),
+        ("workflow://run-workflow?name=x", "workflow"),
+        ("itms-services://?action=download-manifest&url=https://example.com/app.plist", "itms-services"),
+    ] {
+        assert_eq!(
+            classify_url_scheme(url),
+            UrlSchemeClass::Blocked { scheme: expected_scheme.into(), malformed: false },
+            "expected blocked scheme for {url:?}"
+        );
+        let msg = blocked_url_message(expected_scheme, false);
+        assert!(msg.contains(expected_scheme), "{msg}");
+    }
+
+    // 2. Obfuscated / malformed schemes (control chars, whitespace, non-RFC-3986) -> Blocked { malformed: true }.
+    for url in [
+        "java\tscript:1",
+        "java\nscript:1",
+        "java\rscript:1",
+        "java script:1",
+        "\tjavascript:1",
+        "\nhttps://example.com",
+        "\rhttps://example.com",
+        "\x01javascript:1",
+        "\x00javascript:1",
+        "javascript\x7f:1",
+        "\u{00A0}https://example.com",
+        "\u{200B}javascript:1",
+        ":no-scheme",
+        "123:leading-digit",
+        "bad_scheme://x",
+    ] {
+        match classify_url_scheme(url) {
+            UrlSchemeClass::Blocked { scheme, malformed: true } => {
+                assert!(
+                    scheme.chars().all(|c| c.is_ascii_graphic()),
+                    "sanitized scheme must be printable ASCII only for {url:?}, got {scheme:?}"
+                );
+                let msg = blocked_url_message(&scheme, true);
+                assert!(!msg.is_empty());
+                assert!(!msg.contains('\n') && !msg.contains('\r') && !msg.contains('\x1b'), "{msg:?}");
+            }
+            other => panic!("expected Blocked {{ malformed: true }} for {url:?}, got {other:?}"),
+        }
+    }
+
+    // Long malformed scheme prefix is safely truncated and sanitized.
+    let long_malformed = format!("\x1b[31m{}:x", "a".repeat(200));
+    match classify_url_scheme(&long_malformed) {
+        UrlSchemeClass::Blocked { scheme, malformed: true } => {
+            assert!(scheme.ends_with("..."), "{scheme:?}");
+            assert!(scheme.chars().count() <= 67, "len={}", scheme.chars().count());
+            assert!(scheme.chars().all(|c| c.is_ascii_graphic()), "{scheme:?}");
+        }
+        other => panic!("expected truncated Blocked {{ malformed: true }}, got {other:?}"),
+    }
+
+    // 3. Unconditional AI-task confirmation schemes.
+    for (url, expected_scheme) in [
+        ("tel:10086", "tel"),
+        ("TEL:10086", "tel"),
+        ("telprompt:10086", "telprompt"),
+        ("sms:10086", "sms"),
+        ("facetime://user@example.com", "facetime"),
+        ("facetime-audio://user@example.com", "facetime-audio"),
+        ("mailto:a@b.com", "mailto"),
+        ("prefs:root=WIFI", "prefs"),
+        ("app-prefs:root=General", "app-prefs"),
+    ] {
+        assert_eq!(
+            classify_url_scheme(url),
+            UrlSchemeClass::ConfirmInTask(expected_scheme.into()),
+            "expected ConfirmInTask for {url:?}"
+        );
+    }
+
+    // 4. Safe web, App Store (`itms-apps*`), ordinary app schemes, and empty / scheme-less strings stay intact.
+    for url in ["https://example.com", "HTTP://127.0.0.1", "  https://example.com/a?b=1  "] {
+        assert_eq!(classify_url_scheme(url), UrlSchemeClass::Web, "{url:?}");
+    }
+    assert_eq!(
+        classify_url_scheme("itms-apps://apps.apple.com/cn/app/id414478124?action=write-review"),
+        UrlSchemeClass::Other("itms-apps".into())
+    );
+    assert_eq!(classify_url_scheme("itms-appss://apps.apple.com/app/id1"), UrlSchemeClass::Other("itms-appss".into()));
+    assert_eq!(classify_url_scheme("weixin://dl/scan"), UrlSchemeClass::Other("weixin".into()));
+    assert_eq!(classify_url_scheme(""), UrlSchemeClass::Other(String::new()));
+    assert_eq!(classify_url_scheme("   "), UrlSchemeClass::Other(String::new()));
+    assert_eq!(classify_url_scheme("not-a-url"), UrlSchemeClass::Other(String::new()));
+}
+
+#[tokio::test]
+async fn url_gates_block_dangerous_and_confirm_sensitive_without_widening_scope() {
+    let ts = Arc::new(tasks());
+
+    // 1. Unscoped AI task:
+    let unscoped = open(&ts);
+    for blocked in [
+        "javascript:alert(1)",
+        "java\tscript:1",
+        "\tjavascript:1",
+        "shortcuts://run-shortcut?name=x",
+        "itms-services://?action=download-manifest&url=https://x",
+    ] {
+        assert!(
+            !unscoped.within_scope(&Target::Url(blocked.into())),
+            "within_scope must always be false for blocked URL in unscoped task: {blocked}"
+        );
+        let (p, _) = admit(&ts, &Request::OpenUrl { url: blocked.into() }, Some(&unscoped.token)).await.unwrap();
+        assert!(matches!(p.next_gate(), GateStep::Refused(_)), "blocked URL must refuse without prompt: {blocked}");
+        // Defense-in-depth inside check_scope too.
+        assert!(
+            unscoped.check_scope(&Target::Url(blocked.into()), None, &mut None).await.is_err(),
+            "check_scope must refuse blocked URL without prompt: {blocked}"
+        );
+    }
+    assert_eq!(unscoped.info().state, "running");
+    let (log, _) = log_of(&unscoped).await;
+    assert!(!log.iter().any(|e| e.event == "confirm"), "blocked URLs must never emit confirm events: {log:?}");
+
+    // Web and ordinary schemes (including itms-apps) are admitted directly in unscoped tasks.
+    for allowed in
+        ["https://example.com", "itms-apps://apps.apple.com/cn/app/id414478124?action=write-review", "weixin://"]
+    {
+        assert!(
+            unscoped.within_scope(&Target::Url(allowed.into())),
+            "unscoped task within_scope should allow {allowed}"
+        );
+        let (p, _) = admit(&ts, &Request::OpenUrl { url: allowed.into() }, Some(&unscoped.token)).await.unwrap();
+        assert!(matches!(p.next_gate(), GateStep::Admitted(_)), "unscoped task should admit {allowed}");
+    }
+
+    // ConfirmInTask schemes ask once in unscoped tasks; approval never populates task.scope().
+    for sensitive in [
+        "tel:10086",
+        "telprompt:10086",
+        "sms:10086",
+        "facetime://user@example.com",
+        "facetime-audio://user@example.com",
+        "mailto:a@b.com",
+        "prefs:root=WIFI",
+        "app-prefs:root=General",
+    ] {
+        assert!(
+            !unscoped.within_scope(&Target::Url(sensitive.into())),
+            "within_scope must be false for sensitive URL in unscoped task: {sensitive}"
+        );
+        let (p, _) = admit(&ts, &Request::OpenUrl { url: sensitive.into() }, Some(&unscoped.token)).await.unwrap();
+        let GateStep::Confirm(ScopeGate::Url(gate)) = p.next_gate() else {
+            panic!("unscoped task must confirm sensitive URL {sensitive}");
+        };
+        answer_soon(&unscoped, true).await;
+        let (permit, asked) = gate.confirm(None, &mut None).await.unwrap();
+        assert!(permit.is_actor() && asked);
+        assert!(unscoped.scope().is_empty(), "approving {sensitive} must not add to scope");
+    }
+
+    // Rejection in unscoped task refuses the step without ending the task.
+    let (p, _) = admit(&ts, &Request::OpenUrl { url: "tel:10086".into() }, Some(&unscoped.token)).await.unwrap();
+    let GateStep::Confirm(ScopeGate::Url(gate)) = p.next_gate() else { panic!() };
+    answer_soon(&unscoped, false).await;
+    let err = gate.confirm(None, &mut None).await.err().expect("rejection must fail");
+    assert_eq!(unscoped.info().state, "running");
+    assert!(matches!(err, Response::Error { ref message, .. } if !message.contains("超出任务范围")), "{err:?}");
+    unscoped.end(End::Completed, "");
+
+    // 2. Scoped AI task:
+    let scoped = ts.open("限定设置", "test", Some(PHONE), scope(&["com.apple.Preferences", SAFARI]), None).unwrap().0;
+    assert!(!scoped.within_scope(&Target::Url("javascript:alert(1)".into())));
+    assert!(!scoped.within_scope(&Target::Url("java\tscript:1".into())));
+    assert!(!scoped.within_scope(&Target::Url("shortcuts://run".into())));
+    assert!(!scoped.within_scope(&Target::Url("tel:10086".into())));
+    assert!(scoped.within_scope(&Target::Url("https://example.com".into())));
+    let (p_blk, _) =
+        admit(&ts, &Request::OpenUrl { url: "shortcuts://run".into() }, Some(&scoped.token)).await.unwrap();
+    assert!(matches!(p_blk.next_gate(), GateStep::Refused(_)));
+
+    // Sensitive URL inside scoped task triggers a single prompt that folds in task scope, never widens scope.
+    let (p_tel, _) = admit(&ts, &Request::OpenUrl { url: "tel:10086".into() }, Some(&scoped.token)).await.unwrap();
+    let GateStep::Confirm(ScopeGate::Url(gate)) = p_tel.next_gate() else { panic!() };
+    answer_soon(&scoped, true).await;
+    let (permit, asked) = gate.confirm(None, &mut None).await.unwrap();
+    assert!(permit.is_actor() && asked);
+    assert_eq!(scoped.scope(), scope(&["com.apple.Preferences", SAFARI]), "sensitive URL must never widen task scope");
+    let (log, _) = log_of(&scoped).await;
+    let confirms: Vec<_> = log.iter().filter(|e| e.event == "confirm").collect();
+    assert_eq!(confirms.len(), 1, "scoped sensitive URL must emit exactly one confirm prompt: {confirms:?}");
+    assert!(confirms[0].data["detail"].as_str().unwrap_or_default().contains("com.apple.Preferences"));
+
+    // Rejecting a sensitive URL in a scoped task uses the action-denial wording rather than out-of-scope wording.
+    let (p_prefs, _) =
+        admit(&ts, &Request::OpenUrl { url: "prefs:root=WIFI".into() }, Some(&scoped.token)).await.unwrap();
+    let GateStep::Confirm(ScopeGate::Url(gate)) = p_prefs.next_gate() else { panic!() };
+    answer_soon(&scoped, false).await;
+    let err = gate.confirm(None, &mut None).await.err().expect("rejection must fail");
+    assert!(
+        matches!(err, Response::Error { ref message, .. } if !message.contains("超出任务范围") && !message.contains("outside the task's scope")),
+        "{err:?}"
+    );
+    assert_eq!(scoped.info().state, "running");
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirm_timeout_default_120s_notifies_at_30s_and_denies_without_killing_task() {
+    let ts = Arc::new(Tasks::load(None));
+    let mut told = ts.unanswered();
+    let t = open(&ts);
+
+    // 1. `iphone_confirm` times out at 120 s after firing `Unanswered` once at 30 s, and does NOT set `st.rejected`.
+    let asked = ask(&ts, &t);
+    let step = t.wait_waiting(0).await;
+    let (log, _) = log_of(&t).await;
+    let confirm_ev = log.iter().find(|e| e.event == "confirm").expect("confirm event");
+    assert_eq!(confirm_ev.data["timeout_secs"].as_u64(), Some(120));
+
+    let u = told.recv().await.unwrap();
+    assert_eq!(u.step, step);
+    tokio::time::sleep(Duration::from_secs(89)).await;
+    assert_eq!(t.info().state, "waiting", "must still be waiting at t=119s");
+    assert!(told.try_recv().is_err(), "Unanswered fires at most once");
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let resp = asked.await.unwrap();
+    assert!(matches!(resp, Response::Error { .. }), "timeout must deny fail-closed: {resp:?}");
+    assert_eq!(t.info().state, "running", "task must recover to Running after timeout");
+
+    let (log, _) = log_of(&t).await;
+    let timeout_evs: Vec<_> = log.iter().filter(|e| e.event == "confirm_timeout").collect();
+    assert_eq!(timeout_evs.len(), 1, "{log:?}");
+    assert_eq!(timeout_evs[0].data["step"].as_u64(), Some(step));
+    assert_eq!(timeout_evs[0].data["after_secs"].as_u64(), Some(120));
+    let closed_step = log
+        .iter()
+        .rev()
+        .find(|e| e.event == "step" && e.data["id"].as_u64() == Some(step))
+        .expect("closing step event");
+    assert_eq!(closed_step.data["status"].as_str(), Some("rejected"));
+
+    // 2. `check_scope` timeout records `step` in `st.declined` and leaves the task Running.
+    let scope_task = {
+        let t = t.clone();
+        tokio::spawn(async move { t.check_scope(&Target::Url("prefs:root=General".into()), Some(42), &mut None).await })
+    };
+    let _step2 = t.wait_waiting(step).await;
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert!(scope_task.await.unwrap().is_err());
+    assert_eq!(t.info().state, "running");
+    t.step_done(42, false, 10, "timed out", None);
+    let (log, _) = log_of(&t).await;
+    let declined_step =
+        log.iter().rev().find(|e| e.event == "step" && e.data["id"].as_u64() == Some(42)).expect("step 42");
+    assert_eq!(declined_step.data["status"].as_str(), Some("rejected"), "timed-out step must be marked rejected");
+
+    // Because `iphone_confirm` timeout did NOT set `st.rejected = true`, `finish(true)` ends as `completed`.
+    t.finish(true, "done");
+    assert_eq!(t.info().state, "completed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirm_timeout_shorter_or_equal_to_unanswered_after_skips_stale_notification() {
+    // Case 1: timeout = 15 s (< UNANSWERED_AFTER = 30 s) -> times out cleanly at 15 s, no Unanswered push.
+    let ts15 = Arc::new(Tasks::load(None).with_confirm_timeout(Some(Duration::from_secs(15))));
+    let mut told15 = ts15.unanswered();
+    let t15 = open(&ts15);
+    let asked = ask(&ts15, &t15);
+    let step = t15.wait_waiting(0).await;
+    tokio::time::sleep(Duration::from_secs(14)).await;
+    assert_eq!(t15.info().state, "waiting");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(matches!(asked.await.unwrap(), Response::Error { .. }));
+    assert_eq!(t15.info().state, "running");
+    assert!(told15.try_recv().is_err(), "15s timeout must not emit Unanswered");
+    let (log, _) = log_of(&t15).await;
+    assert!(log.iter().any(|e| e.event == "confirm_timeout"
+        && e.data["step"].as_u64() == Some(step)
+        && e.data["after_secs"].as_u64() == Some(15)));
+
+    // Case 2: timeout = 30 s (== UNANSWERED_AFTER) -> prioritizes timeout over emitting a stale Unanswered push.
+    let ts30 = Arc::new(Tasks::load(None).with_confirm_timeout(Some(UNANSWERED_AFTER)));
+    let mut told30 = ts30.unanswered();
+    let t30 = open(&ts30);
+    let asked30 = ask(&ts30, &t30);
+    let _step30 = t30.wait_waiting(0).await;
+    tokio::time::sleep(UNANSWERED_AFTER).await;
+    assert!(matches!(asked30.await.unwrap(), Response::Error { .. }));
+    assert_eq!(t30.info().state, "running");
+    assert!(told30.try_recv().is_err(), "30s timeout must not emit a stale Unanswered notification");
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirm_timeout_pauses_during_takeover_and_resumes_on_handback() {
+    let ts = Arc::new(Tasks::load(None).with_confirm_timeout(Some(Duration::from_secs(120))));
+    let mut told = ts.unanswered();
+    let t = open(&ts);
+
+    let asked = ask(&ts, &t);
+    let step = t.wait_waiting(0).await;
+    // Wait 20 s in Waiting (100 s confirm left, 10 s unanswered left), then take over.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    t.control("takeover", None, false, None, None).unwrap();
+    assert_eq!(t.info().state, "takeover");
+
+    // 300 s under Takeover: countdown and Unanswered must stay completely frozen.
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(t.info().state, "takeover");
+    assert!(told.try_recv().is_err(), "no Unanswered push during takeover");
+
+    // Hand back -> returns to Waiting with 10 s left for Unanswered and 100 s left for timeout.
+    let handback_at = tokio::time::Instant::now();
+    t.control("handback", None, false, None, None).unwrap();
+    assert_eq!(t.info().state, "waiting");
+
+    let u = told.recv().await.expect("Unanswered fires 10 s after handback (total 30 s waiting)");
+    assert_eq!(u.step, step);
+    assert_eq!(handback_at.elapsed(), Duration::from_secs(10));
+
+    tokio::time::sleep(Duration::from_secs(89)).await;
+    assert_eq!(t.info().state, "waiting", "must still be waiting with 1 s remaining (99 s after handback)");
+
+    let resp = asked.await.unwrap();
+    assert!(matches!(resp, Response::Error { .. }));
+    assert_eq!(handback_at.elapsed(), Duration::from_secs(100), "must time out exactly 100 s after handback");
+    assert_eq!(t.info().state, "running");
+
+    // Answering confirm while in Takeover succeeds without timing out and keeps Takeover state.
+    let asked2 = ask(&ts, &t);
+    let step2 = t.wait_waiting(step).await;
+    t.control("takeover", None, false, None, None).unwrap();
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    t.control("confirm", Some(step2), true, None, None).unwrap();
+    assert!(matches!(asked2.await.unwrap(), Response::Text { .. }));
+    assert_eq!(t.info().state, "takeover");
+    let (log, _) = log_of(&t).await;
+    assert!(
+        !log.iter().any(|e| e.event == "confirm_timeout" && e.data["step"].as_u64() == Some(step2)),
+        "confirm during takeover must not emit confirm_timeout"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirm_timeout_boundary_races_never_double_write_or_misdeny() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    let ts = Arc::new(Tasks::load(None).with_confirm_timeout(Some(Duration::from_secs(15))));
+    let t = open(&ts);
+
+    // 1. Human approves at the exact timeout instant (both sleep and rx ready simultaneously): approval wins,
+    //    no `confirm_timeout` is emitted, and only one terminal `step` event is written.
+    let req = Request::TaskConfirm { action: "转账".into(), detail: "100".into() };
+    let mut fut = Box::pin(async { ts.handle(&req, Some(&t.token), None, &mut None).await.unwrap() });
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(t.info().state, "waiting");
+    let step1 = t.info().steps;
+
+    // Advance paused clock to exact 15 s deadline WITHOUT polling `fut`, then send human approval.
+    tokio::time::advance(Duration::from_secs(15)).await;
+    t.control("confirm", Some(step1), true, None, None).unwrap();
+    let resp = fut.await;
+    assert!(matches!(resp, Response::Text { .. }), "human approval at exact deadline must win: {resp:?}");
+    assert_eq!(t.info().state, "running");
+    let (log, _) = log_of(&t).await;
+    assert!(!log.iter().any(|e| e.event == "confirm_timeout"), "must not emit confirm_timeout when approved: {log:?}");
+    let step1_closed: Vec<_> = log
+        .iter()
+        .filter(|e| {
+            e.event == "step" && e.data["id"].as_u64() == Some(step1) && e.data["status"].as_str() != Some("waiting")
+        })
+        .collect();
+    assert_eq!(step1_closed.len(), 1, "must not double-write closing step event: {step1_closed:?}");
+    assert_eq!(step1_closed[0].data["status"].as_str(), Some("ok"));
+
+    // 2. Human takes over at the exact timeout instant: does not time out; subsequent confirm under takeover succeeds.
+    let mut fut2 = Box::pin(async { ts.handle(&req, Some(&t.token), None, &mut None).await.unwrap() });
+    assert!(matches!(fut2.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(t.info().state, "waiting");
+    let step2 = t.info().steps;
+
+    tokio::time::advance(Duration::from_secs(15)).await;
+    t.control("takeover", None, false, None, None).unwrap();
+    assert!(
+        matches!(fut2.as_mut().poll(&mut cx), Poll::Pending),
+        "takeover at exact deadline must freeze instead of timing out"
+    );
+    assert_eq!(t.info().state, "takeover");
+    t.control("confirm", Some(step2), true, None, None).unwrap();
+    assert!(matches!(fut2.await, Response::Text { .. }));
+    t.control("handback", None, false, None, None).unwrap();
+    assert_eq!(t.info().state, "running");
+
+    // 3. After timeout completes, a late `control("confirm", ...)` returns Err and does not double-write.
+    let asked3 = ask(&ts, &t);
+    let step3 = t.wait_waiting(step2).await;
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert!(matches!(asked3.await.unwrap(), Response::Error { .. }));
+    assert!(t.control("confirm", Some(step3), true, None, None).is_err(), "late confirm after timeout must fail");
+    let (log, _) = log_of(&t).await;
+    let timeouts: Vec<_> =
+        log.iter().filter(|e| e.event == "confirm_timeout" && e.data["step"].as_u64() == Some(step3)).collect();
+    assert_eq!(timeouts.len(), 1);
 }

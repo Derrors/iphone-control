@@ -506,3 +506,58 @@ test('malformed JSON on task SSE events is ignored safely without throwing or br
   assert.equal(task.steps.length, 1);
   assert.deepEqual(finished, { status: 'success', summary: 'all good' });
 });
+
+test('confirm card renders bilingual timeout hint only for positive integer timeout_secs and closes on timeout step', () => {
+  const match = html.match(/^const EN = .*$/m);
+  assert.ok(match, 'EN dictionary present in viewer page');
+  const enObj = runInNewContext(
+    html.slice(html.indexOf('const EN ='), html.indexOf('function tr(zh)')) + '\nEN',
+    {},
+  );
+  const tpl = '超时 {s} 秒未回复将自动拒绝（接管期间暂停计时）';
+  assert.equal(enObj[tpl], 'Auto-denied if unanswered after {s} s (paused during takeover)');
+
+  const makeStepHtml = lang => {
+    const context = {
+      STEP_STATUS: {
+        waiting: { tone: 'warn', icon: 'alert', label: 'waiting' },
+        rejected: { tone: 'muted', icon: 'x', label: 'rejected' },
+        running: { tone: 'ok', icon: 'loader', label: 'running' },
+      },
+      NOTE_STATUS: { pending: { label: 'pending' } },
+      tr: s => (lang === 'en' ? (enObj[s] ?? s) : s),
+      esc: s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
+      icon: () => '',
+      describeStep: () => 'confirm',
+    };
+    return handlers(['stepHtml'], context).stepHtml;
+  };
+
+  const zhStepHtml = makeStepHtml('zh');
+  const enStepHtml = makeStepHtml('en');
+
+  const withTimeout = {
+    n: 1, id: 1, status: 'waiting',
+    confirm: { step: 1, action: '打开敏感链接（tel:）：tel:10086', detail: '仅放行本次', timeout_secs: 120 },
+  };
+  const zhOut = zhStepHtml(withTimeout);
+  assert.ok(zhOut.includes('<p class="confirm-timeout">超时 120 秒未回复将自动拒绝（接管期间暂停计时）</p>'), zhOut);
+  const enOut = enStepHtml(withTimeout);
+  assert.ok(enOut.includes('<p class="confirm-timeout">Auto-denied if unanswered after 120 s (paused during takeover)</p>'), enOut);
+
+  for (const bad of [undefined, null, 0, -5, 1.5, '120']) {
+    const out = zhStepHtml({
+      n: 2, id: 2, status: 'waiting',
+      confirm: { step: 2, action: 'act', detail: 'det', ...(bad !== undefined ? { timeout_secs: bad } : {}) },
+    });
+    assert.ok(!out.includes('confirm-timeout'), `unexpected timeout hint for ${String(bad)}: ${out}`);
+  }
+
+  // Once the daemon emits the rejected step (after confirm_timeout), the confirm card disappears.
+  const afterTimeout = zhStepHtml({
+    n: 1, id: 1, status: 'rejected',
+    confirm: { step: 1, action: 'act', detail: 'det', timeout_secs: 120 },
+  });
+  assert.ok(!afterTimeout.includes('class="confirm"'), afterTimeout);
+});
+

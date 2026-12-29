@@ -208,6 +208,9 @@ impl Daemon {
     }
 
     pub(crate) async fn open_url(&self, g: &mut Inner, url: &str) -> crate::error::Result<(String, LaunchFlags)> {
+        if let ictl_tasks::UrlSchemeClass::Blocked { scheme, malformed } = ictl_tasks::classify_url_scheme(url) {
+            return Err(crate::error::Error::preflight(ictl_tasks::blocked_url_message(&scheme, malformed)));
+        }
         self.ensure_unlocked(g).await?;
         let (outcome, app) = match self.route(g) {
             Route::Wda { client: w, .. } => {
@@ -1195,6 +1198,169 @@ mod tests {
             other => panic!("expected Response::Text with outcome, got {other:?}"),
         }
 
+        // 6. App Store `itms-apps://` link is NOT blocked and passes through normally.
+        refresh_unlock().await;
+        *active_app.lock().unwrap() = SPRINGBOARD.into();
+        *launch_target.lock().unwrap() = Some("com.apple.AppStore".into());
+        *alert_text.lock().unwrap() = None;
+        let r = d
+            .handle(
+                crate::protocol::Request::OpenUrl {
+                    url: "itms-apps://apps.apple.com/cn/app/id414478124?action=write-review".into(),
+                },
+                Instant::now(),
+                crate::core::CallCtx::default(),
+            )
+            .await;
+        assert!(matches!(r, Response::Text { .. }), "itms-apps:// must stay allowed: {r:?}");
+
         server.abort();
+    }
+
+    /// 1B defense-in-depth: dangerous and obfuscated URL schemes fail preflight (`Delivery::NotSent`,
+    /// `FailureStage::Preflight`) across standalone MCP and AI tasks without touching the device lock, dropping
+    /// healthy caches, unlocking the phone, or prompting the user; direct `Daemon::open_url` also refuses before
+    /// `ensure_unlocked`.
+    #[tokio::test]
+    async fn blocked_url_schemes_fail_preflight_without_unlock_cache_loss_or_prompt() {
+        let d = crate::core::tests::test_daemon("blocked-url-preflight");
+        {
+            let mut g = d.inner.lock().await;
+            g.cache.elements = Some((Instant::now(), ictl_ui::Tree::default()));
+        }
+
+        let bad_urls = [
+            "javascript:alert(1)",
+            "JaVaScRiPt:1",
+            "java\tscript:1",
+            "\tjavascript:1",
+            "\nhttps://example.com",
+            "java script:1",
+            "\x01javascript:1",
+            "data:text/html,<script>",
+            "file:///etc/passwd",
+            "blob:https://example.com/1",
+            "vbscript:msgbox(1)",
+            "shortcuts://run-shortcut?name=x",
+            "workflow://run-workflow?name=x",
+            "itms-services://?action=download-manifest&url=https://x",
+        ];
+
+        let expected_blocked_msg = |url: &str| {
+            let ictl_tasks::UrlSchemeClass::Blocked { scheme, malformed } = ictl_tasks::classify_url_scheme(url) else {
+                panic!("test URL {url:?} must classify as Blocked");
+            };
+            ictl_tasks::blocked_url_message(&scheme, malformed)
+        };
+        let assert_blocked = |resp: &Response, req: &crate::protocol::Request, expected: &str, label: &str| {
+            match resp {
+                Response::Error { message, .. } => assert_eq!(message, expected, "{label}: unexpected error message"),
+                other => panic!("{label}: expected Response::Error, got {other:?}"),
+            }
+            assert_eq!(resp.delivery(req), crate::protocol::Delivery::NotSent, "{label}");
+            assert_eq!(resp.failure_stage(), Some(crate::protocol::FailureStage::Preflight), "{label}");
+        };
+
+        // 1. Lock-free fast-fail invariant (`check_request`): even while `d.inner` is held exclusively, a blocked
+        //    `OpenUrl` returns immediately without waiting for the device lock.
+        {
+            let _held = d.inner.lock().await;
+            let req = crate::protocol::Request::OpenUrl { url: "javascript:alert(1)".into() };
+            let r_locked = tokio::time::timeout(
+                Duration::from_secs(1),
+                d.handle(req.clone(), Instant::now(), crate::core::CallCtx::default()),
+            )
+            .await
+            .expect("blocked OpenUrl must fail lock-free in check_request without waiting on d.inner");
+            assert_blocked(&r_locked, &req, &expected_blocked_msg("javascript:alert(1)"), "lock-free check_request");
+        }
+
+        // 2. Standalone MCP (no active task): `check_request` refuses with `blocked_url_message` and preserves healthy
+        //    caches; direct `Daemon::open_url` also refuses before `ensure_unlocked`.
+        for bad in bad_urls {
+            let req = crate::protocol::Request::OpenUrl { url: bad.into() };
+            let expected = expected_blocked_msg(bad);
+
+            let r_free = d.handle(req.clone(), Instant::now(), crate::core::CallCtx::default()).await;
+            assert_blocked(&r_free, &req, &expected, &format!("standalone MCP {bad:?}"));
+
+            let mut g = d.inner.lock().await;
+            assert!(g.cache.elements.is_some(), "blocked OpenUrl preflight must not drop healthy element cache");
+            let err = d.open_url(&mut g, bad).await.expect_err("direct open_url must reject blocked URL");
+            let resp = err.response();
+            assert_blocked(&resp, &req, &expected, &format!("direct open_url {bad:?}"));
+        }
+
+        // 3. Active AI task: refuses immediately with `blocked_url_message`, zero confirmation prompts, and keeps cache.
+        let (task, token) =
+            d.tasks.open("测链接拦截", "test", Some("00008020-00BB00BB00BB00BB"), Vec::new(), None).unwrap();
+        for bad in bad_urls {
+            let req = crate::protocol::Request::OpenUrl { url: bad.into() };
+            let expected = expected_blocked_msg(bad);
+            let ctx = crate::core::CallCtx { task: Some(token.clone()), ..Default::default() };
+            let r_task = d.handle(req.clone(), Instant::now(), ctx).await;
+            assert_blocked(&r_task, &req, &expected, &format!("AI task {bad:?}"));
+        }
+
+        assert!(d.inner.lock().await.cache.elements.is_some(), "AI-task blocked OpenUrl must keep healthy cache");
+        let state = d.tasks.infos().into_iter().find(|t| t.id == task.id()).map(|t| t.state).unwrap_or_default();
+        assert_eq!(state, "running");
+        let sub = task.subscribe().await;
+        assert!(!sub.events.iter().any(|(_, e)| e.event == "confirm"), "blocked URLs must never emit confirm events");
+    }
+
+    /// 1B end-to-end daemon check: an unscoped AI task opening a sensitive scheme (`prefs:`) prompts once with the
+    /// configured confirmation timeout and fails closed (`Delivery::NotSent`, `FailureStage::Preflight`) when
+    /// unanswered, returning the task to `running`.
+    #[tokio::test(start_paused = true)]
+    async fn daemon_unscoped_task_sensitive_url_prompts_and_times_out_fail_closed() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let mut cfg = crate::config::Config::for_test(dir.path());
+                cfg.confirm_timeout = Some(Duration::from_secs(15));
+                let d = crate::core::Daemon::new(cfg);
+
+                let (task, token) = d
+                    .tasks
+                    .open("测敏感链接超时", "test", Some("00008020-00BB00BB00BB00BB"), Vec::new(), None)
+                    .unwrap();
+                let req = crate::protocol::Request::OpenUrl { url: "prefs:root=General".into() };
+                let ctx = crate::core::CallCtx { task: Some(token), ..Default::default() };
+
+                let call = {
+                    let d = d.clone();
+                    let req = req.clone();
+                    tokio::task::spawn_local(async move { d.handle(req, Instant::now(), ctx).await })
+                };
+
+                // Let the spawned call enter `Waiting` and emit the confirm prompt.
+                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let state =
+                    d.tasks.infos().into_iter().find(|t| t.id == task.id()).map(|t| t.state).unwrap_or_default();
+                assert_eq!(state, "waiting");
+
+                // Remaining 14 s -> auto-denies fail-closed.
+                tokio::time::sleep(Duration::from_secs(14)).await;
+                let resp = call.await.unwrap();
+                assert!(matches!(resp, Response::Error { .. }), "{resp:?}");
+                assert_eq!(resp.delivery(&req), crate::protocol::Delivery::NotSent);
+                assert_eq!(resp.failure_stage(), Some(crate::protocol::FailureStage::Preflight));
+                let state =
+                    d.tasks.infos().into_iter().find(|t| t.id == task.id()).map(|t| t.state).unwrap_or_default();
+                assert_eq!(state, "running");
+                let sub = task.subscribe().await;
+                let confirm = sub.events.iter().find(|(_, e)| e.event == "confirm").expect("confirm event");
+                assert_eq!(confirm.1.data["timeout_secs"].as_u64(), Some(15));
+                assert!(
+                    sub.events
+                        .iter()
+                        .any(|(_, e)| e.event == "confirm_timeout" && e.data["after_secs"].as_u64() == Some(15)),
+                    "confirm_timeout event must be emitted"
+                );
+            })
+            .await;
     }
 }

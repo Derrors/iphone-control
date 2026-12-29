@@ -1199,7 +1199,7 @@ impl Daemon {
             legacy_without_handoff: false,
         };
         let (snap, _) = watch::channel(first);
-        let tasks = ictl_tasks::Tasks::load(Some(cfg.data_dir.join("tasks")));
+        let tasks = ictl_tasks::Tasks::load(Some(cfg.data_dir.join("tasks"))).with_confirm_timeout(cfg.confirm_timeout);
         Arc::new(Self {
             cfg,
             log,

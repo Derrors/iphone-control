@@ -57,6 +57,8 @@ pub struct Config {
     pub wifi_handoff: Duration,
     /// How long an idle HID session (screen media stream) stays open after the last touch (`IPHONE_CONTROL_HID_IDLE_SECS`)
     pub hid_idle: Duration,
+    /// CoreDevice HID keepalive media mode on iOS 27+ (`IPHONE_CONTROL_MEDIA_MODE`: `full` default, or `audio_only`)
+    pub media_mode: MediaMode,
     /// Per-request reply timeout for iOS 27+ native `remoteAXService` calls (`IPHONE_CONTROL_AX_TIMEOUT_MS`)
     pub ax_request_timeout: Duration,
     /// Native control: a tap by text whose target the last read had goes by that read once the target, asked alone,
@@ -96,6 +98,33 @@ pub struct Config {
     /// touching the host's `HOME/.local/share/iphone-control/maintenance.lock`.
     #[cfg(test)]
     pub(crate) maintenance_dir: Option<PathBuf>,
+}
+
+/// CoreDevice HID keepalive media mode on iOS 27+ (`IPHONE_CONTROL_MEDIA_MODE`): `full` (default) or `audio_only`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MediaMode {
+    #[default]
+    Full,
+    AudioOnly,
+}
+
+impl MediaMode {
+    pub fn parse(v: Option<&str>) -> Self {
+        let Some(raw) = v.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::Full;
+        };
+        match raw.to_ascii_lowercase().as_str() {
+            "full" => Self::Full,
+            "audio_only" | "audio-only" => Self::AudioOnly,
+            _ => {
+                tracing::warn!(
+                    "{}={raw} is not a recognized mode (full, audio_only): falling back to full",
+                    crate::protocol::env::MEDIA_MODE
+                );
+                Self::Full
+            }
+        }
+    }
 }
 
 /// Top notification banner guard mode (`IPHONE_CONTROL_BANNER_GUARD`): `off`, `block` (default), or `dismiss`.
@@ -417,6 +446,7 @@ impl Config {
                 MAX_WIFI_HANDOFF_SECS,
             ),
             hid_idle: parse_hid_idle_secs(env(crate::protocol::env::HID_IDLE_SECS).as_deref()),
+            media_mode: MediaMode::parse(env(crate::protocol::env::MEDIA_MODE).as_deref()),
             ax_request_timeout: parse_ax_timeout_ms(env(crate::protocol::env::AX_TIMEOUT_MS).as_deref()),
             tap_known: switched_on(env(crate::protocol::env::TAP_KNOWN).as_deref()),
             guard_sensitive: !switched_off(env(crate::protocol::env::GUARD_SENSITIVE).as_deref()),
@@ -477,6 +507,7 @@ impl Config {
             session_check: Duration::from_secs(24 * 3600),
             wifi_handoff: Duration::from_secs(30),
             hid_idle: crate::supervise::HID_IDLE,
+            media_mode: MediaMode::Full,
             ax_request_timeout: ictl_ax::session::REQUEST_TIMEOUT,
             tap_known: false,
             guard_sensitive: true,
@@ -1593,5 +1624,23 @@ mod tests {
         assert_eq!(BannerGuardMode::parse(Some("bogus-mode")), BannerGuardMode::Block);
         assert!(!crate::protocol::env::CALL_GUARD.is_empty());
         assert!(!crate::protocol::env::BANNER_GUARD.is_empty());
+    }
+
+    #[test]
+    fn media_mode_env_parsing_and_defaults() {
+        let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+        let cfg = Config::for_test(dir.path());
+        assert_eq!(cfg.media_mode, MediaMode::Full, "media_mode defaults to full");
+
+        assert_eq!(MediaMode::parse(None), MediaMode::Full);
+        assert_eq!(MediaMode::parse(Some("")), MediaMode::Full);
+        assert_eq!(MediaMode::parse(Some("  ")), MediaMode::Full);
+        assert_eq!(MediaMode::parse(Some("full")), MediaMode::Full);
+        assert_eq!(MediaMode::parse(Some("FULL")), MediaMode::Full);
+        assert_eq!(MediaMode::parse(Some("audio_only")), MediaMode::AudioOnly);
+        assert_eq!(MediaMode::parse(Some(" AUDIO_ONLY ")), MediaMode::AudioOnly);
+        assert_eq!(MediaMode::parse(Some("audio-only")), MediaMode::AudioOnly);
+        assert_eq!(MediaMode::parse(Some("unknown-mode")), MediaMode::Full);
+        assert!(!crate::protocol::env::MEDIA_MODE.is_empty());
     }
 }

@@ -28,6 +28,7 @@
 pub mod device;
 mod ffmpeg;
 mod flv;
+pub mod fmp4;
 pub mod hevc;
 pub mod hub;
 mod mjpeg;

@@ -35,6 +35,10 @@ pub enum TaskAction {
         owner: String,
         #[arg(long = "app", value_name = "APP", help = ictl_l10n::tr!("任务只在这些 App 里操作（App 名或 Bundle ID，可以写多次）；到了别的 App 每一步都先等你确认。不写就不限制", "Limit the task to these apps (name or bundle ID, repeatable); in any other app each step waits for you first. No limit if not given"))]
         apps: Vec<String>,
+        #[arg(long, help = ictl_l10n::tr!("任务期间自动录制屏幕为 fMP4（仅支持本机守护进程、iOS 27+ 原生流，默认保存至 <data_dir>/tasks/<id>.mp4）", "Record the screen to fMP4 during the task (local daemon + iOS 27+ native stream only; defaults to <data_dir>/tasks/<id>.mp4)"))]
+        record: bool,
+        #[arg(long = "record-out", value_name = "FILE", help = ictl_l10n::tr!("指定任务录屏输出路径（隐含 --record，仅支持本机守护进程）", "Output path for task screen recording (implies --record; local daemon only)"))]
+        record_out: Option<PathBuf>,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
@@ -131,8 +135,16 @@ pub async fn run(
         text: None,
     };
     let req = match action {
-        TaskAction::Run { title, owner, apps, command } => {
-            return run_command(&Backend::Local(socket), title, &owner, &apps, &command).await;
+        TaskAction::Run { title, owner, apps, record, record_out, command } => {
+            let rec = if record || record_out.is_some() {
+                if let Some(ref dest) = record_out {
+                    let _ = crate::diagnose::validate_output_path(dest)?;
+                }
+                Some(TaskRecordCfg { data_dir, custom_out: record_out })
+            } else {
+                None
+            };
+            return run_command(&Backend::Local(socket), title, &owner, &apps, rec, &command).await;
         }
         TaskAction::List { json } => return list(socket, json).await,
         TaskAction::Events { id } => {
@@ -224,6 +236,17 @@ fn print_list(tasks: Vec<protocol::TaskInfo>, json: bool) -> anyhow::Result<()> 
 /// `finish`, which is the task's own (its token). In a command `task run --url` started the login isn't there, so
 /// the agent can't pause or confirm its own task, as on this machine
 async fn run_remote(url: &str, ca: Option<&Path>, action: TaskAction) -> anyhow::Result<()> {
+    if let TaskAction::Run { record, record_out, .. } = &action
+        && (*record || record_out.is_some())
+    {
+        bail!(
+            "{}",
+            ictl_l10n::tr!(
+                "--record / --record-out 仅支持本机守护进程录屏，暂不支持 --url 远端任务",
+                "--record / --record-out only supports local daemon recording and is not supported with --url"
+            )
+        );
+    }
     if let TaskAction::Finish { failed, summary } = &action {
         let token = std::env::var(protocol::TASK_TOKEN_ENV).ok().filter(|t| !t.is_empty()).with_context(|| {
             ictl_l10n::trf!("没有设 {}：不在任务里", "{} isn't set: not inside a task", protocol::TASK_TOKEN_ENV)
@@ -232,8 +255,8 @@ async fn run_remote(url: &str, ca: Option<&Path>, action: TaskAction) -> anyhow:
     }
     let r = remote::Remote::new(url, ca, Some(remote::Remote::login_from_env()?))?;
     let (id, action, body) = match action {
-        TaskAction::Run { title, owner, apps, command } => {
-            return run_command(&Backend::Remote(r), title, &owner, &apps, &command).await;
+        TaskAction::Run { title, owner, apps, command, .. } => {
+            return run_command(&Backend::Remote(r), title, &owner, &apps, None, &command).await;
         }
         TaskAction::List { json } => return print_list(r.list().await?, json),
         TaskAction::Events { id } => {
@@ -381,12 +404,89 @@ impl Backend<'_> {
     }
 }
 
+struct TaskRecordCfg<'a> {
+    data_dir: &'a Path,
+    custom_out: Option<PathBuf>,
+}
+
+struct ActiveTaskRecorder {
+    stop_tx: tokio::sync::watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<anyhow::Result<crate::record::RecordOutcome>>,
+}
+
+const TASK_RECORD_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn start_task_recorder(socket: &Path, cfg: TaskRecordCfg<'_>, task_id: &str) -> ActiveTaskRecorder {
+    let rec_path = match cfg.custom_out {
+        Some(p) => p,
+        None => {
+            let tasks_dir = cfg.data_dir.join("tasks");
+            let _ = ictl_fs::ensure_private_dir(&tasks_dir);
+            tasks_dir.join(format!("{task_id}.mp4"))
+        }
+    };
+    eprintln!("{}", ictl_l10n::trf!("已开始任务录屏 -> {}", "Recording task screen -> {}", rec_path.display()));
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let sock = socket.to_path_buf();
+    let handle = tokio::spawn(async move { crate::record::record_to_file(&sock, &rec_path, None, stop_rx).await });
+    ActiveTaskRecorder { stop_tx, handle }
+}
+
+async fn finish_task_recorder(rec: ActiveTaskRecorder) {
+    let _ = rec.stop_tx.send(true);
+    let abort_handle = rec.handle.abort_handle();
+    match tokio::time::timeout(TASK_RECORD_FLUSH_TIMEOUT, rec.handle).await {
+        Ok(Ok(Ok(outcome))) => {
+            if outcome.config_changed {
+                eprintln!(
+                    "{}",
+                    ictl_l10n::trf!(
+                        "警告：任务录屏期间视频流参数变化，已干净保存前 {} 帧完整可播视频",
+                        "Warning: video stream parameters changed during task recording; cleanly saved the first {} playable frames",
+                        outcome.summary.frames
+                    )
+                );
+            }
+            eprintln!("{}", crate::record::format_saved_summary(&outcome));
+        }
+        Ok(Ok(Err(e))) => {
+            eprintln!(
+                "{}",
+                ictl_l10n::trf!(
+                    "警告：任务录屏未保存（不影响任务结果）：{e:#}",
+                    "Warning: task recording was not saved (task result unaffected): {e:#}"
+                )
+            );
+        }
+        Ok(Err(e)) => {
+            eprintln!(
+                "{}",
+                ictl_l10n::trf!(
+                    "警告：任务录屏后台任务异常结束：{e}",
+                    "Warning: task recording background task failed: {e}"
+                )
+            );
+        }
+        Err(_) => {
+            abort_handle.abort();
+            eprintln!(
+                "{}",
+                ictl_l10n::tr!(
+                    "警告：等待任务录屏收尾超时（3 秒），已继续退出",
+                    "Warning: timed out waiting 3s for task recording to flush; continuing exit"
+                )
+            );
+        }
+    }
+}
+
 /// `task run`: the task lives as long as the command
 async fn run_command(
     backend: &Backend<'_>,
     title: Option<String>,
     owner: &str,
     apps: &[String],
+    record: Option<TaskRecordCfg<'_>>,
     command: &[String],
 ) -> anyhow::Result<()> {
     let title = title.unwrap_or_else(|| command.join(" "));
@@ -421,6 +521,10 @@ async fn run_command(
             drop(lease);
             bail!("{why}");
         }
+    };
+    let recorder = match (backend, record) {
+        (Backend::Local(socket), Some(cfg)) => Some(start_task_recorder(socket, cfg, &opened.id)),
+        _ => None,
     };
     let pid = child.id().map(|p| p as i32);
     #[cfg(unix)]
@@ -476,6 +580,11 @@ async fn run_command(
     eprintln!("{}", ictl_l10n::trf!("任务 {} 结束：{outcome}", "Task {} ended: {outcome}", opened.id));
     if let Some(h) = leftovers {
         let _ = h.await;
+    }
+    // Explicitly stop and await the background recorder BEFORE `std::process::exit`, which skips `Drop` and aborts
+    // tokio tasks without flushing `HevcFmp4Writer`!
+    if let Some(rec) = recorder {
+        finish_task_recorder(rec).await;
     }
     drop(lease);
     // a command stopped on Windows has an exit code all the same, taskkill's
@@ -949,5 +1058,54 @@ mod tests {
             ca: None,
             action: export,
         })));
+    }
+
+    #[tokio::test]
+    async fn task_run_record_rejects_remote_url_and_invalid_output_paths() {
+        let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+        let sock = dir.path().join("unused.sock");
+
+        // 1. Remote `--url` with `--record` or `--record-out` fails BEFORE requiring viewer token or connecting.
+        for (record, record_out) in [(true, None), (false, Some(dir.path().join("out.mp4")))] {
+            let err = run(
+                &sock,
+                dir.path(),
+                Some("https://127.0.0.1:8200".into()),
+                None,
+                TaskAction::Run {
+                    title: None,
+                    owner: "test".into(),
+                    apps: vec![],
+                    record,
+                    record_out,
+                    command: vec!["true".into()],
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("--record") && err.contains("--url"), "unexpected error: {err}");
+        }
+
+        // 2. Local `--record-out` pointing to an existing directory fails BEFORE opening a task on daemon.
+        let existing_dir = dir.path().join("existing_dir");
+        std::fs::create_dir(&existing_dir).unwrap();
+        let err_dir = run(
+            &sock,
+            dir.path(),
+            None,
+            None,
+            TaskAction::Run {
+                title: None,
+                owner: "test".into(),
+                apps: vec![],
+                record: false,
+                record_out: Some(existing_dir),
+                command: vec!["true".into()],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(!format!("{err_dir:#}").contains("ctl.sock"), "must reject directory before connecting: {err_dir:#}");
     }
 }

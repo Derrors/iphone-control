@@ -43,7 +43,10 @@ pub use ictl_ui::Rotation;
 pub use idevice::tcp::handle::AdapterClosedError;
 pub use idevice::usbmuxd::UsbmuxdAddr;
 pub use logs::{LogEntry, LogLevel, LogStream};
-pub use media::{FULL_BITRATE, LOW_BANDWIDTH_BITRATE, ScreenFeed, ScreenFrame, hevc_codec, hevc_has_parameter_sets};
+pub use media::{
+    FULL_BITRATE, LOW_BANDWIDTH_BITRATE, MediaMode, ScreenFeed, ScreenFrame, effective_media_mode, hevc_codec,
+    hevc_has_parameter_sets,
+};
 pub use tunnel::{ClipboardRestore, PendingRestore, Tunnel, TunnelConnector};
 pub use watch::{MuxEvent, watch_endpoints, watch_endpoints_at};
 

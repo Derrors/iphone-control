@@ -622,7 +622,10 @@ impl Daemon {
         // a gesture left down by the lost session is finished in the session the next action uses, not in this one
         // that closes at once: the phone swallows the first gesture of each new session until it is
         let lost = g.session.lost_contact.take();
-        let opened = Box::pin(self.hid(g)).await.map(|_| ());
+        // Explicitly open a full media stream before stopping so a leftover "viewed remotely" Dynamic Island pill
+        // from a crashed daemon clears identically even when `IPHONE_CONTROL_MEDIA_MODE=audio_only`.
+        let rate = crate::tools::video_bitrate(g);
+        let opened = Box::pin(self.hid_at(g, rate)).await.map(|_| ());
         if g.session.lost_contact.is_none() {
             g.session.lost_contact = lost;
         }

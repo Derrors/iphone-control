@@ -256,14 +256,23 @@ impl Tunnel {
         .await
     }
 
-    /// HID 会话；没有就开一个：先启动显示媒体流（HID 的授权闸门，码率上限 `max_bitrate`，见 media.rs），再连
-    /// universalhidservice 和 indigo。已经开着就照旧用，不管它的码率上限
+    /// HID 会话；没有就开一个：先启动完整显示媒体流（HID 的授权闸门，码率上限 `max_bitrate`，见 media.rs），
+    /// 再连 universalhidservice 和 indigo。已经开着就照旧用，不管它的模式或码率上限
     pub async fn hid(&mut self, screen: ScreenSize, max_bitrate: u32) -> Result<&mut HidSession> {
+        self.hid_with_mode(screen, crate::media::MediaMode::Full { max_bitrate }).await
+    }
+
+    /// Opens (or reuses) a HID session with the requested [`crate::media::MediaMode`] (`Full` or `AudioOnly`).
+    pub async fn hid_with_mode(
+        &mut self,
+        screen: ScreenSize,
+        mode: crate::media::MediaMode,
+    ) -> Result<&mut HidSession> {
         if self.hid.is_none() {
             // the HID gate's screen stream must be for the display in use, or touches go nowhere (a foldable)
             let display = self.target_display().await;
             // 各步自带时限（见 HidSession::open）：不能在这里整体取消，否则起来一半的媒体流没人停
-            let h = HidSession::open(&mut self.adapter, &mut self.handshake, screen, max_bitrate, display).await?;
+            let h = HidSession::open(&mut self.adapter, &mut self.handshake, screen, mode, display).await?;
             self.hid = Some(h);
         }
         let h = self.hid.as_mut().expect("刚建好");

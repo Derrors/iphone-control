@@ -556,9 +556,6 @@ impl Task {
                             st.confirm = None;
                             return self.finish_ask(&mut st, id, WaitOutcome::TimedOut(confirm_total_secs.unwrap_or(0)));
                         }
-                        if let Ok(approved) = rx.try_recv() {
-                            return self.finish_ask(&mut st, id, WaitOutcome::Answered(Some(approved)));
-                        }
                         return self.finish_ask(&mut st, id, WaitOutcome::Ended);
                     }
                     if notify_left == Some(Duration::ZERO) {

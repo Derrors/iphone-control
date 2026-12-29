@@ -589,10 +589,10 @@ impl Tasks {
         }
     }
 
-    /// Configures the fail-closed confirmation timeout for newly opened tasks (`None` disables timeout and waits
-    /// indefinitely).
+    /// Configures the fail-closed confirmation timeout for newly opened tasks (`None` or `Some(Duration::ZERO)`
+    /// disables timeout and waits indefinitely).
     pub fn with_confirm_timeout(mut self, timeout: Option<Duration>) -> Self {
-        self.confirm_timeout = timeout;
+        self.confirm_timeout = timeout.filter(|d| !d.is_zero());
         self
     }
 

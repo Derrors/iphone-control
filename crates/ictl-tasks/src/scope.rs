@@ -213,8 +213,14 @@ impl Task {
         self.lock().scope.clone()
     }
 
-    /// Whether `target` is within the scope now, without asking anyone
+    /// Whether `target` is within the scope now, without asking anyone.
+    /// Blocked/obfuscated URL schemes are never within scope, whether or not `--app` is set.
     pub fn within_scope(&self, target: &Target) -> bool {
+        if let Target::Url(u) = target
+            && matches!(classify_url_scheme(u), UrlSchemeClass::Blocked { .. })
+        {
+            return false;
+        }
         out_of_scope(&self.lock().scope, target).is_none()
     }
 

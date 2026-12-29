@@ -357,6 +357,22 @@ async fn a_question_left_unanswered_is_told_once() {
     assert_eq!(t.info().state, "waiting");
     t.control("confirm", Some(step), true, None, None).unwrap();
     assert!(matches!(asked.await.unwrap(), Response::Text { .. }));
+
+    // `Some(Duration::ZERO)` normalizes to `None` (wait indefinitely, no `timeout_secs: 0`, no immediate self-deny).
+    let ts_zero = Arc::new(Tasks::load(None).with_confirm_timeout(Some(Duration::ZERO)));
+    let t_zero = open(&ts_zero);
+    let asked_zero = ask(&ts_zero, &t_zero);
+    let step_zero = t_zero.wait_waiting(0).await;
+    tokio::time::sleep(UNANSWERED_AFTER * 2).await;
+    assert_eq!(t_zero.info().state, "waiting", "Duration::ZERO must normalize to infinite wait");
+    let (log_zero, _) = log_of(&t_zero).await;
+    let confirm_zero = log_zero.iter().find(|e| e.event == "confirm").expect("confirm event emitted");
+    assert!(
+        confirm_zero.data.get("timeout_secs").is_none(),
+        "timeout_secs must be omitted for Duration::ZERO: {confirm_zero:?}"
+    );
+    t_zero.control("confirm", Some(step_zero), true, None, None).unwrap();
+    assert!(matches!(asked_zero.await.unwrap(), Response::Text { .. }));
 }
 
 /// Nothing is told for a question answered in time, or while the user is at the task (took over or paused)
@@ -2195,6 +2211,10 @@ async fn url_gates_block_dangerous_and_confirm_sensitive_without_widening_scope(
         "shortcuts://run-shortcut?name=x",
         "itms-services://?action=download-manifest&url=https://x",
     ] {
+        assert!(
+            !unscoped.within_scope(&Target::Url(blocked.into())),
+            "within_scope must always be false for blocked URL in unscoped task: {blocked}"
+        );
         let (p, _) = admit(&ts, &Request::OpenUrl { url: blocked.into() }, Some(&unscoped.token)).await.unwrap();
         assert!(matches!(p.next_gate(), GateStep::Refused(_)), "blocked URL must refuse without prompt: {blocked}");
         // Defense-in-depth inside check_scope too.
@@ -2211,6 +2231,10 @@ async fn url_gates_block_dangerous_and_confirm_sensitive_without_widening_scope(
     for allowed in
         ["https://example.com", "itms-apps://apps.apple.com/cn/app/id414478124?action=write-review", "weixin://"]
     {
+        assert!(
+            unscoped.within_scope(&Target::Url(allowed.into())),
+            "unscoped task within_scope should allow {allowed}"
+        );
         let (p, _) = admit(&ts, &Request::OpenUrl { url: allowed.into() }, Some(&unscoped.token)).await.unwrap();
         assert!(matches!(p.next_gate(), GateStep::Admitted(_)), "unscoped task should admit {allowed}");
     }
@@ -2226,6 +2250,10 @@ async fn url_gates_block_dangerous_and_confirm_sensitive_without_widening_scope(
         "prefs:root=WIFI",
         "app-prefs:root=General",
     ] {
+        assert!(
+            !unscoped.within_scope(&Target::Url(sensitive.into())),
+            "within_scope must be false for sensitive URL in unscoped task: {sensitive}"
+        );
         let (p, _) = admit(&ts, &Request::OpenUrl { url: sensitive.into() }, Some(&unscoped.token)).await.unwrap();
         let GateStep::Confirm(ScopeGate::Url(gate)) = p.next_gate() else {
             panic!("unscoped task must confirm sensitive URL {sensitive}");
@@ -2246,7 +2274,12 @@ async fn url_gates_block_dangerous_and_confirm_sensitive_without_widening_scope(
     unscoped.end(End::Completed, "");
 
     // 2. Scoped AI task:
-    let scoped = ts.open("限定设置", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap().0;
+    let scoped = ts.open("限定设置", "test", Some(PHONE), scope(&["com.apple.Preferences", SAFARI]), None).unwrap().0;
+    assert!(!scoped.within_scope(&Target::Url("javascript:alert(1)".into())));
+    assert!(!scoped.within_scope(&Target::Url("java\tscript:1".into())));
+    assert!(!scoped.within_scope(&Target::Url("shortcuts://run".into())));
+    assert!(!scoped.within_scope(&Target::Url("tel:10086".into())));
+    assert!(scoped.within_scope(&Target::Url("https://example.com".into())));
     let (p_blk, _) =
         admit(&ts, &Request::OpenUrl { url: "shortcuts://run".into() }, Some(&scoped.token)).await.unwrap();
     assert!(matches!(p_blk.next_gate(), GateStep::Refused(_)));
@@ -2257,7 +2290,7 @@ async fn url_gates_block_dangerous_and_confirm_sensitive_without_widening_scope(
     answer_soon(&scoped, true).await;
     let (permit, asked) = gate.confirm(None, &mut None).await.unwrap();
     assert!(permit.is_actor() && asked);
-    assert_eq!(scoped.scope(), scope(&["com.apple.Preferences"]), "sensitive URL must never widen task scope");
+    assert_eq!(scoped.scope(), scope(&["com.apple.Preferences", SAFARI]), "sensitive URL must never widen task scope");
     let (log, _) = log_of(&scoped).await;
     let confirms: Vec<_> = log.iter().filter(|e| e.event == "confirm").collect();
     assert_eq!(confirms.len(), 1, "scoped sensitive URL must emit exactly one confirm prompt: {confirms:?}");

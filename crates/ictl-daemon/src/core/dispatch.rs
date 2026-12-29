@@ -859,7 +859,15 @@ impl Daemon {
                     }
                     Some(probes)
                 };
-                return Response::text(self.doctor(&mut g, host, off_lock_probes.as_ref()).await);
+                let report = self.doctor(&mut g, host, off_lock_probes.as_ref()).await;
+                let text = report.render_text();
+                return Response::Text {
+                    text,
+                    outcome: None,
+                    data: Some(crate::protocol::Data::Doctor(Box::new(report))),
+                    device: None,
+                }
+                .with_device(response_device(&g));
             }
             // lockdown services of their own (crash reports, uninstalling): taking seconds, they don't hold the
             // device lock, which taps and reads wait for; like installs
@@ -1635,19 +1643,28 @@ impl Daemon {
             Request::WifiList => Ok(self.wifi_list(g)),
             Request::Wifi { udid, on } => self.configure_wifi(g, udid.as_deref(), on).await,
             // its own lane: a switch lets go of the device lock while it waits ([`crate::switch`])
-            Request::AppLogs { process, grep, since_secs, limit, errors_only } => {
-                self.app_logs(
-                    g,
-                    &process,
-                    &grep,
-                    Duration::from_secs(since_secs),
-                    limit,
-                    errors_only,
-                    privacy_active,
-                    approved_task,
-                    one_shot_privacy_bundle,
-                )
-                .await
+            Request::AppLogs { process, grep, since_secs, limit, errors_only, after_seq } => {
+                match self
+                    .app_logs(
+                        g,
+                        &process,
+                        &grep,
+                        Duration::from_secs(since_secs),
+                        limit,
+                        errors_only,
+                        after_seq,
+                        privacy_active,
+                        approved_task,
+                        one_shot_privacy_bundle,
+                    )
+                    .await
+                {
+                    Ok((text, logs_data)) => {
+                        data = Some(crate::protocol::Data::AppLogs(Box::new(logs_data)));
+                        Ok(text)
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Request::Daemon
             | Request::Resign { .. }

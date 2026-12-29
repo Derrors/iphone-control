@@ -18,6 +18,7 @@
 //! so.
 
 use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,8 @@ use ictl_device::{AppInfo, LogEntry, LogLevel};
 use tokio::task::JoinHandle;
 
 use crate::core::{Daemon, Inner};
+use crate::protocol::{AppLogLine, AppLogsData};
+use crate::tools::privacy::ProtectedProcesses;
 
 const MAX_LINES: usize = 20_000;
 /// Text kept in the buffer (messages, process names, subsystems); the oldest lines go first
@@ -40,6 +43,9 @@ pub(crate) struct Capture {
     udid: String,
     started: Instant,
     buf: Arc<Mutex<Buffer>>,
+    /// Baseline policy-protected processes (independent of any single task's approval), updated whenever `app_logs`
+    /// refreshes cached installed apps so background `push` tracks unprotected eviction ordinals accurately.
+    policy_protected: Arc<Mutex<ProtectedProcesses>>,
     last_query: Instant,
     task: JoinHandle<()>,
 }
@@ -54,16 +60,56 @@ impl Drop for Capture {
 impl Capture {
     pub(crate) fn for_test(udid: impl Into<String>, task: JoinHandle<()>) -> Self {
         let now = Instant::now();
-        Self { udid: udid.into(), started: now, buf: Arc::new(Mutex::new(Buffer::default())), last_query: now, task }
+        Self {
+            udid: udid.into(),
+            started: now,
+            buf: Arc::new(Mutex::new(Buffer::default())),
+            policy_protected: Arc::new(Mutex::new(ProtectedProcesses::default())),
+            last_query: now,
+            task,
+        }
     }
 
     pub(crate) fn for_test_entries(udid: impl Into<String>, entries: Vec<LogEntry>, task: JoinHandle<()>) -> Self {
         let now = Instant::now();
         let mut buf = Buffer::default();
-        for e in entries {
-            buf.push(now, compact(e));
+        for (i, e) in entries.into_iter().enumerate() {
+            buf.push((i + 1) as u64, now, compact(e), false);
         }
-        Self { udid: udid.into(), started: now, buf: Arc::new(Mutex::new(buf)), last_query: now, task }
+        Self {
+            udid: udid.into(),
+            started: now,
+            buf: Arc::new(Mutex::new(buf)),
+            policy_protected: Arc::new(Mutex::new(ProtectedProcesses::default())),
+            last_query: now,
+            task,
+        }
+    }
+
+    fn for_test_entries_with(
+        udid: impl Into<String>,
+        entries: Vec<(Instant, LogEntry)>,
+        next_seq: &Arc<std::sync::atomic::AtomicU64>,
+        max_lines: usize,
+        policy: ProtectedProcesses,
+        task: JoinHandle<()>,
+    ) -> Self {
+        let now = Instant::now();
+        let mut buf = Buffer { max_lines, ..Buffer::default() };
+        for (at, e) in entries {
+            let e = compact(e);
+            let prot = policy.match_process(&e.process).is_some();
+            let seq = next_seq.fetch_add(1, Ordering::Relaxed);
+            buf.push(seq, at, e, prot);
+        }
+        Self {
+            udid: udid.into(),
+            started: now,
+            buf: Arc::new(Mutex::new(buf)),
+            policy_protected: Arc::new(Mutex::new(policy)),
+            last_query: now,
+            task,
+        }
     }
 }
 
@@ -71,6 +117,38 @@ impl Capture {
 pub(crate) enum CrashRead {
     Text(String),
     Protected(ictl_tasks::ProtectedMatch),
+}
+
+fn level_name(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Debug => "debug",
+        LogLevel::Info => "info",
+        LogLevel::Notice => "notice",
+        LogLevel::Error => "error",
+        LogLevel::Fault => "fault",
+    }
+}
+
+fn clip_message(message: &str) -> String {
+    let mut msg: String = message.chars().take(MAX_LINE_CHARS).collect();
+    if msg.len() < message.len() {
+        msg.push('…');
+    }
+    msg
+}
+
+fn format_cursor_meta(cursor: u64, more: bool, dropped: u64, cursor_reset: bool) -> String {
+    let mut parts = vec![format!("cursor={cursor}")];
+    if more {
+        parts.push("more=true".into());
+    }
+    if dropped > 0 {
+        parts.push(format!("dropped={dropped}"));
+    }
+    if cursor_reset {
+        parts.push("cursor_reset".into());
+    }
+    parts.join(", ")
 }
 
 impl Daemon {
@@ -83,10 +161,11 @@ impl Daemon {
         since: Duration,
         limit: usize,
         errors_only: bool,
+        after_seq: Option<u64>,
         privacy_active: bool,
         approved_task: Option<&ictl_tasks::Task>,
         one_shot_approved_bundle: Option<&str>,
-    ) -> crate::error::Result<String> {
+    ) -> crate::error::Result<(String, AppLogsData)> {
         let device = g.conn.device().cloned().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         // Ensure installed app executables are populated when privacy filtering is active so protected third-party
         // apps (1Password, banks, etc.) are filtered out by executable name in addition to built-in core processes.
@@ -94,29 +173,32 @@ impl Daemon {
             let _ = self.list_apps(g, false).await;
             let _ = self.list_apps(g, true).await;
         }
+        let policy_protected = ProtectedProcesses::from_cached(g, &self.cfg.privacy_policy, None, None);
         let protected_procs = if privacy_active {
-            crate::tools::privacy::ProtectedProcesses::from_cached(
-                g,
-                &self.cfg.privacy_policy,
-                approved_task,
-                one_shot_approved_bundle,
-            )
+            ProtectedProcesses::from_cached(g, &self.cfg.privacy_policy, approved_task, one_shot_approved_bundle)
         } else {
-            crate::tools::privacy::ProtectedProcesses::default()
+            ProtectedProcesses::default()
         };
 
         let running = g.dev.log_capture.as_ref().is_some_and(|c| c.udid == device.udid && !c.task.is_finished());
         if !running {
             let mut stream = device.log_stream().await?;
             let buf = Arc::new(Mutex::new(Buffer::default()));
+            let policy_shared = Arc::new(Mutex::new(policy_protected.clone()));
             let b = buf.clone();
+            let pol = policy_shared.clone();
+            let next_seq = Arc::clone(&self.next_log_seq);
             let task = tokio::spawn(async move {
                 // never cancelled mid-entry (see the module docs); stopped by aborting the task
                 loop {
                     match stream.next().await {
                         Ok(e) => {
                             if kept(&e) {
-                                b.lock().unwrap_or_else(|p| p.into_inner()).push(Instant::now(), compact(e));
+                                let e = compact(e);
+                                let prot =
+                                    pol.lock().unwrap_or_else(|p| p.into_inner()).match_process(&e.process).is_some();
+                                let seq = next_seq.fetch_add(1, Ordering::Relaxed);
+                                b.lock().unwrap_or_else(|p| p.into_inner()).push(seq, Instant::now(), e, prot);
                             }
                         }
                         Err(e) => {
@@ -127,7 +209,16 @@ impl Daemon {
                 }
             });
             let now = Instant::now();
-            g.dev.log_capture = Some(Capture { udid: device.udid.clone(), started: now, buf, last_query: now, task });
+            g.dev.log_capture = Some(Capture {
+                udid: device.udid.clone(),
+                started: now,
+                buf,
+                policy_protected: policy_shared,
+                last_query: now,
+                task,
+            });
+        } else if let Some(c) = g.dev.log_capture.as_ref() {
+            *c.policy_protected.lock().unwrap_or_else(|p| p.into_inner()) = policy_protected.clone();
         }
         if let Some(c) = g.dev.log_capture.as_mut() {
             c.last_query = Instant::now();
@@ -137,61 +228,222 @@ impl Daemon {
         let wanted = if process.is_empty() { None } else { Some(self.process_name(g, process).await) };
         let c = g.dev.log_capture.as_ref().expect("set above");
         let filter = LogFilter::new(wanted.as_deref(), grep, errors_only);
-        let from = Instant::now().checked_sub(since);
-        let (lines, oldest) = {
-            let b = c.buf.lock().unwrap_or_else(|p| p.into_inner());
-            let mut hits: Vec<String> = b
-                .lines
-                .iter()
-                .rev()
-                .filter(|(t, _)| from.is_none_or(|f| *t >= f))
-                .filter(|(_, e)| !privacy_active || protected_procs.match_process(&e.process).is_none())
-                .filter_map(|(t, e)| {
-                    // Redact OTP BEFORE matching `grep` so regex/substring grep cannot act as an enumeration oracle.
-                    let msg: std::borrow::Cow<'_, str> = if privacy_active {
-                        std::borrow::Cow::Owned(ictl_ui::redact::redact_otp(&e.message).text)
+        // `since_secs == 0` disables the time-window lower bound (avoiding `Instant::now().checked_sub(0)` filtering
+        // out every buffered line when `after_seq` is used with omitted `since`).
+        let from = (!since.is_zero()).then(|| Instant::now().checked_sub(since)).flatten();
+        let is_visible =
+            |it: &BufferedLog| !privacy_active || protected_procs.match_process(&it.entry.process).is_none();
+        let is_public =
+            |it: &BufferedLog| !it.protected_by_policy && policy_protected.match_process(&it.entry.process).is_none();
+
+        let (formatted_lines, structured_lines, oldest, cursor, dropped, more, cursor_reset, effective_after) = {
+            let mut b = c.buf.lock().unwrap_or_else(|p| p.into_inner());
+            let oldest = b.lines.iter().find(|it| is_visible(it)).map(|it| it.at.elapsed().as_secs());
+
+            if let Some(after) = after_seq {
+                // Anti-side-channel stale cursor detection: restricted callers compare ONLY against visible/public
+                // watermarks so protected-process log counts can never be inferred by probing `after_seq`.
+                let cursor_reset = if privacy_active {
+                    let highest_visible = b.lines.iter().rev().find(|it| is_visible(it)).map_or(0, |it| it.seq);
+                    let exposed_pub = self.exposed_public_log_cursor.load(Ordering::Relaxed);
+                    after > highest_visible.max(exposed_pub)
+                } else {
+                    let global_latest = b.latest_seq.max(self.next_log_seq.load(Ordering::Relaxed).saturating_sub(1));
+                    after > global_latest
+                };
+                let effective_after = if cursor_reset { 0 } else { after };
+
+                // Anti-side-channel eviction loss calculation: restricted callers never count protected evictions.
+                let dropped = if cursor_reset {
+                    0
+                } else if !privacy_active {
+                    b.evicted_through_seq.saturating_sub(effective_after)
+                } else if b.evicted_unprotected_through_seq > effective_after {
+                    if effective_after == 0 {
+                        b.evicted_unprotected_ord
+                    } else if let Some((last_seq, last_ord)) = b.last_public_cursor
+                        && last_seq == effective_after
+                    {
+                        b.evicted_unprotected_ord.saturating_sub(last_ord)
                     } else {
-                        std::borrow::Cow::Borrowed(&e.message)
+                        b.evicted_unprotected_ord.max(1)
+                    }
+                } else {
+                    0
+                };
+
+                let mut text_hits: Vec<String> = Vec::new();
+                let mut struct_hits: Vec<AppLogLine> = Vec::new();
+                let mut more = false;
+                let mut highest_visible_scanned = 0u64;
+                let mut highest_public_scanned: Option<(u64, u64)> = None;
+                let mut last_hit_public: Option<(u64, u64)> = None;
+
+                for it in b.lines.iter().filter(|it| it.seq > effective_after) {
+                    if !is_visible(it) {
+                        continue;
+                    }
+                    let msg: std::borrow::Cow<'_, str> = if privacy_active {
+                        std::borrow::Cow::Owned(ictl_ui::redact::redact_otp(&it.entry.message).text)
+                    } else {
+                        std::borrow::Cow::Borrowed(&it.entry.message)
                     };
-                    filter.matches_message(e, &msg).then(|| format_line_with(t.elapsed(), e, &msg))
-                })
-                .take(limit)
-                .collect();
-            hits.reverse();
-            (hits, b.lines.front().map(|(t, _)| t.elapsed().as_secs()))
+                    let matched = from.is_none_or(|f| it.at >= f) && filter.matches_message(&it.entry, &msg);
+                    if matched && struct_hits.len() == limit {
+                        more = true;
+                        break;
+                    }
+                    highest_visible_scanned = it.seq;
+                    if is_public(it) {
+                        highest_public_scanned = Some((it.seq, it.unprotected_ord));
+                    }
+                    if matched {
+                        let age = it.at.elapsed();
+                        text_hits.push(format_line_with(age, &it.entry, &msg));
+                        struct_hits.push(AppLogLine {
+                            seq: it.seq,
+                            age_secs: age.as_secs(),
+                            process: it.entry.process.rsplit('/').next().unwrap_or_default().to_owned(),
+                            pid: i64::from(it.entry.pid),
+                            level: level_name(it.entry.level).to_owned(),
+                            subsystem: it.entry.subsystem.clone(),
+                            message: clip_message(&msg),
+                        });
+                        if is_public(it) {
+                            last_hit_public = Some((it.seq, it.unprotected_ord));
+                        }
+                    }
+                }
+
+                let cursor = if more {
+                    struct_hits.last().map_or(effective_after, |l| l.seq)
+                } else {
+                    effective_after.max(highest_visible_scanned)
+                };
+                if privacy_active {
+                    let pub_cursor = if more { last_hit_public } else { highest_public_scanned };
+                    if let Some((pseq, pord)) = pub_cursor {
+                        self.exposed_public_log_cursor.fetch_max(pseq, Ordering::Relaxed);
+                        if pseq == cursor {
+                            b.last_public_cursor = Some((pseq, pord));
+                        }
+                    }
+                }
+                (text_hits, struct_hits, oldest, cursor, dropped, more, cursor_reset, effective_after)
+            } else {
+                // Legacy time-window mode: newest `limit` matching entries, returned oldest-first.
+                let highest_visible = b.lines.iter().rev().find(|it| is_visible(it)).map_or(0, |it| it.seq);
+                let highest_public =
+                    b.lines.iter().rev().find(|it| is_public(it)).map(|it| (it.seq, it.unprotected_ord));
+
+                let mut matched_rev: Vec<(String, AppLogLine)> = b
+                    .lines
+                    .iter()
+                    .rev()
+                    .filter(|it| from.is_none_or(|f| it.at >= f))
+                    .filter(|it| is_visible(it))
+                    .filter_map(|it| {
+                        // Redact OTP BEFORE matching `grep` so regex/substring grep cannot act as an enumeration oracle.
+                        let msg: std::borrow::Cow<'_, str> = if privacy_active {
+                            std::borrow::Cow::Owned(ictl_ui::redact::redact_otp(&it.entry.message).text)
+                        } else {
+                            std::borrow::Cow::Borrowed(&it.entry.message)
+                        };
+                        filter.matches_message(&it.entry, &msg).then(|| {
+                            let age = it.at.elapsed();
+                            let formatted = format_line_with(age, &it.entry, &msg);
+                            let line = AppLogLine {
+                                seq: it.seq,
+                                age_secs: age.as_secs(),
+                                process: it.entry.process.rsplit('/').next().unwrap_or_default().to_owned(),
+                                pid: i64::from(it.entry.pid),
+                                level: level_name(it.entry.level).to_owned(),
+                                subsystem: it.entry.subsystem.clone(),
+                                message: clip_message(&msg),
+                            };
+                            (formatted, line)
+                        })
+                    })
+                    .take(limit + 1)
+                    .collect();
+                let more = matched_rev.len() > limit;
+                if more {
+                    matched_rev.truncate(limit);
+                }
+                matched_rev.reverse();
+                let (text_hits, struct_hits): (Vec<String>, Vec<AppLogLine>) = matched_rev.into_iter().unzip();
+
+                if privacy_active && let Some((pseq, pord)) = highest_public {
+                    self.exposed_public_log_cursor.fetch_max(pseq, Ordering::Relaxed);
+                    if pseq == highest_visible {
+                        b.last_public_cursor = Some((pseq, pord));
+                    }
+                }
+                (text_hits, struct_hits, oldest, highest_visible, 0, more, false, 0)
+            }
         };
-        let mut out = if running {
+
+        let meta = format_cursor_meta(cursor, more, dropped, cursor_reset);
+        let mut out = if !running {
+            format!(
+                "{} ({meta})",
+                ictl_l10n::tr!(
+                    "刚开始记录日志,这次调用之前的日志拿不到。复现问题后再调一次。",
+                    "Log capture started just now; lines from before this call aren't available. Reproduce the problem, then call again."
+                )
+            )
+        } else if after_seq.is_some() {
+            if since.is_zero() {
+                ictl_l10n::trf!(
+                    "序号 > {effective_after} 共 {} 行匹配({meta}):",
+                    "{} lines match after seq {effective_after} ({meta}):",
+                    formatted_lines.len()
+                )
+            } else {
+                ictl_l10n::trf!(
+                    "序号 > {effective_after} 且最近 {} 秒内 {} 行匹配({meta}):",
+                    "{} lines match after seq {effective_after} in the last {} s ({meta}):",
+                    since.as_secs(),
+                    formatted_lines.len()
+                )
+            }
+        } else if since.is_zero() {
             ictl_l10n::trf!(
-                "最近 {} 秒内 {} 行匹配(日志从 {} 秒前开始记录):",
-                "In the last {} s, {} lines match (capture running for {} s):",
-                since.as_secs(),
-                lines.len(),
+                "缓冲内 {} 行匹配(日志从 {} 秒前开始记录; {meta}):",
+                "{} lines match in buffer (capture running for {} s; {meta}):",
+                formatted_lines.len(),
                 c.started.elapsed().as_secs()
             )
         } else {
-            ictl_l10n::tr!(
-                "刚开始记录日志,这次调用之前的日志拿不到。复现问题后再调一次。",
-                "Log capture started just now; lines from before this call aren't available. Reproduce the problem, then call again."
+            ictl_l10n::trf!(
+                "最近 {} 秒内 {} 行匹配(日志从 {} 秒前开始记录; {meta}):",
+                "In the last {} s, {} lines match (capture running for {} s; {meta}):",
+                since.as_secs(),
+                formatted_lines.len(),
+                c.started.elapsed().as_secs()
             )
-            .to_owned()
         };
-        if running && lines.is_empty() {
+        if running && formatted_lines.is_empty() {
             out += ictl_l10n::tr!(" 没有。", " none.");
         }
         // the buffer may reach back less far than `since`: say how far, so a missing line isn't taken as "didn't happen"
         // (only when lines were really dropped: right after the start the first sentence already says how far it goes)
         let recording_for = c.started.elapsed().as_secs();
-        if running && let Some(o) = oldest.filter(|o| *o < since.as_secs() && o + DROPPED_MARGIN < recording_for) {
+        if running
+            && after_seq.is_none()
+            && !since.is_zero()
+            && let Some(o) = oldest.filter(|o| *o < since.as_secs() && o + DROPPED_MARGIN < recording_for)
+        {
             out += &ictl_l10n::trf!(
                 "\n(缓冲里最早一行是 {o} 秒前,更早的已经挤出去了)",
                 "\n(the oldest line in the buffer is from {o} s ago; earlier lines have been dropped)"
             );
         }
-        for l in lines {
+        for l in formatted_lines {
             out.push('\n');
             out += &l;
         }
-        Ok(out)
+        Ok((out, AppLogsData { cursor, dropped, more, cursor_reset, started_now: !running, lines: structured_lines }))
     }
 
     /// Stops the log capture after [`IDLE`] without a request, or once its stream has ended. Called from the health
@@ -390,20 +642,49 @@ impl Daemon {
     }
 }
 
+struct BufferedLog {
+    seq: u64,
+    unprotected_ord: u64,
+    protected_by_policy: bool,
+    at: Instant,
+    entry: LogEntry,
+}
+
 /// The captured lines, bounded by [`MAX_LINES`] and [`MAX_BYTES`]
 #[derive(Default)]
 pub(crate) struct Buffer {
-    lines: VecDeque<(Instant, LogEntry)>,
+    lines: VecDeque<BufferedLog>,
     bytes: usize,
+    /// Optional line-cap override for eviction tests (`0` uses [`MAX_LINES`]).
+    max_lines: usize,
+    latest_seq: u64,
+    unprotected_ord_counter: u64,
+    evicted_through_seq: u64,
+    evicted_unprotected_through_seq: u64,
+    evicted_unprotected_ord: u64,
+    last_public_cursor: Option<(u64, u64)>,
 }
 
 impl Buffer {
-    fn push(&mut self, at: Instant, e: LogEntry) {
+    fn push(&mut self, seq: u64, at: Instant, e: LogEntry, protected_by_policy: bool) {
+        let unprotected_ord = if protected_by_policy {
+            0
+        } else {
+            self.unprotected_ord_counter += 1;
+            self.unprotected_ord_counter
+        };
+        self.latest_seq = self.latest_seq.max(seq);
         self.bytes += size(&e);
-        self.lines.push_back((at, e));
-        while self.lines.len() > MAX_LINES || self.bytes > MAX_BYTES {
-            let Some((_, old)) = self.lines.pop_front() else { break };
-            self.bytes -= size(&old);
+        self.lines.push_back(BufferedLog { seq, unprotected_ord, protected_by_policy, at, entry: e });
+        let cap = if self.max_lines == 0 { MAX_LINES } else { self.max_lines };
+        while self.lines.len() > cap || self.bytes > MAX_BYTES {
+            let Some(old) = self.lines.pop_front() else { break };
+            self.bytes -= size(&old.entry);
+            self.evicted_through_seq = self.evicted_through_seq.max(old.seq);
+            if !old.protected_by_policy {
+                self.evicted_unprotected_through_seq = self.evicted_unprotected_through_seq.max(old.seq);
+                self.evicted_unprotected_ord = self.evicted_unprotected_ord.max(old.unprotected_ord);
+            }
         }
     }
 }
@@ -708,11 +989,11 @@ mod tests {
         let t = Instant::now();
         let per = size(&e);
         for i in 0..(MAX_BYTES / per + 100) {
-            b.push(t + Duration::from_micros(i as u64), e.clone());
+            b.push((i + 1) as u64, t + Duration::from_micros(i as u64), e.clone(), false);
         }
         assert!(b.bytes <= MAX_BYTES && b.lines.len() <= MAX_LINES, "{} bytes, {} lines", b.bytes, b.lines.len());
-        assert_eq!(b.bytes, b.lines.iter().map(|(_, e)| size(e)).sum::<usize>());
-        assert!(b.lines.front().unwrap().0 > t, "the oldest lines went first");
+        assert_eq!(b.bytes, b.lines.iter().map(|it| size(&it.entry)).sum::<usize>());
+        assert!(b.lines.front().unwrap().at > t, "the oldest lines went first");
     }
 
     #[test]
@@ -810,6 +1091,7 @@ mod tests {
                             since_secs: 60,
                             limit: 50,
                             errors_only: false,
+                            after_seq: None,
                         },
                         Instant::now(),
                         crate::core::CallCtx::default(),
@@ -827,6 +1109,7 @@ mod tests {
                             since_secs: 60,
                             limit: 50,
                             errors_only: false,
+                            after_seq: None,
                         },
                         Instant::now(),
                         crate::core::CallCtx::default(),
@@ -850,6 +1133,7 @@ mod tests {
                             since_secs: 60,
                             limit: 50,
                             errors_only: false,
+                            after_seq: None,
                         },
                         Instant::now(),
                         crate::core::CallCtx { watched: true, ..Default::default() },
@@ -865,6 +1149,7 @@ mod tests {
                     since_secs: 60,
                     limit: 50,
                     errors_only: false,
+                    after_seq: None,
                 };
                 let r_deny = d.handle(req_1pw.clone(), Instant::now(), crate::core::CallCtx::default()).await;
                 assert!(matches!(r_deny, crate::protocol::Response::Error { .. }), "{r_deny:?}");
@@ -1083,6 +1368,369 @@ mod tests {
                 assert!(task_txt.contains("[OTP_REDACTED]") && !task_txt.contains("884210"), "{task_txt}");
                 assert!(!task.is_protected_approved("com.1password.1password"));
                 task.end(ictl_tasks::End::Completed, "done");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn app_logs_cursor_pagination_eviction_reset_and_since_zero() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let d = crate::core::tests::test_daemon("app-logs-cursor-page");
+                let udid = "00008020-0011223344556677";
+                let keep_alive = tokio::spawn(std::future::pending::<()>());
+                let now = Instant::now();
+                let old = now.checked_sub(Duration::from_secs(120)).unwrap_or(now);
+                {
+                    let mut g = d.inner.lock().await;
+                    let ep = ictl_device::Endpoint {
+                        udid: udid.into(),
+                        device_id: 21,
+                        link: ictl_device::Link::Usb,
+                        network_address: None,
+                    };
+                    g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+                    g.conn.state = crate::protocol::DeviceState::Ready;
+                    let entries = vec![
+                        (old, entry("Safari", LogLevel::Notice, "msg-1-old")),
+                        (now, entry("Safari", LogLevel::Notice, "msg-2")),
+                        (now, entry("Safari", LogLevel::Error, "msg-3")),
+                        (now, entry("Safari", LogLevel::Notice, "msg-4")),
+                        (now, entry("Safari", LogLevel::Fault, "msg-5")),
+                    ];
+                    g.dev.log_capture = Some(Capture::for_test_entries_with(
+                        udid,
+                        entries,
+                        &d.next_log_seq,
+                        5,
+                        ProtectedProcesses::default(),
+                        keep_alive,
+                    ));
+                }
+
+                let watched = || crate::core::CallCtx { watched: true, ..Default::default() };
+
+                // 1. Page 1 (`after_seq: 0, since_secs: 0, limit: 2`): returns seq 1 & 2 oldest-first, including old (>60s)
+                //    entry; `more = true`, `cursor = 2`, header never prints "最近 0 秒内".
+                let r1 = d
+                    .handle(
+                        crate::protocol::Request::AppLogs {
+                            process: String::new(),
+                            grep: String::new(),
+                            since_secs: 0,
+                            limit: 2,
+                            errors_only: false,
+                            after_seq: Some(0),
+                        },
+                        Instant::now(),
+                        watched(),
+                    )
+                    .await;
+                let crate::protocol::Response::Text {
+                    text: t1, data: Some(crate::protocol::Data::AppLogs(p1)), ..
+                } = r1
+                else {
+                    panic!("{r1:?}");
+                };
+                assert!(!t1.contains("最近 0 秒内") && !t1.contains("last 0 s"), "{t1}");
+                assert!(t1.contains("cursor=2") && t1.contains("more=true"), "{t1}");
+                assert_eq!(p1.cursor, 2);
+                assert!(p1.more);
+                assert_eq!(p1.dropped, 0);
+                assert!(!p1.cursor_reset);
+                assert_eq!(p1.lines.iter().map(|l| l.seq).collect::<Vec<_>>(), vec![1, 2]);
+                assert_eq!(p1.lines[0].message, "msg-1-old");
+
+                // 2. Page 2 (`after_seq: 2, limit: 2`): returns seq 3 & 4 without duplicates or gaps.
+                let r2 = d
+                    .handle(
+                        crate::protocol::Request::AppLogs {
+                            process: String::new(),
+                            grep: String::new(),
+                            since_secs: 0,
+                            limit: 2,
+                            errors_only: false,
+                            after_seq: Some(p1.cursor),
+                        },
+                        Instant::now(),
+                        watched(),
+                    )
+                    .await;
+                let crate::protocol::Response::Text { data: Some(crate::protocol::Data::AppLogs(p2)), .. } = r2 else {
+                    panic!("{r2:?}");
+                };
+                assert_eq!(p2.cursor, 4);
+                assert!(p2.more);
+                assert_eq!(p2.lines.iter().map(|l| l.seq).collect::<Vec<_>>(), vec![3, 4]);
+
+                // 3. Page 3 (`after_seq: 4, limit: 2`): returns seq 5, `more = false`, `cursor = 5`.
+                let r3 = d
+                    .handle(
+                        crate::protocol::Request::AppLogs {
+                            process: String::new(),
+                            grep: String::new(),
+                            since_secs: 0,
+                            limit: 2,
+                            errors_only: false,
+                            after_seq: Some(p2.cursor),
+                        },
+                        Instant::now(),
+                        watched(),
+                    )
+                    .await;
+                let crate::protocol::Response::Text { data: Some(crate::protocol::Data::AppLogs(p3)), .. } = r3 else {
+                    panic!("{r3:?}");
+                };
+                assert_eq!(p3.cursor, 5);
+                assert!(!p3.more);
+                assert_eq!(p3.lines.iter().map(|l| l.seq).collect::<Vec<_>>(), vec![5]);
+
+                // 4. Stale cursor (`after_seq = 999 > 5`): sets `cursor_reset = true` and replays from start of buffer.
+                let r_reset = d
+                    .handle(
+                        crate::protocol::Request::AppLogs {
+                            process: String::new(),
+                            grep: String::new(),
+                            since_secs: 0,
+                            limit: 10,
+                            errors_only: false,
+                            after_seq: Some(999),
+                        },
+                        Instant::now(),
+                        watched(),
+                    )
+                    .await;
+                let crate::protocol::Response::Text {
+                    text: t_reset,
+                    data: Some(crate::protocol::Data::AppLogs(pr)),
+                    ..
+                } = r_reset
+                else {
+                    panic!("{r_reset:?}");
+                };
+                assert!(pr.cursor_reset && pr.cursor == 5 && pr.lines.len() == 5, "{pr:?}");
+                assert!(t_reset.contains("cursor_reset"), "{t_reset}");
+
+                // 5. Ring eviction: push 3 more entries (seqs 6, 7, 8) into cap=5 buffer -> evicts seqs 1, 2, 3.
+                //    Querying `after_seq = 1` must report `dropped = 2` (seqs 2 and 3 evicted after cursor 1).
+                {
+                    let g = d.inner.lock().await;
+                    let c = g.dev.log_capture.as_ref().unwrap();
+                    let mut b = c.buf.lock().unwrap();
+                    for label in ["msg-6", "msg-7", "msg-8"] {
+                        let seq = d.next_log_seq.fetch_add(1, Ordering::Relaxed);
+                        b.push(seq, Instant::now(), compact(entry("Safari", LogLevel::Notice, label)), false);
+                    }
+                }
+                let r_drop = d
+                    .handle(
+                        crate::protocol::Request::AppLogs {
+                            process: String::new(),
+                            grep: String::new(),
+                            since_secs: 0,
+                            limit: 10,
+                            errors_only: false,
+                            after_seq: Some(1),
+                        },
+                        Instant::now(),
+                        watched(),
+                    )
+                    .await;
+                let crate::protocol::Response::Text {
+                    text: t_drop,
+                    data: Some(crate::protocol::Data::AppLogs(pd)),
+                    ..
+                } = r_drop
+                else {
+                    panic!("{r_drop:?}");
+                };
+                assert!(!pd.cursor_reset);
+                assert_eq!(pd.dropped, 2, "seqs 2 and 3 evicted after cursor 1: {pd:?}");
+                assert!(t_drop.contains("dropped=2"), "{t_drop}");
+                assert_eq!(pd.lines.iter().map(|l| l.seq).collect::<Vec<_>>(), vec![4, 5, 6, 7, 8]);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn app_logs_cursor_blocks_privacy_side_channels_for_reset_dropped_and_cursor() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let d = crate::core::tests::test_daemon("app-logs-cursor-privacy");
+                let udid = "00008020-008899AABBCCDDEE";
+                let keep_alive = tokio::spawn(std::future::pending::<()>());
+                let now = Instant::now();
+                let policy_procs = {
+                    let mut g = d.inner.lock().await;
+                    let ep = ictl_device::Endpoint {
+                        udid: udid.into(),
+                        device_id: 22,
+                        link: ictl_device::Link::Usb,
+                        network_address: None,
+                    };
+                    g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+                    g.conn.state = crate::protocol::DeviceState::Ready;
+                    g.dev.insert_apps(
+                        false,
+                        vec![
+                            AppInfo {
+                                bundle_id: "com.1password.1password".into(),
+                                name: "1Password".into(),
+                                executable: "1Password".into(),
+                                path: String::new(),
+                                schemes: Vec::new(),
+                                hidden: false,
+                            },
+                            AppInfo {
+                                bundle_id: "com.apple.mobilesafari".into(),
+                                name: "Safari".into(),
+                                executable: "Safari".into(),
+                                path: String::new(),
+                                schemes: Vec::new(),
+                                hidden: false,
+                            },
+                        ],
+                    );
+                    g.dev.insert_apps(true, Vec::new());
+                    let policy = ProtectedProcesses::from_cached(&g, &d.cfg.privacy_policy, None, None);
+                    // Buffer cap = 4. Seqs: 1=Safari, 2=Safari, 3=1Password, 4=1Password.
+                    let entries = vec![
+                        (now, entry("Safari", LogLevel::Notice, "pub-1")),
+                        (now, entry("Safari", LogLevel::Notice, "pub-2")),
+                        (now, entry("1Password", LogLevel::Notice, "secret-3")),
+                        (now, entry("1Password", LogLevel::Notice, "secret-4")),
+                    ];
+                    g.dev.log_capture = Some(Capture::for_test_entries_with(
+                        udid,
+                        entries,
+                        &d.next_log_seq,
+                        4,
+                        policy.clone(),
+                        keep_alive,
+                    ));
+                    policy
+                };
+
+                // 1. Restricted standalone MCP caller sees only seqs 1 & 2; cursor stops at 2 (NEVER 4).
+                let r1 = d
+                    .handle(
+                        crate::protocol::Request::AppLogs {
+                            process: String::new(),
+                            grep: String::new(),
+                            since_secs: 0,
+                            limit: 10,
+                            errors_only: false,
+                            after_seq: Some(0),
+                        },
+                        Instant::now(),
+                        crate::core::CallCtx::default(),
+                    )
+                    .await;
+                let crate::protocol::Response::Text { data: Some(crate::protocol::Data::AppLogs(p1)), .. } = r1 else {
+                    panic!("{r1:?}");
+                };
+                assert_eq!(p1.cursor, 2, "protected entries must never advance cursor: {p1:?}");
+                assert_eq!(p1.lines.iter().map(|l| l.seq).collect::<Vec<_>>(), vec![1, 2]);
+                assert_eq!(p1.dropped, 0);
+
+                // 2. Probing `after_seq = 3` (inside protected seq range 3..=4) MUST trigger `cursor_reset = true` so
+                //    restricted callers cannot infer how many protected log entries occurred.
+                let r_probe = d
+                    .handle(
+                        crate::protocol::Request::AppLogs {
+                            process: String::new(),
+                            grep: String::new(),
+                            since_secs: 0,
+                            limit: 10,
+                            errors_only: false,
+                            after_seq: Some(3),
+                        },
+                        Instant::now(),
+                        crate::core::CallCtx::default(),
+                    )
+                    .await;
+                let crate::protocol::Response::Text { data: Some(crate::protocol::Data::AppLogs(pp)), .. } = r_probe
+                else {
+                    panic!("{r_probe:?}");
+                };
+                assert!(pp.cursor_reset, "probing protected seq 3 must reset rather than confirm existence: {pp:?}");
+                assert_eq!(pp.cursor, 2);
+
+                // 3. Push 3 protected entries (seqs 5, 6, 7) -> evicts seqs 1, 2 (already read) and 3 (protected).
+                //    Querying `after_seq = 2` must report `dropped == 0` (protected evictions never count).
+                {
+                    let g = d.inner.lock().await;
+                    let c = g.dev.log_capture.as_ref().unwrap();
+                    let mut b = c.buf.lock().unwrap();
+                    for label in ["secret-5", "secret-6", "secret-7"] {
+                        let e = compact(entry("1Password", LogLevel::Notice, label));
+                        let prot = policy_procs.match_process(&e.process).is_some();
+                        assert!(prot);
+                        let seq = d.next_log_seq.fetch_add(1, Ordering::Relaxed);
+                        b.push(seq, Instant::now(), e, prot);
+                    }
+                }
+                let r_prot_evict = d
+                    .handle(
+                        crate::protocol::Request::AppLogs {
+                            process: String::new(),
+                            grep: String::new(),
+                            since_secs: 0,
+                            limit: 10,
+                            errors_only: false,
+                            after_seq: Some(2),
+                        },
+                        Instant::now(),
+                        crate::core::CallCtx::default(),
+                    )
+                    .await;
+                let crate::protocol::Response::Text { data: Some(crate::protocol::Data::AppLogs(pe)), .. } =
+                    r_prot_evict
+                else {
+                    panic!("{r_prot_evict:?}");
+                };
+                assert!(!pe.cursor_reset, "cursor 2 stays valid via exposed_public_log_cursor: {pe:?}");
+                assert_eq!(pe.dropped, 0, "protected-only evictions must report dropped=0: {pe:?}");
+                assert_eq!(pe.cursor, 2);
+                assert!(pe.lines.is_empty());
+
+                // 4. Push 1 public entry (seq 8) followed by 4 protected entries (seqs 9..=12) so seq 8 is evicted.
+                //    Querying `after_seq = 2` must report `dropped == 1` (ONLY seq 8, never seqs 3..=7 or 9..=12!).
+                {
+                    let g = d.inner.lock().await;
+                    let c = g.dev.log_capture.as_ref().unwrap();
+                    let mut b = c.buf.lock().unwrap();
+                    let s8 = d.next_log_seq.fetch_add(1, Ordering::Relaxed);
+                    b.push(s8, Instant::now(), compact(entry("Safari", LogLevel::Notice, "pub-8")), false);
+                    for label in ["secret-9", "secret-10", "secret-11", "secret-12"] {
+                        let seq = d.next_log_seq.fetch_add(1, Ordering::Relaxed);
+                        b.push(seq, Instant::now(), compact(entry("1Password", LogLevel::Notice, label)), true);
+                    }
+                }
+                let r_one_pub_evict = d
+                    .handle(
+                        crate::protocol::Request::AppLogs {
+                            process: String::new(),
+                            grep: String::new(),
+                            since_secs: 0,
+                            limit: 10,
+                            errors_only: false,
+                            after_seq: Some(2),
+                        },
+                        Instant::now(),
+                        crate::core::CallCtx::default(),
+                    )
+                    .await;
+                let crate::protocol::Response::Text { data: Some(crate::protocol::Data::AppLogs(po)), .. } =
+                    r_one_pub_evict
+                else {
+                    panic!("{r_one_pub_evict:?}");
+                };
+                assert!(!po.cursor_reset, "{po:?}");
+                assert_eq!(po.dropped, 1, "exactly 1 unprotected entry (seq 8) was evicted after cursor 2: {po:?}");
+                assert_eq!(po.cursor, 2);
             })
             .await;
     }

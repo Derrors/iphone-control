@@ -146,7 +146,8 @@ iphone-control
 | 命令 | 作用 |
 | --- | --- |
 | `iphone-control` | 首次运行是设置引导，之后显示状态 |
-| `iphone-control doctor` | 逐层体检，每项失败都给出修复办法 |
+| `iphone-control doctor [--json]` | 逐层体检，每项失败都给出修复办法（`--json` 输出结构化 JSON，默认已脱敏） |
+| `iphone-control diagnose` | 一键收集脱敏排障诊断包（`.tar.gz`，守护进程离线时也能采集） |
 | `iphone-control devices` / `select` | 列出设备、切换要控制的设备 |
 | `iphone-control wifi on` | 允许无线控制（插线时运行一次） |
 | `iphone-control instance add` | 为多一台设备加一个独立实例 |

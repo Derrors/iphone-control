@@ -698,6 +698,11 @@ pub struct Daemon {
     pub(super) select_lock: locks::SelectLock,
     /// Background probe-lease retry coordinator ([`crate::claim::Claimer`]).
     pub(crate) claimer: Arc<crate::claim::Claimer>,
+    /// Monotonic sequence counter for `Request::AppLogs` entries across log-capture restarts (`2B`).
+    pub(crate) next_log_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// Highest publicly visible `AppLogs` cursor exposed to restricted callers (anti-side-channel ceiling for
+    /// `cursor_reset` across idle capture restarts without leaking protected-process log counts).
+    pub(crate) exposed_public_log_cursor: Arc<std::sync::atomic::AtomicU64>,
     /// At most this many other devices' details are read at once
     pub(crate) probes: Arc<tokio::sync::Semaphore>,
     /// The `wda-bridge` connections open ([`crate::forward`])
@@ -1245,6 +1250,8 @@ impl Daemon {
             cert_healing: std::sync::Mutex::new(HashSet::new()),
             select_lock: locks::SelectLock::default(),
             claimer: Arc::default(),
+            next_log_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            exposed_public_log_cursor: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             probes: Arc::new(tokio::sync::Semaphore::new(crate::devices::PROBES_AT_ONCE)),
             forwards: Arc::default(),
             task_opening: std::sync::atomic::AtomicUsize::new(0),

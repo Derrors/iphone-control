@@ -64,7 +64,7 @@ Set `IPHONE_CONTROL_DEV_TOOLS=1` for the MCP server to get six more tools. They 
 
 | Tool | What it does |
 |---|---|
-| `iphone_app_logs` | Read the phone's log (default, Error and Fault levels; Debug and Info would slow the phone down), filtered by app or process, text and time. Recording starts with the first call: call it, reproduce the problem, call it again. The buffer is limited, and the result says how far back it reaches |
+| `iphone_app_logs` | Read the phone's log (default, Error and Fault levels; Debug and Info would slow the phone down), filtered by app or process, text, time, or incremental cursor `after_seq` (oldest-first pagination returning structured `cursor`/`more`/`dropped`/`cursor_reset` fields without duplicates or gaps). Recording starts with the first call: call it, reproduce the problem, call it again. The buffer is limited, and the result says how far back it reaches |
 | `iphone_crash_reports` | List crash reports, or read one |
 | `iphone_install_app` | Install a signed `.ipa` or `.app` (a path on the machine that runs the daemon) |
 | `iphone_uninstall_app` | Remove an app and its data. Takes only a bundle ID or the full display name (case-insensitive); anything else, or a name several apps share, is refused and the candidates are listed. Never the WebDriverAgent runner |

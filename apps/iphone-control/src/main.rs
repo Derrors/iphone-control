@@ -27,6 +27,7 @@ mod client;
 mod completions;
 #[cfg(feature = "debug-cmds")]
 mod debug;
+mod diagnose;
 mod guide;
 mod instance_cmd;
 mod mcp_bridge;
@@ -100,10 +101,17 @@ enum Command {
         #[command(subcommand)]
         action: instance_cmd::InstanceAction,
     },
-    #[command(about = ictl_l10n::tr!("逐层诊断，每项失败都给出修复办法（默认隐去设备 ID、网络地址等隐私信息；加 --raw 显示原文）", "Layer-by-layer health check with a fix for each failure (redacts device IDs and network addresses by default; pass --raw for full output)"))]
+    #[command(about = ictl_l10n::tr!("逐层诊断，每项失败都给出修复办法（默认隐去设备 ID、网络地址等隐私信息；加 --raw 显示原文，加 --json 输出结构化 JSON）", "Layer-by-layer health check with a fix for each failure (redacts device IDs and network addresses by default; pass --raw for full output, --json for structured JSON)"))]
     Doctor {
         #[arg(long, help = ictl_l10n::tr!("显示未脱敏的完整设备 ID、网络地址与路径", "Show unredacted device IDs, network addresses and paths"))]
         raw: bool,
+        #[arg(long, help = ictl_l10n::tr!("以结构化 JSON 输出诊断结果（默认已脱敏，配合 --raw 输出原始值）", "Print structured diagnostic report as JSON (redacted by default; pass --raw for unredacted output)"))]
+        json: bool,
+    },
+    #[command(about = ictl_l10n::tr!("收集脱敏后的诊断包（.tar.gz），包含 doctor 报告、守护进程日志尾部和脱敏配置，可直接附在 issue 中排障；绝不含截图、密码或令牌", "Collect a redacted diagnostic bundle (.tar.gz) with doctor output, daemon log tails, and sanitized config for troubleshooting; never includes screenshots, passcodes, or tokens"))]
+    Diagnose {
+        #[arg(short, long, value_name = "FILE", help = ictl_l10n::tr!("输出路径（默认 ./iphone-control-diagnose-YYYYMMDD-HHMMSS.tar.gz）", "Output archive path (default: ./iphone-control-diagnose-YYYYMMDD-HHMMSS.tar.gz)"))]
+        output: Option<PathBuf>,
     },
     #[command(about = ictl_l10n::tr!("设置引导：语言、代理、后台服务、配对、开发者模式、Apple ID、安装 WDA、自动解锁、通知、注册 MCP（可重复运行，做过的步骤跳过）", "Guided setup: language, proxy, background service, pairing, Developer Mode, Apple ID, WDA, auto-unlock, notifications, MCP registration (safe to re-run; done steps are skipped)"))]
     Setup {
@@ -467,6 +475,7 @@ fn takes_startup_maintenance_lock(command: Option<&Command>) -> bool {
                 | Command::McpConfig
                 | Command::Mcp { .. }
                 | Command::Status { .. }
+                | Command::Diagnose { .. }
                 | Command::Instance { .. }
                 | Command::Completions { .. }
         )
@@ -584,36 +593,8 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
             instance_cmd::run(&cli.socket, named.as_deref(), instance_cmd::InstanceAction::List).await
         }
         Command::Instance { action } => instance_cmd::run(&cli.socket, named.as_deref(), action).await,
-        Command::Doctor { raw: true } => print_text(&cli.socket, Request::Doctor).await,
-        Command::Doctor { raw: false } => match client::ask(&cli.socket, Request::Doctor).await {
-            Ok(ictl_protocol::Response::Text { text, .. }) => {
-                let (redacted, changed) = ictl_daemon::doctor::redact_report(&text);
-                println!("{redacted}");
-                if changed {
-                    println!(
-                        "{}",
-                        ictl_l10n::tr!(
-                            "ℹ️ 已隐去设备 ID、网络地址等隐私信息（查看完整信息请加 --raw）",
-                            "ℹ️ Redacted device IDs and network addresses (pass --raw for full output)"
-                        )
-                    );
-                }
-                Ok(())
-            }
-            Ok(ictl_protocol::Response::Error { message, .. }) => {
-                let (redacted, _) = ictl_daemon::doctor::redact_report(&message);
-                bail!("{redacted}");
-            }
-            Ok(ictl_protocol::Response::Image { caption, .. }) => {
-                let (redacted, _) = ictl_daemon::doctor::redact_report(&caption);
-                println!("{redacted}");
-                Ok(())
-            }
-            Err(e) => {
-                let (redacted, _) = ictl_daemon::doctor::redact_report(&format!("{e:#}"));
-                bail!("{redacted}");
-            }
-        },
+        Command::Doctor { raw, json } => doctor_cmd(&cli.socket, raw, json).await,
+        Command::Diagnose { output } => diagnose::run(&cli.socket, &cli.data_dir, named.as_deref(), output).await,
         // a named instance's setup is its phone's: the guide's other parts (language, proxy, the background service,
         // MCP registration) are the default instance's, and its services are `instance add`'s
         Command::Setup { .. } if named.is_some() => {
@@ -785,6 +766,59 @@ fn mcp_command(exe: &Path, socket: &Path, named: Option<&str>) -> String {
     )
 }
 
+/// Formats a `Request::Doctor` daemon reply for text or `--json` output, applying redaction unless `raw == true`.
+fn format_doctor_response(resp: protocol::Response, raw: bool, json: bool) -> anyhow::Result<String> {
+    match resp {
+        protocol::Response::Text { text, data, .. } => {
+            if json {
+                let mut report = match data {
+                    Some(protocol::Data::Doctor(r)) => *r,
+                    _ => protocol::DoctorReport::from_legacy_text(&text),
+                };
+                if !raw {
+                    report.redact_with(ictl_ui::redact::redact_report);
+                }
+                return Ok(serde_json::to_string_pretty(&report)?);
+            }
+            if raw {
+                return Ok(text);
+            }
+            let (mut redacted, changed) = ictl_ui::redact::redact_report(&text);
+            if changed {
+                redacted.push('\n');
+                redacted.push_str(ictl_l10n::tr!(
+                    "ℹ️ 已隐去设备 ID、网络地址等隐私信息（查看完整信息请加 --raw）",
+                    "ℹ️ Redacted device IDs and network addresses (pass --raw for full output)"
+                ));
+            }
+            Ok(redacted)
+        }
+        protocol::Response::Error { message, .. } => {
+            let msg = if raw { message } else { ictl_ui::redact::redact_report(&message).0 };
+            bail!("{msg}");
+        }
+        protocol::Response::Image { caption, .. } => {
+            let out = if raw { caption } else { ictl_ui::redact::redact_report(&caption).0 };
+            Ok(out)
+        }
+    }
+}
+
+async fn doctor_cmd(socket: &Path, raw: bool, json: bool) -> anyhow::Result<()> {
+    match client::ask(socket, Request::Doctor).await {
+        Ok(resp) => {
+            let out = format_doctor_response(resp, raw, json)?;
+            println!("{out}");
+            Ok(())
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let msg = if raw { msg } else { ictl_ui::redact::redact_report(&msg).0 };
+            bail!("{msg}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::mcp_command;
@@ -911,6 +945,7 @@ mod tests {
         for args in [
             &["status"][..],
             &["doctor"],
+            &["doctor", "--json"],
             &["devices"],
             &["element-at", "100", "200"],
             &["element-at", "100", "200", "--json"],
@@ -936,6 +971,7 @@ mod tests {
             &["update", "apply"],
             &["service", "restart"],
             &["setup"],
+            &["diagnose"],
             &[],
         ] {
             assert!(!prints(args), "{args:?}");
@@ -1123,6 +1159,70 @@ mod tests {
     }
 
     #[test]
+    fn doctor_json_redacts_by_default_preserves_raw_and_handles_legacy_daemon() {
+        let report = ictl_protocol::DoctorReport {
+            schema_version: ictl_protocol::DoctorReport::SCHEMA_VERSION,
+            version: "0.7.0".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            instance: None,
+            device: Some(ictl_protocol::DoctorDevice {
+                udid: "00008130-001A2B3C4D5E6F78".into(),
+                product_type: "iPhone16,2".into(),
+                ios_version: "27.3".into(),
+                link: Some("usb".into()),
+                state: "Ready".into(),
+                native: true,
+            }),
+            sections: vec![ictl_protocol::DoctorSection {
+                id: "connection".into(),
+                title: "Device connection".into(),
+                reference_only: false,
+                checks: vec![ictl_protocol::DoctorCheck {
+                    id: "device_connection".into(),
+                    severity: ictl_protocol::DoctorSeverity::Ok,
+                    message: "Connected 00008130-001A2B3C4D5E6F78 at 192.168.1.42".into(),
+                    hints: Vec::new(),
+                }],
+            }],
+            summary: ictl_protocol::DoctorSummary { ok: true, failures: 0, warnings: 0, reconnecting: false },
+            redacted: false,
+        };
+        let resp = ictl_protocol::Response::Text {
+            text: report.render_text(),
+            outcome: None,
+            data: Some(ictl_protocol::Data::Doctor(Box::new(report))),
+            device: None,
+        };
+
+        // Default `--json`: redacted, clean pure JSON (no trailing info text line), `redacted: true`.
+        let redacted_str = super::format_doctor_response(resp.clone(), false, true).unwrap();
+        assert!(!redacted_str.contains("ℹ️"), "JSON output must never include trailing text note: {redacted_str}");
+        let redacted_val: serde_json::Value = serde_json::from_str(&redacted_str).unwrap();
+        assert_eq!(redacted_val["redacted"], true);
+        assert_eq!(redacted_val["summary"]["ok"], true);
+        assert_eq!(redacted_val["device"]["udid"], "0000…6F78");
+        assert!(!redacted_str.contains("00008130-001A2B3C4D5E6F78") && !redacted_str.contains("192.168.1.42"));
+
+        // `--json --raw`: keeps full UDID and IP, `redacted: false`.
+        let raw_str = super::format_doctor_response(resp, true, true).unwrap();
+        let raw_val: serde_json::Value = serde_json::from_str(&raw_str).unwrap();
+        assert_eq!(raw_val["redacted"], false);
+        assert_eq!(raw_val["device"]["udid"], "00008130-001A2B3C4D5E6F78");
+        assert!(raw_str.contains("192.168.1.42"));
+
+        // Legacy daemon (`data: None`): wrapped into a single `legacy` section and redacted by default.
+        let legacy =
+            ictl_protocol::Response::text("== Device connection\n✅ Connected 00008130-001A2B3C4D5E6F78\n\nAll good");
+        let legacy_str = super::format_doctor_response(legacy, false, true).unwrap();
+        let legacy_val: serde_json::Value = serde_json::from_str(&legacy_str).unwrap();
+        assert_eq!(legacy_val["redacted"], true);
+        assert_eq!(legacy_val["sections"][0]["id"], "legacy");
+        assert_eq!(legacy_val["summary"]["ok"], true);
+        assert!(!legacy_str.contains("00008130-001A2B3C4D5E6F78"));
+    }
+
+    #[test]
     fn instance_subcommands_do_not_preacquire_maintenance_lock() {
         use clap::Parser;
         for args in [
@@ -1133,6 +1233,7 @@ mod tests {
             &["i", "daemon"],
             &["i", "mcp"],
             &["i", "status"],
+            &["i", "diagnose"],
             &["i", "update"],
         ] {
             let cli = super::Cli::try_parse_from(args).unwrap();

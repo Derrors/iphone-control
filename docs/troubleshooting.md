@@ -3,8 +3,9 @@
 Start with these two commands:
 
 ```bash
-iphone-control status    # current state, signing info, last log lines
-iphone-control doctor    # checks each layer in order and prints a fix for every failure
+iphone-control status            # current state, signing info, last log lines
+iphone-control doctor            # checks each layer in order and prints a fix for every failure (--json for scripts)
+iphone-control diagnose          # collects a redacted .tar.gz bundle for bug reports (works offline too)
 ```
 
 Messages follow your system locale (`zh*` for Simplified Chinese, otherwise English), or `IPHONE_CONTROL_LANG=en|zh` when set. The Chinese wording is quoted below alongside the English context so you can match either.

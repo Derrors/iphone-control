@@ -5,17 +5,22 @@
 /// `doctor` report while keeping loopback addresses (`127.0.0.1`, `::1`), iOS versions, and port numbers intact.
 /// Returns `(redacted_text, changed)` where `changed` is `true` iff at least one value was redacted.
 pub fn redact_report(report: &str) -> (String, bool) {
-    let mut changed = false;
+    let (out, count) = redact_report_counted(report);
+    (out, count > 0)
+}
+
+pub(crate) fn redact_report_counted(report: &str) -> (String, usize) {
+    let mut count = 0usize;
     let mut out = String::with_capacity(report.len());
     for (idx, line) in report.split('\n').enumerate() {
         if idx > 0 {
             out.push('\n');
         }
         let (r, c) = redact_line(line);
-        changed |= c;
+        count += c;
         out.push_str(&r);
     }
-    (out, changed)
+    (out, count)
 }
 
 fn is_token_boundary(ch: Option<char>) -> bool {
@@ -249,8 +254,19 @@ fn match_and_redact_url(line: &str, i: usize) -> Option<(usize, String, bool)> {
         return None;
     }
     // Scan until ASCII whitespace, quotes, angle brackets, or non-ASCII punctuation/whitespace.
+    // Allow our own already-redacted `<redacted>` / `<ip>` placeholders inside URLs so a second pass is strictly
+    // idempotent (e.g. `https://<redacted>@host/api?<redacted>`).
     let mut end = scheme_len;
-    for ch in rest[scheme_len..].chars() {
+    while end < rest.len() {
+        if rest[end..].starts_with("<redacted>") {
+            end += "<redacted>".len();
+            continue;
+        }
+        if rest[end..].starts_with("<ip>") {
+            end += "<ip>".len();
+            continue;
+        }
+        let ch = rest[end..].chars().next().expect("end < rest.len()");
         if ch.is_ascii() {
             if is_url_stop(ch as u8) {
                 break;
@@ -302,9 +318,11 @@ fn match_and_redact_url(line: &str, i: usize) -> Option<(usize, String, bool)> {
     let mut out = String::with_capacity(url.len());
     out.push_str(scheme);
 
-    let host_port = if let Some((_userinfo, hp)) = authority.rsplit_once('@') {
+    let host_port = if let Some((userinfo, hp)) = authority.rsplit_once('@') {
         out.push_str("<redacted>@");
-        changed = true;
+        if userinfo != "<redacted>" {
+            changed = true;
+        }
         hp
     } else {
         authority
@@ -355,11 +373,14 @@ fn match_and_redact_url(line: &str, i: usize) -> Option<(usize, String, bool)> {
         changed = true;
     }
     match path_and_query.split_once('?') {
-        Some((path, _query)) => {
-            let (clean_path, _path_changed) = redact_url_path(path);
+        Some((path, query)) => {
+            let (clean_path, path_changed) = redact_url_path(path);
             out.push_str(&clean_path);
             out.push_str("?<redacted>");
-            changed = true;
+            if query != "<redacted>" {
+                changed = true;
+            }
+            changed |= path_changed;
         }
         None => {
             let (clean_path, path_changed) = redact_url_path(path_and_query);
@@ -372,32 +393,34 @@ fn match_and_redact_url(line: &str, i: usize) -> Option<(usize, String, bool)> {
 }
 
 fn redact_url_path(path: &str) -> (String, bool) {
-    let (clean, changed) = redact_line_inner(path, false);
-    if let Some(rest) = clean.strip_prefix('~') { (format!("/~{rest}"), changed) } else { (clean, changed) }
+    let (clean, count) = redact_line_inner(path, false);
+    if let Some(rest) = clean.strip_prefix('~') { (format!("/~{rest}"), count > 0) } else { (clean, count > 0) }
 }
 
-fn redact_line(line: &str) -> (String, bool) {
+fn redact_line(line: &str) -> (String, usize) {
     redact_line_inner(line, true)
 }
 
-fn redact_line_inner(line: &str, scan_urls: bool) -> (String, bool) {
+fn redact_line_inner(line: &str, scan_urls: bool) -> (String, usize) {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
-    let mut changed = false;
+    let mut count = 0usize;
 
     while i < bytes.len() {
         let prev_char = line[..i].chars().next_back();
         if scan_urls && let Some((len, url_out, url_changed)) = match_and_redact_url(line, i) {
             out.push_str(&url_out);
             i += len;
-            changed |= url_changed;
+            if url_changed {
+                count += 1;
+            }
             continue;
         }
         if let Some(len) = match_home_dir(bytes, i) {
             out.push('~');
             i += len;
-            changed = true;
+            count += 1;
             continue;
         }
         if is_token_boundary(prev_char)
@@ -407,7 +430,7 @@ fn redact_line_inner(line: &str, scan_urls: bool) -> (String, bool) {
             if is_token_boundary(next_char) {
                 out.push_str(&mask_udid(&line[i..i + len]));
                 i += len;
-                changed = true;
+                count += 1;
                 continue;
             }
         }
@@ -418,7 +441,7 @@ fn redact_line_inner(line: &str, scan_urls: bool) -> (String, bool) {
             if is_token_boundary(next_char) {
                 out.push_str(&mask_udid(&line[i..i + len]));
                 i += len;
-                changed = true;
+                count += 1;
                 continue;
             }
         }
@@ -427,7 +450,7 @@ fn redact_line_inner(line: &str, scan_urls: bool) -> (String, bool) {
         {
             out.push_str("<email>");
             i += len;
-            changed = true;
+            count += 1;
             continue;
         }
         if let Some((len, is_loopback)) = match_ipv4(bytes, i) {
@@ -435,7 +458,7 @@ fn redact_line_inner(line: &str, scan_urls: bool) -> (String, bool) {
                 out.push_str(&line[i..i + len]);
             } else {
                 out.push_str("<ip>");
-                changed = true;
+                count += 1;
             }
             i += len;
             continue;
@@ -445,10 +468,10 @@ fn redact_line_inner(line: &str, scan_urls: bool) -> (String, bool) {
                 out.push_str(&line[i..i + len]);
             } else if bracketed {
                 out.push_str("[<ip>]");
-                changed = true;
+                count += 1;
             } else {
                 out.push_str("<ip>");
-                changed = true;
+                count += 1;
             }
             i += len;
             continue;
@@ -457,7 +480,7 @@ fn redact_line_inner(line: &str, scan_urls: bool) -> (String, bool) {
         out.push(ch);
         i += ch.len_utf8();
     }
-    (out, changed)
+    (out, count)
 }
 
 #[cfg(test)]
@@ -535,5 +558,23 @@ ERR Can't reach 00008130-001A2B3C4D5E6F78 at 10.20.30.40 via /Users/alice/ctl.so
         let (same, changed_safe) = redact_report(safe_url);
         assert!(!changed_safe, "{same}");
         assert_eq!(same, safe_url);
+    }
+
+    #[test]
+    fn redact_report_is_strictly_idempotent_on_urls_and_reports() {
+        for raw in [
+            "https://alice:abc123@host.example.com/api?token=sample#frag",
+            "https://host.example.com/api?k=v",
+            "http://192.168.1.5:6969/v1?k=v",
+            "https://[2001:db8::1]:8443/v1?x=1",
+            "https://host.example.com/Users/alice/devices/00008130-001A2B3C4D5E6F78/log?a=b",
+            "Account user@example.com on 00008130-001A2B3C4D5E6F78 at 10.0.0.5 (/home/bob/x)",
+        ] {
+            let (once, changed1) = redact_report(raw);
+            assert!(changed1, "expected redaction for {raw}");
+            let (twice, changed2) = redact_report(&once);
+            assert!(!changed2, "second pass must not report changes: once={once:?}, twice={twice:?}");
+            assert_eq!(twice, once, "second pass must preserve output verbatim");
+        }
     }
 }

@@ -160,18 +160,19 @@ pub(crate) fn dev_tools() -> Vec<Tool> {
         t(
             "iphone_app_logs",
             ictl_l10n::tr!(
-                "读手机的系统日志(os_log,默认、Error、Fault 级别;Debug、Info 不记录,记录它们会拖慢手机),可按 App 或进程、关键词、时间筛选,每行:多少秒前、进程[pid]、级别、子系统、内容。\n\n\
-何时用:App 崩溃、报错、请求失败、界面没反应时,不靠截图找原因。第一次调用才开始记录(之前的拿不到):先调一次,复现问题,再调一次。\
+                "读手机的系统日志(os_log,默认、Error、Fault 级别;Debug、Info 不记录,记录它们会拖慢手机),可按 App 或进程、关键词、时间或增量游标 after_seq 筛选,每行:多少秒前、进程[pid]、级别、子系统、内容;同时返回结构化游标字段 cursor/more/dropped/cursor_reset/started_now。\n\n\
+何时用:App 崩溃、报错、请求失败、界面没反应时,不靠截图找原因。第一次调用才开始记录(之前的拿不到):先调一次,复现问题,再用返回的 cursor 传 after_seq 连续翻页(不漏行、不重行)。\
 记录在 15 分钟没有调用后自动停止。只读。",
-                "Read the phone's system log (os_log, default, Error and Fault levels; Debug and Info aren't recorded, since streaming them slows the phone down), filtered by app or process, keyword and time; one line per entry: seconds ago, process[pid], level, subsystem, message.\n\nWhen to use: when an app crashes, shows an error, a request fails or the UI doesn't respond, to find the cause without screenshots. Recording starts with the first call (earlier lines aren't available): call it once, reproduce the problem, then call it again. Recording stops by itself after 15 minutes without a call. Read-only."
+                "Read the phone's system log (os_log, default, Error and Fault levels; Debug and Info aren't recorded, since streaming them slows the phone down), filtered by app or process, keyword, time window, or incremental cursor after_seq; one line per entry: seconds ago, process[pid], level, subsystem, message, alongside structured cursor/more/dropped/cursor_reset/started_now fields.\n\nWhen to use: when an app crashes, shows an error, a request fails or the UI doesn't respond, to find the cause without screenshots. Recording starts with the first call (earlier lines aren't available): call it once, reproduce the problem, then pass the returned cursor as after_seq to paginate cleanly without duplicates or gaps. Recording stops by itself after 15 minutes without a call. Read-only."
             ),
             schema(
                 json!({
                     "process": {"type": "string", "default": "", "description": ictl_l10n::tr!("App 的显示名或 Bundle ID,或进程名(如 SpringBoard);空为全部", "app display name or bundle ID, or a process name (e.g. SpringBoard); empty for all")},
                     "grep": {"type": "string", "default": "", "description": ictl_l10n::tr!("只要内容或子系统包含这段文字的行(不分大小写)", "only lines whose message or subsystem contains this text (case-insensitive)")},
-                    "since": {"type": "integer", "default": 60, "description": ictl_l10n::tr!("只看最近多少秒,最多 3600", "only the last this many seconds, at most 3600")},
-                    "limit": {"type": "integer", "default": 100, "description": ictl_l10n::tr!("最多返回多少行(最新的),1 到 1000", "at most this many lines (the newest), 1 to 1000")},
-                    "errors_only": {"type": "boolean", "default": false, "description": ictl_l10n::tr!("只看 Error 和 Fault 级别", "only Error and Fault levels")}
+                    "since": {"type": "integer", "default": 60, "description": ictl_l10n::tr!("只看最近多少秒,最多 3600;传 after_seq 且省略本参数时不按时间截断", "only the last this many seconds, at most 3600; omitted with after_seq disables the time cutoff")},
+                    "limit": {"type": "integer", "default": 100, "description": ictl_l10n::tr!("最多返回多少行(窗口模式取最新,after_seq 模式按正序翻页),1 到 1000", "at most this many lines (newest in window mode, oldest-first pagination with after_seq), 1 to 1000")},
+                    "errors_only": {"type": "boolean", "default": false, "description": ictl_l10n::tr!("只看 Error 和 Fault 级别", "only Error and Fault levels")},
+                    "after_seq": {"type": "integer", "minimum": 0, "description": ictl_l10n::tr!("只返回序号严格大于该值的增量日志(正序分页,配合返回的 cursor/more/dropped)", "only return entries with seq strictly greater than this cursor (oldest-first pagination using returned cursor/more/dropped)")}
                 }),
                 &[],
             ),
@@ -606,5 +607,9 @@ mod tests {
         let props = tool.input_schema.get("properties").and_then(Value::as_object).expect("properties");
         assert_eq!(props["since"]["type"], "integer");
         assert_eq!(props["limit"]["type"], "integer");
+        assert_eq!(props["after_seq"]["type"], "integer");
+        assert_eq!(props["after_seq"]["minimum"], 0);
+        // Intentionally omits `outputSchema` (like `iphone_element_at` / `iphone_scroll_collect`) for old-daemon compat.
+        assert!(tool.output_schema.is_none());
     }
 }

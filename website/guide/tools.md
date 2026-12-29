@@ -64,7 +64,7 @@ MCP 服务提供 18 个工具，开启[开发者工具](#开发者工具-显式�
 
 | 工具 | 作用 |
 |---|---|
-| `iphone_app_logs` | 读手机的系统日志（默认、Error、Fault 级别；Debug、Info 会拖慢手机，不记录），可按 App 或进程、文字、时间筛选。第一次调用才开始记录：先调一次，复现问题，再调一次。缓冲有上限，结果会说明覆盖多久 |
+| `iphone_app_logs` | 读手机的系统日志（默认、Error、Fault 级别；Debug、Info 会拖慢手机，不记录），可按 App 或进程、文字、时间或增量游标 `after_seq` 正序翻页（返回 `cursor`/`more`/`dropped`/`cursor_reset` 等结构化字段，不漏行、不重行）。第一次调用才开始记录：先调一次，复现问题，再调一次。缓冲有上限，结果会说明覆盖多久 |
 | `iphone_crash_reports` | 列出崩溃报告，或读取其中一份 |
 | `iphone_install_app` | 安装签好名的 `.ipa` 或 `.app`（路径在运行守护进程的机器上） |
 | `iphone_uninstall_app` | 卸载 App 及其数据。只接受 Bundle ID 或完整的显示名（不分大小写），对不上或同名的有多个时不卸载，并列出候选；不会卸载 WebDriverAgent |

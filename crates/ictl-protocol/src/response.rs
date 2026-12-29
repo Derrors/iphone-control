@@ -188,6 +188,10 @@ pub enum Data {
     Alert {
         text: Option<String>,
     },
+    /// Structured diagnostic report ([`Request::Doctor`]); boxed to keep [`Response`] small.
+    Doctor(Box<DoctorReport>),
+    /// Structured unified log page with monotonic cursor metadata ([`Request::AppLogs`]); boxed to keep [`Response`] small.
+    AppLogs(Box<AppLogsData>),
     /// Nothing was read: a [`BACKGROUND`] request gave way to an action
     Busy,
     /// A future `Data` variant whose `"type"` tag is not known to this client; preserves the raw JSON object.
@@ -228,6 +232,8 @@ enum KnownData {
     Alert {
         text: Option<String>,
     },
+    Doctor(Box<DoctorReport>),
+    AppLogs(Box<AppLogsData>),
     Busy,
 }
 
@@ -264,6 +270,8 @@ enum KnownDataRef<'a> {
     Alert {
         text: &'a Option<String>,
     },
+    Doctor(&'a DoctorReport),
+    AppLogs(&'a AppLogsData),
     Busy,
 }
 
@@ -282,6 +290,8 @@ impl Serialize for Data {
             }
             Self::Apps { apps } => KnownDataRef::Apps { apps }.serialize(serializer),
             Self::Alert { text } => KnownDataRef::Alert { text }.serialize(serializer),
+            Self::Doctor(report) => KnownDataRef::Doctor(report).serialize(serializer),
+            Self::AppLogs(logs) => KnownDataRef::AppLogs(logs).serialize(serializer),
             Self::Busy => KnownDataRef::Busy.serialize(serializer),
             Self::Unknown(raw) => raw.serialize(serializer),
         }
@@ -295,7 +305,8 @@ impl<'de> Deserialize<'de> for Data {
             return Err(serde::de::Error::missing_field("type"));
         };
         match tag {
-            "status" | "devices" | "elements" | "element" | "scroll_collection" | "apps" | "alert" | "busy" => {
+            "status" | "devices" | "elements" | "element" | "scroll_collection" | "apps" | "alert" | "doctor"
+            | "app_logs" | "busy" => {
                 let known = KnownData::deserialize(raw).map_err(serde::de::Error::custom)?;
                 Ok(match known {
                     KnownData::Status(s) => Self::Status(s),
@@ -309,6 +320,8 @@ impl<'de> Deserialize<'de> for Data {
                     }
                     KnownData::Apps { apps } => Self::Apps { apps },
                     KnownData::Alert { text } => Self::Alert { text },
+                    KnownData::Doctor(report) => Self::Doctor(report),
+                    KnownData::AppLogs(logs) => Self::AppLogs(logs),
                     KnownData::Busy => Self::Busy,
                 })
             }
@@ -407,6 +420,265 @@ pub struct ScrollRow {
 pub struct AppData {
     pub name: String,
     pub bundle_id: String,
+}
+
+/// Severity of one diagnostic check inside [`DoctorReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorSeverity {
+    Ok,
+    Info,
+    Warn,
+    Fail,
+    /// Plain supplementary line with no leading emoji (e.g. `   State: Ready`, `Connected over Wi-Fi`).
+    Note,
+}
+
+/// One structured check entry inside a [`DoctorSection`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorCheck {
+    /// Stable machine-readable check key (language-independent).
+    pub id: String,
+    pub severity: DoctorSeverity,
+    /// Localized summary text (without leading emoji or `     → ` hint lines).
+    pub message: String,
+    /// Optional remediation hints (each rendered on its own `     → ` line).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hints: Vec<String>,
+}
+
+/// One logical section of a [`DoctorReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorSection {
+    /// Stable section key: `connection` | `signing` | `native` | `wda` | `instances` | `extras` | `legacy`.
+    pub id: String,
+    /// Localized section heading (without leading `== `).
+    pub title: String,
+    /// When `true`, the section is informational only (e.g. `signing` in native iOS 27+ mode); neither its `Fail` nor
+    /// `Warn` checks count toward [`DoctorSummary::failures`] / [`DoctorSummary::warnings`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reference_only: bool,
+    pub checks: Vec<DoctorCheck>,
+}
+
+/// Connected/target device summary carried by [`DoctorReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorDevice {
+    pub udid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub product_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ios_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    pub state: String,
+    pub native: bool,
+}
+
+/// Aggregate health summary for [`DoctorReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorSummary {
+    /// `true` iff `failures == 0 && !reconnecting`.
+    pub ok: bool,
+    pub failures: u32,
+    pub warnings: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reconnecting: bool,
+}
+
+/// Structured single-source diagnostic report returned by [`Request::Doctor`] via [`Data::Doctor`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub schema_version: u32,
+    pub version: String,
+    pub os: String,
+    pub arch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DoctorDevice>,
+    pub sections: Vec<DoctorSection>,
+    pub summary: DoctorSummary,
+    /// Whether the report has been redacted (`false` from daemon; `true` after CLI/diagnose redaction).
+    #[serde(default)]
+    pub redacted: bool,
+}
+
+impl DoctorReport {
+    /// Current schema version for [`DoctorReport`].
+    pub const SCHEMA_VERSION: u32 = 1;
+
+    /// Computes [`DoctorSummary`] from `sections` and `reconnecting`, ignoring both `Fail` and `Warn` inside
+    /// `reference_only` sections.
+    pub fn compute_summary(sections: &[DoctorSection], reconnecting: bool) -> DoctorSummary {
+        let mut failures = 0u32;
+        let mut warnings = 0u32;
+        for section in sections {
+            if section.reference_only {
+                continue;
+            }
+            for check in &section.checks {
+                match check.severity {
+                    DoctorSeverity::Fail => failures += 1,
+                    DoctorSeverity::Warn => warnings += 1,
+                    DoctorSeverity::Ok | DoctorSeverity::Info | DoctorSeverity::Note => {}
+                }
+            }
+        }
+        DoctorSummary { ok: failures == 0 && !reconnecting, failures, warnings, reconnecting }
+    }
+
+    /// Renders this structured report to the standard localized CLI text output.
+    pub fn render_text(&self) -> String {
+        let mut out: Vec<String> = Vec::new();
+        for section in &self.sections {
+            out.push(format!("== {}", section.title));
+            for check in &section.checks {
+                let mut line = match check.severity {
+                    DoctorSeverity::Ok => format!("✅ {}", check.message),
+                    DoctorSeverity::Info => format!("ℹ️ {}", check.message),
+                    DoctorSeverity::Warn => format!("⚠️ {}", check.message),
+                    DoctorSeverity::Fail => format!("❌ {}", check.message),
+                    DoctorSeverity::Note => check.message.clone(),
+                };
+                for hint in &check.hints {
+                    line.push_str("\n     → ");
+                    line.push_str(hint);
+                }
+                out.push(line);
+            }
+        }
+        if !self.summary.reconnecting {
+            out.push(String::new());
+            out.push(if self.summary.failures == 0 {
+                ictl_l10n::tr!("全部正常", "All good").into()
+            } else {
+                ictl_l10n::trf!("{} 项需要处理", "{} item(s) need attention", self.summary.failures)
+            });
+        }
+        out.join("\n")
+    }
+
+    /// Recursively applies a redaction function `f` to every text field in this report, sets `redacted = true`, and
+    /// returns `true` iff at least one field was modified.
+    pub fn redact_with(&mut self, mut f: impl FnMut(&str) -> (String, bool)) -> bool {
+        self.redact_with_counted(|s| {
+            let (out, changed) = f(s);
+            (out, usize::from(changed))
+        }) > 0
+    }
+
+    /// Recursively applies a counting redaction function `f` to every text field in this report, sets `redacted = true`,
+    /// and returns the total redaction count across all fields.
+    pub fn redact_with_counted(&mut self, mut f: impl FnMut(&str) -> (String, usize)) -> usize {
+        let mut total = 0usize;
+        let mut apply = |s: &mut String| {
+            let (out, n) = f(s);
+            if n > 0 {
+                *s = out;
+                total += n;
+            }
+        };
+        if let Some(inst) = &mut self.instance {
+            apply(inst);
+        }
+        if let Some(dev) = &mut self.device {
+            apply(&mut dev.udid);
+            apply(&mut dev.state);
+        }
+        for section in &mut self.sections {
+            apply(&mut section.title);
+            for check in &mut section.checks {
+                apply(&mut check.message);
+                for hint in &mut check.hints {
+                    apply(hint);
+                }
+            }
+        }
+        self.redacted = true;
+        total
+    }
+
+    /// Wraps legacy text-only `doctor` output (from an older daemon that omitted `Data::Doctor`) into a valid
+    /// single-section [`DoctorReport`].
+    pub fn from_legacy_text(text: &str) -> Self {
+        let mut checks = Vec::new();
+        let mut reconnecting = false;
+        let lines: Vec<&str> = text.lines().collect();
+        let last_non_empty = lines.iter().rev().find(|l| !l.trim().is_empty()).copied().unwrap_or_default();
+        let has_summary_footer = last_non_empty == "全部正常"
+            || last_non_empty == "All good"
+            || last_non_empty.ends_with("项需要处理")
+            || last_non_empty.ends_with("item(s) need attention");
+
+        for (idx, &line) in lines.iter().enumerate() {
+            if line.is_empty() && idx + 1 == lines.len().saturating_sub(1) && has_summary_footer {
+                continue;
+            }
+            if has_summary_footer && idx + 1 == lines.len() {
+                continue;
+            }
+            if line == "正在等待手机重新连接" || line == "Waiting for the phone to reconnect" {
+                reconnecting = true;
+            }
+            let (severity, msg) = if let Some(rest) = line.strip_prefix("✅ ") {
+                (DoctorSeverity::Ok, rest)
+            } else if let Some(rest) = line.strip_prefix("❌ ") {
+                (DoctorSeverity::Fail, rest)
+            } else if let Some(rest) = line.strip_prefix("⚠️") {
+                (DoctorSeverity::Warn, rest.trim_start())
+            } else if let Some(rest) = line.strip_prefix("ℹ️") {
+                (DoctorSeverity::Info, rest.trim_start())
+            } else {
+                (DoctorSeverity::Note, line)
+            };
+            checks.push(DoctorCheck { id: "legacy_line".into(), severity, message: msg.into(), hints: Vec::new() });
+        }
+        let sections = vec![DoctorSection {
+            id: "legacy".into(),
+            title: ictl_l10n::tr!("诊断输出（旧版守护进程）", "Diagnostic output (legacy daemon)").into(),
+            reference_only: false,
+            checks,
+        }];
+        let summary = Self::compute_summary(&sections, reconnecting);
+        Self {
+            schema_version: Self::SCHEMA_VERSION,
+            version: String::new(),
+            os: String::new(),
+            arch: String::new(),
+            instance: None,
+            device: None,
+            sections,
+            summary,
+            redacted: false,
+        }
+    }
+}
+
+/// One structured unified-log entry returned by [`Request::AppLogs`] via [`Data::AppLogs`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppLogLine {
+    pub seq: u64,
+    pub age_secs: u64,
+    pub process: String,
+    pub pid: i64,
+    pub level: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subsystem: Option<String>,
+    pub message: String,
+}
+
+/// Structured page of phone unified logs with monotonic cursor pagination metadata ([`Data::AppLogs`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppLogsData {
+    pub cursor: u64,
+    pub dropped: u64,
+    pub more: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cursor_reset: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub started_now: bool,
+    pub lines: Vec<AppLogLine>,
 }
 
 impl Response {

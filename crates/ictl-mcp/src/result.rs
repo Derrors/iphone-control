@@ -112,7 +112,8 @@ pub(crate) fn with_element_data(mut result: CallToolResult, data: Option<protoco
         data @ (protocol::Data::Devices { .. }
         | protocol::Data::Elements { .. }
         | protocol::Data::Element { .. }
-        | protocol::Data::ScrollCollection { .. }),
+        | protocol::Data::ScrollCollection { .. }
+        | protocol::Data::AppLogs(_)),
     ) = data
     {
         result.structured_content = serde_json::to_value(data).ok();

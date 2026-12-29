@@ -16,7 +16,8 @@ fn slow_checks_and_lockdown_tools_dont_hold_the_device_lock() {
             grep: String::new(),
             since_secs: 10,
             limit: 10,
-            errors_only: false
+            errors_only: false,
+            after_seq: None,
         }),
         Lane::Device
     ));

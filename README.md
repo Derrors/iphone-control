@@ -145,7 +145,8 @@ Action tools accept `then: "elements" | "screenshot"` and return the screen once
 | Command | Purpose |
 | --- | --- |
 | `iphone-control` | First-run setup, then status |
-| `iphone-control doctor` | Check every layer and suggest a fix for each failure |
+| `iphone-control doctor [--json]` | Check every layer and suggest a fix for each failure (`--json` for scripts; redacted by default) |
+| `iphone-control diagnose` | Collect a redacted `.tar.gz` diagnostic bundle for troubleshooting (works offline too) |
 | `iphone-control devices` / `select` | List devices and switch between them |
 | `iphone-control wifi on` | Allow wireless control (run once over USB) |
 | `iphone-control instance add` | Add an isolated instance for one more device |

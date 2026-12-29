@@ -46,6 +46,19 @@ impl Args<'_> {
             }),
         }
     }
+    pub(crate) fn opt_u64(&self, k: &str) -> Result<Option<u64>, String> {
+        let Some(v) = self.get(k) else {
+            return Ok(None);
+        };
+        let parsed = match v {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => s.trim().parse::<u64>().ok(),
+            _ => None,
+        };
+        parsed
+            .map(Some)
+            .ok_or_else(|| ictl_l10n::trf!("参数 {k} 要是非负整数", "parameter {k} must be a non-negative integer"))
+    }
     /// 连点次数：不给是 1，给了要是 1 到 [`MAX_TAP_COUNT`] 的整数
     pub(crate) fn count(&self, k: &str) -> Result<u32, String> {
         match self.u_or(k, 1)? {
@@ -199,13 +212,20 @@ pub fn to_request(name: &str, args: &Map<String, Value>) -> Result<Request, Stri
         "iphone_open_url" => Request::OpenUrl { url: a.s("url")? },
         "iphone_list_devices" => Request::ListDevices { links: a.b_or("links", false)? },
         "iphone_select_device" => Request::SelectDevice { device: a.s("device")?, source: Some("mcp".into()) },
-        "iphone_app_logs" => Request::AppLogs {
-            process: a.s_or("process", "")?,
-            grep: a.s_or("grep", "")?,
-            since_secs: a.u_or("since", 60)? as u64,
-            limit: a.u_or("limit", 100)?,
-            errors_only: a.b_or("errors_only", false)?,
-        },
+        "iphone_app_logs" => {
+            let after_seq = a.opt_u64("after_seq")?;
+            let default_since = if after_seq.is_some() { 0 } else { 60 };
+            let since_secs =
+                if a.get("since").is_none() { default_since as u64 } else { a.u_or("since", default_since)? as u64 };
+            Request::AppLogs {
+                process: a.s_or("process", "")?,
+                grep: a.s_or("grep", "")?,
+                since_secs,
+                limit: a.u_or("limit", 100)?,
+                errors_only: a.b_or("errors_only", false)?,
+                after_seq,
+            }
+        }
         "iphone_crash_reports" => Request::CrashReports { filter: a.s_or("filter", "")?, name: a.s_or("name", "")? },
         "iphone_install_app" => Request::InstallApp { path: a.s("path")? },
         "iphone_uninstall_app" => Request::UninstallApp { app: a.s("app")? },

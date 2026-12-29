@@ -31,6 +31,7 @@ mod diagnose;
 mod guide;
 mod instance_cmd;
 mod mcp_bridge;
+mod record;
 mod remote;
 mod service_cmd;
 mod setup;
@@ -201,6 +202,13 @@ enum Command {
         mcp: bool,
         #[command(subcommand)]
         action: Option<ViewerAction>,
+    },
+    #[command(about = ictl_l10n::tr!("录制手机实时画面为标准 fMP4（HEVC，无需 ffmpeg；需 iOS 27 及以上原生流），按 Ctrl-C 或到达 --duration 时干净收尾保存", "Record the phone's live screen to a standard fMP4 (HEVC, no ffmpeg needed; requires iOS 27+ native stream), finishing cleanly on Ctrl-C or --duration"))]
+    Record {
+        #[arg(short, long, alias = "output", value_name = "FILE", help = ictl_l10n::tr!("输出 .mp4 文件路径（默认 ./iphone-record-<时间>.mp4）", "Output .mp4 file path (default: ./iphone-record-<timestamp>.mp4)"))]
+        out: Option<PathBuf>,
+        #[arg(short, long, value_name = "SECS", help = ictl_l10n::tr!("录制时长（秒，正数）；不指定则持续录制直到按 Ctrl-C", "Recording duration in seconds (positive number); omit to record until Ctrl-C"))]
+        duration: Option<f64>,
     },
     #[command(about = ictl_l10n::tr!("AI 任务：在任务里运行外部 agent（task run），查看、暂停、接管、停止、确认任务", "AI tasks: run an external agent in a task (task run); list, pause, take over, stop and confirm tasks"))]
     Task {
@@ -650,6 +658,7 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
             print_text(&cli.socket, Request::InstallApp { path }).await
         }
         Command::WdaBridge { port } => wda_bridge(&cli.socket, &cli.data_dir, port).await,
+        Command::Record { out, duration } => record::run(&cli.socket, out, duration).await,
         Command::Viewer { port, lan, lan_hosts, tls, tls_cert, tls_key, mcp, action } => {
             let tls = viewer::tls::Setting { mode: tls, cert: tls_cert, key: tls_key };
             match action {
@@ -1306,6 +1315,64 @@ mod tests {
             let cli = super::Cli::try_parse_from(["iphone-control", "--data-dir", "/other/instances/ipad", "status"])
                 .unwrap();
             assert_eq!(crate::client::devices_dir(&cli.data_dir), PathBuf::from("/anchored/root/devices"));
+        }
+    }
+
+    #[test]
+    fn record_and_task_run_record_cli_parsing_and_guards() {
+        use clap::Parser;
+        use std::path::Path;
+
+        let cli =
+            super::Cli::try_parse_from(["iphone-control", "record", "--out", "demo.mp4", "--duration", "5.5"]).unwrap();
+        assert!(
+            super::takes_startup_maintenance_lock(cli.command.as_ref()),
+            "record must hold shared maintenance lock like viewer/task run"
+        );
+        assert!(
+            !super::prints_and_exits(cli.command.as_ref()),
+            "record is a long-running stream and must keep SIGPIPE ignored"
+        );
+        match cli.command {
+            Some(super::Command::Record { out, duration }) => {
+                assert_eq!(out.as_deref(), Some(Path::new("demo.mp4")));
+                assert_eq!(duration, Some(5.5));
+            }
+            _ => panic!("expected Command::Record"),
+        }
+
+        // Hidden `--output` alias matches `--out` / `-o`.
+        let cli_alias = super::Cli::try_parse_from(["iphone-control", "record", "--output", "alias.mp4"]).unwrap();
+        match cli_alias.command {
+            Some(super::Command::Record { out, duration }) => {
+                assert_eq!(out.as_deref(), Some(Path::new("alias.mp4")));
+                assert_eq!(duration, None);
+            }
+            _ => panic!("expected Command::Record with --output alias"),
+        }
+
+        let cli_task = super::Cli::try_parse_from([
+            "iphone-control",
+            "task",
+            "run",
+            "--record",
+            "--record-out",
+            "task.mp4",
+            "--",
+            "echo",
+            "--record",
+        ])
+        .unwrap();
+        match cli_task.command {
+            Some(super::Command::Task {
+                action: super::task::TaskAction::Run { record, record_out, command, .. },
+                ..
+            }) => {
+                assert!(record);
+                assert_eq!(record_out.as_deref(), Some(Path::new("task.mp4")));
+                assert_eq!(command, vec!["echo", "--record"]);
+            }
+            _ => panic!("expected TaskAction::Run"),
         }
     }
 }

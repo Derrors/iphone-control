@@ -404,8 +404,8 @@ pub struct HidSession {
     pub rotation: Rotation,
     recovery: InputRecovery,
     stream: Option<ScreenMediaStream>,
-    /// The screen video's bitrate cap, set when it started ([`crate::media::FULL_BITRATE`])
-    max_bitrate: u32,
+    /// The media stream mode negotiated when this HID session opened ([`crate::media::MediaMode`])
+    media_mode: crate::media::MediaMode,
     touch: Touch,
     indigo: IndigoHidClient<Box<dyn ReadWrite>>,
     /// Deadline before the first Indigo event on this session (`None` once waited or elapsed).
@@ -420,12 +420,18 @@ impl HidSession {
         adapter: &mut AdapterHandle,
         handshake: &mut RsdHandshake,
         screen: ScreenSize,
-        max_bitrate: u32,
+        mode: crate::media::MediaMode,
         display: Option<crate::display::DeviceDisplay>,
     ) -> Result<Self> {
         let display_id = display.as_ref().map_or(crate::display::DEFAULT_HID_DISPLAY, |d| d.id);
+        let effective_mode = crate::media::effective_media_mode(mode, display.as_ref());
+        if effective_mode != mode {
+            tracing::info!(
+                "Non-primary display {display_id} requires video displayId binding: falling back from audio_only to full media stream"
+            );
+        }
         // The HID gate: touches reach only the display this stream is for (a foldable's inner one is display 2)
-        let stream = crate::media::start(adapter, handshake, display_id, max_bitrate).await?;
+        let stream = crate::media::start(adapter, handshake, display_id, effective_mode).await?;
         // 时限加在这里而不是外层：外层取消会直接丢掉媒体流，走不到下面的 stop
         let clients =
             limit(ictl_l10n::text!("连接 HID 服务", "connect to the HID service"), Duration::from_secs(20), async {
@@ -445,7 +451,7 @@ impl HidSession {
                 rotation: Rotation::Portrait,
                 recovery: InputRecovery::default(),
                 stream: Some(stream),
-                max_bitrate,
+                media_mode: effective_mode,
                 touch,
                 indigo,
                 indigo_ready_at: Some(indigo_ready_at),
@@ -659,14 +665,25 @@ impl HidSession {
         send_keys_with(&mut self.recovery.held_key, keys, Duration::from_millis(12), &mut self.indigo).await
     }
 
-    /// 屏幕媒体流的画面（控制台用）；流已经停了时为 None
-    /// The screen video's bitrate cap (bit/s): to change it, close the session and open another
-    pub fn max_bitrate(&self) -> u32 {
-        self.max_bitrate
+    /// The media stream mode negotiated when this session opened ([`crate::media::MediaMode`]).
+    pub fn media_mode(&self) -> crate::media::MediaMode {
+        self.media_mode
     }
 
+    /// Returns whether this HID session is running in audio-only keepalive mode (no video feed).
+    pub fn is_audio_only(&self) -> bool {
+        self.media_mode.is_audio_only()
+    }
+
+    /// The screen video's bitrate cap (bit/s; `0` in [`crate::media::MediaMode::AudioOnly`]): to change it,
+    /// close the session and open another.
+    pub fn max_bitrate(&self) -> u32 {
+        self.media_mode.max_bitrate()
+    }
+
+    /// 屏幕媒体流的画面（控制台 / 录屏用）；流已停止或处于 `audio_only` 模式时为 `None`
     pub fn screen_feed(&self) -> Option<crate::ScreenFeed> {
-        self.stream.as_ref().map(|s| s.feed())
+        self.stream.as_ref().and_then(|s| s.feed())
     }
 
     /// 停止屏幕媒体流。必须调用：直接丢掉的话手机端一直挂着这个会话（见 [`crate::Tunnel`]）
@@ -2213,7 +2230,7 @@ mod tests {
                 rotation: Rotation::Portrait,
                 recovery: InputRecovery::default(),
                 stream: None,
-                max_bitrate: 0,
+                media_mode: crate::media::MediaMode::Full { max_bitrate: 0 },
                 touch: Touch { client: touch_client, surface: DIGITIZER_SURFACE_MAIN_TOUCHSCREEN },
                 indigo,
                 indigo_ready_at: None,
@@ -2569,7 +2586,7 @@ mod tests {
             rotation: Rotation::Portrait,
             recovery: InputRecovery::default(),
             stream: None,
-            max_bitrate: 0,
+            media_mode: crate::media::MediaMode::Full { max_bitrate: 0 },
             touch: Touch { client: touch_client, surface: DIGITIZER_SURFACE_MAIN_TOUCHSCREEN },
             indigo,
             indigo_ready_at: Some(tokio::time::Instant::now() + INDIGO_SETTLE),

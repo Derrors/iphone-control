@@ -44,6 +44,10 @@ pub const WIFI_HANDOFF_SECS: &str = "ICTL_WIFI_HANDOFF_SECS";
 pub const WIFI_DISCOVERY: &str = "ICTL_WIFI_DISCOVERY";
 /// Seconds without a touch before the daemon closes the idle HID session (screen media stream); default 120, range 10..=3600
 pub const HID_IDLE_SECS: &str = "IPHONE_CONTROL_HID_IDLE_SECS";
+/// CoreDevice HID keepalive media mode on iOS 27+: `full` (default, audio + HEVC video) or `audio_only` (audio-only
+/// keepalive when no viewer/recorder is attached; auto-upgrades to `full` when a viewer or `record` attaches and falls
+/// back to `full` on non-primary foldable displays)
+pub const MEDIA_MODE: &str = "IPHONE_CONTROL_MEDIA_MODE";
 /// Per-request reply timeout (ms) for iOS 27+ native `remoteAXService` calls; default 4000, range 1000..=60000
 pub const AX_TIMEOUT_MS: &str = "IPHONE_CONTROL_AX_TIMEOUT_MS";
 /// `1` (or true/yes/on): under native control, a tap by text whose target the last read had is checked with two
@@ -155,6 +159,7 @@ pub const ALL: &[Var] = &[
     var(WIFI_HANDOFF_SECS, Kind::Setting, false),
     var(WIFI_DISCOVERY, Kind::Setting, false),
     var(HID_IDLE_SECS, Kind::Setting, true),
+    var(MEDIA_MODE, Kind::Setting, true),
     var(AX_TIMEOUT_MS, Kind::Setting, true),
     var(TAP_KNOWN, Kind::Setting, true),
     var(GUARD_SENSITIVE, Kind::Setting, true),

@@ -213,7 +213,7 @@ const SCREEN_STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// normal tab are closed together within milliseconds.
 const LOW_BANDWIDTH_UPGRADE_DEBOUNCE: Duration = Duration::from_millis(250);
 
-/// Returns whether the currently open HID media stream is capped below the current target [`video_bitrate`].
+/// Returns whether the currently open HID media stream is a video stream capped below the current target [`video_bitrate`].
 fn needs_full_bitrate_upgrade(d: &Daemon, g: &mut crate::core::Inner) -> bool {
     let full = video_bitrate(g);
     #[cfg(test)]
@@ -221,7 +221,7 @@ fn needs_full_bitrate_upgrade(d: &Daemon, g: &mut crate::core::Inner) -> bool {
         return true;
     }
     let _ = d;
-    g.session.tunnel.as_mut().and_then(Tunnel::open_hid).is_some_and(|h| h.max_bitrate() < full)
+    g.session.tunnel.as_mut().and_then(Tunnel::open_hid).is_some_and(|h| !h.is_audio_only() && h.max_bitrate() < full)
 }
 
 /// Closes the lower-bitrate HID session so remaining normal viewers reopen the screen media stream at full bitrate.
@@ -243,18 +243,61 @@ async fn upgrade_hid_to_full_bitrate(d: &Daemon, g: &mut crate::core::Inner) {
     );
 }
 
+/// Returns whether the currently open HID session carries a full video stream with no finger held down,
+/// so it should be closed after the last viewer/recording exits under `IPHONE_CONTROL_MEDIA_MODE=audio_only`.
+fn needs_audio_only_downgrade(d: &Daemon, g: &mut crate::core::Inner) -> bool {
+    #[cfg(test)]
+    if d.test_hid_contact_down.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    #[cfg(test)]
+    if d.test_hid_full_media_open.load(std::sync::atomic::Ordering::Acquire) {
+        return true;
+    }
+    let _ = d;
+    if g.session.tunnel.as_ref().and_then(Tunnel::hid_contact).is_some() {
+        return false;
+    }
+    g.session.tunnel.as_mut().and_then(Tunnel::open_hid).is_some_and(|h| !h.is_audio_only())
+}
+
+/// Closes the full-video HID session after the last viewer/recording exits under `audio_only` mode so
+/// iOS immediately stops its hardware HEVC encoder; the next touch action lazily reopens in `audio_only`.
+async fn downgrade_hid_for_audio_only(d: &Daemon, g: &mut crate::core::Inner) {
+    close_hid(g).await;
+    #[cfg(test)]
+    {
+        d.test_hid_full_media_open.store(false, std::sync::atomic::Ordering::Release);
+        d.test_media_downgrade_closes.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    let _ = d;
+    tracing::info!(
+        "{}",
+        ictl_l10n::log_tr!(
+            "观看/录屏已全部结束（audio_only 模式）：关闭视频媒体流以停止手机端编码，下次触摸再以仅音频保活按需开启",
+            "All viewers/recordings closed (audio_only mode): closed the video media stream to stop encoding; the next touch will lazily reopen in audio-only mode"
+        )
+    );
+}
+
 /// One watching page: counted while it lives, so the HID session isn't closed under it. The flag: in low-bandwidth
 /// mode (`Inner::low_bandwidth_viewers`)
 struct Viewer(Arc<Daemon>, bool);
 
 impl Drop for Viewer {
     fn drop(&mut self) {
+        enum DropDebounce {
+            None,
+            UpgradeFullBitrate(u64),
+            DowngradeAudioOnly(u64),
+        }
+
         let (d, low) = (self.0.clone(), self.1);
         // Managed under `bg` on the daemon's `LocalSet`: once shutdown cancels `bg`, new `Viewer::drop` tasks are
         // skipped cleanly (step ⑤ `drop_session` tears down HID directly), and any in-flight ones (including pending
         // debounce sleeps) are aborted at step ③ rather than outliving the `LocalSet`.
         self.0.bg.spawn_local_abort(async move {
-            let upgrade_gen = {
+            let action = {
                 let mut g = d.inner.lock().await;
                 g.session.screen_viewers = g.session.screen_viewers.saturating_sub(1);
                 if low {
@@ -263,24 +306,49 @@ impl Drop for Viewer {
                 // the idle countdown starts now
                 g.session.hid.used = Some(Instant::now());
                 if low && g.session.low_bandwidth_viewers == 0 && g.session.screen_viewers > 0 {
-                    Some(d.low_bw_upgrade_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1)
+                    DropDebounce::UpgradeFullBitrate(
+                        d.low_bw_upgrade_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1,
+                    )
+                } else if g.session.screen_viewers == 0 && d.cfg.media_mode == crate::config::MediaMode::AudioOnly {
+                    DropDebounce::DowngradeAudioOnly(
+                        d.media_downgrade_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1,
+                    )
                 } else {
-                    None
+                    DropDebounce::None
                 }
             };
-            let Some(expected_gen) = upgrade_gen else { return };
-            // Debounce off-lock so sibling tabs closing together release `screen_viewers` before we renegotiate HID.
-            tokio::time::sleep(LOW_BANDWIDTH_UPGRADE_DEBOUNCE).await;
-            if d.low_bw_upgrade_gen.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
-                return;
-            }
-            let mut g = d.inner.lock().await;
-            if g.session.low_bandwidth_viewers == 0
-                && g.session.screen_viewers > 0
-                && needs_full_bitrate_upgrade(&d, &mut g)
-            {
-                // the last page in low-bandwidth mode stayed gone: remaining normal viewers get the full rate back
-                upgrade_hid_to_full_bitrate(&d, &mut g).await;
+            match action {
+                DropDebounce::None => {}
+                DropDebounce::UpgradeFullBitrate(expected_gen) => {
+                    // Debounce off-lock so sibling tabs closing together release `screen_viewers` before we renegotiate HID.
+                    tokio::time::sleep(LOW_BANDWIDTH_UPGRADE_DEBOUNCE).await;
+                    if d.low_bw_upgrade_gen.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+                        return;
+                    }
+                    let mut g = d.inner.lock().await;
+                    if g.session.low_bandwidth_viewers == 0
+                        && g.session.screen_viewers > 0
+                        && needs_full_bitrate_upgrade(&d, &mut g)
+                    {
+                        // the last page in low-bandwidth mode stayed gone: remaining normal viewers get the full rate back
+                        upgrade_hid_to_full_bitrate(&d, &mut g).await;
+                    }
+                }
+                DropDebounce::DowngradeAudioOnly(expected_gen) => {
+                    // Debounce off-lock so a refreshing tab or quick reconnect doesn't churn HID unnecessarily.
+                    tokio::time::sleep(LOW_BANDWIDTH_UPGRADE_DEBOUNCE).await;
+                    if d.media_downgrade_gen.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+                        return;
+                    }
+                    let mut g = d.inner.lock().await;
+                    if d.media_downgrade_gen.load(std::sync::atomic::Ordering::Acquire) == expected_gen
+                        && g.session.screen_viewers == 0
+                        && d.cfg.media_mode == crate::config::MediaMode::AudioOnly
+                        && needs_audio_only_downgrade(&d, &mut g)
+                    {
+                        downgrade_hid_for_audio_only(&d, &mut g).await;
+                    }
+                }
             }
         });
     }
@@ -605,6 +673,8 @@ impl Daemon {
         let g = &mut *g;
         let feed = self.open_feed(g, expect_udid, low_bandwidth).await?;
         g.session.screen_viewers += 1;
+        // Cancel any in-flight `audio_only` downgrade debounce (prevents ABA if a viewer leaves and rejoins inside 250ms).
+        self.media_downgrade_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if low_bandwidth {
             g.session.low_bandwidth_viewers += 1;
         }
@@ -635,11 +705,20 @@ impl Daemon {
             );
         }
         let rate = if low_bandwidth { ictl_device::LOW_BANDWIDTH_BITRATE } else { video_bitrate(g) };
-        if g.session.tunnel.as_mut().and_then(Tunnel::open_hid).is_some_and(|h| h.max_bitrate() != rate) {
+        let reopen_reason =
+            g.session.tunnel.as_mut().and_then(Tunnel::open_hid).map(|h| (h.is_audio_only(), h.max_bitrate() != rate));
+        if let Some((was_audio_only, rate_mismatch)) = reopen_reason
+            && (was_audio_only || rate_mismatch)
+        {
             close_hid(g).await;
             tracing::info!(
                 "{}",
-                if low_bandwidth {
+                if was_audio_only {
+                    ictl_l10n::log_tr!(
+                        "有观看/录屏接入：屏幕媒体流从仅音频保活（audio_only）升级为完整视频流",
+                        "A viewer or recording attached: upgrading the screen media stream from audio_only keepalive to full video"
+                    )
+                } else if low_bandwidth {
                     ictl_l10n::log_tr!(
                         "控制台有页面开了弱网模式：屏幕媒体流降低码率重新开始",
                         "A control page is in low-bandwidth mode: the screen media stream starts again at a lower bitrate"
@@ -1723,6 +1802,196 @@ mod tests {
                 tokio::time::advance(LOW_BANDWIDTH_UPGRADE_DEBOUNCE + Duration::from_millis(50)).await;
                 pump().await;
                 assert_eq!(d.test_low_bw_upgrade_closes.load(Ordering::Acquire), 0);
+            })
+            .await;
+    }
+
+    /// 2C: `IPHONE_CONTROL_MEDIA_MODE=audio_only` desired-mode matrix + `Viewer::drop` 250 ms downgrade debounce
+    /// (normal teardown, cancellation on quick reconnect / ABA, held finger protection, and `full` mode no-op).
+    #[tokio::test(start_paused = true)]
+    async fn audio_only_desired_mode_and_viewer_drop_debounce() {
+        use std::sync::atomic::Ordering;
+
+        async fn pump() {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir_full = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+                let d_full = Daemon::new(crate::Config::for_test(dir_full.path()));
+
+                let dir_ao = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+                let mut cfg_ao = crate::Config::for_test(dir_ao.path());
+                cfg_ao.media_mode = crate::config::MediaMode::AudioOnly;
+                let d = Daemon::new(cfg_ao);
+
+                // 0. Desired HID media mode matrix (`full` vs `audio_only` x `screen_viewers` x `low_bandwidth_viewers`).
+                {
+                    let g_full = d_full.inner.lock().await;
+                    assert_eq!(
+                        d_full.desired_hid_media_mode(&g_full),
+                        ictl_device::MediaMode::Full { max_bitrate: ictl_device::FULL_BITRATE }
+                    );
+                }
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers = 0;
+                    g.session.low_bandwidth_viewers = 0;
+                    assert_eq!(d.desired_hid_media_mode(&g), ictl_device::MediaMode::AudioOnly);
+
+                    g.session.screen_viewers = 1;
+                    assert_eq!(
+                        d.desired_hid_media_mode(&g),
+                        ictl_device::MediaMode::Full { max_bitrate: ictl_device::FULL_BITRATE },
+                        "active viewer/recording must keep HID in Full mode even under audio_only"
+                    );
+
+                    g.session.low_bandwidth_viewers = 1;
+                    assert_eq!(
+                        d.desired_hid_media_mode(&g),
+                        ictl_device::MediaMode::Full { max_bitrate: ictl_device::LOW_BANDWIDTH_BITRATE }
+                    );
+                    g.session.screen_viewers = 0;
+                    g.session.low_bandwidth_viewers = 0;
+                }
+
+                // 1. Normal downgrade: last viewer exits under `audio_only` -> 0 closes before 250 ms, 1 after 250 ms.
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers = 1;
+                }
+                d.test_hid_full_media_open.store(true, Ordering::Release);
+                d.test_hid_contact_down.store(false, Ordering::Release);
+                d.test_media_downgrade_closes.store(0, Ordering::Release);
+
+                drop(Viewer(d.clone(), false));
+                pump().await;
+                assert_eq!(d.inner.lock().await.session.screen_viewers, 0);
+                tokio::time::advance(LOW_BANDWIDTH_UPGRADE_DEBOUNCE - Duration::from_millis(20)).await;
+                pump().await;
+                assert_eq!(
+                    d.test_media_downgrade_closes.load(Ordering::Acquire),
+                    0,
+                    "downgrade must wait out the 250 ms debounce window"
+                );
+                tokio::time::advance(Duration::from_millis(40)).await;
+                pump().await;
+                assert_eq!(
+                    d.test_media_downgrade_closes.load(Ordering::Acquire),
+                    1,
+                    "last viewer exit in audio_only mode must close full-video HID after 250 ms"
+                );
+                assert!(!d.test_hid_full_media_open.load(Ordering::Acquire));
+
+                // 2. Quick viewer reconnect inside 250 ms stays open -> cancels pending downgrade.
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers = 1;
+                }
+                d.test_hid_full_media_open.store(true, Ordering::Release);
+                d.test_media_downgrade_closes.store(0, Ordering::Release);
+
+                drop(Viewer(d.clone(), false)); // arms downgrade at t+250ms
+                pump().await;
+                tokio::time::advance(Duration::from_millis(100)).await;
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers += 1;
+                    d.media_downgrade_gen.fetch_add(1, Ordering::AcqRel);
+                }
+                tokio::time::advance(LOW_BANDWIDTH_UPGRADE_DEBOUNCE + Duration::from_millis(50)).await;
+                pump().await;
+                assert_eq!(
+                    d.test_media_downgrade_closes.load(Ordering::Acquire),
+                    0,
+                    "new viewer joining within 250 ms must cancel downgrade"
+                );
+                assert!(d.test_hid_full_media_open.load(Ordering::Acquire));
+
+                // 2b. True ABA generation guard (kills M21): Viewer A exits at t=0 (gen=g1 -> deadline t+250ms),
+                //     Viewer B joins at t+100ms (gen=g2) and exits at t+150ms (gen=g3 -> deadline t+400ms).
+                //     At t+270ms, `screen_viewers == 0` AND A's 250ms deadline has elapsed — ONLY `media_downgrade_gen`
+                //     prevents A from prematurely tearing down HID before B's own 250ms window ends at t+400ms!
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers = 1;
+                }
+                d.test_hid_full_media_open.store(true, Ordering::Release);
+                d.test_media_downgrade_closes.store(0, Ordering::Release);
+
+                drop(Viewer(d.clone(), false)); // Viewer A exits at t=0 -> arms g1 for t+250ms
+                pump().await;
+                tokio::time::advance(Duration::from_millis(100)).await;
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers += 1;
+                    d.media_downgrade_gen.fetch_add(1, Ordering::AcqRel); // Viewer B joins -> g2
+                }
+                tokio::time::advance(Duration::from_millis(50)).await; // t+150ms
+                drop(Viewer(d.clone(), false)); // Viewer B exits -> arms g3 for t+400ms
+                pump().await;
+                assert_eq!(d.inner.lock().await.session.screen_viewers, 0);
+
+                // Advance to t+270ms (past A's t+250ms deadline, before B's t+400ms deadline) while screen_viewers == 0.
+                tokio::time::advance(Duration::from_millis(120)).await;
+                pump().await;
+                assert_eq!(
+                    d.test_media_downgrade_closes.load(Ordering::Acquire),
+                    0,
+                    "stale generation from Viewer A must NOT close HID prematurely while screen_viewers == 0"
+                );
+                assert!(d.test_hid_full_media_open.load(Ordering::Acquire));
+
+                // Advance to t+420ms (past B's t+400ms deadline) -> B's generation performs the single close.
+                tokio::time::advance(Duration::from_millis(150)).await;
+                pump().await;
+                assert_eq!(
+                    d.test_media_downgrade_closes.load(Ordering::Acquire),
+                    1,
+                    "Viewer B's superseding generation must close HID once its own 250ms window expires"
+                );
+                assert!(!d.test_hid_full_media_open.load(Ordering::Acquire));
+
+                // 3. Finger currently held down (`test_hid_contact_down`) must NOT be interrupted by downgrade.
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers = 1;
+                }
+                d.test_hid_full_media_open.store(true, Ordering::Release);
+                d.test_hid_contact_down.store(true, Ordering::Release);
+                d.test_media_downgrade_closes.store(0, Ordering::Release);
+
+                drop(Viewer(d.clone(), false));
+                pump().await;
+                tokio::time::advance(LOW_BANDWIDTH_UPGRADE_DEBOUNCE + Duration::from_millis(50)).await;
+                pump().await;
+                assert_eq!(
+                    d.test_media_downgrade_closes.load(Ordering::Acquire),
+                    0,
+                    "held HID contact must block audio_only downgrade teardown"
+                );
+                assert!(d.test_hid_full_media_open.load(Ordering::Acquire));
+                d.test_hid_contact_down.store(false, Ordering::Release);
+
+                // 4. `full` mode never schedules audio_only downgrade when last viewer exits.
+                {
+                    let mut g = d_full.inner.lock().await;
+                    g.session.screen_viewers = 1;
+                }
+                d_full.test_hid_full_media_open.store(true, Ordering::Release);
+                d_full.test_media_downgrade_closes.store(0, Ordering::Release);
+                drop(Viewer(d_full.clone(), false));
+                pump().await;
+                tokio::time::advance(LOW_BANDWIDTH_UPGRADE_DEBOUNCE + Duration::from_millis(50)).await;
+                pump().await;
+                assert_eq!(
+                    d_full.test_media_downgrade_closes.load(Ordering::Acquire),
+                    0,
+                    "full media_mode must keep existing idle timeout behavior"
+                );
             })
             .await;
     }

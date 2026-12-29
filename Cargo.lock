@@ -2173,6 +2173,7 @@ dependencies = [
  "ictl-tasks",
  "ictl-ui",
  "ictl-update",
+ "ictl-video",
  "ictl-viewer",
  "ictl-wda",
  "libc",

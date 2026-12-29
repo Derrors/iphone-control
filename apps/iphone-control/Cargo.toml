@@ -21,6 +21,7 @@ ictl-sign.workspace = true
 ictl-tasks.workspace = true
 ictl-ui.workspace = true
 ictl-update = { workspace = true, features = ["cli"] }
+ictl-video.workspace = true
 ictl-viewer = { workspace = true, features = ["cli"] }
 ictl-wda = { workspace = true, optional = true }
 clap = { workspace = true, features = ["string"] }

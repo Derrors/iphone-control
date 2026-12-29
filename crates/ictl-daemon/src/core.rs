@@ -759,6 +759,8 @@ pub struct Daemon {
     pub(crate) test_identity_checks: std::sync::Mutex<Vec<String>>,
     /// Generation counter coalescing debounced full-bitrate HID upgrades when low-bandwidth viewers exit (A6-b).
     pub(crate) low_bw_upgrade_gen: std::sync::atomic::AtomicU64,
+    /// Generation counter coalescing debounced HID teardown when the last viewer exits under `audio_only` mode (2C).
+    pub(crate) media_downgrade_gen: std::sync::atomic::AtomicU64,
     /// Test-only I/O backend for `doctor` (`list_endpoints` + `Device::wifi_connections`) so unit tests exercise the
     /// full production `Lane::Doctor` lock segmentation, lease handling, and generation verification without real USB
     /// or Wi-Fi devices.
@@ -770,6 +772,15 @@ pub struct Daemon {
     /// Test-only counter of full-bitrate upgrade `close_hid` triggers executed by `Viewer::drop` (A6-b).
     #[cfg(test)]
     pub(crate) test_low_bw_upgrade_closes: std::sync::atomic::AtomicUsize,
+    /// Test-only simulation flag for an open full-video HID session in `audio_only` downgrade debounce tests (2C).
+    #[cfg(test)]
+    pub(crate) test_hid_full_media_open: std::sync::atomic::AtomicBool,
+    /// Test-only simulation flag for an active finger-down HID contact in `audio_only` downgrade debounce tests (2C).
+    #[cfg(test)]
+    pub(crate) test_hid_contact_down: std::sync::atomic::AtomicBool,
+    /// Test-only counter of `audio_only` downgrade `close_hid` triggers executed by `Viewer::drop` (2C).
+    #[cfg(test)]
+    pub(crate) test_media_downgrade_closes: std::sync::atomic::AtomicUsize,
     /// Test-only simulation flag treating the native HID session as open in `WaitAuth` Phase 1 tests (`1E` M20).
     #[cfg(test)]
     pub(crate) test_wait_auth_hid_open: std::sync::atomic::AtomicBool,
@@ -1281,6 +1292,7 @@ impl Daemon {
             registry: crate::registry::Registry::default(),
             bg: crate::bg::BackgroundTasks::default(),
             low_bw_upgrade_gen: std::sync::atomic::AtomicU64::new(0),
+            media_downgrade_gen: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             test_paired_udids: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -1303,6 +1315,12 @@ impl Daemon {
             test_hid_bitrate_below_full: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             test_low_bw_upgrade_closes: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            test_hid_full_media_open: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            test_hid_contact_down: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            test_media_downgrade_closes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             test_wait_auth_hid_open: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]

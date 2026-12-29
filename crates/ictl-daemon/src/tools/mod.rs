@@ -448,17 +448,38 @@ impl Daemon {
         }
     }
 
-    /// HID 会话（WDA 不可用时的后备路线）。开不起来就丢掉隧道，下次重建
-    pub(crate) async fn hid<'a>(&self, g: &'a mut Inner) -> crate::error::Result<&'a mut HidSession> {
-        let rate = video_bitrate(g);
-        self.hid_at(g, rate).await
+    /// Determines which [`ictl_device::MediaMode`] [`Self::hid`] negotiates when opening a native HID session:
+    /// - Whenever a viewer or recording is attached (`screen_viewers > 0`), always use `Full` at [`video_bitrate`].
+    /// - When no viewer is attached and `IPHONE_CONTROL_MEDIA_MODE=audio_only`, use `AudioOnly`.
+    /// - Otherwise use `Full` at [`video_bitrate`].
+    pub(crate) fn desired_hid_media_mode(&self, g: &Inner) -> ictl_device::MediaMode {
+        if g.session.screen_viewers > 0 || self.cfg.media_mode == crate::config::MediaMode::Full {
+            ictl_device::MediaMode::Full { max_bitrate: video_bitrate(g) }
+        } else {
+            ictl_device::MediaMode::AudioOnly
+        }
     }
 
-    /// [`Self::hid`], its screen video capped at `max_bitrate` if it has to be opened
+    /// HID 会话（WDA 不可用时的后备路线）。开不起来就丢掉隧道，下次重建
+    pub(crate) async fn hid<'a>(&self, g: &'a mut Inner) -> crate::error::Result<&'a mut HidSession> {
+        let mode = self.desired_hid_media_mode(g);
+        self.hid_with_mode(g, mode).await
+    }
+
+    /// [`Self::hid`], explicitly opening a full video media stream capped at `max_bitrate` if HID has to be opened
     pub(crate) async fn hid_at<'a>(
         &self,
         g: &'a mut Inner,
         max_bitrate: u32,
+    ) -> crate::error::Result<&'a mut HidSession> {
+        self.hid_with_mode(g, ictl_device::MediaMode::Full { max_bitrate }).await
+    }
+
+    /// [`Self::hid`], negotiating `mode` (`Full` or `AudioOnly`) if a new HID session has to be opened
+    pub(crate) async fn hid_with_mode<'a>(
+        &self,
+        g: &'a mut Inner,
+        mode: ictl_device::MediaMode,
     ) -> crate::error::Result<&'a mut HidSession> {
         // 低版本建隧道只会报 service not found：直接说清楚
         if !self.after_wda(g).has_hid() {
@@ -488,7 +509,7 @@ impl Daemon {
             g.session.hid.marker = crate::hidmark::mark(&self.cfg.hid_marker_dir(), udid);
         }
         let tunnel = g.session.tunnel.as_mut().expect("刚建好");
-        if let Err(e) = Box::pin(tunnel.hid(screen, max_bitrate)).await {
+        if let Err(e) = Box::pin(tunnel.hid_with_mode(screen, mode)).await {
             self.drop_tunnel(g).await;
             return Err(ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}").into());
         }

@@ -14,6 +14,10 @@
 
 ### 改进
 
+- 新增零 `ffmpeg` 纯 Rust 原生 HEVC 录屏（`iphone-control record [-o 文件] [-d 秒]` 与 `iphone-control task run --record [--record-out 文件]`）及可选 `audio_only` CoreDevice HID 保活模式（`IPHONE_CONTROL_MEDIA_MODE=full|audio_only`）：
+  - `ictl-video::fmp4` 直接将 iOS 27+ Annex-B HEVC 帧封装为标准 ISO/IEC 14496-12 + 14496-15（`hvc1` + `hvcC`）分片 MP4（`ftyp` + `moov` + 每秒渐进 `moof`/`mdat` 分片），完整解析 H.265 SPS 子层 PTL 与 conformance window 裁剪，写入顺时针 `tkhd` 旋转矩阵，支持单帧收尾与中途 SPS/分辨率变化时无损刷盘。
+  - `iphone-control record` 仅在收到首个合法关键帧后以 `0600`（Unix `O_NOFOLLOW`）延迟建文件，单帧 16 MiB 上限且采用取消安全增量帧读器，冷启动首帧后最多缓冲 100 ms 等待 `ScreenMsg::Info` 旋转角（零丢帧），并持有共享维护锁防更新打断；`task run --record` / `--record-out` 支持本机任务后台录屏至 `<data_dir>/tasks/<id>.mp4`（或自定义路径）、前置拒绝 `--url` 远端并在 `std::process::exit` 前显式刷盘收尾（失败仅告警不改退出码）。
+  - `IPHONE_CONTROL_MEDIA_MODE=audio_only`（默认 `full`）在无人看画面/录屏时仅开音频保活流免去手机端 60fps HEVC 编码，接入控制台或 `record` 时自动升级 `full`，全部退出并经 250 ms 防抖（防 ABA 重连与按住手指打断）后关流，折叠屏非主屏自动回退 `full`，崩溃残留灵动岛清理 `clear_left_viewed` 保持显式 `full`。
 - 新增真实设备环境守卫与人机协作认证交接（`IPHONE_CONTROL_CALL_GUARD`、`IPHONE_CONTROL_BANNER_GUARD` 与 `iphone_wait_auth`）：
   - 来电 / 通话自动保护（`IPHONE_CONTROL_CALL_GUARD`，默认开启）：前台为 `com.apple.InCallService` 或顶部浮层出现成对来电应答控件时，在预检与作用域确认之前即阻断设备操作（`delivery: "not_sent"`），幂等暂停活跃 AI 任务（同步写入 `state: "paused"`、`control(by: "call_guard")` 并置 `recheck`），推送去 PII 的 `call-paused` 通知（60 秒冷却），同时豁免控制台人工操作、`Takeover` 与 `Touch(Up)`。
   - 顶部推送横幅防误触（`IPHONE_CONTROL_BANNER_GUARD`，默认 `block`，可选 `dismiss` / `off`）：仅在落点位于旋后屏幕顶部 30% 热区时触发（`Swipe` 仅校起点，屏幕中下部零额外开销；显式排除系统 `Alert`/`Sheet` 弹窗与导航/状态栏），支持无泄露阻断或自动快速上滑收起并复检浮层/前台与更新 `screen_gen` 后继续。

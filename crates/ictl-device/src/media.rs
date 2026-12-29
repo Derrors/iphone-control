@@ -41,14 +41,49 @@ const STEP: Duration = Duration::from_secs(10);
 /// 发设备的掩码会让协商出无效的视频配置。
 const CLIENT_SUPPORTED_FEATURES: u64 = 140;
 
-/// 活着的媒体流。两个 UDP 套接字必须一直绑定，丢掉就会解绑端口。
+/// CoreDevice display media stream mode used to keep a native HID session alive on iOS 27+.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaMode {
+    /// Audio + HEVC video stream capped at `max_bitrate` bit/s (required for live viewer / recording).
+    Full { max_bitrate: u32 },
+    /// Audio-only keepalive stream without starting the phone's HEVC encoder (verified on iOS 27.3).
+    /// Drops hardware video encoding overhead while still authorizing HID touch/key events.
+    AudioOnly,
+}
+
+impl MediaMode {
+    /// Returns whether this mode omits the video stream (`AudioOnly`).
+    pub const fn is_audio_only(self) -> bool {
+        matches!(self, Self::AudioOnly)
+    }
+
+    /// Returns the video bitrate cap (`0` for [`Self::AudioOnly`]).
+    pub const fn max_bitrate(self) -> u32 {
+        match self {
+            Self::Full { max_bitrate } => max_bitrate,
+            Self::AudioOnly => 0,
+        }
+    }
+}
+
+/// Resolves the effective [`MediaMode`] for `display`: non-primary foldable displays
+/// (`!display.primary && display.id != DEFAULT_HID_DISPLAY`) require binding the video stream's `displayId`,
+/// so [`MediaMode::AudioOnly`] automatically falls back to [`MediaMode::Full`] at [`FULL_BITRATE`].
+pub fn effective_media_mode(requested: MediaMode, display: Option<&crate::display::DeviceDisplay>) -> MediaMode {
+    if requested.is_audio_only() && display.is_some_and(|d| !d.primary && d.id != crate::display::DEFAULT_HID_DISPLAY) {
+        return MediaMode::Full { max_bitrate: FULL_BITRATE };
+    }
+    requested
+}
+
+/// 活着的媒体流。UDP 套接字必须一直绑定，丢掉就会解绑端口。
 ///
 /// 手机按码率不停地发 RTP 包，jktcp 给每个 UDP 端口的是无界队列：不读的话包一直堆在内存里，HID 会话开多久就
-/// 堆多久。`receive` 任务一直读：音频丢掉，视频解包成帧（[`ScreenFeed`]），随媒体流结束
+/// 堆多久。`receive` 任务一直读：音频丢掉，视频（在 [`MediaMode::Full`] 下）解包成帧（[`ScreenFeed`]），随媒体流结束
 pub(crate) struct ScreenMediaStream {
     client: DisplayServiceClient<Box<dyn ReadWrite>>,
     receive: tokio::task::JoinHandle<()>,
-    feed: ScreenFeed,
+    feed: Option<ScreenFeed>,
 }
 
 impl Drop for ScreenMediaStream {
@@ -91,6 +126,12 @@ impl ScreenFeed {
 const FEED_CAPACITY: usize = 90;
 /// 关键帧请求最多这么频繁（PLI/FIR 每个都会让手机编一个 15～50 KB 的关键帧）
 const KEYFRAME_EVERY: Duration = Duration::from_millis(300);
+
+/// Drains audio RTP packets for an [`MediaMode::AudioOnly`] keepalive stream so jktcp's unbounded UDP
+/// queue never accumulates packets in memory.
+fn receive_audio_only(audio: UdpSocketHandle) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move { while audio.recv().await.is_ok() {} })
+}
 
 /// 收两个套接字上的数据，直到它们关闭：音频丢掉；视频解包、组帧、发给订阅者，并回传 RTCP（见模块说明）
 fn receive(
@@ -1318,7 +1359,7 @@ impl ScreenMediaStream {
         stop(&mut self.client).await
     }
 
-    pub fn feed(&self) -> ScreenFeed {
+    pub fn feed(&self) -> Option<ScreenFeed> {
         self.feed.clone()
     }
 }
@@ -1327,7 +1368,7 @@ pub(crate) async fn start(
     adapter: &mut AdapterHandle,
     handshake: &mut RsdHandshake,
     display_id: i64,
-    max_bitrate: u32,
+    mode: MediaMode,
 ) -> Result<ScreenMediaStream> {
     let fail = |what: &str, e: &dyn std::fmt::Display| {
         DeviceError::Idevice(ictl_l10n::trf!("媒体流 {what}：{e}", "media stream {what}: {e}"))
@@ -1341,8 +1382,6 @@ pub(crate) async fn start(
     .await?;
     let audio_udp =
         adapter.bind_udp(0).await.map_err(|e| fail(ictl_l10n::tr!("绑定音频 UDP", "bind audio UDP"), &e))?;
-    let video_udp =
-        adapter.bind_udp(0).await.map_err(|e| fail(ictl_l10n::tr!("绑定视频 UDP", "bind video UDP"), &e))?;
     let receiver_ip = adapter.host_ip().to_string();
     let sender_ip = adapter.peer_ip().to_string();
 
@@ -1358,7 +1397,7 @@ pub(crate) async fn start(
     };
     let session = uuid::Uuid::new_v4();
 
-    // 先起音频流建立屏幕共享会话，再在同一会话上起视频流
+    // 先起音频流建立屏幕共享会话（audio_only 模式下仅起这一路，不启动手机端 HEVC 编码器）
     let audio_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
     let audio_offer = build_screen_audio_offer(&audio_call_id, &call_info)
         .map_err(|e| fail(ictl_l10n::tr!("音频报价", "audio offer"), &e))?;
@@ -1372,41 +1411,65 @@ pub(crate) async fn start(
         session,
     );
 
-    let call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
-    let ssrc = uuid::Uuid::new_v4().as_u128() as u32;
-    let offer = build_screen_video_offer(&call_id, &call_info, ssrc, max_bitrate)
-        .map_err(|e| fail(ictl_l10n::tr!("视频报价", "video offer"), &e))?;
-    let params = build_start_video_parameters(
-        &receiver_ip,
-        video_udp.local_port(),
-        &sender_ip,
-        50001,
-        offer,
-        CLIENT_SUPPORTED_FEATURES,
-        display_id,
-        session,
-    );
-    let started = limit(ictl_l10n::text!("启动媒体流", "start the media stream"), STEP * 2, async {
-        client
-            .start_media_stream(audio_params)
-            .await
-            .map_err(|e| fail(ictl_l10n::tr!("启动音频流", "start the audio stream"), &e))?;
-        client
-            .start_media_stream(params)
-            .await
-            .map_err(|e| fail(ictl_l10n::tr!("启动视频流", "start the video stream"), &e))
-    })
-    .await;
-    if let Err(e) = started {
-        // 音频流可能已经起来了（包括超时的情况），要停掉：stopAll 连同会话一起结束，否则手机端一直挂着
-        stop(&mut client).await;
-        return Err(e);
-    }
+    match mode {
+        MediaMode::AudioOnly => {
+            let started = limit(ictl_l10n::text!("启动音频保活流", "start the audio keepalive stream"), STEP, async {
+                client
+                    .start_media_stream(audio_params)
+                    .await
+                    .map_err(|e| fail(ictl_l10n::tr!("启动音频流", "start the audio stream"), &e))
+            })
+            .await;
+            if let Err(e) = started {
+                stop(&mut client).await;
+                return Err(e);
+            }
+            Ok(ScreenMediaStream { client, receive: receive_audio_only(audio_udp), feed: None })
+        }
+        MediaMode::Full { max_bitrate } => {
+            let video_udp =
+                adapter.bind_udp(0).await.map_err(|e| fail(ictl_l10n::tr!("绑定视频 UDP", "bind video UDP"), &e))?;
+            let call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+            let ssrc = uuid::Uuid::new_v4().as_u128() as u32;
+            let offer = build_screen_video_offer(&call_id, &call_info, ssrc, max_bitrate)
+                .map_err(|e| fail(ictl_l10n::tr!("视频报价", "video offer"), &e))?;
+            let params = build_start_video_parameters(
+                &receiver_ip,
+                video_udp.local_port(),
+                &sender_ip,
+                50001,
+                offer,
+                CLIENT_SUPPORTED_FEATURES,
+                display_id,
+                session,
+            );
+            let started = limit(ictl_l10n::text!("启动媒体流", "start the media stream"), STEP * 2, async {
+                client
+                    .start_media_stream(audio_params)
+                    .await
+                    .map_err(|e| fail(ictl_l10n::tr!("启动音频流", "start the audio stream"), &e))?;
+                client
+                    .start_media_stream(params)
+                    .await
+                    .map_err(|e| fail(ictl_l10n::tr!("启动视频流", "start the video stream"), &e))
+            })
+            .await;
+            if let Err(e) = started {
+                // 音频流可能已经起来了（包括超时的情况），要停掉：stopAll 连同会话一起结束，否则手机端一直挂着
+                stop(&mut client).await;
+                return Err(e);
+            }
 
-    let (frames, _) = broadcast::channel(FEED_CAPACITY);
-    let (keyframe, keyframe_rx) = mpsc::unbounded_channel();
-    let feed = ScreenFeed { frames: frames.downgrade(), keyframe };
-    Ok(ScreenMediaStream { client, receive: receive(audio_udp, video_udp, ssrc, frames, keyframe_rx), feed })
+            let (frames, _) = broadcast::channel(FEED_CAPACITY);
+            let (keyframe, keyframe_rx) = mpsc::unbounded_channel();
+            let feed = ScreenFeed { frames: frames.downgrade(), keyframe };
+            Ok(ScreenMediaStream {
+                client,
+                receive: receive(audio_udp, video_udp, ssrc, frames, keyframe_rx),
+                feed: Some(feed),
+            })
+        }
+    }
 }
 
 /// What the screen video may use (bit/s), matching idevice's default offer: about 3 Mbit/s while swiping on an
@@ -1434,6 +1497,58 @@ async fn stop(client: &mut DisplayServiceClient<Box<dyn ReadWrite>>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_mode_and_foldable_display_fallback() {
+        assert!(MediaMode::AudioOnly.is_audio_only());
+        assert_eq!(MediaMode::AudioOnly.max_bitrate(), 0);
+        let full = MediaMode::Full { max_bitrate: LOW_BANDWIDTH_BITRATE };
+        assert!(!full.is_audio_only());
+        assert_eq!(full.max_bitrate(), LOW_BANDWIDTH_BITRATE);
+
+        let primary = crate::display::DeviceDisplay {
+            id: 1,
+            unique_id: "cover".into(),
+            active: true,
+            primary: true,
+            name: None,
+            integrated: Some(true),
+            points: None,
+        };
+        let secondary = crate::display::DeviceDisplay {
+            id: 2,
+            unique_id: "inner".into(),
+            active: true,
+            primary: false,
+            name: None,
+            integrated: Some(true),
+            points: None,
+        };
+        let default_id_non_primary = crate::display::DeviceDisplay {
+            id: crate::display::DEFAULT_HID_DISPLAY,
+            unique_id: "main".into(),
+            active: true,
+            primary: false,
+            name: None,
+            integrated: Some(true),
+            points: None,
+        };
+
+        // Primary / absent / default-id displays keep AudioOnly.
+        assert_eq!(effective_media_mode(MediaMode::AudioOnly, None), MediaMode::AudioOnly);
+        assert_eq!(effective_media_mode(MediaMode::AudioOnly, Some(&primary)), MediaMode::AudioOnly);
+        assert_eq!(effective_media_mode(MediaMode::AudioOnly, Some(&default_id_non_primary)), MediaMode::AudioOnly);
+
+        // Non-primary foldable display (displayId 2) must fall back to Full at FULL_BITRATE.
+        assert_eq!(
+            effective_media_mode(MediaMode::AudioOnly, Some(&secondary)),
+            MediaMode::Full { max_bitrate: FULL_BITRATE }
+        );
+
+        // Full mode passes through untouched for any display.
+        assert_eq!(effective_media_mode(full, None), full);
+        assert_eq!(effective_media_mode(full, Some(&secondary)), full);
+    }
 
     /// 手机按请求补发的关键帧只有 IDR 切片：前面补上开头那一帧带的参数集；没有画面数据的不算一帧
     #[test]

@@ -62,6 +62,7 @@ iphone-control service restart
 | `ICTL_WIFI_DISCOVERY` | `auto` | 谁来发现经 Wi-Fi 的手机。`self`：守护进程自己在局域网里找（Bonjour）并保活，不需要 usbmuxd 支持网络设备；`usbmuxd`：用 usbmuxd 列出的网络设备。`auto` 在 Linux 上是 `self`，在 macOS 上是 `usbmuxd` |
 | `OFFLINE_ALERT_MIN` | `10` | 手机离线超过几分钟推送提醒，`0` 不提醒 |
 | `IPHONE_CONTROL_HID_IDLE_SECS` | `120` | 原生控制或 HID 后备路线在最后一次触摸后，空闲几秒关闭 HID 会话（停止屏幕媒体流、恢复手机自动锁屏）；范围 `10`～`3600`。调小可让手机更快锁屏，调大可减少 AI 思考间隙反复重建媒体流；原生控制下无障碍会话的空闲关闭时间（默认 180 秒）也会至少保持同样长 |
+| `IPHONE_CONTROL_MEDIA_MODE` | `full` | 原生控制（iOS 27 及以上）CoreDevice HID 保活媒体流模式：`full`（默认，同时开启音视频流）或 `audio_only`（无控制台观看或 `record` 录屏时仅启动音频保活流，免去手机端 60fps HEVC 硬件编码以降低发热与带宽；有控制台页面或录屏接入时自动升级为 `full`，全部退出并经 250 ms 防抖后关闭视频流以便下次触摸以 `audio_only` 懒开启；折叠屏非主屏自动回退 `full`；非法值告警并回退 `full`） |
 | `IPHONE_CONTROL_AX_TIMEOUT_MS` | `4000` | 原生控制（iOS 27 及以上）单次无障碍请求等待应答的时限（毫秒），范围 `1000`～`60000`。前台 App 主线程短暂卡顿（例如 Debug 版冷启动）会阻塞手机端 `axauditd` 应答；请求首次超时后会先重连试一次，确认仍无应答才重启 `axauditd`。调大此项可进一步放宽等待，整树遍历预算与握手等待也会按此值同步放大 |
 | `IPHONE_CONTROL_GUARD_SENSITIVE` | 开启 | AI 任务中在执行点击、长按、连点或滑动/拖拽起点前，实时核对实际命中的支付、删除、还原/抹掉、发送等高危按钮（如「极速支付」「免密支付」「Agree and pay」「永久删除」「抹掉所有内容和设置」「还原所有设置」「Delete Photo」「Send (2)」），挂起等待人工确认；设 `0`、`false` 或 `off` 可关闭（键盘编辑键、输入框文本、否定/设置导航/说明文字与「发送验证码」不会误拦；通用「确认」「确定」「OK」「Confirm」按钮仅在其父容器带风险关键词时才会触发；不含 `TypeText`/`ReplaceText` 的 `submit: true`） |
 | `IPHONE_CONTROL_CONFIRM_TIMEOUT_SECS` | `120` | AI 任务等待人工确认的自动拒绝时限（秒，fail-closed）：超时无人回复时仅自动拒绝该步并恢复 `Running`（不终止整个任务，记录 `confirm_timeout` 事件）；第 30 秒仍按惯例推送一次未答提醒；用户点击「接管」期间暂停倒计时并在交还后继续。正整数范围 `15`～`3600`（越界告警并夹紧），设 `0` 关闭超时恢复无限等待 |

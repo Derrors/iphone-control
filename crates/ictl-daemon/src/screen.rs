@@ -1886,7 +1886,7 @@ mod tests {
                 );
                 assert!(!d.test_hid_full_media_open.load(Ordering::Acquire));
 
-                // 2. Quick viewer reconnect inside 250 ms (including ABA: join -> gen bump) cancels pending downgrade.
+                // 2. Quick viewer reconnect inside 250 ms stays open -> cancels pending downgrade.
                 {
                     let mut g = d.inner.lock().await;
                     g.session.screen_viewers = 1;
@@ -1910,6 +1910,50 @@ mod tests {
                     "new viewer joining within 250 ms must cancel downgrade"
                 );
                 assert!(d.test_hid_full_media_open.load(Ordering::Acquire));
+
+                // 2b. True ABA generation guard (kills M21): Viewer A exits at t=0 (gen=g1 -> deadline t+250ms),
+                //     Viewer B joins at t+100ms (gen=g2) and exits at t+150ms (gen=g3 -> deadline t+400ms).
+                //     At t+270ms, `screen_viewers == 0` AND A's 250ms deadline has elapsed — ONLY `media_downgrade_gen`
+                //     prevents A from prematurely tearing down HID before B's own 250ms window ends at t+400ms!
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers = 1;
+                }
+                d.test_hid_full_media_open.store(true, Ordering::Release);
+                d.test_media_downgrade_closes.store(0, Ordering::Release);
+
+                drop(Viewer(d.clone(), false)); // Viewer A exits at t=0 -> arms g1 for t+250ms
+                pump().await;
+                tokio::time::advance(Duration::from_millis(100)).await;
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers += 1;
+                    d.media_downgrade_gen.fetch_add(1, Ordering::AcqRel); // Viewer B joins -> g2
+                }
+                tokio::time::advance(Duration::from_millis(50)).await; // t+150ms
+                drop(Viewer(d.clone(), false)); // Viewer B exits -> arms g3 for t+400ms
+                pump().await;
+                assert_eq!(d.inner.lock().await.session.screen_viewers, 0);
+
+                // Advance to t+270ms (past A's t+250ms deadline, before B's t+400ms deadline) while screen_viewers == 0.
+                tokio::time::advance(Duration::from_millis(120)).await;
+                pump().await;
+                assert_eq!(
+                    d.test_media_downgrade_closes.load(Ordering::Acquire),
+                    0,
+                    "stale generation from Viewer A must NOT close HID prematurely while screen_viewers == 0"
+                );
+                assert!(d.test_hid_full_media_open.load(Ordering::Acquire));
+
+                // Advance to t+420ms (past B's t+400ms deadline) -> B's generation performs the single close.
+                tokio::time::advance(Duration::from_millis(150)).await;
+                pump().await;
+                assert_eq!(
+                    d.test_media_downgrade_closes.load(Ordering::Acquire),
+                    1,
+                    "Viewer B's superseding generation must close HID once its own 250ms window expires"
+                );
+                assert!(!d.test_hid_full_media_open.load(Ordering::Acquire));
 
                 // 3. Finger currently held down (`test_hid_contact_down`) must NOT be interrupted by downgrade.
                 {

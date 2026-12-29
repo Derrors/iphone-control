@@ -205,7 +205,7 @@ enum Command {
     },
     #[command(about = ictl_l10n::tr!("录制手机实时画面为标准 fMP4（HEVC，无需 ffmpeg；需 iOS 27 及以上原生流），按 Ctrl-C 或到达 --duration 时干净收尾保存", "Record the phone's live screen to a standard fMP4 (HEVC, no ffmpeg needed; requires iOS 27+ native stream), finishing cleanly on Ctrl-C or --duration"))]
     Record {
-        #[arg(short, long, value_name = "FILE", help = ictl_l10n::tr!("输出 .mp4 文件路径（默认 ./iphone-record-<时间>.mp4）", "Output .mp4 file path (default: ./iphone-record-<timestamp>.mp4)"))]
+        #[arg(short, long, alias = "output", value_name = "FILE", help = ictl_l10n::tr!("输出 .mp4 文件路径（默认 ./iphone-record-<时间>.mp4）", "Output .mp4 file path (default: ./iphone-record-<timestamp>.mp4)"))]
         out: Option<PathBuf>,
         #[arg(short, long, value_name = "SECS", help = ictl_l10n::tr!("录制时长（秒，正数）；不指定则持续录制直到按 Ctrl-C", "Recording duration in seconds (positive number); omit to record until Ctrl-C"))]
         duration: Option<f64>,
@@ -1339,6 +1339,16 @@ mod tests {
                 assert_eq!(duration, Some(5.5));
             }
             _ => panic!("expected Command::Record"),
+        }
+
+        // Hidden `--output` alias matches `--out` / `-o`.
+        let cli_alias = super::Cli::try_parse_from(["iphone-control", "record", "--output", "alias.mp4"]).unwrap();
+        match cli_alias.command {
+            Some(super::Command::Record { out, duration }) => {
+                assert_eq!(out.as_deref(), Some(Path::new("alias.mp4")));
+                assert_eq!(duration, None);
+            }
+            _ => panic!("expected Command::Record with --output alias"),
         }
 
         let cli_task = super::Cli::try_parse_from([

@@ -19,6 +19,8 @@ use tokio::sync::watch;
 
 /// Maximum accepted payload length for a single framed [`ScreenMsg`] (16 MiB), preventing OOM on malformed streams.
 pub const MAX_SCREEN_FRAME: usize = 16 * 1024 * 1024;
+/// Maximum accepted `--duration` value (365 days in seconds), preventing `Duration` / `Instant` overflow panics.
+const MAX_RECORD_DURATION_SECS: f64 = 86_400.0 * 365.0;
 /// Bounded wait after the first cold-start keyframe when `ScreenMsg::Info { rotation }` has not arrived yet.
 const INITIAL_ROTATION_WAIT: Duration = Duration::from_millis(100);
 /// Maximum frames buffered in memory during [`INITIAL_ROTATION_WAIT`] before flushing immediately at 0°.
@@ -95,18 +97,28 @@ pub async fn run(socket: &Path, out: Option<PathBuf>, duration: Option<f64>) -> 
     Ok(())
 }
 
-/// Validates `--duration <SECS>` (must be finite and strictly positive).
+/// Validates `--duration <SECS>` (must be finite, strictly positive, and within safe timer bounds).
 pub(crate) fn validate_duration(duration: Option<f64>) -> anyhow::Result<Option<Duration>> {
     match duration {
         None => Ok(None),
-        Some(secs) if secs.is_finite() && secs > 0.0 => Ok(Some(Duration::from_secs_f64(secs))),
-        Some(secs) => bail!(
-            "{}",
-            ictl_l10n::trf!(
-                "无效的录制时长：{secs}（必须是大于 0 的有限秒数）",
-                "Invalid recording duration: {secs} (must be a positive finite number of seconds)"
-            )
-        ),
+        Some(secs) => {
+            if secs.is_finite()
+                && secs > 0.0
+                && secs <= MAX_RECORD_DURATION_SECS
+                && let Ok(d) = Duration::try_from_secs_f64(secs)
+                && !d.is_zero()
+                && tokio::time::Instant::now().checked_add(d).is_some()
+            {
+                return Ok(Some(d));
+            }
+            bail!(
+                "{}",
+                ictl_l10n::trf!(
+                    "无效的录制时长：{secs}（必须是大于 0 且不超过 31536000 秒的有限正数）",
+                    "Invalid recording duration: {secs} (must be a positive finite number of seconds, up to 31536000s)"
+                )
+            );
+        }
     }
 }
 
@@ -171,10 +183,17 @@ pub async fn record_to_file(
         },
     }
 
+    enum ReplayStop {
+        Continue,
+        ConfigChanged,
+        MuxError(Fmp4Error),
+    }
+
     let mut state = MuxState::WaitingKey { rotation: None };
     let mut msg_reader = ScreenMsgReader::default();
     let mut config_changed = false;
     let mut stream_err: Option<io::Error> = None;
+    let mut mux_err: Option<Fmp4Error> = None;
 
     let mut duration_sleep = duration.map(|d| Box::pin(tokio::time::sleep(d)));
 
@@ -183,7 +202,7 @@ pub async fn record_to_file(
                            config: HevcConfig,
                            rotation: u32,
                            buffered: Vec<(Vec<u8>, bool, Instant)>|
-     -> anyhow::Result<(HevcFmp4Writer<BufWriter<File>>, bool)> {
+     -> anyhow::Result<(HevcFmp4Writer<BufWriter<File>>, ReplayStop)> {
         if dir != Path::new(".") {
             ictl_fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
         }
@@ -195,24 +214,21 @@ pub async fn record_to_file(
                 return Err(e.into());
             }
         };
-        let mut changed = false;
+        let mut stop = ReplayStop::Continue;
         for (frame, key, at) in buffered {
             match writer.push_frame(&frame, key, at) {
-                Ok(()) => {}
+                Ok(()) | Err(Fmp4Error::EmptySample) => {}
                 Err(Fmp4Error::ConfigChanged) => {
-                    changed = true;
+                    stop = ReplayStop::ConfigChanged;
                     break;
                 }
-                Err(Fmp4Error::EmptySample) => {}
                 Err(e) => {
-                    if writer.frames() == 0 && writer.fragments() == 0 {
-                        let _ = std::fs::remove_file(path);
-                    }
-                    return Err(e.into());
+                    stop = ReplayStop::MuxError(e);
+                    break;
                 }
             }
         }
-        Ok((writer, changed))
+        Ok((writer, stop))
     };
 
     loop {
@@ -248,11 +264,18 @@ pub async fn record_to_file(
                 if let MuxState::WaitingRotation { config, buffered, .. } =
                     std::mem::replace(&mut state, MuxState::WaitingKey { rotation: Some(0) })
                 {
-                    let (writer, changed) = open_and_replay(&dir, path, config, 0, buffered)?;
+                    let (writer, replay_stop) = open_and_replay(&dir, path, config, 0, buffered)?;
                     state = MuxState::Writing { writer };
-                    if changed {
-                        config_changed = true;
-                        break;
+                    match replay_stop {
+                        ReplayStop::Continue => {}
+                        ReplayStop::ConfigChanged => {
+                            config_changed = true;
+                            break;
+                        }
+                        ReplayStop::MuxError(e) => {
+                            mux_err = Some(e);
+                            break;
+                        }
                     }
                 }
                 continue;
@@ -275,11 +298,18 @@ pub async fn record_to_file(
                         state = MuxState::WaitingKey { rotation: Some(rot) };
                     }
                     MuxState::WaitingRotation { config, buffered, .. } => {
-                        let (writer, changed) = open_and_replay(&dir, path, config, rot, buffered)?;
+                        let (writer, replay_stop) = open_and_replay(&dir, path, config, rot, buffered)?;
                         state = MuxState::Writing { writer };
-                        if changed {
-                            config_changed = true;
-                            break;
+                        match replay_stop {
+                            ReplayStop::Continue => {}
+                            ReplayStop::ConfigChanged => {
+                                config_changed = true;
+                                break;
+                            }
+                            ReplayStop::MuxError(e) => {
+                                mux_err = Some(e);
+                                break;
+                            }
                         }
                     }
                     MuxState::Writing { writer } => {
@@ -299,11 +329,18 @@ pub async fn record_to_file(
                         continue;
                     }
                     if let Some(rot) = *rotation {
-                        let (writer, changed) = open_and_replay(&dir, path, config, rot, vec![(body, true, now)])?;
+                        let (writer, replay_stop) = open_and_replay(&dir, path, config, rot, vec![(body, true, now)])?;
                         state = MuxState::Writing { writer };
-                        if changed {
-                            config_changed = true;
-                            break;
+                        match replay_stop {
+                            ReplayStop::Continue => {}
+                            ReplayStop::ConfigChanged => {
+                                config_changed = true;
+                                break;
+                            }
+                            ReplayStop::MuxError(e) => {
+                                mux_err = Some(e);
+                                break;
+                            }
                         }
                     } else {
                         let len = body.len();
@@ -323,26 +360,30 @@ pub async fn record_to_file(
                         && let MuxState::WaitingRotation { config, buffered, .. } =
                             std::mem::replace(&mut state, MuxState::WaitingKey { rotation: Some(0) })
                     {
-                        let (writer, changed) = open_and_replay(&dir, path, config, 0, buffered)?;
+                        let (writer, replay_stop) = open_and_replay(&dir, path, config, 0, buffered)?;
                         state = MuxState::Writing { writer };
-                        if changed {
-                            config_changed = true;
-                            break;
+                        match replay_stop {
+                            ReplayStop::Continue => {}
+                            ReplayStop::ConfigChanged => {
+                                config_changed = true;
+                                break;
+                            }
+                            ReplayStop::MuxError(e) => {
+                                mux_err = Some(e);
+                                break;
+                            }
                         }
                     }
                 }
                 MuxState::Writing { writer } => match writer.push_frame(&body, true, now) {
-                    Ok(()) => {}
+                    Ok(()) | Err(Fmp4Error::EmptySample) => {}
                     Err(Fmp4Error::ConfigChanged) => {
                         config_changed = true;
                         break;
                     }
-                    Err(Fmp4Error::EmptySample) => {}
                     Err(e) => {
-                        if writer.frames() == 0 && writer.fragments() == 0 {
-                            let _ = std::fs::remove_file(path);
-                        }
-                        return Err(e.into());
+                        mux_err = Some(e);
+                        break;
                     }
                 },
             }
@@ -358,11 +399,18 @@ pub async fn record_to_file(
                         && let MuxState::WaitingRotation { config, buffered, .. } =
                             std::mem::replace(&mut state, MuxState::WaitingKey { rotation: Some(0) })
                     {
-                        let (writer, changed) = open_and_replay(&dir, path, config, 0, buffered)?;
+                        let (writer, replay_stop) = open_and_replay(&dir, path, config, 0, buffered)?;
                         state = MuxState::Writing { writer };
-                        if changed {
-                            config_changed = true;
-                            break;
+                        match replay_stop {
+                            ReplayStop::Continue => {}
+                            ReplayStop::ConfigChanged => {
+                                config_changed = true;
+                                break;
+                            }
+                            ReplayStop::MuxError(e) => {
+                                mux_err = Some(e);
+                                break;
+                            }
                         }
                     }
                 }
@@ -373,10 +421,8 @@ pub async fn record_to_file(
                         break;
                     }
                     Err(e) => {
-                        if writer.frames() == 0 && writer.fragments() == 0 {
-                            let _ = std::fs::remove_file(path);
-                        }
-                        return Err(e.into());
+                        mux_err = Some(e);
+                        break;
                     }
                 },
             }
@@ -388,9 +434,17 @@ pub async fn record_to_file(
 
     // If stop/EOF arrived while still inside the 100 ms cold-start rotation wait, flush buffered frames at 0°.
     if let MuxState::WaitingRotation { config, buffered, .. } = state {
-        let (writer, changed) = open_and_replay(&dir, path, config, 0, buffered)?;
+        let (writer, replay_stop) = open_and_replay(&dir, path, config, 0, buffered)?;
         state = MuxState::Writing { writer };
-        config_changed |= changed;
+        match replay_stop {
+            ReplayStop::Continue => {}
+            ReplayStop::ConfigChanged => config_changed = true,
+            ReplayStop::MuxError(e) => {
+                if mux_err.is_none() {
+                    mux_err = Some(e);
+                }
+            }
+        }
     }
 
     match state {
@@ -411,16 +465,45 @@ pub async fn record_to_file(
                 )
             );
         }
-        MuxState::Writing { writer } => {
-            let (mut bw, summary) = if config_changed { writer.into_inner() } else { writer.finish()? };
-            bw.flush()?;
-            let file = bw.into_inner().map_err(|e| e.into_error())?;
-            file.sync_all()?;
+        MuxState::Writing { mut writer } => {
+            // Always flush any valid prior buffered frames + BufWriter + sync_all before returning (including on
+            // mid-stream mux/stream errors), and drop the File handle before unlinking any 0-fragment shell file.
+            let flush_err = if config_changed { None } else { writer.flush_all_pending().err() };
+            let (summary, io_err) = {
+                let (mut bw, summary) = writer.into_inner();
+                let mut io_err = bw.flush().err();
+                match bw.into_inner() {
+                    Ok(file) => {
+                        if let Err(e) = file.sync_all()
+                            && io_err.is_none()
+                        {
+                            io_err = Some(e);
+                        }
+                    }
+                    Err(e) => {
+                        if io_err.is_none() {
+                            io_err = Some(e.into_error());
+                        }
+                    }
+                }
+                (summary, io_err)
+            };
 
-            if summary.frames == 0 {
+            let first_err: Option<anyhow::Error> = mux_err
+                .or(flush_err)
+                .map(anyhow::Error::new)
+                .or_else(|| io_err.map(anyhow::Error::new))
+                .or_else(|| stream_err.map(anyhow::Error::new));
+
+            if summary.frames == 0 || summary.fragments == 0 {
                 let _ = std::fs::remove_file(path);
-                if let Some(err) = stream_err {
-                    return Err(anyhow::Error::new(err));
+                if let Some(err) = first_err {
+                    return Err(err).with_context(|| {
+                        ictl_l10n::tr!(
+                            "录屏失败且未写入完整分片，已清理空录屏文件",
+                            "Recording failed before writing a complete fragment; removed empty recording file"
+                        )
+                    });
                 }
                 bail!(
                     "{}",
@@ -430,11 +513,11 @@ pub async fn record_to_file(
                     )
                 );
             }
-            if let Some(err) = stream_err {
-                return Err(anyhow::Error::new(err)).with_context(|| {
+            if let Some(err) = first_err {
+                return Err(err).with_context(|| {
                     ictl_l10n::trf!(
-                        "读取屏幕流出错（已尽可能刷出前 {} 帧至 {}）",
-                        "Screen stream error (flushed {} prior frames to {})",
+                        "录屏中途出错（已尽可能刷出前 {} 帧至 {}）",
+                        "Recording error (flushed {} prior frames to {})",
                         summary.frames,
                         path.display()
                     )
@@ -639,7 +722,20 @@ mod tests {
     fn validate_duration_rejects_non_positive_and_non_finite() {
         assert!(validate_duration(None).unwrap().is_none());
         assert_eq!(validate_duration(Some(2.5)).unwrap(), Some(Duration::from_millis(2500)));
-        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(validate_duration(Some(MAX_RECORD_DURATION_SECS)).unwrap(), Some(Duration::from_secs(86_400 * 365)));
+        for bad in [
+            0.0,
+            -1.0,
+            1e-300,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            MAX_RECORD_DURATION_SECS + 1.0,
+            1e18,
+            1e30,
+            1e300,
+            f64::MAX,
+        ] {
             assert!(validate_duration(Some(bad)).is_err(), "must reject {bad}");
         }
     }
@@ -822,5 +918,62 @@ mod tests {
             res7.summary.frames, 3,
             "partial frame split across 100ms rotation timer must reassemble cleanly without desync"
         );
+
+        // 8. Must-Fix #2: mid-stream `push_frame` error (corrupt keyframe missing PPS) after 1 valid frame (< 1s,
+        //    so 0 fragments written yet) MUST flush the prior buffered frame + BufWriter + sync_all into a complete
+        //    playable `ftyp`+`moov`+`moof`+`mdat` fMP4 instead of leaving an unplayable 0-fragment shell!
+        //    Verify BOTH in `MuxState::Writing` (warm rotation) AND inside `open_and_replay` (cold-start buffer).
+        let bad_keyframe_missing_pps = {
+            let mut out = Vec::new();
+            out.extend_from_slice(&[0, 0, 0, 1, 32 << 1, 0x01, 0x0c, 0x01]); // VPS
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(&synthetic_hevc_sps(320, 640)); // SPS
+            // PPS deliberately omitted -> triggers Fmp4Error::InvalidParameterSet("missing PPS")
+            out.extend_from_slice(&[0, 0, 0, 1, 19 << 1, 0x01, 0xaa, 0xbb, 0xcc]);
+            out
+        };
+        for (tag, send_early_info) in [("writing", true), ("replay", false)] {
+            let sock8 = dir.path().join(format!("s8_{tag}.sock"));
+            let l8 = protocol::ipc::Listener::bind(&sock8).unwrap();
+            let out8 = dir.path().join(format!("mux_err_{tag}.mp4"));
+            let bad = bad_keyframe_missing_pps.clone();
+            let srv8 = tokio::spawn(async move {
+                let (mut peer, _) = l8.accept().await.unwrap();
+                let mut line = String::new();
+                tokio::io::BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+                let reply = serde_json::to_string(&protocol::Response::text("streaming")).unwrap() + "\n";
+                peer.write_all(reply.as_bytes()).await.unwrap();
+                if send_early_info {
+                    peer.write_all(&ScreenMsg::Info.frame(br#"{"rotation":0}"#)).await.unwrap();
+                }
+                peer.write_all(&ScreenMsg::Key.frame(&keyframe(320, 640))).await.unwrap();
+                peer.write_all(&ScreenMsg::Key.frame(&bad)).await.unwrap();
+                peer.shutdown().await.unwrap();
+            });
+            let (_tx8, rx8) = watch::channel(false);
+            let err8 = record_to_file(&sock8, &out8, None, rx8).await.unwrap_err();
+            srv8.await.unwrap();
+            let msg8 = format!("{err8:#}");
+            assert!(msg8.contains("PPS"), "{tag}: expected underlying PPS error, got: {msg8}");
+            assert!(
+                msg8.contains("1 帧") || msg8.contains("1 prior frame"),
+                "{tag}: expected flushed prior frame count in error context, got: {msg8}"
+            );
+            let bytes8 = std::fs::read(&out8).unwrap();
+            let mut pos = 0usize;
+            let mut kinds = Vec::new();
+            while pos + 8 <= bytes8.len() {
+                let sz = u32::from_be_bytes(bytes8[pos..pos + 4].try_into().unwrap()) as usize;
+                assert!(sz >= 8 && pos + sz <= bytes8.len(), "{tag}: malformed box at {pos}");
+                kinds.push(&bytes8[pos + 4..pos + 8]);
+                pos += sz;
+            }
+            assert_eq!(pos, bytes8.len(), "{tag}: truncated trailing bytes");
+            assert_eq!(
+                kinds,
+                vec![b"ftyp".as_slice(), b"moov", b"moof", b"mdat"],
+                "{tag}: mid-stream push_frame error must flush prior buffered frame as playable moof+mdat"
+            );
+        }
     }
 }

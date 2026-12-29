@@ -20,6 +20,8 @@ const MAX_FRAME_DURATION: u32 = 900_000;
 const MAX_TAIL_FRAME_DURATION: u32 = TIMESCALE;
 /// Flush a fragment once buffered duration reaches 1 second (or earlier when a new keyframe arrives).
 const FRAGMENT_TARGET_TICKS: u64 = TIMESCALE as u64;
+/// Flush a fragment once this many frames are ready, bounding memory even on bursts of identical-timestamp frames.
+const MAX_FRAGMENT_FRAMES: usize = 120;
 /// Maximum coded width/height supported by ISO BMFF VisualSampleEntry (`u16`) and signed 16.16 `tkhd` matrix.
 const MAX_DIMENSION: u32 = i16::MAX as u32;
 
@@ -47,6 +49,9 @@ pub enum Fmp4Error {
     /// All prior buffered frames have already been flushed to the underlying writer so the file up to
     /// the change point remains complete and playable.
     ConfigChanged,
+    /// Writer was already finalized via [`HevcFmp4Writer::finish`], [`HevcFmp4Writer::flush_all_pending`],
+    /// or a prior [`Self::ConfigChanged`].
+    AlreadyFinished,
     /// Underlying I/O error writing to the output sink.
     Io(io::Error),
 }
@@ -58,6 +63,7 @@ impl fmt::Display for Fmp4Error {
             Self::EmptySample => write!(f, "HEVC frame contained no decodable sample NAL units"),
             Self::FrameTooLarge(len) => write!(f, "HEVC frame or fragment too large for ISO BMFF: {len} bytes"),
             Self::ConfigChanged => write!(f, "HEVC stream parameter sets (VPS/SPS/PPS) changed mid-recording"),
+            Self::AlreadyFinished => write!(f, "fMP4 writer is already finished"),
             Self::Io(e) => write!(f, "fMP4 write error: {e}"),
         }
     }
@@ -524,9 +530,13 @@ impl<W: Write> HevcFmp4Writer<W> {
 
     /// Appends one Annex-B HEVC frame timestamped at `at`.
     ///
+    /// Returns [`Fmp4Error::AlreadyFinished`] if the writer has already been finalized.
     /// If `key` is true and its VPS/SPS/PPS differ from the initialization header's `hvcC`, all prior
     /// buffered frames are cleanly flushed to disk first and [`Fmp4Error::ConfigChanged`] is returned.
     pub fn push_frame(&mut self, annexb: &[u8], key: bool, at: Instant) -> Result<(), Fmp4Error> {
+        if self.finished {
+            return Err(Fmp4Error::AlreadyFinished);
+        }
         if key {
             let ps = extract_parameter_sets(annexb)?;
             if ps.vps != self.config.vps || ps.sps != self.config.sps || ps.pps != self.config.pps {
@@ -542,7 +552,9 @@ impl<W: Write> HevcFmp4Writer<W> {
             self.ready.push(ReadySample { data: prev.data, duration: delta, key: prev.key });
             self.fragment_duration = self.fragment_duration.saturating_add(u64::from(delta));
 
-            if !self.ready.is_empty() && (key || self.fragment_duration >= FRAGMENT_TARGET_TICKS) {
+            if !self.ready.is_empty()
+                && (key || self.fragment_duration >= FRAGMENT_TARGET_TICKS || self.ready.len() >= MAX_FRAGMENT_FRAMES)
+            {
                 self.flush_ready_fragment()?;
             }
         }
@@ -1077,15 +1089,76 @@ mod tests {
         let cfg = extract_hevc_config(&kf1).unwrap();
 
         // 1. Single-frame recording produces valid ftyp + moov + moof + mdat with default duration.
+        // Also verify pure-Rust rotation_matrix signs (kills M4), hvcC lengthSizeMinusOne == 3 (kills M6),
+        // and NAL stripping in mdat / annexb_to_length_prefixed (kills M7) without requiring ffmpeg.
+        assert_eq!(rotation_matrix(0, 1320, 2868), [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000]);
+        assert_eq!(
+            rotation_matrix(90, 1320, 2868),
+            [0, 0x0001_0000, 0, 0xFFFF_0000, 0, 0, 2868u32 << 16, 0, 0x4000_0000]
+        );
+        assert_eq!(
+            rotation_matrix(180, 1320, 2868),
+            [0xFFFF_0000, 0, 0, 0, 0xFFFF_0000, 0, 1320u32 << 16, 2868u32 << 16, 0x4000_0000]
+        );
+        assert_eq!(
+            rotation_matrix(270, 1320, 2868),
+            [0, 0xFFFF_0000, 0, 0x0001_0000, 0, 0, 0, 1320u32 << 16, 0x4000_0000]
+        );
+
+        // Verify annexb_to_length_prefixed strips VPS/SPS/PPS/AUD while preserving VCL + Prefix/Suffix SEI (M7).
+        let mut kf_with_sei = kf1.clone();
+        kf_with_sei.extend_from_slice(&[0, 0, 0, 1, 39 << 1, 0x01, 0xde, 0xad]); // Prefix SEI (39)
+        kf_with_sei.extend_from_slice(&[0, 0, 0, 1, 40 << 1, 0x01, 0xbe, 0xef]); // Suffix SEI (40)
+        let hvcc_sample = annexb_to_length_prefixed(&kf_with_sei).unwrap();
+        let mut parsed_nals: Vec<(u8, Vec<u8>)> = Vec::new();
+        let mut off = 0usize;
+        while off < hvcc_sample.len() {
+            let len = u32::from_be_bytes(hvcc_sample[off..off + 4].try_into().unwrap()) as usize;
+            off += 4;
+            let nal = &hvcc_sample[off..off + len];
+            parsed_nals.push((hevc_nal_type(nal).unwrap(), nal.to_vec()));
+            off += len;
+        }
+        assert_eq!(off, hvcc_sample.len());
+        assert_eq!(
+            parsed_nals.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            vec![19, 39, 40],
+            "VPS/SPS/PPS/AUD must be stripped while VCL and SEI NALs stay intact"
+        );
+        assert_eq!(parsed_nals[0].1, vec![19 << 1, 0x01, 0x11, 0xaa, 0xbb]);
+        assert_eq!(parsed_nals[1].1, vec![39 << 1, 0x01, 0xde, 0xad]);
+        assert_eq!(parsed_nals[2].1, vec![40 << 1, 0x01, 0xbe, 0xef]);
+
         let t0 = Instant::now();
         let mut w1 = HevcFmp4Writer::new(Vec::new(), cfg.clone(), 90).unwrap();
-        w1.push_frame(&kf1, true, t0).unwrap();
+        w1.push_frame(&kf_with_sei, true, t0).unwrap();
         let (buf1, sum1) = w1.finish().unwrap();
         assert_eq!(sum1.frames, 1);
         assert_eq!(sum1.fragments, 1);
         assert_eq!(sum1.duration_ticks, u64::from(DEFAULT_FRAME_DURATION));
         let top = find_boxes(&buf1);
         assert_eq!(top.iter().map(|b| &b.0).collect::<Vec<_>>(), vec![b"ftyp", b"moov", b"moof", b"mdat"]);
+
+        // Verify tkhd 90° CW matrix inside moov (M4).
+        let tkhd_tag = buf1.windows(4).position(|w| w == b"tkhd").expect("tkhd present");
+        let tkhd_matrix: [u32; 9] = std::array::from_fn(|i| {
+            let p = tkhd_tag + 44 + i * 4;
+            u32::from_be_bytes(buf1[p..p + 4].try_into().unwrap())
+        });
+        assert_eq!(tkhd_matrix, rotation_matrix(90, 1320, 2868), "tkhd must embed exact 90° CW matrix");
+
+        // Verify hvcC box configurationVersion == 1, lengthSizeMinusOne == 3, numOfArrays == 3 (M6).
+        let hvcc_tag = buf1.windows(4).position(|w| w == b"hvcC").expect("hvcC present");
+        let hvcc_size = u32::from_be_bytes(buf1[hvcc_tag - 4..hvcc_tag].try_into().unwrap()) as usize;
+        let hvcc_body = &buf1[hvcc_tag + 4..hvcc_tag - 4 + hvcc_size];
+        assert_eq!(hvcc_body[0], 1, "hvcC configurationVersion must be 1");
+        assert_eq!(hvcc_body[21] & 0x03, 3, "hvcC lengthSizeMinusOne must be 3 (4-byte length prefix)");
+        assert_eq!(hvcc_body[22], 3, "hvcC numOfArrays must be 3 (VPS/SPS/PPS)");
+
+        // Verify mdat payload matches the stripped length-prefixed sample (M7).
+        let (_, mdat_pos, mdat_size) = top[3];
+        assert_eq!(&buf1[mdat_pos + 8..mdat_pos + mdat_size], hvcc_sample.as_slice());
+
         // Verify trun data_offset == moof_size + 8.
         let (_, moof_pos, moof_size) = top[2];
         let trun_pos = moof_pos + 8 + 16 + 8 + 16 + 20;
@@ -1096,8 +1169,9 @@ mod tests {
         let flags = u32::from_be_bytes(buf1[trun_pos + 28..trun_pos + 32].try_into().unwrap());
         assert_eq!(flags, SAMPLE_FLAGS_SYNC);
 
-        // 2. Multi-fragment + mid-stream SPS change cleanly flushes prior frames and returns ConfigChanged.
-        let mut w2 = HevcFmp4Writer::new(Vec::new(), cfg, 0).unwrap();
+        // 2. Multi-fragment + mid-stream SPS change cleanly flushes prior frames and returns ConfigChanged,
+        //    and any subsequent push_frame returns AlreadyFinished without mutating state (Must-Fix #3a).
+        let mut w2 = HevcFmp4Writer::new(Vec::new(), cfg.clone(), 0).unwrap();
         w2.push_frame(&kf1, true, t0).unwrap();
         w2.push_frame(&delta, false, t0 + Duration::from_millis(33)).unwrap();
         // New keyframe with identical SPS starts fragment 2 seamlessly.
@@ -1108,6 +1182,10 @@ mod tests {
         let kf2 = make_annexb_keyframe(&sps2, 0x99);
         let err = w2.push_frame(&kf2, true, t0 + Duration::from_millis(100)).unwrap_err();
         assert!(matches!(err, Fmp4Error::ConfigChanged));
+        assert!(
+            matches!(w2.push_frame(&delta, false, t0 + Duration::from_millis(133)), Err(Fmp4Error::AlreadyFinished)),
+            "push_frame after ConfigChanged must return AlreadyFinished"
+        );
         let (buf2, sum2) = w2.into_inner();
         assert_eq!(sum2.frames, 3);
         assert_eq!(sum2.fragments, 2);
@@ -1116,6 +1194,28 @@ mod tests {
             top2.iter().map(|b| &b.0).collect::<Vec<_>>(),
             vec![b"ftyp", b"moov", b"moof", b"mdat", b"moof", b"mdat"]
         );
+
+        // 3. Burst of identical-timestamp delta frames flushes at MAX_FRAGMENT_FRAMES (120) to bound memory
+        //    even when total ticks << FRAGMENT_TARGET_TICKS (Must-Fix #3b), and push after flush_all_pending fails.
+        let mut w3 = HevcFmp4Writer::new(Vec::new(), cfg, 0).unwrap();
+        w3.push_frame(&kf1, true, t0).unwrap();
+        for _ in 0..250 {
+            w3.push_frame(&delta, false, t0).unwrap();
+        }
+        assert!(
+            w3.fragments() >= 2,
+            "251 same-timestamp frames must flush at MAX_FRAGMENT_FRAMES=120 boundaries, got {} fragments",
+            w3.fragments()
+        );
+        w3.flush_all_pending().unwrap();
+        assert!(
+            matches!(w3.push_frame(&delta, false, t0), Err(Fmp4Error::AlreadyFinished)),
+            "push_frame after flush_all_pending must return AlreadyFinished"
+        );
+        let (buf3, sum3) = w3.finish().unwrap();
+        assert_eq!(sum3.frames, 251);
+        assert_eq!(sum3.fragments, 3);
+        assert_eq!(find_boxes(&buf3).len(), 2 + 3 * 2);
     }
 
     #[test]

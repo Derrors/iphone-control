@@ -1106,6 +1106,50 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(!format!("{err_dir:#}").contains("ctl.sock"), "must reject directory before connecting: {err_dir:#}");
+        let err_dir_msg = format!("{err_dir:#}");
+        assert!(
+            !err_dir_msg.contains("unused.sock"),
+            "must reject directory before connecting to daemon socket: {err_dir_msg}"
+        );
+        assert!(
+            err_dir_msg.contains("existing_dir")
+                && (err_dir_msg.contains("目录") || err_dir_msg.to_ascii_lowercase().contains("directory")),
+            "expected directory validation error, got: {err_dir_msg}"
+        );
+
+        // 3. Local `--record-out` pointing to a symlink fails BEFORE opening a task on daemon without touching target.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("victim.mp4");
+            std::fs::write(&target, b"preserve").unwrap();
+            let link = dir.path().join("record_link.mp4");
+            ictl_fs::unixfs::symlink(&target, &link).unwrap();
+            let err_link = run(
+                &sock,
+                dir.path(),
+                None,
+                None,
+                TaskAction::Run {
+                    title: None,
+                    owner: "test".into(),
+                    apps: vec![],
+                    record: false,
+                    record_out: Some(link),
+                    command: vec!["true".into()],
+                },
+            )
+            .await
+            .unwrap_err();
+            let err_link_msg = format!("{err_link:#}");
+            assert!(
+                !err_link_msg.contains("unused.sock"),
+                "must reject symlink before connecting to daemon socket: {err_link_msg}"
+            );
+            assert!(
+                err_link_msg.contains("符号链接") || err_link_msg.to_ascii_lowercase().contains("symlink"),
+                "expected symlink validation error, got: {err_link_msg}"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"preserve");
+        }
     }
 }

@@ -20,6 +20,7 @@ impl Daemon {
         g: &mut Inner,
         view: Option<&str>,
         start: bool,
+        privacy: PrivacyCtx<'_>,
     ) -> crate::error::Result<Option<Rotation>> {
         let changed = || {
             ictl_l10n::tr!(
@@ -40,6 +41,7 @@ impl Daemon {
         }
         if matches!(self.route(g), Route::Native) {
             let pre_rot = self.prepare_native_gesture(g).await?;
+            Box::pin(self.check_foreground_after_unlock(g, privacy.active, privacy.approved_task)).await?;
             self.refresh_active_display(g).await;
             let Some(id) = view else { return Ok(pre_rot) };
             let (rotation, _) = match pre_rot {
@@ -52,6 +54,7 @@ impl Daemon {
             return Ok(rotation);
         }
         self.ensure_unlocked(g).await?;
+        Box::pin(self.check_foreground_after_unlock(g, privacy.active, privacy.approved_task)).await?;
         let Some(id) = view else { return Ok(None) };
         let (rotation, _) = self.sample_display(g, true).await;
         if g.dev.display.as_ref().is_none_or(|v| v.id != id) {
@@ -62,6 +65,7 @@ impl Daemon {
 
     /// 点击 `count` 下（1 = 普通点击）。连点时 WDA 发一个手势（[`WdaClient::multi_tap`]），HID 在同一个会话里连发
     /// 需要消费 [`ictl_tasks::SensitivePermit`]（`A6-a`）。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn tap(
         &self,
         g: &mut Inner,
@@ -69,6 +73,7 @@ impl Daemon {
         y: f64,
         count: u32,
         view: Option<&str>,
+        privacy: PrivacyCtx<'_>,
         _permit: ictl_tasks::SensitivePermit,
     ) -> crate::error::Result<String> {
         if !(1..=MAX_TAP_COUNT).contains(&count) {
@@ -77,7 +82,7 @@ impl Daemon {
                 "count must be a whole number from 1 to {MAX_TAP_COUNT}"
             )));
         }
-        let measured = self.prepare_coordinates(g, view, true).await.map_err(Error::preflight)?;
+        let measured = self.prepare_coordinates(g, view, true, privacy).await.map_err(Error::preflight)?;
         let pos = format!("({},{})", fmt_g(x), fmt_g(y));
         let times = if count > 1 { ictl_l10n::trf!(",连点 {count} 下", ", {count} times") } else { String::new() };
         let native = match self.route(g) {
@@ -121,6 +126,7 @@ impl Daemon {
         &self,
         g: &mut Inner,
         points: &[(f64, f64)],
+        privacy: PrivacyCtx<'_>,
         _permit: ictl_tasks::SensitivePermit,
     ) -> crate::error::Result<String> {
         if points.is_empty() || points.len() > crate::protocol::MAX_SEQUENCE_POINTS {
@@ -131,7 +137,7 @@ impl Daemon {
             )
             .into());
         }
-        let measured = self.prepare_coordinates(g, None, true).await?;
+        let measured = self.prepare_coordinates(g, None, true, privacy).await.map_err(Error::preflight)?;
         let n = points.len();
         let list: Vec<String> = points.iter().map(|(x, y)| format!("({},{})", fmt_g(*x), fmt_g(*y))).collect();
         let list = list.join(" ");
@@ -172,6 +178,7 @@ impl Daemon {
     /// Follow the viewer pointer with one HID report per call. The first event prepares the device.
     /// Later events reuse the open HID session and reject a change in display orientation.
     /// Consumes a sealed [`ictl_tasks::SensitivePermit`] (`A6-a`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn touch(
         &self,
         g: &mut Inner,
@@ -179,6 +186,7 @@ impl Daemon {
         x: f64,
         y: f64,
         view: Option<&str>,
+        privacy: PrivacyCtx<'_>,
         _permit: ictl_tasks::SensitivePermit,
     ) -> Result<(), Response> {
         if phase == TouchPhase::Prepare {
@@ -186,7 +194,8 @@ impl Daemon {
             g.session.hid.used = Some(Instant::now());
             return Ok(());
         }
-        let measured = self.prepare_coordinates(g, view, phase == TouchPhase::Down).await.map_err(Response::error)?;
+        let measured =
+            self.prepare_coordinates(g, view, phase == TouchPhase::Down, privacy).await.map_err(Error::response)?;
         if phase == TouchPhase::Down {
             let rotation = if let Some(rotation) = measured {
                 rotation
@@ -307,6 +316,7 @@ impl Daemon {
     }
 
     /// Long-press at `(x, y)` for `seconds`. Consumes a sealed [`ictl_tasks::SensitivePermit`] (`A6-a`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn long_press(
         &self,
         g: &mut Inner,
@@ -314,9 +324,10 @@ impl Daemon {
         y: f64,
         seconds: f64,
         view: Option<&str>,
+        privacy: PrivacyCtx<'_>,
         _permit: ictl_tasks::SensitivePermit,
     ) -> crate::error::Result<String> {
-        let measured = self.prepare_coordinates(g, view, true).await.map_err(Error::preflight)?;
+        let measured = self.prepare_coordinates(g, view, true, privacy).await.map_err(Error::preflight)?;
         let (px, py, s) = (fmt_g(x), fmt_g(y), fmt_g(seconds));
         // as for a tap: without WDA (or when it can't be reached) by HID where the phone has it, unless the point was
         // measured on the page's view through WDA
@@ -352,9 +363,10 @@ impl Daemon {
         stroke: Stroke,
         view: Option<&str>,
         watched: bool,
+        privacy: PrivacyCtx<'_>,
         _permit: ictl_tasks::SensitivePermit,
     ) -> crate::error::Result<String> {
-        self.swipe_internal(g, stroke, view, watched).await
+        self.swipe_internal(g, stroke, view, watched, privacy).await
     }
 
     /// Internal scroll/swipe helper restricted to `crate::tools` (e.g. `search_scroll_with` inside `tap_element` /
@@ -365,9 +377,10 @@ impl Daemon {
         stroke: Stroke,
         view: Option<&str>,
         watched: bool,
+        privacy: PrivacyCtx<'_>,
     ) -> crate::error::Result<String> {
         let Stroke { from, to, seconds, hold } = stroke;
-        let measured = self.prepare_coordinates(g, view, true).await.map_err(Error::preflight)?;
+        let measured = self.prepare_coordinates(g, view, true, privacy).await.map_err(Error::preflight)?;
         let mut desc = format!("({},{}) → ({},{})", fmt_g(from.0), fmt_g(from.1), fmt_g(to.0), fmt_g(to.1));
         if hold > 0.0 {
             desc = ictl_l10n::trf!("{desc},先按住 {} 秒", "{desc}, held {} s first", fmt_g(hold));

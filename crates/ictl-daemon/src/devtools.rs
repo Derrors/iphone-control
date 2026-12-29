@@ -56,9 +56,25 @@ impl Capture {
         let now = Instant::now();
         Self { udid: udid.into(), started: now, buf: Arc::new(Mutex::new(Buffer::default())), last_query: now, task }
     }
+
+    pub(crate) fn for_test_entries(udid: impl Into<String>, entries: Vec<LogEntry>, task: JoinHandle<()>) -> Self {
+        let now = Instant::now();
+        let mut buf = Buffer::default();
+        for e in entries {
+            buf.push(now, compact(e));
+        }
+        Self { udid: udid.into(), started: now, buf: Arc::new(Mutex::new(buf)), last_query: now, task }
+    }
+}
+
+/// Outcome of reading a single crash report under privacy guard (`1A`).
+pub(crate) enum CrashRead {
+    Text(String),
+    Protected(ictl_tasks::ProtectedMatch),
 }
 
 impl Daemon {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn app_logs(
         &self,
         g: &mut Inner,
@@ -67,8 +83,28 @@ impl Daemon {
         since: Duration,
         limit: usize,
         errors_only: bool,
+        privacy_active: bool,
+        approved_task: Option<&ictl_tasks::Task>,
+        one_shot_approved_bundle: Option<&str>,
     ) -> crate::error::Result<String> {
         let device = g.conn.device().cloned().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        // Ensure installed app executables are populated when privacy filtering is active so protected third-party
+        // apps (1Password, banks, etc.) are filtered out by executable name in addition to built-in core processes.
+        if privacy_active && self.cfg.privacy_policy.enabled {
+            let _ = self.list_apps(g, false).await;
+            let _ = self.list_apps(g, true).await;
+        }
+        let protected_procs = if privacy_active {
+            crate::tools::privacy::ProtectedProcesses::from_cached(
+                g,
+                &self.cfg.privacy_policy,
+                approved_task,
+                one_shot_approved_bundle,
+            )
+        } else {
+            crate::tools::privacy::ProtectedProcesses::default()
+        };
+
         let running = g.dev.log_capture.as_ref().is_some_and(|c| c.udid == device.udid && !c.task.is_finished());
         if !running {
             let mut stream = device.log_stream().await?;
@@ -109,9 +145,17 @@ impl Daemon {
                 .iter()
                 .rev()
                 .filter(|(t, _)| from.is_none_or(|f| *t >= f))
-                .filter(|(_, e)| filter.matches(e))
+                .filter(|(_, e)| !privacy_active || protected_procs.match_process(&e.process).is_none())
+                .filter_map(|(t, e)| {
+                    // Redact OTP BEFORE matching `grep` so regex/substring grep cannot act as an enumeration oracle.
+                    let msg: std::borrow::Cow<'_, str> = if privacy_active {
+                        std::borrow::Cow::Owned(ictl_ui::redact::redact_otp(&e.message).text)
+                    } else {
+                        std::borrow::Cow::Borrowed(&e.message)
+                    };
+                    filter.matches_message(e, &msg).then(|| format_line_with(t.elapsed(), e, &msg))
+                })
                 .take(limit)
-                .map(|(t, e)| format_line(t.elapsed(), e))
                 .collect();
             hits.reverse();
             (hits, b.lines.front().map(|(t, _)| t.elapsed().as_secs()))
@@ -170,12 +214,17 @@ impl Daemon {
         process.to_owned()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn crash_reports(
         &self,
         device: &ictl_device::Device,
         filter: &str,
         name: &str,
-    ) -> crate::error::Result<String> {
+        privacy_active: bool,
+        protected_procs: &crate::tools::privacy::ProtectedProcesses,
+        approved_task: Option<&ictl_tasks::Task>,
+        allow_protected_once: bool,
+    ) -> crate::error::Result<CrashRead> {
         if !name.is_empty() {
             if name.contains('/') || name.contains("..") {
                 return Err(ictl_l10n::tr!(
@@ -184,34 +233,99 @@ impl Daemon {
                 )
                 .into());
             }
+            if privacy_active
+                && !allow_protected_once
+                && let Some(matched) = protected_procs.match_crash_filename(name)
+            {
+                return Ok(CrashRead::Protected(matched.clone()));
+            }
+            #[cfg(test)]
+            let data = {
+                let backend = self.test_crash_reports.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                match backend {
+                    Some(b) => (b.read)(name)?,
+                    None => device.crash_report(name).await?,
+                }
+            };
+            #[cfg(not(test))]
             let data = device.crash_report(name).await?;
-            let text = String::from_utf8_lossy(&data);
+            let raw_text = String::from_utf8_lossy(&data);
+            if privacy_active && !allow_protected_once {
+                let (header_bundle, header_proc) = crate::tools::privacy::extract_crash_report_identity(&raw_text);
+                if let Some(bid) = header_bundle
+                    && let Some(matched) = self.cfg.privacy_policy.match_bundle(&bid)
+                    && !approved_task.is_some_and(|t| t.is_protected_approved(&matched.bundle_id))
+                {
+                    return Ok(CrashRead::Protected(matched));
+                }
+                if let Some(proc_name) = header_proc
+                    && let Some(matched) = protected_procs.match_process(&proc_name)
+                {
+                    return Ok(CrashRead::Protected(matched.clone()));
+                }
+            }
+            let text: std::borrow::Cow<'_, str> = if privacy_active {
+                std::borrow::Cow::Owned(ictl_ui::redact::redact_otp(&raw_text).text)
+            } else {
+                raw_text
+            };
             let n = text.chars().count();
             if n <= MAX_REPORT_CHARS {
-                return Ok(text.into_owned());
+                return Ok(CrashRead::Text(text.into_owned()));
             }
             let head: String = text.chars().take(MAX_REPORT_CHARS).collect();
-            return Ok(head
-                + &ictl_l10n::trf!(
+            return Ok(CrashRead::Text(
+                head + &ictl_l10n::trf!(
                     "\n…(共 {n} 个字符,只返回前 {MAX_REPORT_CHARS} 个)",
                     "\n… ({n} characters in total, only the first {MAX_REPORT_CHARS} returned)"
-                ));
+                ),
+            ));
         }
+        #[cfg(test)]
+        let names = {
+            let backend = self.test_crash_reports.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            match backend {
+                Some(b) => (b.list)()?,
+                None => device.crash_reports().await?,
+            }
+        };
+        #[cfg(not(test))]
         let names = device.crash_reports().await?;
-        let list = crash_list(names, filter);
+        let mut hidden = 0usize;
+        let visible_names: Vec<String> = if privacy_active {
+            names
+                .into_iter()
+                .filter(|n| {
+                    if protected_procs.match_crash_filename(n).is_some() {
+                        hidden += 1;
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect()
+        } else {
+            names
+        };
+        let list = crash_list(visible_names, filter);
+        let note = crate::tools::privacy::hidden_apps_note(hidden);
         if list.is_empty() {
-            return Ok(if filter.is_empty() {
-                ictl_l10n::tr!("没有崩溃报告", "No crash reports").into()
+            let empty = if filter.is_empty() {
+                ictl_l10n::tr!("没有崩溃报告", "No crash reports").to_owned()
             } else {
                 ictl_l10n::trf!("没有包含「{filter}」的崩溃报告", "No crash reports containing “{filter}”")
-            });
+            };
+            return Ok(CrashRead::Text(empty + &note));
         }
-        Ok(ictl_l10n::tr!(
-            "崩溃报告(新的在前;用 name 取其中一份的内容):\n",
-            "Crash reports (newest first; pass one as name to read it):\n"
-        )
-        .to_owned()
-            + &list.join("\n"))
+        Ok(CrashRead::Text(
+            ictl_l10n::tr!(
+                "崩溃报告(新的在前;用 name 取其中一份的内容):\n",
+                "Crash reports (newest first; pass one as name to read it):\n"
+            )
+            .to_owned()
+                + &list.join("\n")
+                + &note,
+        ))
     }
 
     /// Runs without holding the daemon lock (an install can take minutes), like re-signing
@@ -393,7 +507,12 @@ impl<'a> LogFilter<'a> {
         Self { process, grep: grep.to_lowercase(), errors_only }
     }
 
+    #[cfg(test)]
     fn matches(&self, e: &LogEntry) -> bool {
+        self.matches_message(e, &e.message)
+    }
+
+    fn matches_message(&self, e: &LogEntry, message: &str) -> bool {
         if self.errors_only && !matches!(e.level, LogLevel::Error | LogLevel::Fault) {
             return false;
         }
@@ -406,7 +525,7 @@ impl<'a> LogFilter<'a> {
         if !self.grep.is_empty() {
             let g = &self.grep;
             let sub = e.subsystem.as_deref().unwrap_or_default();
-            if !e.message.to_lowercase().contains(g) && !sub.to_lowercase().contains(g) {
+            if !message.to_lowercase().contains(g) && !sub.to_lowercase().contains(g) {
                 return false;
             }
         }
@@ -415,7 +534,12 @@ impl<'a> LogFilter<'a> {
 }
 
 /// `-12.3s Process[pid] <Error> subsystem:category message`, the message cut to [`MAX_LINE_CHARS`]
+#[cfg(test)]
 fn format_line(age: Duration, e: &LogEntry) -> String {
+    format_line_with(age, e, &e.message)
+}
+
+fn format_line_with(age: Duration, e: &LogEntry, message: &str) -> String {
     let name = e.process.rsplit('/').next().unwrap_or_default();
     let level = match e.level {
         LogLevel::Debug => "<Debug> ",
@@ -426,8 +550,8 @@ fn format_line(age: Duration, e: &LogEntry) -> String {
     };
     let sub = e.subsystem.as_deref().map(|s| format!("{s} ")).unwrap_or_default();
     // already cut when stored (`compact`); cut again for entries that didn't go through it
-    let mut msg: String = e.message.chars().take(MAX_LINE_CHARS).collect();
-    if msg.len() < e.message.len() {
+    let mut msg: String = message.chars().take(MAX_LINE_CHARS).collect();
+    if msg.len() < message.len() {
         msg.push('…');
     }
     format!("-{:.1}s {name}[{}] {level}{sub}{}", age.as_secs_f64(), e.pid, msg.replace('\n', " ⏎ "))
@@ -618,5 +742,348 @@ mod tests {
         let names =
             vec!["Old-2026-11-01-080000.ips".into(), "com.apple.WebKit.WebContent-2026-11-09-101500.ips".into()];
         assert_eq!(crash_list(names, "")[0], "com.apple.WebKit.WebContent-2026-11-09-101500.ips");
+    }
+
+    /// Kills mutation M17 & verifies Item 2 fix:
+    /// - `app_logs` redacts OTP BEFORE matching `grep` (blocks `grep: "482910"` oracle, redacts `[OTP_REDACTED]` on
+    ///   `grep: "验证码"`), filters out protected processes, and leaves exempt/unrestricted callers unredacted;
+    /// - Inside an AI task, approving a one-shot `AppLogs { process: "1Password" }` confirmation returns `1Password`'s
+    ///   OTP-redacted lines (not 0 lines!), still hides `Passbook`, and NEVER writes `1Password` into
+    ///   `task.protected_approved`.
+    #[tokio::test]
+    async fn app_logs_filters_protected_processes_redacts_before_grep_and_honors_one_shot_approval() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let d = crate::core::tests::test_daemon("app-logs-privacy");
+                let udid = "00008020-00DD00DD00DD00DD";
+                let keep_alive = tokio::spawn(std::future::pending::<()>());
+                {
+                    let mut g = d.inner.lock().await;
+                    let ep = ictl_device::Endpoint {
+                        udid: udid.into(),
+                        device_id: 11,
+                        link: ictl_device::Link::Usb,
+                        network_address: None,
+                    };
+                    g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+                    g.conn.state = crate::protocol::DeviceState::Ready;
+                    g.dev.insert_apps(
+                        false,
+                        vec![
+                            AppInfo {
+                                bundle_id: "com.1password.1password".into(),
+                                name: "1Password".into(),
+                                executable: "1Password".into(),
+                                path: String::new(),
+                                schemes: Vec::new(),
+                                hidden: false,
+                            },
+                            AppInfo {
+                                bundle_id: "com.example.notes".into(),
+                                name: "DemoNotes".into(),
+                                executable: "DemoNotes".into(),
+                                path: String::new(),
+                                schemes: Vec::new(),
+                                hidden: false,
+                            },
+                        ],
+                    );
+                    g.dev.insert_apps(true, Vec::new());
+                    g.dev.log_capture = Some(Capture::for_test_entries(
+                        udid,
+                        vec![
+                            entry("DemoNotes", LogLevel::Notice, "您的验证码是 482910，5分钟内有效"),
+                            entry("1Password", LogLevel::Notice, "vault sync 验证码是 739201"),
+                            entry("Passbook", LogLevel::Notice, "wallet card updated"),
+                        ],
+                        keep_alive,
+                    ));
+                }
+
+                // 1. Standalone MCP (privacy_active = true): `grep: "482910"` finds 0 matches (anti-oracle).
+                let r_oracle = d
+                    .handle(
+                        crate::protocol::Request::AppLogs {
+                            process: String::new(),
+                            grep: "482910".into(),
+                            since_secs: 60,
+                            limit: 50,
+                            errors_only: false,
+                        },
+                        Instant::now(),
+                        crate::core::CallCtx::default(),
+                    )
+                    .await;
+                let crate::protocol::Response::Text { text: oracle_txt, .. } = r_oracle else { panic!("{r_oracle:?}") };
+                assert!(!oracle_txt.contains("482910") && !oracle_txt.contains("DemoNotes"), "{oracle_txt}");
+
+                // 2. Standalone MCP: `grep: "验证码"` matches DemoNotes with [OTP_REDACTED], excludes 1Password & Passbook.
+                let r_redacted = d
+                    .handle(
+                        crate::protocol::Request::AppLogs {
+                            process: String::new(),
+                            grep: "验证码".into(),
+                            since_secs: 60,
+                            limit: 50,
+                            errors_only: false,
+                        },
+                        Instant::now(),
+                        crate::core::CallCtx::default(),
+                    )
+                    .await;
+                let crate::protocol::Response::Text { text: red_txt, .. } = r_redacted else {
+                    panic!("{r_redacted:?}");
+                };
+                assert!(red_txt.contains("DemoNotes") && red_txt.contains("[OTP_REDACTED]"), "{red_txt}");
+                assert!(
+                    !red_txt.contains("482910") && !red_txt.contains("1Password") && !red_txt.contains("Passbook"),
+                    "{red_txt}"
+                );
+
+                // 3. Exempt viewer (`watched: true`): `grep: "482910"` sees unredacted plaintext.
+                let r_watched = d
+                    .handle(
+                        crate::protocol::Request::AppLogs {
+                            process: String::new(),
+                            grep: "482910".into(),
+                            since_secs: 60,
+                            limit: 50,
+                            errors_only: false,
+                        },
+                        Instant::now(),
+                        crate::core::CallCtx { watched: true, ..Default::default() },
+                    )
+                    .await;
+                let crate::protocol::Response::Text { text: w_txt, .. } = r_watched else { panic!("{r_watched:?}") };
+                assert!(w_txt.contains("482910"), "{w_txt}");
+
+                // 4. Standalone MCP explicitly querying `process: "1Password"` is hard-denied.
+                let req_1pw = crate::protocol::Request::AppLogs {
+                    process: "1Password".into(),
+                    grep: String::new(),
+                    since_secs: 60,
+                    limit: 50,
+                    errors_only: false,
+                };
+                let r_deny = d.handle(req_1pw.clone(), Instant::now(), crate::core::CallCtx::default()).await;
+                assert!(matches!(r_deny, crate::protocol::Response::Error { .. }), "{r_deny:?}");
+                assert_eq!(r_deny.delivery(&req_1pw), crate::protocol::Delivery::NotSent);
+                assert_eq!(r_deny.failure_stage(), Some(crate::protocol::FailureStage::Preflight));
+
+                // 5. AI task querying `process: "1Password"`: prompts once, after approval returns 1Password's OTP-redacted
+                //    log line (NOT 0 lines!), still excludes Passbook, and does NOT write `protected_approved`.
+                let (task, tok) = d.tasks.open("查日志", "test", Some(udid), Vec::new(), None).unwrap();
+                let d_ref = Arc::clone(&d);
+                let tok1 = tok.clone();
+                let req1 = req_1pw.clone();
+                let fut = tokio::task::spawn_local(async move {
+                    d_ref
+                        .handle(req1, Instant::now(), crate::core::CallCtx { task: Some(tok1), ..Default::default() })
+                        .await
+                });
+                for _ in 0..80 {
+                    if d.tasks.infos().iter().any(|i| i.id == task.id() && i.state == "waiting") {
+                        let ctrl = crate::protocol::Request::TaskControl {
+                            id: task.id().to_owned(),
+                            action: "confirm".into(),
+                            step: None,
+                            approve: true,
+                            by: None,
+                            for_pid: None,
+                            text: None,
+                        };
+                        let _ = d.tasks.handle(&ctrl, None, None, &mut None).await;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let r_ok = fut.await.unwrap();
+                let crate::protocol::Response::Text { text: log_txt, .. } = r_ok else { panic!("{r_ok:?}") };
+                assert!(
+                    log_txt.contains("1Password")
+                        && log_txt.contains("vault sync")
+                        && log_txt.contains("[OTP_REDACTED]"),
+                    "one-shot approved AI task AppLogs must return redacted 1Password log: {log_txt}"
+                );
+                assert!(!log_txt.contains("739201") && !log_txt.contains("Passbook"), "{log_txt}");
+                assert!(
+                    !task.is_protected_approved("com.1password.1password"),
+                    "one-shot AppLogs approval must NEVER persist in task.protected_approved"
+                );
+                task.end(ictl_tasks::End::Completed, "done");
+            })
+            .await;
+    }
+
+    /// Kills mutation M18: exercises `Lane::Apart` + `Daemon::crash_reports` end-to-end:
+    /// listing filters protected filenames with hidden count note, reading by protected filename or `.ips` header
+    /// `bundleID` is blocked for standalone MCP, normal report OTPs are redacted, watched viewer stays unfiltered,
+    /// and AI task reading a protected report confirms one-shot without writing `protected_approved`.
+    #[tokio::test]
+    async fn crash_reports_filters_protected_files_blocks_header_bundle_and_redacts_otp() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let d = crate::core::tests::test_daemon("crash-reports-privacy");
+                let udid = "00008020-00EE00EE00EE00EE";
+                let read_hits = Arc::new(AtomicUsize::new(0));
+                let read_hits_cb = Arc::clone(&read_hits);
+                {
+                    let mut g = d.inner.lock().await;
+                    let ep = ictl_device::Endpoint {
+                        udid: udid.into(),
+                        device_id: 12,
+                        link: ictl_device::Link::Usb,
+                        network_address: None,
+                    };
+                    g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+                    g.conn.state = crate::protocol::DeviceState::Ready;
+                    g.dev.insert_apps(
+                        false,
+                        vec![AppInfo {
+                            bundle_id: "com.1password.1password".into(),
+                            name: "1Password".into(),
+                            executable: "1Password".into(),
+                            path: String::new(),
+                            schemes: Vec::new(),
+                            hidden: false,
+                        }],
+                    );
+                }
+                *d.test_crash_reports.lock().unwrap() = Some(crate::core::TestCrashBackend {
+                    list: Arc::new(|| {
+                        Ok(vec![
+                            "1Password-2026-12-29-120000.ips".into(),
+                            "PassbookUIService-2026-12-29-110000.ips".into(),
+                            "DemoNotes-2026-12-29-100000.ips".into(),
+                        ])
+                    }),
+                    read: Arc::new(move |name| {
+                        read_hits_cb.fetch_add(1, Ordering::SeqCst);
+                        let body = match name {
+                            "1Password-2026-12-29-120000.ips" => {
+                                "{\"app_name\":\"1Password\",\"bundleID\":\"com.1password.1password\"}\n验证码 884210"
+                            }
+                            "Renamed-2026-12-29-120000.ips" => {
+                                "{\"app_name\":\"Neutral\",\"bundleID\":\"com.1password.1password\"}\ncrash"
+                            }
+                            "DemoNotes-2026-12-29-100000.ips" => {
+                                "{\"app_name\":\"DemoNotes\",\"bundleID\":\"com.example.notes\"}\n您的验证码是 482910，5分钟内有效"
+                            }
+                            other => return Err(format!("missing {other}").into()),
+                        };
+                        Ok(body.as_bytes().to_vec())
+                    }),
+                });
+
+                // 1. Standalone MCP listing hides 1Password & PassbookUIService and appends hidden count.
+                let r_list = d
+                    .handle(
+                        crate::protocol::Request::CrashReports { filter: String::new(), name: String::new() },
+                        Instant::now(),
+                        crate::core::CallCtx::default(),
+                    )
+                    .await;
+                let crate::protocol::Response::Text { text: list_txt, .. } = r_list else { panic!("{r_list:?}") };
+                assert!(list_txt.contains("DemoNotes-2026-12-29-100000.ips"), "{list_txt}");
+                assert!(!list_txt.contains("1Password") && !list_txt.contains("PassbookUIService"), "{list_txt}");
+                assert!(list_txt.contains("2"), "must report 2 hidden protected crash reports: {list_txt}");
+
+                // 2. Standalone MCP reading protected filename hard-denies WITHOUT even fetching report bytes.
+                let req_by_name = crate::protocol::Request::CrashReports {
+                    filter: String::new(),
+                    name: "1Password-2026-12-29-120000.ips".into(),
+                };
+                let r_by_name = d.handle(req_by_name.clone(), Instant::now(), crate::core::CallCtx::default()).await;
+                assert!(matches!(r_by_name, crate::protocol::Response::Error { .. }), "{r_by_name:?}");
+                assert_eq!(r_by_name.delivery(&req_by_name), crate::protocol::Delivery::NotSent);
+                assert_eq!(r_by_name.failure_stage(), Some(crate::protocol::FailureStage::Preflight));
+                assert_eq!(read_hits.load(Ordering::SeqCst), 0, "filename block must not fetch report bytes");
+
+                // 3. Standalone MCP reading neutral filename whose `.ips` header names protected `bundleID` is blocked.
+                let req_hdr = crate::protocol::Request::CrashReports {
+                    filter: String::new(),
+                    name: "Renamed-2026-12-29-120000.ips".into(),
+                };
+                let r_hdr = d.handle(req_hdr.clone(), Instant::now(), crate::core::CallCtx::default()).await;
+                assert!(matches!(r_hdr, crate::protocol::Response::Error { .. }), "{r_hdr:?}");
+                assert_eq!(r_hdr.delivery(&req_hdr), crate::protocol::Delivery::NotSent);
+                assert_eq!(r_hdr.failure_stage(), Some(crate::protocol::FailureStage::Preflight));
+
+                // 4. Standalone MCP reading normal report redacts OTP in body.
+                let r_norm = d
+                    .handle(
+                        crate::protocol::Request::CrashReports {
+                            filter: String::new(),
+                            name: "DemoNotes-2026-12-29-100000.ips".into(),
+                        },
+                        Instant::now(),
+                        crate::core::CallCtx::default(),
+                    )
+                    .await;
+                let crate::protocol::Response::Text { text: norm_txt, .. } = r_norm else { panic!("{r_norm:?}") };
+                assert!(norm_txt.contains("[OTP_REDACTED]") && !norm_txt.contains("482910"), "{norm_txt}");
+
+                // 5. Watched viewer sees full list and unredacted report.
+                let r_w_list = d
+                    .handle(
+                        crate::protocol::Request::CrashReports { filter: String::new(), name: String::new() },
+                        Instant::now(),
+                        crate::core::CallCtx { watched: true, ..Default::default() },
+                    )
+                    .await;
+                let crate::protocol::Response::Text { text: w_list_txt, .. } = r_w_list else { panic!() };
+                assert!(w_list_txt.contains("1Password") && w_list_txt.contains("PassbookUIService"), "{w_list_txt}");
+
+                let r_w_read = d
+                    .handle(
+                        crate::protocol::Request::CrashReports {
+                            filter: String::new(),
+                            name: "DemoNotes-2026-12-29-100000.ips".into(),
+                        },
+                        Instant::now(),
+                        crate::core::CallCtx { watched: true, ..Default::default() },
+                    )
+                    .await;
+                let crate::protocol::Response::Text { text: w_read_txt, .. } = r_w_read else { panic!() };
+                assert!(w_read_txt.contains("482910"), "{w_read_txt}");
+
+                // 6. AI task reading protected crash report confirms one-shot, redacts OTP, never writes `protected_approved`.
+                let (task, tok) = d.tasks.open("查崩溃", "test", Some(udid), Vec::new(), None).unwrap();
+                let d_ref = Arc::clone(&d);
+                let fut = tokio::task::spawn_local(async move {
+                    d_ref
+                        .handle(
+                            req_by_name,
+                            Instant::now(),
+                            crate::core::CallCtx { task: Some(tok), ..Default::default() },
+                        )
+                        .await
+                });
+                for _ in 0..80 {
+                    if d.tasks.infos().iter().any(|i| i.id == task.id() && i.state == "waiting") {
+                        let ctrl = crate::protocol::Request::TaskControl {
+                            id: task.id().to_owned(),
+                            action: "confirm".into(),
+                            step: None,
+                            approve: true,
+                            by: None,
+                            for_pid: None,
+                            text: None,
+                        };
+                        let _ = d.tasks.handle(&ctrl, None, None, &mut None).await;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let r_task = fut.await.unwrap();
+                let crate::protocol::Response::Text { text: task_txt, .. } = r_task else { panic!("{r_task:?}") };
+                assert!(task_txt.contains("[OTP_REDACTED]") && !task_txt.contains("884210"), "{task_txt}");
+                assert!(!task.is_protected_approved("com.1password.1password"));
+                task.end(ictl_tasks::End::Completed, "done");
+            })
+            .await;
     }
 }

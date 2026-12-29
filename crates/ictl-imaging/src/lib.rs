@@ -5,7 +5,9 @@ use std::io::Cursor;
 use ictl_types::{ImageGeometry, ImageRegion, ScreenSize};
 use image::{DynamicImage, GenericImageView, codecs::jpeg::JpegEncoder, imageops::FilterType};
 
+mod mask;
 mod overlay;
+pub use mask::{AppliedMasks, MaskKind, MaskRegion};
 pub use overlay::OverlayOptions;
 
 /// Opaque decoded screenshot returned by [`decode_with_thumb`] and consumed by [`answer_decoded`],
@@ -665,12 +667,18 @@ where
         return Ok((jpeg_rgb_view(img, quality)?, caption, geometry));
     }
     let mut drawn = image::RgbImage::from_fn(img.width(), img.height(), |x, y| img.get_pixel(x, y));
-    let applied = overlay::apply_overlays(&mut drawn, &geometry, opts);
+    // Privacy masks MUST run BEFORE `apply_overlays` (before `saved_center` captures the last-tap pixel) so masked
+    // content can never leak through a crosshair center pixel and coordinate grids stay readable on top of masks.
+    let masked = mask::apply_masks(&mut drawn, &geometry, &opts.masks);
+    let applied = overlay::apply_overlays(&mut drawn, &geometry, &opts);
     if let Some(step) = applied.grid_step {
         caption.push_str(&ictl_l10n::trf!(";网格步长 {} 点", "; {} pt grid", fmt_g(step)));
     }
     if let Some((tx, ty)) = applied.marked_tap {
         caption.push_str(&ictl_l10n::trf!(";上次落点 ({},{})", "; last tap ({},{})", fmt_g(tx), fmt_g(ty)));
+    }
+    if masked.total > 0 {
+        caption.push_str(&masked.caption_note());
     }
     Ok((jpeg_rgb_view(&drawn, quality)?, caption, geometry))
 }
@@ -1393,7 +1401,7 @@ mod tests {
         let (base_j, base_cap, base_geo, _) =
             ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || answer(&raw, SCREEN, None, "CoreDevice").unwrap());
         let (grid_j, grid_cap_zh, grid_geo, _) = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
-            answer_with_options(&raw, SCREEN, None, "CoreDevice", OverlayOptions { grid: true, last_tap: None })
+            answer_with_options(&raw, SCREEN, None, "CoreDevice", OverlayOptions { grid: true, ..Default::default() })
                 .unwrap()
         });
         assert_eq!(grid_geo, base_geo, "grid must not alter ImageGeometry");
@@ -1402,7 +1410,7 @@ mod tests {
         assert_eq!(grid_cap_zh, format!("{base_cap};网格步长 50 点"));
 
         let (_, grid_cap_en, _, _) = ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
-            answer_with_options(&raw, SCREEN, None, "CoreDevice", OverlayOptions { grid: true, last_tap: None })
+            answer_with_options(&raw, SCREEN, None, "CoreDevice", OverlayOptions { grid: true, ..Default::default() })
                 .unwrap()
         });
         assert_eq!(grid_cap_en, "430x932 points, image pixels are point coordinates (via CoreDevice); 50 pt grid");
@@ -1411,7 +1419,7 @@ mod tests {
         let rect = Some((100.0, 200.0, 120.0, 120.0));
         let (reg_base_j, _, reg_base_geo, _) = answer(&raw, SCREEN, rect, "CoreDevice").unwrap();
         let (reg_grid_j, reg_grid_cap, reg_grid_geo, _) = ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
-            answer_with_options(&raw, SCREEN, rect, "CoreDevice", OverlayOptions { grid: true, last_tap: None })
+            answer_with_options(&raw, SCREEN, rect, "CoreDevice", OverlayOptions { grid: true, ..Default::default() })
                 .unwrap()
         });
         assert_eq!(reg_grid_geo, reg_base_geo);
@@ -1438,7 +1446,7 @@ mod tests {
         ] {
             let plain = image::RgbImage::from_pixel(geo.width, geo.height, image::Rgb([30, 120, 210]));
             let mut img = plain.clone();
-            let applied = overlay::apply_overlays(&mut img, &geo, OverlayOptions { grid: true, last_tap: None });
+            let applied = overlay::apply_overlays(&mut img, &geo, &OverlayOptions { grid: true, ..Default::default() });
             assert_eq!(applied.grid_step, None, "{what}");
             assert_eq!(img, plain, "{what}");
         }
@@ -1458,8 +1466,11 @@ mod tests {
         };
 
         // Tap sits directly on a 50pt grid intersection (150, 250): center pixel must STILL keep exact `orig`.
-        let applied =
-            overlay::apply_overlays(&mut rgb, &geo, OverlayOptions { grid: true, last_tap: Some((150.0, 250.0)) });
+        let applied = overlay::apply_overlays(
+            &mut rgb,
+            &geo,
+            &OverlayOptions { grid: true, last_tap: Some((150.0, 250.0)), ..Default::default() },
+        );
         assert_eq!(applied.grid_step, Some(50.0));
         assert_eq!(applied.marked_tap, Some((150.0, 250.0)));
         assert_eq!(*rgb.get_pixel(150, 250), orig, "center pixel must remain unmodified");
@@ -1475,7 +1486,7 @@ mod tests {
         let applied = overlay::apply_overlays(
             &mut rgb_only_tap,
             &geo,
-            OverlayOptions { grid: false, last_tap: Some((150.0, 250.0)) },
+            &OverlayOptions { grid: false, last_tap: Some((150.0, 250.0)), ..Default::default() },
         );
         assert_eq!(applied.grid_step, None);
         assert_eq!(applied.marked_tap, Some((150.0, 250.0)));
@@ -1500,7 +1511,7 @@ mod tests {
                 SCREEN,
                 rect,
                 "WDA",
-                OverlayOptions { grid: false, last_tap: Some((50.0, 250.0)) },
+                OverlayOptions { grid: false, last_tap: Some((50.0, 250.0)), ..Default::default() },
             )
             .unwrap()
         });
@@ -1513,7 +1524,7 @@ mod tests {
                 SCREEN,
                 rect,
                 "WDA",
-                OverlayOptions { grid: false, last_tap: Some((150.0, 250.0)) },
+                OverlayOptions { grid: false, last_tap: Some((150.0, 250.0)), ..Default::default() },
             )
             .unwrap()
         });
@@ -1526,7 +1537,7 @@ mod tests {
                 SCREEN,
                 rect,
                 "WDA",
-                OverlayOptions { grid: true, last_tap: Some((150.0, 250.0)) },
+                OverlayOptions { grid: true, last_tap: Some((150.0, 250.0)), ..Default::default() },
             )
             .unwrap()
         });
@@ -1539,7 +1550,7 @@ mod tests {
                 SCREEN,
                 rect,
                 "WDA",
-                OverlayOptions { grid: false, last_tap: Some((200.0, 300.0)) },
+                OverlayOptions { grid: false, last_tap: Some((200.0, 300.0)), ..Default::default() },
             )
             .unwrap()
         });
@@ -1551,12 +1562,65 @@ mod tests {
                 SCREEN,
                 rect,
                 "WDA",
-                OverlayOptions { grid: false, last_tap: Some((f64::NAN, 250.0)) },
+                OverlayOptions { grid: false, last_tap: Some((f64::NAN, 250.0)), ..Default::default() },
             )
             .unwrap()
         });
         assert_eq!(nan_j, base_j);
         assert_eq!(nan_cap, base_cap);
+    }
+
+    #[test]
+    fn privacy_mask_runs_before_overlays_preserves_geometry_and_skips_out_of_region() {
+        // Vivid red image so any leaked unmasked pixel stands out immediately against neutral gray.
+        let raw = solid_png_for_test(1290, 2796, [250, 10, 10, 255]);
+        let (_, _, base_geo, _) = answer(&raw, SCREEN, None, "CoreDevice").unwrap();
+
+        let banner = MaskRegion {
+            rect: ImageRegion { x: 20.0, y: 60.0, width: 390.0, height: 80.0 },
+            kind: MaskKind::OtpNotification,
+        };
+        // Full-screen with grid + last_tap INSIDE the masked banner: center pixel must NOT leak vivid red.
+        let (jpeg, cap_zh, geo, _) = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+            answer_with_options(
+                &raw,
+                SCREEN,
+                None,
+                "CoreDevice",
+                OverlayOptions { grid: true, last_tap: Some((150.0, 100.0)), masks: vec![banner.clone()] },
+            )
+            .unwrap()
+        });
+        assert_eq!(geo, base_geo, "privacy mask must preserve ImageGeometry");
+        assert!(cap_zh.contains("已遮罩 1 处隐私区域（验证码通知）"), "{cap_zh}");
+        let decoded = image::load_from_memory(&jpeg).unwrap().into_rgb8();
+        let center = *decoded.get_pixel(150, 100);
+        // After JPEG compression of neutral gray ~120, R/G/B must stay close and nowhere near vivid red (250, 10, 10).
+        assert!(
+            center[0].abs_diff(center[1]) < 15 && center[1].abs_diff(center[2]) < 15,
+            "last_tap center inside mask must stay neutral gray (not leak original red pixel), got {center:?}"
+        );
+        // Cyan grid line drawn ON TOP of the mask at x=100, y=100 must remain readable (blue > red).
+        let on_grid = *decoded.get_pixel(100, 100);
+        assert!(on_grid[2] > on_grid[0] + 20, "grid line over mask must stay legible, got {on_grid:?}");
+
+        // Zoomed region completely below the top banner: mask must be skipped and NOT announced in caption.
+        let lower_rect = Some((0.0, 400.0, 200.0, 200.0));
+        let (base_low_j, base_low_cap, base_low_geo, _) =
+            ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || answer(&raw, SCREEN, lower_rect, "CoreDevice").unwrap());
+        let (low_j, low_cap, low_geo, _) = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+            answer_with_options(
+                &raw,
+                SCREEN,
+                lower_rect,
+                "CoreDevice",
+                OverlayOptions { grid: false, last_tap: None, masks: vec![banner] },
+            )
+            .unwrap()
+        });
+        assert_eq!(low_geo, base_low_geo);
+        assert_eq!(low_cap, base_low_cap, "out-of-region mask must not alter caption");
+        assert_eq!(low_j, base_low_j, "out-of-region mask must not alter pixels");
     }
 
     fn encode_png_with(

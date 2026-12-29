@@ -2943,7 +2943,8 @@ async fn http_apps_and_alert_routes_never_mix_two_devices_across_switch() {
     assert_eq!(body["alert"]["text"], "Allow Phone A?");
     assert_eq!(body["alert"]["buttons"][0]["label"], "Allow A");
 
-    // Verify every single list_apps / alert_check / list_elements RPC was explicitly bound to DEVICE-A.
+    // Verify every single list_apps / alert_check / list_elements RPC was explicitly bound to DEVICE-A, and verify
+    // viewer human-initiated `/api/apps` and `/api/elements` carry `watched: true` so the privacy guard exempts them.
     {
         let log = seen_expect.lock().unwrap();
         for (op, expect) in log.iter() {
@@ -3973,4 +3974,53 @@ fn viewer_scope_validation_and_disappearance() {
     assert!(
         matches!(req, Some(Request::WaitForDisappearance {selector,..}) if selector.within_kind.as_deref()==Some("Alert"))
     );
+}
+
+#[tokio::test]
+async fn apps_and_elements_send_watched_flag_for_privacy_exemption() {
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let daemon = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+    let ctx = Arc::new(test_ctx(temp.path(), &socket));
+
+    let apps_reply = Response::text_data(
+        "1Password\tcom.1password.1password",
+        ictl_protocol::Outcome::default(),
+        Some(ictl_protocol::Data::Apps {
+            apps: vec![ictl_protocol::AppData {
+                name: "1Password".into(),
+                bundle_id: "com.1password.1password".into(),
+            }],
+        }),
+    );
+    let (res_apps, req_apps) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(api::apps(&ctx, false, Some("phone-1")), reply_to_action(&daemon, apps_reply))
+    })
+    .await
+    .unwrap();
+    assert!(res_apps.is_ok(), "{res_apps:?}");
+    assert_eq!(req_apps["op"], "list_apps");
+    assert_eq!(req_apps["watched"], true, "viewer /api/apps must set watched=true: {req_apps}");
+    assert_eq!(req_apps["expect_udid"], "phone-1");
+
+    let els_reply = Response::text_data(
+        String::new(),
+        ictl_protocol::Outcome::default(),
+        Some(ictl_protocol::Data::Elements {
+            elements: Vec::new(),
+            matched_count: Some(0),
+            truncated: Some(false),
+            incomplete: None,
+            incomplete_reason: None,
+        }),
+    );
+    let (res_els, req_els) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(api::elements(&ctx, "", true, Some("phone-1")), reply_to_action(&daemon, els_reply))
+    })
+    .await
+    .unwrap();
+    assert!(res_els.is_ok(), "{res_els:?}");
+    assert_eq!(req_els["op"], "list_elements");
+    assert_eq!(req_els["watched"], true, "viewer /api/elements must set watched=true: {req_els}");
+    assert_eq!(req_els["expect_udid"], "phone-1");
 }

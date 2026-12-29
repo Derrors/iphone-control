@@ -408,7 +408,7 @@ impl Daemon {
     /// [`Self::ax_snapshot`]; `restart_stuck`: an unanswered read may restart axauditd ([`Self::restart_stuck_ax`]).
     /// Not while pasting: an app waiting for the paste prompt's answer doesn't answer either, and a restarted
     /// axauditd gives the elements new references, so the field typed into isn't found again
-    pub(super) async fn ax_snapshot_with(
+    pub(in crate::tools) async fn ax_snapshot_with(
         &self,
         g: &mut Inner,
         wait: Duration,
@@ -438,6 +438,15 @@ impl Daemon {
         budget: Duration,
     ) -> std::result::Result<ictl_device::ax::AxScreen, AxRetryErr> {
         self.with_ax_retry_opts(g, false, false, AxAlertBoundedCall(budget)).await
+    }
+
+    /// Best-effort wrapper over [`Self::ax_alert_snapshot_bounded`] for sibling `tools` modules (`1A` privacy masks).
+    pub(in crate::tools) async fn ax_alert_snapshot_bounded_opt(
+        &self,
+        g: &mut Inner,
+        budget: Duration,
+    ) -> Option<ictl_device::ax::AxScreen> {
+        self.ax_alert_snapshot_bounded(g, budget).await.ok()
     }
 
     /// remoteAXService didn't answer or returned an empty tree: unless blocked by [`crate::core::AxRestartCooldown`]
@@ -854,6 +863,11 @@ impl Daemon {
         let (src, size, _) = self.ax_render(g, s).await?;
         let mut tree = Tree::of(&src, size);
         apply_ax_completeness(&mut tree, s);
+        if tree.app_bundle.is_none()
+            && let Some(bundle) = g.dev.bundles.get(s.app_pid)
+        {
+            tree.app_bundle = Some(bundle.clone());
+        }
         // what a tap by text may go by (`IPHONE_CONTROL_TAP_KNOWN`), and typing as keys finds its field among
         // (`IPHONE_CONTROL_TYPE_KEYS`); the alert check reads no app elements and leaves the last read as it was
         if (self.cfg.tap_known || self.cfg.type_keys.is_some()) && !s.app.is_empty() {
@@ -1003,6 +1017,7 @@ impl Daemon {
     }
 
     /// Text (or selector match) appearing on screen, natively: the tree read again every 0.3 s
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn native_wait_for(
         &self,
         g: &mut Inner,
@@ -1010,6 +1025,7 @@ impl Daemon {
         selector: &crate::protocol::ElementSelector,
         timeout: Duration,
         disappeared: bool,
+        privacy_active: bool,
         may_continue: &mut dyn FnMut() -> bool,
     ) -> crate::error::Result<String> {
         use super::observe::Waited;
@@ -1021,15 +1037,16 @@ impl Daemon {
         loop {
             let screen = self.ax_snapshot(g, self.ax_wait(), true).await?;
             let (src, size, _) = self.ax_render(g, &screen).await?;
-            let mut tree = Tree::of(&src, size);
-            apply_ax_completeness(&mut tree, &screen);
-            let why = match super::observe::wait_match(&tree, sel, &desc, disappeared, t0.elapsed()) {
+            let mut raw_tree = Tree::of(&src, size);
+            apply_ax_completeness(&mut raw_tree, &screen);
+            let match_tree = if privacy_active { raw_tree.redacted_for_output() } else { raw_tree.clone() };
+            let why = match super::observe::wait_match(&match_tree, sel, &desc, disappeared, t0.elapsed()) {
                 Some(result) if !disappeared => return Ok(result),
                 Some(result) => {
                     // the read first (costs nothing more), then lockdown: it says locked before the read shows the
                     // lock screen, but only on a phone with a passcode, so it can't be the only check. Asked at most
                     // every LOCK_ASK_EVERY (a new connection each time); a failure leaves it unknown, not the wait
-                    let cover = native_cover(&src, &screen, &tree);
+                    let cover = native_cover(&src, &screen, &raw_tree);
                     if cover == Cover::Locked {
                         return Err(super::observe::wait_locked());
                     }
@@ -1050,7 +1067,7 @@ impl Daemon {
                         _ => Waited::Covered,
                     }
                 }
-                None => Waited::after(&tree, sel, disappeared),
+                None => Waited::after(&match_tree, sel, disappeared),
             };
             if t0.elapsed() >= timeout {
                 return Err(super::observe::wait_timeout(&desc, !selector.is_empty(), timeout, why));
@@ -1169,8 +1186,11 @@ pub(super) fn react_wait(
     target.checked_sub(elapsed).filter(|d| !d.is_zero())
 }
 
-pub(super) fn apply_ax_completeness(tree: &mut Tree, s: &ictl_device::ax::AxScreen) {
+pub(in crate::tools) fn apply_ax_completeness(tree: &mut Tree, s: &ictl_device::ax::AxScreen) {
     tree.app_pid = Some(s.app_pid);
+    if s.springboard_front {
+        tree.app_bundle = Some(SPRINGBOARD.to_owned());
+    }
     tree.incomplete |= !s.app_complete || !s.overlays_complete;
     if tree.incomplete_reason.is_none() {
         tree.incomplete_reason = s

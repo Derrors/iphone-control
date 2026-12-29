@@ -22,6 +22,7 @@
 //! is missing from it. Every event goes to `tasks/<id>.jsonl` too; tasks that hadn't ended when the daemon stopped
 //! are marked interrupted when it starts again.
 
+mod privacy;
 mod procs;
 mod scope;
 mod sensitive;
@@ -41,13 +42,19 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use ictl_protocol::{Request, Response, TaskEvent, TaskInfo, TouchPhase};
 
+pub use privacy::{
+    ApprovedPrivacy, CORE_PROTECTED_ALIASES, CORE_PROTECTED_PROCESSES, DEFAULT_PROTECTED_APPS, PendingPrivacy,
+    PrivacyCheck, PrivacyDecision, PrivacyGate, PrivacyPermit, PrivacyPolicy, ProtectedCategory, ProtectedMatch,
+    privacy_check,
+};
 pub use scope::{
     AlwaysGate, ApprovedPageEval, ApprovedSensitive, Check, ForegroundGate, GateStep, LaunchGate, PageEvalPermit,
     PendingAdmission, PendingPageEvalGate, PendingSensitive, ScopeGate, SensitiveCheck, SensitiveGate, SensitivePermit,
-    Target, TaskQueueCheck, UrlGate, scope_check, sensitive_check,
+    StandaloneTextInputGuard, Target, TaskQueueCheck, UrlGate, scope_check, sensitive_check,
 };
 pub use sensitive::{
-    SensitiveKind, SensitiveMatch, classify_sensitive_text, is_ignored_element_kind, is_keyboard_or_input_kind,
+    SecretFieldKind, SensitiveKind, SensitiveMatch, classify_secret_input_field, classify_sensitive_text,
+    is_ignored_element_kind, is_keyboard_or_input_kind,
 };
 use store::{
     HeaderRead, MAX_LOG_BYTES, MAX_LOG_EVENTS, PendingLine, RestoreResult, TaskWriter, first_started,
@@ -211,6 +218,8 @@ struct TaskState {
     ended: Option<u64>,
     /// Bundle IDs the task may act in ([`Target`]); empty: anywhere. Grows when the user lets it go further
     scope: Vec<String>,
+    /// Protected bundle IDs explicitly approved for this task's lifetime only (in-memory only; never persisted).
+    protected_approved: Vec<String>,
     /// Steps whose action the user kept out of the task's scope: shown as rejected, not as failed
     declined: Vec<u64>,
     /// The processes the opener starts are the agent ([`Request::TaskAgent`]): they may not control the task
@@ -253,6 +262,8 @@ pub struct Task {
     unanswered: Option<mpsc::UnboundedSender<Unanswered>>,
     /// Fail-closed confirmation timeout (`None`: wait indefinitely)
     confirm_timeout: Option<Duration>,
+    /// Privacy guard policy inherited from [`Tasks`] when this task was opened
+    privacy_policy: PrivacyPolicy,
     #[cfg(test)]
     test_sync: TestSync,
 }
@@ -329,7 +340,7 @@ pub(crate) enum AdmissionKind {
 ///
 /// ```compile_fail,E0451
 /// use ictl_tasks::TaskPermit;
-/// let _ = TaskPermit { kind: panic!(), unknown_foreground_approved: false };
+/// let _ = TaskPermit { kind: panic!(), unknown_foreground_approved: false, one_shot_protected_bundle: None };
 /// ```
 ///
 /// ```compile_fail,E0308
@@ -342,11 +353,20 @@ pub(crate) enum AdmissionKind {
 pub struct TaskPermit {
     kind: AdmissionKind,
     unknown_foreground_approved: bool,
+    one_shot_protected_bundle: Option<String>,
 }
 
 impl TaskPermit {
     pub(crate) fn new(kind: AdmissionKind, unknown_foreground_approved: bool) -> Self {
-        Self { kind, unknown_foreground_approved }
+        Self { kind, unknown_foreground_approved, one_shot_protected_bundle: None }
+    }
+
+    pub(crate) fn new_with_one_shot(
+        kind: AdmissionKind,
+        unknown_foreground_approved: bool,
+        one_shot_protected_bundle: Option<String>,
+    ) -> Self {
+        Self { kind, unknown_foreground_approved, one_shot_protected_bundle }
     }
 
     /// The active task executing this request, or `None` for non-task / supervisor requests.
@@ -392,22 +412,78 @@ impl TaskPermit {
         }
     }
 
-    /// Returns the execution-time [`SensitiveGate`] required by `Lane::Device` (`A6-a`):
-    /// non-task / supervisor requests, requests with `guard_enabled == false`, and non-touch/tap requests receive an
-    /// exempt [`SensitivePermit`] directly; coordinate gestures and `TapElement` inside a guarded AI task receive a
-    /// [`PendingSensitive`] handle that must clear live classification or confirm+verify before minting
-    /// [`SensitivePermit`].
-    pub fn sensitive_gate(&self, req: &Request, guard_enabled: bool) -> SensitiveGate<'_> {
-        if !guard_enabled {
-            return SensitiveGate::Exempt(SensitivePermit::mint());
+    /// Returns the execution-time [`PrivacyGate`] required before touching sensitive apps or protected device data (`1A`).
+    ///
+    /// Exemption invariant: `AdmissionKind::Actor` (AI task) NEVER honors `exempt_caller` (`watched`/`background`);
+    /// only `AdmissionKind::Supervisor` (human takeover), `AdmissionKind::Free` with `exempt_caller == true` (viewer
+    /// UI or validated read-only background poll), disabled policy, or exempt escape-hatch requests receive
+    /// [`PrivacyGate::Exempt`] directly.
+    pub fn privacy_gate<'a>(
+        &'a self,
+        req: &Request,
+        policy: &'a PrivacyPolicy,
+        exempt_caller: bool,
+    ) -> PrivacyGate<'a> {
+        if !policy.enabled {
+            return PrivacyGate::Exempt(PrivacyPermit::mint());
         }
-        let AdmissionKind::Actor(task) = &self.kind else {
-            return SensitiveGate::Exempt(SensitivePermit::mint());
+        let task = match &self.kind {
+            AdmissionKind::Supervisor => return PrivacyGate::Exempt(PrivacyPermit::mint()),
+            AdmissionKind::Free if exempt_caller => return PrivacyGate::Exempt(PrivacyPermit::mint()),
+            AdmissionKind::Free => None,
+            AdmissionKind::Actor(task) => Some(task.as_ref()),
         };
+        match privacy_check(req) {
+            None => PrivacyGate::Exempt(PrivacyPermit::mint()),
+            Some(check) => PrivacyGate::Check {
+                check,
+                pending: PendingPrivacy::new(policy, task, self.one_shot_protected_bundle.as_deref()),
+            },
+        }
+    }
+
+    /// Returns the execution-time [`SensitiveGate`] required by `Lane::Device` (`A6-a`, `1A`):
+    /// - `Coordinates` / `NamedElement` are gated by `guard_sensitive` for AI tasks (`Actor`).
+    /// - `TextInput` (`TypeText` / `ReplaceText`) is gated by `privacy_guard` for AI tasks (`CheckTextInput`,
+    ///   never exempted by `privacy_exempt`) and non-exempt standalone MCP callers (`BlockTextInput`).
+    pub fn sensitive_gate(
+        &self,
+        req: &Request,
+        guard_sensitive: bool,
+        privacy_guard: bool,
+        privacy_exempt: bool,
+    ) -> SensitiveGate<'_> {
         match sensitive_check(req) {
             None => SensitiveGate::Exempt(SensitivePermit::mint()),
-            Some(SensitiveCheck::Coordinates) => SensitiveGate::CheckCoordinates(PendingSensitive::new(task)),
-            Some(SensitiveCheck::NamedElement) => SensitiveGate::CheckNamedElement(PendingSensitive::new(task)),
+            Some(SensitiveCheck::Coordinates) => {
+                if !guard_sensitive {
+                    return SensitiveGate::Exempt(SensitivePermit::mint());
+                }
+                match &self.kind {
+                    AdmissionKind::Actor(task) => SensitiveGate::CheckCoordinates(PendingSensitive::new(task)),
+                    AdmissionKind::Free | AdmissionKind::Supervisor => SensitiveGate::Exempt(SensitivePermit::mint()),
+                }
+            }
+            Some(SensitiveCheck::NamedElement) => {
+                if !guard_sensitive {
+                    return SensitiveGate::Exempt(SensitivePermit::mint());
+                }
+                match &self.kind {
+                    AdmissionKind::Actor(task) => SensitiveGate::CheckNamedElement(PendingSensitive::new(task)),
+                    AdmissionKind::Free | AdmissionKind::Supervisor => SensitiveGate::Exempt(SensitivePermit::mint()),
+                }
+            }
+            Some(SensitiveCheck::TextInput) => {
+                if !privacy_guard {
+                    return SensitiveGate::Exempt(SensitivePermit::mint());
+                }
+                match &self.kind {
+                    AdmissionKind::Supervisor => SensitiveGate::Exempt(SensitivePermit::mint()),
+                    AdmissionKind::Free if privacy_exempt => SensitiveGate::Exempt(SensitivePermit::mint()),
+                    AdmissionKind::Free => SensitiveGate::BlockTextInput(StandaloneTextInputGuard::new()),
+                    AdmissionKind::Actor(task) => SensitiveGate::CheckTextInput(PendingSensitive::new(task)),
+                }
+            }
         }
     }
 
@@ -430,6 +506,8 @@ pub struct Tasks {
     unanswered: Mutex<Option<mpsc::UnboundedSender<Unanswered>>>,
     /// Fail-closed confirmation timeout applied to newly opened tasks (`None`: wait indefinitely)
     confirm_timeout: Option<Duration>,
+    /// Privacy guard policy applied to newly opened tasks and `auto_step` text redaction
+    privacy_policy: PrivacyPolicy,
 }
 
 impl Drop for Tasks {
@@ -586,6 +664,7 @@ impl Tasks {
             list: Mutex::new(list),
             unanswered: Mutex::new(None),
             confirm_timeout: Some(DEFAULT_CONFIRM_TIMEOUT),
+            privacy_policy: PrivacyPolicy::default(),
         }
     }
 
@@ -594,6 +673,17 @@ impl Tasks {
     pub fn with_confirm_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.confirm_timeout = timeout.filter(|d| !d.is_zero());
         self
+    }
+
+    /// Configures the privacy guard policy applied to newly opened tasks and `auto_step` redaction (`1A`).
+    pub fn with_privacy_policy(mut self, policy: PrivacyPolicy) -> Self {
+        self.privacy_policy = policy;
+        self
+    }
+
+    /// The configured privacy guard policy.
+    pub fn privacy_policy(&self) -> &PrivacyPolicy {
+        &self.privacy_policy
     }
 
     /// Questions left unanswered for [`UNANSWERED_AFTER`] in the tasks opened from now on, for the daemon to notify
@@ -686,6 +776,15 @@ impl Tasks {
         let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
         let token = uuid::Uuid::new_v4().simple().to_string();
         let file = self.dir.as_ref().map(|d| d.join(format!("{id}.jsonl")));
+        let mut protected_approved = Vec::new();
+        for app in &apps {
+            if let Some(m) = self.privacy_policy.match_bundle(app) {
+                let lower = m.bundle_id.to_ascii_lowercase();
+                if !protected_approved.contains(&lower) {
+                    protected_approved.push(lower);
+                }
+            }
+        }
         let task = Arc::new(Task {
             file,
             writer: self.writer.clone(),
@@ -723,6 +822,7 @@ impl Tasks {
                 rejected: false,
                 ended: None,
                 scope: apps,
+                protected_approved,
                 declined: Vec::new(),
                 agent_below_opener: false,
                 said: Vec::new(),
@@ -732,6 +832,7 @@ impl Tasks {
             changed: Notify::new(),
             unanswered: self.unanswered.lock().unwrap_or_else(|p| p.into_inner()).clone(),
             confirm_timeout: self.confirm_timeout,
+            privacy_policy: self.privacy_policy.clone(),
             #[cfg(test)]
             test_sync: TestSync::default(),
         });
@@ -899,6 +1000,14 @@ impl Tasks {
         let mut st = task.lock();
         let mut args = serde_json::to_value(req).unwrap_or_default();
         let op = args.as_object_mut().and_then(|o| o.remove("op")).and_then(|v| v.as_str().map(str::to_owned));
+        if self.privacy_policy.enabled
+            && matches!(req, Request::TypeText { .. } | Request::ReplaceText { .. })
+            && let Some(obj) = args.as_object_mut()
+            && let Some(text) = obj.get("text").and_then(|v| v.as_str())
+            && !text.is_empty()
+        {
+            obj.insert("text".into(), serde_json::Value::String("••••••".into()));
+        }
         task.begin_step(&mut st, &op.unwrap_or_default(), &args, request_gesture(req), "running")
     }
 

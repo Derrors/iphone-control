@@ -55,6 +55,13 @@ pub const GUARD_SENSITIVE: &str = "IPHONE_CONTROL_GUARD_SENSITIVE";
 /// Seconds to wait for human confirmation in an AI task before automatically denying the step (fail-closed);
 /// default 120, `0` disables the timeout (wait indefinitely), positive values are clamped to `15..=3600`
 pub const CONFIRM_TIMEOUT_SECS: &str = "IPHONE_CONTROL_CONFIRM_TIMEOUT_SECS";
+/// `0` (or false/no/off): disable the privacy guard (protected apps, screenshot privacy masking, OTP redaction, and
+/// password/OTP input gating) for AI tasks and standalone MCP calls; enabled by default
+pub const PRIVACY_GUARD: &str = "IPHONE_CONTROL_PRIVACY_GUARD";
+/// Comma-separated additional protected app bundle IDs or prefix patterns (`com.mybank.*`, case-insensitive)
+pub const PROTECTED_APPS: &str = "IPHONE_CONTROL_PROTECTED_APPS";
+/// Comma-separated exact bundle IDs exempted from the default/custom protected app list (wildcards `*` are refused)
+pub const UNPROTECT_APPS: &str = "IPHONE_CONTROL_UNPROTECT_APPS";
 /// `us` or `de`: the hardware keyboard layout the active non-composing keyboard reads keys by. Under native control,
 /// text whose characters all have a key there (excluding straight quotes) is typed as keys and read back, falling back
 /// to a paste on composing keyboards or read-back mismatches; unset: all text is pasted
@@ -146,6 +153,9 @@ pub const ALL: &[Var] = &[
     var(TAP_KNOWN, Kind::Setting, true),
     var(GUARD_SENSITIVE, Kind::Setting, true),
     var(CONFIRM_TIMEOUT_SECS, Kind::Setting, true),
+    var(PRIVACY_GUARD, Kind::Setting, true),
+    var(PROTECTED_APPS, Kind::Setting, true),
+    var(UNPROTECT_APPS, Kind::Setting, true),
     var(TYPE_KEYS, Kind::Setting, true),
     var(SKIP_KEYBOARD_CHECK, Kind::Setting, true),
     var(UNLOCK_MERGE_DIGITS, Kind::Setting, true),

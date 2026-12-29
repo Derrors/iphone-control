@@ -68,6 +68,8 @@ pub struct Config {
     /// Fail-closed timeout for AI task confirmation prompts (`IPHONE_CONTROL_CONFIRM_TIMEOUT_SECS`; default 120 s,
     /// `None` when set to `0` to wait indefinitely)
     pub confirm_timeout: Option<Duration>,
+    /// Privacy guard policy for sensitive apps, screenshot masking, OTP redaction, and password/OTP input gating (`1A`)
+    pub privacy_policy: ictl_tasks::PrivacyPolicy,
     /// Native control: the layout text is typed in as keys, read back and pasted if it doesn't show as typed
     /// (`IPHONE_CONTROL_TYPE_KEYS`); None: all text is pasted
     pub type_keys: Option<KeyLayout>,
@@ -385,6 +387,11 @@ impl Config {
             tap_known: switched_on(env(crate::protocol::env::TAP_KNOWN).as_deref()),
             guard_sensitive: !switched_off(env(crate::protocol::env::GUARD_SENSITIVE).as_deref()),
             confirm_timeout: parse_confirm_timeout_secs(env(crate::protocol::env::CONFIRM_TIMEOUT_SECS).as_deref()),
+            privacy_policy: ictl_tasks::PrivacyPolicy::from_raw(
+                env(crate::protocol::env::PRIVACY_GUARD).as_deref(),
+                env(crate::protocol::env::PROTECTED_APPS).as_deref(),
+                env(crate::protocol::env::UNPROTECT_APPS).as_deref(),
+            ),
             type_keys: KeyLayout::parse(env(crate::protocol::env::TYPE_KEYS).as_deref()),
             skip_keyboard_check: switched_on(env(crate::protocol::env::SKIP_KEYBOARD_CHECK).as_deref()),
             unlock_merge_digits: !switched_off(env(crate::protocol::env::UNLOCK_MERGE_DIGITS).as_deref()),
@@ -438,6 +445,7 @@ impl Config {
             tap_known: false,
             guard_sensitive: true,
             confirm_timeout: Some(ictl_tasks::DEFAULT_CONFIRM_TIMEOUT),
+            privacy_policy: ictl_tasks::PrivacyPolicy::default(),
             type_keys: None,
             skip_keyboard_check: false,
             unlock_merge_digits: true,
@@ -1453,6 +1461,69 @@ mod tests {
         }
         for off in ["0", "false", "no", "off", " FALSE ", "Off"] {
             run_case(Some(off), false);
+        }
+    }
+
+    #[test]
+    fn privacy_policy_from_env_parses_guard_protected_and_unprotect() {
+        const CHILD_FLAG: &str = "ICTL_TEST_PRIVACY_POLICY_CHILD";
+        let dir = std::env::temp_dir().join("ictl-config-privacy-policy-test");
+        if let Ok(case) = std::env::var(CHILD_FLAG) {
+            let cfg = Config::from_env(&dir);
+            match case.as_str() {
+                "default" => {
+                    assert!(cfg.privacy_policy.enabled);
+                    assert!(cfg.privacy_policy.match_bundle("com.apple.Passbook").is_some());
+                    assert!(cfg.privacy_policy.match_bundle("com.mybank.app").is_none());
+                }
+                "custom" => {
+                    assert!(cfg.privacy_policy.enabled);
+                    assert!(cfg.privacy_policy.match_bundle("com.mybank.app").is_some());
+                    assert!(cfg.privacy_policy.match_bundle("com.alipay.iphoneclient").is_none());
+                    // Wildcard `*` in UNPROTECT_APPS must be rejected.
+                    assert!(cfg.privacy_policy.match_bundle("com.apple.Passbook").is_some());
+                }
+                "off" => {
+                    assert!(!cfg.privacy_policy.enabled);
+                    assert!(cfg.privacy_policy.match_bundle("com.apple.Passbook").is_none());
+                }
+                other => panic!("unexpected {CHILD_FLAG}={other}"),
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        for (case, guard, prot, unprot) in [
+            ("default", None, None, None),
+            ("custom", Some("on"), Some("com.mybank.*"), Some("com.alipay.iphoneclient, *")),
+            ("off", Some("off"), Some("com.mybank.*"), None),
+        ] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("--exact")
+                .arg("config::tests::privacy_policy_from_env_parses_guard_protected_and_unprotect")
+                .arg("--test-threads=1")
+                .env(CHILD_FLAG, case);
+            for (k, v) in [
+                (crate::protocol::env::PRIVACY_GUARD, guard),
+                (crate::protocol::env::PROTECTED_APPS, prot),
+                (crate::protocol::env::UNPROTECT_APPS, unprot),
+            ] {
+                match v {
+                    Some(v) => {
+                        cmd.env(k, v);
+                    }
+                    None => {
+                        cmd.env_remove(k);
+                    }
+                }
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "privacy_policy_from_env failed for case={case}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
         }
     }
 }

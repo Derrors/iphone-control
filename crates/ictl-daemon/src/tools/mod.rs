@@ -6,9 +6,11 @@ mod keys;
 mod launch;
 mod native;
 mod observe;
+pub(crate) mod privacy;
 mod scroll;
 
 pub(crate) use input::{Stroke, TapResult, TapSensitive, TapTarget};
+pub(crate) use privacy::PrivacyCtx;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -725,9 +727,10 @@ impl Daemon {
         region: Option<(f64, f64, f64, f64)>,
         max_age: Duration,
     ) -> crate::error::Result<Response> {
-        self.screenshot_with(g, region, max_age, false, false).await
+        self.screenshot_with(g, region, max_age, false, false, false, None).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn screenshot_with(
         &self,
         g: &mut Inner,
@@ -735,9 +738,19 @@ impl Daemon {
         max_age: Duration,
         grid: bool,
         mark_last_tap: bool,
+        privacy_active: bool,
+        approved_task: Option<&ictl_tasks::Task>,
     ) -> crate::error::Result<Response> {
         self.ensure_unlocked(g).await?;
-        if let Some((shot, age)) = reusable_shot(&g.cache.screenshot, max_age, g.dev.unlocked.is_some()) {
+        Box::pin(self.check_foreground_after_unlock(g, privacy_active, approved_task)).await?;
+        let masks = Box::pin(self.collect_privacy_masks(g, privacy_active, approved_task)).await;
+        if let Some((shot, age)) = reusable_shot(&g.cache.screenshot, max_age, g.dev.unlocked.is_some())
+            && (!privacy_active
+                || shot
+                    .foreground_bundle
+                    .as_deref()
+                    .is_some_and(|fg| !fg.is_empty() && self.cfg.privacy_policy.match_bundle(fg).is_none()))
+        {
             let (img, thumb, png_len, via) = (Arc::clone(&shot.img), shot.thumb.clone(), shot.png_len, shot.via);
             let screen = if via == "WDA" {
                 match cached_wda_display_screen(g.dev.display.as_ref(), img.dimensions()) {
@@ -747,7 +760,7 @@ impl Daemon {
             } else {
                 self.screen(g).await?
             };
-            let overlays = imaging::OverlayOptions { grid, last_tap: self.tap_to_mark(g, mark_last_tap).await };
+            let overlays = imaging::OverlayOptions { grid, last_tap: self.tap_to_mark(g, mark_last_tap).await, masks };
             let lang = ictl_l10n::lang();
             let processed = Instant::now();
             let (jpeg, caption, geometry) = tokio::task::spawn_blocking(move || {
@@ -797,7 +810,7 @@ impl Daemon {
                 (png, if after == After::Native { "CoreDevice" } else { "HID" }, screen)
             }
         };
-        let overlays = imaging::OverlayOptions { grid, last_tap: self.tap_to_mark(g, mark_last_tap).await };
+        let overlays = imaging::OverlayOptions { grid, last_tap: self.tap_to_mark(g, mark_last_tap).await, masks };
         // 解码、缩放、JPEG 编码是 CPU 活（1290×2796），放到阻塞线程，不卡住主循环
         // 说明文字在阻塞线程里生成：带上这个请求的语言
         let lang = ictl_l10n::lang();
@@ -1272,8 +1285,12 @@ mod tests {
         g.conn.info = Some(ictl_device::DeviceInfo { product_version: "26.7.3".into(), ..Default::default() });
         g.conn.state = crate::machine::DeviceState::WdaStarting { last_error: None };
         let down = |e: &str| e.contains("没有 HID 后备路线") || e.contains("no HID fallback");
-        let tap =
-            d.tap(&mut g, 20., 50., 1, None, ictl_tasks::SensitivePermit::test_permit()).await.unwrap_err().to_string();
+        let pctx = PrivacyCtx::default();
+        let tap = d
+            .tap(&mut g, 20., 50., 1, None, pctx, ictl_tasks::SensitivePermit::test_permit())
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(down(&tap), "{tap}");
         let swipe = d
             .swipe(
@@ -1281,6 +1298,7 @@ mod tests {
                 Stroke { from: (20., 50.), to: (20., 300.), seconds: 0.3, hold: 0.0 },
                 None,
                 false,
+                pctx,
                 ictl_tasks::SensitivePermit::test_permit(),
             )
             .await
@@ -1288,7 +1306,8 @@ mod tests {
             .to_string();
         assert!(down(&swipe), "{swipe}");
         // a finger: the same, and the page may still send the whole gesture once WDA is back
-        match d.touch(&mut g, TouchPhase::Down, 20., 50., None, ictl_tasks::SensitivePermit::test_permit()).await {
+        match d.touch(&mut g, TouchPhase::Down, 20., 50., None, pctx, ictl_tasks::SensitivePermit::test_permit()).await
+        {
             Err(Response::Error { message, retry_as_gesture: true, .. }) => assert!(down(&message), "{message}"),
             other => panic!("{other:?}"),
         }
@@ -1363,7 +1382,14 @@ mod tests {
     fn cached_settled_screenshot_reused_only_when_fresh_and_allowed() {
         let t0 = Instant::now();
         let img = Arc::new(ictl_imaging::solid_decoded_for_test(4, 4, [10, 20, 30, 255]));
-        let shot = Some(crate::core::CachedShot { at: t0, img, thumb: vec![1, 2, 3], png_len: 123, via: "CoreDevice" });
+        let shot = Some(crate::core::CachedShot {
+            at: t0,
+            img,
+            thumb: vec![1, 2, 3],
+            png_len: 123,
+            via: "CoreDevice",
+            foreground_bundle: Some("com.apple.Preferences".into()),
+        });
         let max = Duration::from_millis(1500);
         // fresh and allowed
         let (hit, age) = reusable_shot_at(&shot, max, false, t0 + Duration::from_millis(200)).unwrap();
@@ -1395,6 +1421,7 @@ mod tests {
             thumb: thumb.clone(),
             png_len,
             via: "CoreDevice",
+            foreground_bundle: Some("com.apple.Preferences".into()),
         });
         // max_age > 0 hits decoded cache without needing WDA, live tunnel, or unlock query, and supports region cropping
         let resp = d.screenshot(&mut g, Some((0.0, 0.0, 20.0, 40.0)), Duration::from_secs(2)).await.unwrap();
@@ -1863,7 +1890,15 @@ mod tests {
 
         let err_wait = ictl_l10n::scope(
             ictl_l10n::Lang::En,
-            d.wait_for(&mut g, "Target", &Default::default(), Duration::from_secs(2), true, &mut || true),
+            d.wait_for(
+                &mut g,
+                "Target",
+                &Default::default(),
+                Duration::from_secs(2),
+                true,
+                PrivacyCtx::default(),
+                &mut || true,
+            ),
         )
         .await
         .unwrap_err();
@@ -1875,7 +1910,15 @@ mod tests {
         passcode_locked.store(false, Ordering::SeqCst);
         let ok_wait = ictl_l10n::scope(
             ictl_l10n::Lang::En,
-            d.wait_for(&mut g, "Target", &Default::default(), Duration::from_secs(2), true, &mut || true),
+            d.wait_for(
+                &mut g,
+                "Target",
+                &Default::default(),
+                Duration::from_secs(2),
+                true,
+                PrivacyCtx::default(),
+                &mut || true,
+            ),
         )
         .await
         .unwrap();
@@ -1885,7 +1928,15 @@ mod tests {
 
         let ok_wait_fast = ictl_l10n::scope(
             ictl_l10n::Lang::En,
-            d.wait_for(&mut g, "Target", &Default::default(), Duration::from_secs(2), true, &mut || true),
+            d.wait_for(
+                &mut g,
+                "Target",
+                &Default::default(),
+                Duration::from_secs(2),
+                true,
+                PrivacyCtx::default(),
+                &mut || true,
+            ),
         )
         .await
         .unwrap();
@@ -2009,7 +2060,7 @@ mod tests {
         // 2) Phone unfolds to inner display while rotation stays Portrait and HID is closed:
         //    a viewer touch carrying the cover display's view token must be rejected and update geometry + view token.
         g.session.tunnel.as_mut().unwrap().seed_displays_for_test(&duo(true));
-        let err = d.prepare_coordinates(&mut g, Some(&cover_view_id), true).await.unwrap_err();
+        let err = d.prepare_coordinates(&mut g, Some(&cover_view_id), true, PrivacyCtx::default()).await.unwrap_err();
         assert!(!err.to_string().is_empty());
         assert_eq!(g.persisted.screen_for(Some(&ep.udid)), Some(inner_size));
         let inner_view = g.dev.display.as_ref().expect("new display view minted");
@@ -2018,7 +2069,10 @@ mod tests {
 
         // A touch with the new inner view token succeeds.
         let inner_view_id = inner_view.id.clone();
-        assert_eq!(d.prepare_coordinates(&mut g, Some(&inner_view_id), true).await.unwrap(), Some(Rotation::Portrait));
+        assert_eq!(
+            d.prepare_coordinates(&mut g, Some(&inner_view_id), true, PrivacyCtx::default()).await.unwrap(),
+            Some(Rotation::Portrait)
+        );
 
         // 3) Direct record_display_size after folding back invalidates g.dev.display and updates persisted screen once.
         g.session.tunnel.as_mut().unwrap().seed_displays_for_test(&duo(false));
@@ -2188,6 +2242,7 @@ mod tests {
             thumb: land_thumb,
             png_len: landscape_png.len(),
             via: "WDA",
+            foreground_bundle: Some("com.apple.Preferences".into()),
         });
         seen_paths.lock().unwrap().clear();
         let resp = d.screenshot(&mut g, None, Duration::from_secs(2)).await.unwrap();
@@ -2209,6 +2264,7 @@ mod tests {
             thumb: port_thumb,
             png_len: portrait_png.len(),
             via: "WDA",
+            foreground_bundle: Some("com.apple.Preferences".into()),
         });
         *rotation_reply.lock().unwrap() = (200, r#"{"value":{"z":0.0}}"#.to_owned());
         *screen_reply.lock().unwrap() = r#"{"value":{"screenSize":{"width":768,"height":1024}}}"#.to_owned();

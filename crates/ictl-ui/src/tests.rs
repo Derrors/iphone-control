@@ -1417,3 +1417,38 @@ fn a_scopes_identity_ignores_running_seconds_and_other_rows_only() {
         assert_ne!(table(&["A", "Alice"], cells), table(&["A", "Bob"], cells), "cells: {cells}");
     }
 }
+
+#[test]
+fn redacted_for_output_redacts_elements_and_blocker_names_without_mutating_original() {
+    let xml = r#"
+        <XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="430" height="932">
+            <XCUIElementTypeButton type="XCUIElementTypeButton" label="下一步" x="50" y="80" width="330" height="50"/>
+            <XCUIElementTypeAlert type="XCUIElementTypeAlert" label="短信验证码 482910，5分钟内有效" x="20" y="60" width="390" height="90">
+                <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="您的验证码是 482910，5分钟内有效" x="30" y="75" width="370" height="40"/>
+            </XCUIElementTypeAlert>
+        </XCUIElementTypeApplication>
+    "#;
+    let orig = parse_tree(xml, SCREEN);
+    let redacted = orig.redacted_for_output();
+
+    // Original tree stays completely untouched (for internal callers / cache / unlock).
+    assert!(orig.elements.iter().any(|e| e.label.contains("482910")));
+    assert!(!orig.find_matching(Selector::text("482910")).is_empty());
+
+    // Redacted tree hides OTP everywhere, blocks text search oracle, and redacts blocker name in TapPoint::Covered.
+    assert!(!redacted.elements.iter().any(|e| e.label.contains("482910")), "{:?}", redacted.elements);
+    assert!(redacted.elements.iter().any(|e| e.label.contains("[OTP_REDACTED]")), "{:?}", redacted.elements);
+    assert!(redacted.find_matching(Selector::text("482910")).is_empty(), "search oracle must not match redacted OTP");
+    assert!(
+        redacted.find_shown_matching(Selector::text("482910")).is_empty(),
+        "wait_for oracle must not match redacted OTP"
+    );
+    let btn = redacted.find_matching(Selector::text("下一步"))[0];
+    match redacted.tap_point(btn) {
+        TapPoint::Covered { by } | TapPoint::Moved { by, .. } => {
+            assert!(!by.contains("482910"), "Blocker.name leaked OTP: {by}");
+            assert!(by.contains("[OTP_REDACTED]"), "Blocker.name should contain placeholder: {by}");
+        }
+        TapPoint::Center(_) => panic!("expected button under alert to be covered by blocker"),
+    }
+}

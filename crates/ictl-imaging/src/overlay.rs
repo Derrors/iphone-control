@@ -5,19 +5,24 @@
 use ictl_types::ImageGeometry;
 use image::{Rgb, RgbImage};
 
-/// Optional visual guides drawn onto a formatted screenshot without changing its dimensions or coordinate mapping.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+use crate::mask::MaskRegion;
+
+/// Optional visual guides and privacy masks drawn onto a formatted screenshot without changing its dimensions or
+/// coordinate mapping.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct OverlayOptions {
     /// Draw semi-transparent point-coordinate grid lines and edge `pt` tick numbers.
     pub grid: bool,
     /// When `Some((x, y))` in screen points falls inside the rendered screen or region, draw a hollow red crosshair
-    /// around that point while preserving the original center pixel.
+    /// around that point while preserving the original center pixel (after any privacy masks are applied).
     pub last_tap: Option<(f64, f64)>,
+    /// Screen-point rectangles covered with opaque neutral-gray privacy masks before grid/crosshair overlays.
+    pub masks: Vec<MaskRegion>,
 }
 
 impl OverlayOptions {
     pub(crate) fn is_empty(&self) -> bool {
-        !self.grid && self.last_tap.is_none()
+        !self.grid && self.last_tap.is_none() && self.masks.is_empty()
     }
 }
 
@@ -312,9 +317,11 @@ fn draw_crosshair(img: &mut RgbImage, cx: i32, cy: i32) {
 }
 
 /// Applies any requested visual guides in-place without changing `img`'s dimensions.
-pub(crate) fn apply_overlays(img: &mut RgbImage, geometry: &ImageGeometry, opts: OverlayOptions) -> OverlayApplied {
+/// Callers MUST apply [`crate::mask::apply_masks`] before calling this function so `saved_center` never preserves an
+/// unmasked pixel inside a privacy-masked region.
+pub(crate) fn apply_overlays(img: &mut RgbImage, geometry: &ImageGeometry, opts: &OverlayOptions) -> OverlayApplied {
     let mut applied = OverlayApplied::default();
-    if opts.is_empty() {
+    if !opts.grid && opts.last_tap.is_none() {
         return applied;
     }
     let tap_px = opts.last_tap.and_then(|(tx, ty)| map_point_in_region(tx, ty, geometry).map(|px| (tx, ty, px)));

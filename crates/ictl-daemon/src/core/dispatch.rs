@@ -2,6 +2,18 @@
 
 use super::*;
 
+enum PrivacyGateOutcome {
+    Clean,
+    Deny(ictl_tasks::ProtectedMatch),
+    Confirm {
+        matched: ictl_tasks::ProtectedMatch,
+        target_key: String,
+        action_zh: &'static str,
+        action_en: &'static str,
+        remember_for_task: bool,
+    },
+}
+
 impl Daemon {
     // ------------------------------------------------------------------ 请求处理
 
@@ -183,11 +195,12 @@ impl Daemon {
                 let (permit, asked) = match gate {
                     ScopeGate::Always(g) | ScopeGate::AlwaysWhenScoped(g) => g.confirm(step, gone).await?,
                     ScopeGate::Url(g) => {
-                        if expected.is_some() {
+                        let resolved = {
                             let mut inner = self.lock_counted(gone, endpoint).await?;
                             self.check_expected_app(&mut inner, expected).await?;
-                        }
-                        g.confirm(step, gone).await?
+                            Box::pin(self.resolve_url_bundle_best_effort(&mut inner, g.url())).await
+                        };
+                        g.confirm(resolved, step, gone).await?
                     }
                     ScopeGate::Launch(g) => {
                         let resolved = {
@@ -330,6 +343,63 @@ impl Daemon {
                 })
             }
             _ => None,
+        }
+    }
+
+    /// Evaluates `PrivacyCheck` in `Lane::Device` before touching caches or executing the request (`1A`).
+    async fn check_privacy_gate(
+        &self,
+        g: &mut Inner,
+        check: &ictl_tasks::PrivacyCheck,
+        pending: &ictl_tasks::PendingPrivacy<'_>,
+        req: &Request,
+    ) -> PrivacyGateOutcome {
+        let map_decision = |decision: ictl_tasks::PrivacyDecision,
+                            action_zh: &'static str,
+                            action_en: &'static str,
+                            remember_for_task: bool| match decision {
+            ictl_tasks::PrivacyDecision::Allow => PrivacyGateOutcome::Clean,
+            ictl_tasks::PrivacyDecision::Deny(matched) => PrivacyGateOutcome::Deny(matched),
+            ictl_tasks::PrivacyDecision::Confirm(matched) => {
+                let target_key = matched.bundle_id.to_ascii_lowercase();
+                PrivacyGateOutcome::Confirm { matched, target_key, action_zh, action_en, remember_for_task }
+            }
+        };
+        match check {
+            ictl_tasks::PrivacyCheck::Launch(app) => {
+                let Ok(bid) = self.resolve_app(g, app).await else { return PrivacyGateOutcome::Clean };
+                map_decision(pending.check_bundle(&bid), "打开应用", "Launch app", true)
+            }
+            ictl_tasks::PrivacyCheck::Url(url) => {
+                let Some(bid) = Box::pin(self.resolve_url_bundle_best_effort(g, url)).await else {
+                    return PrivacyGateOutcome::Clean;
+                };
+                map_decision(pending.check_bundle(&bid), "打开链接", "Open link", true)
+            }
+            ictl_tasks::PrivacyCheck::Foreground => {
+                let fg = Box::pin(self.front_app_for_privacy(g)).await;
+                if fg.is_empty() {
+                    return PrivacyGateOutcome::Clean;
+                }
+                let (action_zh, action_en) = if req.is_device_action() {
+                    ("在当前界面操作", "Act in foreground app")
+                } else {
+                    ("查看当前界面", "Inspect foreground app")
+                };
+                map_decision(pending.check_bundle(&fg), action_zh, action_en, true)
+            }
+            ictl_tasks::PrivacyCheck::AppList => PrivacyGateOutcome::Clean,
+            ictl_tasks::PrivacyCheck::Logs => {
+                let Request::AppLogs { process, .. } = req else { return PrivacyGateOutcome::Clean };
+                let Some(matched) = Box::pin(self.resolve_protected_log_process(g, process, pending.policy())).await
+                else {
+                    return PrivacyGateOutcome::Clean;
+                };
+                map_decision(pending.check_match(matched), "读取应用日志", "Read app logs", false)
+            }
+            ictl_tasks::PrivacyCheck::Web | ictl_tasks::PrivacyCheck::Uninstall(_) => {
+                unreachable!("handled in Lane::Web / Lane::Apart")
+            }
         }
     }
 
@@ -539,6 +609,18 @@ impl Daemon {
         let text = |r: crate::error::Result<String>| {
             r.map(|t| Response::text_with(t, crate::protocol::Outcome::default())).unwrap_or_else(Response::error)
         };
+        // Validated read-only background poll (`ictl_protocol::BACKGROUND`): strictly limited to the 4 read-only polls
+        // below so callers cannot bypass the privacy guard by setting `background: true` on Screenshot/Tap/TypeText.
+        let effective_background = ctx.background
+            && !req.is_device_action()
+            && matches!(
+                req,
+                Request::Status
+                    | Request::AlertCheck
+                    | Request::ListApps { .. }
+                    | Request::ListElements { keep_locked: true, .. }
+            );
+        let privacy_exempt_caller = ctx.watched || effective_background;
         if matches!(lane(&req), Lane::Web) {
             // Web Inspector talks to the page, not to WDA: its own lock, the device lock only to look up the device.
             // Any AI task `WebEval` carries `VerifiedAdmission::PageEval(PendingPageEvalGate)` (never a regular
@@ -585,10 +667,17 @@ impl Daemon {
                 };
                 let (target, expression, timeout_ms) = match &req {
                     Request::WebTargets => {
-                        let VerifiedAdmission::Permit(_permit) = &verified else {
+                        let VerifiedAdmission::Permit(permit) = &verified else {
                             unreachable!("Request::WebTargets always yields TaskPermit")
                         };
-                        let r = self.web_targets(&mut slot, &device).await;
+                        let r = match permit.privacy_gate(&req, &self.cfg.privacy_policy, privacy_exempt_caller) {
+                            ictl_tasks::PrivacyGate::Exempt(_pp) => self.web_targets(&mut slot, &device, None).await,
+                            ictl_tasks::PrivacyGate::Check { pending, .. } => {
+                                let res = self.web_targets(&mut slot, &device, Some(&pending)).await;
+                                let _pp = pending.allow_clean();
+                                res
+                            }
+                        };
                         drop(slot);
                         self.check_wifi_identity(&device).await;
                         drop(pass);
@@ -602,7 +691,12 @@ impl Daemon {
                         let Some(page_permit) = permit.direct_page_eval() else {
                             unreachable!("AI task WebEval never produces a regular TaskPermit")
                         };
-                        crate::web::EvalGate::Direct(page_permit)
+                        match permit.privacy_gate(&req, &self.cfg.privacy_policy, privacy_exempt_caller) {
+                            ictl_tasks::PrivacyGate::Exempt(_pp) => crate::web::EvalGate::Direct(page_permit),
+                            ictl_tasks::PrivacyGate::Check { pending, .. } => {
+                                crate::web::EvalGate::DirectGuarded(page_permit, pending)
+                            }
+                        }
                     }
                     VerifiedAdmission::PageEval(page_gate) => match approved.take() {
                         Some(verified_page) => crate::web::EvalGate::Approved(verified_page),
@@ -772,20 +866,89 @@ impl Daemon {
             Lane::Apart => match &req {
                 Request::CrashReports { filter, name } => {
                     let (filter, name) = (filter.clone(), name.clone());
-                    return self
-                        .run_with_pass(
-                            &req,
-                            &mut queued_at,
-                            received_gen,
-                            &mut ctx,
-                            admission,
-                            None,
-                            |device, resp_dev, pass| async move {
-                                let r = self.crash_reports(&device, &filter, &name).await;
-                                (device, pass, text(r).with_device(resp_dev))
-                            },
-                        )
-                        .await;
+                    let mut approved_crash: Option<ictl_tasks::ApprovedPrivacy<String>> = None;
+                    loop {
+                        let (device, resp_dev, pass, protected_procs) = {
+                            let g = match self
+                                .lock_admitted(
+                                    &self.inner,
+                                    &req,
+                                    admission.queue_check(),
+                                    &mut queued_at,
+                                    &mut ctx.gone,
+                                    true,
+                                )
+                                .await
+                            {
+                                Ok(g) => g,
+                                Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+                            };
+                            let (device, resp_dev, pass) =
+                                match self.admit_pass(&g, &req, queued_at, received_gen, &ctx, None) {
+                                    Ok(v) => v,
+                                    Err(r) => return r,
+                                };
+                            let protected_procs = crate::tools::privacy::ProtectedProcesses::from_cached(
+                                &g,
+                                &self.cfg.privacy_policy,
+                                admission.actor().map(Arc::as_ref),
+                                None,
+                            );
+                            (device, resp_dev, pass, protected_procs)
+                        };
+                        let gate = admission.privacy_gate(&req, &self.cfg.privacy_policy, privacy_exempt_caller);
+                        let privacy_active = matches!(gate, ictl_tasks::PrivacyGate::Check { .. });
+                        let allow_once = approved_crash.take().and_then(|a| a.verify(&name).ok()).is_some();
+                        let read = self
+                            .crash_reports(
+                                &device,
+                                &filter,
+                                &name,
+                                privacy_active,
+                                &protected_procs,
+                                admission.actor().map(Arc::as_ref),
+                                allow_once,
+                            )
+                            .await;
+                        self.check_wifi_identity(&device).await;
+                        drop(pass);
+                        match read {
+                            Ok(crate::devtools::CrashRead::Text(body)) => {
+                                if let ictl_tasks::PrivacyGate::Check { pending, .. } = gate {
+                                    let _pp = pending.allow_clean();
+                                }
+                                return text(Ok(body)).with_device(resp_dev);
+                            }
+                            Err(e) => return text(Err(e)).with_device(resp_dev),
+                            Ok(crate::devtools::CrashRead::Protected(matched)) => {
+                                let ictl_tasks::PrivacyGate::Check { pending, .. } = gate else {
+                                    unreachable!("Protected only returned when privacy_active")
+                                };
+                                if !pending.is_actor() {
+                                    return pending
+                                        .deny_standalone(&matched)
+                                        .with_failure(Delivery::NotSent, FailureStage::Preflight);
+                                }
+                                let approved = match pending
+                                    .confirm_in_task(
+                                        &matched,
+                                        name.clone(),
+                                        "读取崩溃报告",
+                                        "Read crash report",
+                                        false,
+                                        ctx.task_step,
+                                        &mut ctx.gone,
+                                    )
+                                    .await
+                                {
+                                    Ok(a) => a,
+                                    Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+                                };
+                                approved_crash = Some(approved);
+                                queued_at = Instant::now();
+                            }
+                        }
+                    }
                 }
                 Request::UninstallApp { app } => {
                     let app = app.clone();
@@ -814,6 +977,23 @@ impl Daemon {
                             Ok(b) => b,
                             Err(e) => return text(Err(e)),
                         };
+                        match admission.privacy_gate(&req, &self.cfg.privacy_policy, privacy_exempt_caller) {
+                            ictl_tasks::PrivacyGate::Exempt(_pp) => {}
+                            ictl_tasks::PrivacyGate::Check { pending, .. } => {
+                                // AI tasks already confirmed unconditionally via `ScopeGate::Always` (never writing
+                                // `protected_approved`); non-exempt standalone MCP hard-denies protected apps here.
+                                if !pending.is_actor()
+                                    && let ictl_tasks::PrivacyDecision::Deny(matched) = pending.check_bundle(&bid)
+                                {
+                                    drop(g);
+                                    drop(pass);
+                                    return pending
+                                        .deny_standalone(&matched)
+                                        .with_failure(Delivery::NotSent, FailureStage::Preflight);
+                                }
+                                let _pp = pending.allow_clean();
+                            }
+                        }
                         // Re-check caller cancellation and task state after the async app-list resolution and right
                         // before submitting the destructive uninstall to the device: on cancellation return `NotSent`
                         // immediately without re-entering the loop; on pause/takeover release `pass` first, await
@@ -862,21 +1042,16 @@ impl Daemon {
         }
 
         // a check the page repeats anyway: only while nothing else wants the phone ([`ictl_protocol::BACKGROUND`])
-        let background = ctx.background
-            && !req.is_device_action()
-            && matches!(
-                req,
-                Request::Status
-                    | Request::AlertCheck
-                    | Request::ListApps { .. }
-                    | Request::ListElements { keep_locked: true, .. }
-            );
+        let background = effective_background;
+        let privacy_active = self.cfg.privacy_policy.enabled
+            && (admission.is_actor() || (admission.is_free() && !privacy_exempt_caller));
         // someone is acting on the phone: a slow check now would sit in WDA's queue before their next action (giving
         // up waiting for its answer doesn't stop WDA working on it)
         let acting = || {
             let last = *self.last_action.lock().unwrap_or_else(|p| p.into_inner());
             last.is_some_and(|t| t.elapsed() < quiet_before(&req))
         };
+        let mut approved_privacy: Option<ictl_tasks::ApprovedPrivacy<String>> = None;
         let mut approved_sensitive: Option<ictl_tasks::ApprovedSensitive<crate::tools::SensitiveFingerprint>> = None;
         let (response, mut g_guard, invalidates, observation) = loop {
             let mut g_guard = if background {
@@ -920,11 +1095,65 @@ impl Daemon {
             if let Err(r) = self.check_expected_app(g, ctx.expect_app.as_deref()).await {
                 return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
             }
-            // Execution-time sensitive guard witness (`A6-a`): coordinate actions (`Tap`, `LongPress`, `Touch::Down`,
-            // `Swipe`, `TapSequence`) clear against the live element tree (or verify a human-approved fingerprint)
-            // before entering `Daemon::dispatch`; `TapElement` receives `PendingSensitive` and must mint a
-            // `SensitivePermit` inside `Daemon::tap_element` before tapping.
-            let dispatch_sensitive = match admission.sensitive_gate(&req, self.cfg.guard_sensitive) {
+            // Execution-time privacy guard witness (`1A`): strictly BEFORE cache reads, sensitive checks, and dispatch.
+            let mut one_shot_privacy_bundle: Option<String> = None;
+            let privacy_permit = match admission.privacy_gate(&req, &self.cfg.privacy_policy, privacy_exempt_caller) {
+                ictl_tasks::PrivacyGate::Exempt(permit) => permit,
+                ictl_tasks::PrivacyGate::Check { check, pending } => {
+                    match Box::pin(self.check_privacy_gate(g, &check, &pending, &req)).await {
+                        PrivacyGateOutcome::Clean => pending.allow_clean(),
+                        PrivacyGateOutcome::Deny(matched) => {
+                            return pending
+                                .deny_standalone(&matched)
+                                .with_failure(Delivery::NotSent, FailureStage::Preflight);
+                        }
+                        PrivacyGateOutcome::Confirm {
+                            matched,
+                            target_key,
+                            action_zh,
+                            action_en,
+                            remember_for_task,
+                        } => match approved_privacy.take().and_then(|a| a.verify(&target_key).ok()) {
+                            Some(permit) => {
+                                if !remember_for_task {
+                                    one_shot_privacy_bundle = Some(target_key);
+                                }
+                                permit
+                            }
+                            None => {
+                                drop(g_guard);
+                                let approved = match pending
+                                    .confirm_in_task(
+                                        &matched,
+                                        target_key,
+                                        action_zh,
+                                        action_en,
+                                        remember_for_task,
+                                        ctx.task_step,
+                                        &mut ctx.gone,
+                                    )
+                                    .await
+                                {
+                                    Ok(approved) => approved,
+                                    Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+                                };
+                                approved_privacy = Some(approved);
+                                queued_at = Instant::now();
+                                continue;
+                            }
+                        },
+                    }
+                }
+            };
+            // Execution-time sensitive guard witness (`A6-a`, `1A`): coordinate gestures, `TapElement`, and password/OTP
+            // text inputs clear against live UI state (or verify a human-approved fingerprint) before entering dispatch.
+            let mut secret_field_active = false;
+            let dispatch_sensitive = match admission.sensitive_gate(
+                &req,
+                self.cfg.guard_sensitive,
+                self.cfg.privacy_policy.enabled,
+                privacy_exempt_caller,
+            ) {
                 ictl_tasks::SensitiveGate::Exempt(permit) => DispatchSensitive::Cleared(permit),
                 ictl_tasks::SensitiveGate::CheckCoordinates(pending) => {
                     match self.check_sensitive_coords(g, &req).await {
@@ -949,6 +1178,54 @@ impl Daemon {
                 }
                 ictl_tasks::SensitiveGate::CheckNamedElement(pending) => {
                     DispatchSensitive::NamedElement { pending, approved: approved_sensitive.take() }
+                }
+                ictl_tasks::SensitiveGate::CheckTextInput(pending) => {
+                    if self.cfg.skip_keyboard_check {
+                        DispatchSensitive::Cleared(pending.allow_clean())
+                    } else {
+                        match Box::pin(self.check_secret_input(g, &req)).await {
+                            None => DispatchSensitive::Cleared(pending.allow_clean()),
+                            Some(ask) => {
+                                secret_field_active = true;
+                                match approved_sensitive.take().and_then(|a| a.verify(&ask.fingerprint).ok()) {
+                                    Some(permit) => DispatchSensitive::Cleared(permit),
+                                    None => {
+                                        drop(g_guard);
+                                        let approved = match pending
+                                            .confirm(
+                                                ask.fingerprint,
+                                                ask.action,
+                                                ask.detail,
+                                                ctx.task_step,
+                                                &mut ctx.gone,
+                                            )
+                                            .await
+                                        {
+                                            Ok(approved) => approved,
+                                            Err(r) => {
+                                                return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+                                            }
+                                        };
+                                        approved_sensitive = Some(approved);
+                                        queued_at = Instant::now();
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ictl_tasks::SensitiveGate::BlockTextInput(guard) => {
+                    if self.cfg.skip_keyboard_check {
+                        DispatchSensitive::Cleared(guard.allow_clean())
+                    } else {
+                        match Box::pin(self.detect_secret_input_field(g)).await {
+                            None => DispatchSensitive::Cleared(guard.allow_clean()),
+                            Some((kind, fg, _)) => {
+                                return guard.deny(kind, &fg).with_failure(Delivery::NotSent, FailureStage::Preflight);
+                            }
+                        }
+                    }
                 }
             };
             let view = ctx.expect_view.as_deref();
@@ -994,6 +1271,10 @@ impl Daemon {
                             ctx.watched,
                             &mut may_continue,
                             admission,
+                            privacy_permit,
+                            privacy_active,
+                            one_shot_privacy_bundle.as_deref(),
+                            secret_field_active,
                             dispatch_sensitive,
                             &mut tap_ask,
                         )),
@@ -1050,6 +1331,10 @@ impl Daemon {
                     ctx.watched,
                     &mut may_continue,
                     admission,
+                    privacy_permit,
+                    privacy_active,
+                    one_shot_privacy_bundle.as_deref(),
+                    secret_field_active,
                     dispatch_sensitive,
                     &mut tap_ask,
                 ))
@@ -1061,9 +1346,12 @@ impl Daemon {
                     g.cache.acted_at = saved_acted_at;
                     g.cache.elements = None;
                     drop(g_guard);
-                    let ictl_tasks::SensitiveGate::CheckNamedElement(pending) =
-                        admission.sensitive_gate(&req, self.cfg.guard_sensitive)
-                    else {
+                    let ictl_tasks::SensitiveGate::CheckNamedElement(pending) = admission.sensitive_gate(
+                        &req,
+                        self.cfg.guard_sensitive,
+                        self.cfg.privacy_policy.enabled,
+                        privacy_exempt_caller,
+                    ) else {
                         unreachable!("tap_ask is only set for guarded TapElement inside an AI task")
                     };
                     let approved = match pending
@@ -1112,10 +1400,16 @@ impl Daemon {
         expect_app: Option<&str>,
         watched: bool,
         may_continue: &mut dyn FnMut(&Request) -> bool,
-        _permit: &ictl_tasks::TaskPermit,
+        permit: &ictl_tasks::TaskPermit,
+        _privacy: ictl_tasks::PrivacyPermit,
+        privacy_active: bool,
+        one_shot_privacy_bundle: Option<&str>,
+        secret_field: bool,
         sensitive: DispatchSensitive<'_>,
         tap_ask: &mut Option<crate::tools::SensitiveAsk>,
     ) -> Response {
+        let approved_task = permit.actor().map(Arc::as_ref);
+        let pctx = crate::tools::PrivacyCtx { active: privacy_active, approved_task };
         // what the text reports, for clients that act on it (Response::Text.outcome)
         let mut outcome = crate::protocol::Outcome::default();
         // the same facts as data, for programs (Response::Text.data)
@@ -1134,30 +1428,48 @@ impl Daemon {
             Request::MjpegStream => Err("mjpeg_stream is a streaming request: open it with open_mjpeg_stream".into()),
             Request::Screenshot { region, max_age_ms, grid, mark_last_tap } => {
                 let r = self
-                    .screenshot_with(g, region, Duration::from_millis(max_age_ms), grid, mark_last_tap)
+                    .screenshot_with(
+                        g,
+                        region,
+                        Duration::from_millis(max_age_ms),
+                        grid,
+                        mark_last_tap,
+                        privacy_active,
+                        approved_task,
+                    )
                     .await
                     .unwrap_or_else(Response::error);
                 return with_unlock_note(r, g.dev.unlocked.take());
             }
             Request::ListElements { filter, limit, max_age_ms, keep_locked } => self
-                .list_elements(g, &filter, limit, Duration::from_millis(max_age_ms), keep_locked)
+                .list_elements(
+                    g,
+                    &filter,
+                    limit,
+                    Duration::from_millis(max_age_ms),
+                    keep_locked,
+                    privacy_active,
+                    approved_task,
+                )
                 .await
                 .map(|(text, elements)| {
                     data = Some(elements);
                     text
                 }),
-            Request::ElementAt { x, y } => self.element_at(g, x, y).await.map(|(text, hit)| {
-                data = Some(hit);
-                text
-            }),
+            Request::ElementAt { x, y } => {
+                self.element_at(g, x, y, privacy_active, approved_task).await.map(|(text, hit)| {
+                    data = Some(hit);
+                    text
+                })
+            }
             Request::ScrollCollect(ref scan) => {
-                self.scroll_collect(g, scan, || may_continue(&req)).await.map(|(text, collection)| {
+                self.scroll_collect(g, scan, pctx, || may_continue(&req)).await.map(|(text, collection)| {
                     data = Some(collection);
                     text
                 })
             }
             Request::Tap { x, y, count } => {
-                let res = self.tap(g, x, y, count, view, sensitive.into_cleared()).await;
+                let res = self.tap(g, x, y, count, view, pctx, sensitive.into_cleared()).await;
                 if res.is_ok() {
                     g.cache.last_tap = Some((x, y));
                 }
@@ -1165,7 +1477,7 @@ impl Daemon {
             }
             Request::TapSequence { points } => {
                 let last = points.last().copied();
-                let res = self.tap_sequence(g, &points, sensitive.into_cleared()).await;
+                let res = self.tap_sequence(g, &points, pctx, sensitive.into_cleared()).await;
                 if res.is_ok() {
                     g.cache.last_tap = last;
                 }
@@ -1179,6 +1491,7 @@ impl Daemon {
                     scroll,
                     selector,
                     sensitive_guard: sensitive.into_tap_sensitive(),
+                    privacy: pctx,
                 };
                 match self.tap_element(g, target, &mut || may_continue(&req)).await {
                     Ok(crate::tools::TapResult::Done((t, missed))) => {
@@ -1198,22 +1511,33 @@ impl Daemon {
                 }
             }
             Request::LongPress { x, y, seconds } => {
-                let res = self.long_press(g, x, y, seconds, view, sensitive.into_cleared()).await;
+                let res = self.long_press(g, x, y, seconds, view, pctx, sensitive.into_cleared()).await;
                 if res.is_ok() {
                     g.cache.last_tap = Some((x, y));
                 }
                 res
             }
             Request::Swipe { from, to, seconds, hold } => {
-                self.swipe(g, crate::tools::Stroke { from, to, seconds, hold }, view, watched, sensitive.into_cleared())
-                    .await
+                self.swipe(
+                    g,
+                    crate::tools::Stroke { from, to, seconds, hold },
+                    view,
+                    watched,
+                    pctx,
+                    sensitive.into_cleared(),
+                )
+                .await
             }
-            Request::TypeText { text, submit } => self.type_text(g, &text, submit, &mut outcome).await,
+            Request::TypeText { text, submit } => {
+                self.type_text(g, &text, submit, secret_field, pctx, &mut outcome).await
+            }
             Request::ReplaceText { text, submit } => {
-                Box::pin(self.replace_text(g, &text, submit, &mut outcome)).await.map(|(message, delivery)| {
-                    outcome.delivery = Some(delivery);
-                    message
-                })
+                Box::pin(self.replace_text(g, &text, submit, secret_field, pctx, &mut outcome)).await.map(
+                    |(message, delivery)| {
+                        outcome.delivery = Some(delivery);
+                        message
+                    },
+                )
             }
             Request::PressButton { button } => {
                 self.press_button(g, &button, watched).await.map(|(t, alert, unconfirmed)| {
@@ -1227,7 +1551,7 @@ impl Daemon {
             }
             Request::Touch { phase, x, y } => {
                 return self
-                    .touch(g, phase, x, y, view, sensitive.into_cleared())
+                    .touch(g, phase, x, y, view, pctx, sensitive.into_cleared())
                     .await
                     .map(|()| Response::text_with("", outcome))
                     .unwrap_or_else(|e| e);
@@ -1235,12 +1559,18 @@ impl Daemon {
             Request::Keys { keys } => self.keys(g, keys).await.map(|()| String::new()),
             Request::ListApps { include_system } => self.list_apps(g, include_system).await.map(|a| {
                 let visible: Vec<&ictl_device::AppInfo> = ictl_device::apps::visible_apps(a.as_ref()).collect();
+                let (visible, hidden) = if privacy_active {
+                    crate::tools::privacy::filter_visible_apps(visible, &self.cfg.privacy_policy, approved_task)
+                } else {
+                    (visible, 0)
+                };
                 let apps = visible
                     .iter()
                     .map(|a| crate::protocol::AppData { name: a.name.clone(), bundle_id: a.bundle_id.clone() })
                     .collect();
                 data = Some(crate::protocol::Data::Apps { apps });
                 visible.iter().map(|a| format!("{}\t{}", a.name, a.bundle_id)).collect::<Vec<_>>().join("\n")
+                    + &crate::tools::privacy::hidden_apps_note(hidden)
             }),
             Request::LaunchApp { .. } | Request::OpenUrl { .. } => {
                 let res = match req {
@@ -1272,8 +1602,8 @@ impl Daemon {
                 }
                 Err(e) => Err(e),
             },
-            Request::Settle { max_ms } => self.settle(g, Duration::from_millis(max_ms)).await,
-            Request::AlertCheck => self.alert_check(g).await.map(|(text, alert)| {
+            Request::Settle { max_ms } => self.settle(g, Duration::from_millis(max_ms), privacy_active).await,
+            Request::AlertCheck => self.alert_check(g, privacy_active).await.map(|(text, alert)| {
                 data = Some(crate::protocol::Data::Alert { text: alert });
                 text
             }),
@@ -1283,12 +1613,16 @@ impl Daemon {
                 text
             }),
             Request::WaitFor { ref text, timeout_ms, ref selector } => {
-                self.wait_for(g, text, selector, Duration::from_millis(timeout_ms), false, &mut || may_continue(&req))
-                    .await
+                self.wait_for(g, text, selector, Duration::from_millis(timeout_ms), false, pctx, &mut || {
+                    may_continue(&req)
+                })
+                .await
             }
             Request::WaitForDisappearance { ref text, timeout_ms, ref selector } => {
-                self.wait_for(g, text, selector, Duration::from_millis(timeout_ms), true, &mut || may_continue(&req))
-                    .await
+                self.wait_for(g, text, selector, Duration::from_millis(timeout_ms), true, pctx, &mut || {
+                    may_continue(&req)
+                })
+                .await
             }
             // answered before the device lock is waited for (`Daemon::unlock_reset_now`)
             Request::UnlockReset | Request::UnlockResetDevice { .. } => unreachable!("unlock_reset_now"),
@@ -1302,7 +1636,18 @@ impl Daemon {
             Request::Wifi { udid, on } => self.configure_wifi(g, udid.as_deref(), on).await,
             // its own lane: a switch lets go of the device lock while it waits ([`crate::switch`])
             Request::AppLogs { process, grep, since_secs, limit, errors_only } => {
-                self.app_logs(g, &process, &grep, Duration::from_secs(since_secs), limit, errors_only).await
+                self.app_logs(
+                    g,
+                    &process,
+                    &grep,
+                    Duration::from_secs(since_secs),
+                    limit,
+                    errors_only,
+                    privacy_active,
+                    approved_task,
+                    one_shot_privacy_bundle,
+                )
+                .await
             }
             Request::Daemon
             | Request::Resign { .. }

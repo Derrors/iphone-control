@@ -7,7 +7,7 @@ use super::Stroke;
 /// 手指移 300 点，0.3 秒滚了 618 点，0.6 秒 420 点，1 秒 282 点；W3C 在抬起前停一下也去不掉惯性）
 const SEARCH_SWIPE_SECONDS: f64 = 1.0;
 
-/// 边滑边找找到之后、点之前，隔这么久再读一次，看要点的那个是不是还在原处（[`target_at_rest`]）
+/// 边滑边找找到之后、点之前，隔这么久再读一次，看要点的那个是不是还在原处（[`target_at_rest_for`]）
 const TARGET_REST_GAP: Duration = Duration::from_millis(250);
 /// 最多等这么久让它停在原处；到时照样点最后一次读到的位置
 const TARGET_REST_MAX: Duration = Duration::from_millis(2000);
@@ -17,28 +17,59 @@ pub(super) fn target_place(tree: &Tree, sel: elements::Selector<'_>, index: usiz
     tree.find_matching(sel).get(index).map(|e| (e.center, e.size))
 }
 
+fn target_place_for(
+    tree: &Tree,
+    sel: elements::Selector<'_>,
+    index: usize,
+    privacy_active: bool,
+) -> Option<((i64, i64), (i64, i64))> {
+    if privacy_active {
+        let redacted = tree.redacted_for_output();
+        target_place(&redacted, sel, index)
+    } else {
+        target_place(tree, sel, index)
+    }
+}
+
+#[cfg(test)]
+pub(super) async fn target_at_rest(
+    tree: Tree,
+    (sel, index): (elements::Selector<'_>, usize),
+    (gap, max): (Duration, Duration),
+    read: impl AsyncFnMut() -> Option<Tree>,
+) -> Option<Tree> {
+    target_at_rest_for(tree, (sel, index), (gap, max), false, read).await
+}
+
 /// 边滑边找停下时用的是 [`STILL_TOLERANCE`]（两次读之间动了不超过 3 点就算停了），列表减速的尾巴还在挪的时候也算；
 /// 这时点下去只让列表停住，点不到要点的那个，却照样报「已点击」（真机 iOS 27.2.1，设置里带 scroll 点「隐私与安全」：
 /// 6 次只进去 1 次；先停 2 秒再点 4 次进去 3 次）。所以点之前再读（`read`，隔 `gap`，用的是 [`TARGET_REST_GAP`]），
 /// 直到它连着两次在同一个地方，最多 `max`（[`TARGET_REST_MAX`]）；返回最后读到的树。读失败了、它不见了就不再等，
 /// 普通定位用手上最新的那棵。限定容器时，必须复核到同一作用域：对不上就在 `max` 内再读，读失败、一直对不上或仍在移动则放弃。
-pub(super) async fn target_at_rest(
+async fn target_at_rest_for(
     mut tree: Tree,
     (sel, index): (elements::Selector<'_>, usize),
     (gap, max): (Duration, Duration),
+    privacy_active: bool,
     mut read: impl AsyncFnMut() -> Option<Tree>,
 ) -> Option<Tree> {
     let t0 = Instant::now();
     let scope = |tree: &Tree| {
-        let e = *tree.find_matching(sel).get(index)?;
-        tree.matched_scope(sel, e).map(|s| s.identity)
+        if privacy_active {
+            let redacted = tree.redacted_for_output();
+            let e = *redacted.find_matching(sel).get(index)?;
+            redacted.matched_scope(sel, e).map(|s| s.identity)
+        } else {
+            let e = *tree.find_matching(sel).get(index)?;
+            tree.matched_scope(sel, e).map(|s| s.identity)
+        }
     };
     let expected = if sel.has_scope() { scope(&tree) } else { None };
     while t0.elapsed() < max {
-        let Some(was) = target_place(&tree, sel, index) else { break };
+        let Some(was) = target_place_for(&tree, sel, index, privacy_active) else { break };
         tokio::time::sleep(gap).await;
         let Some(next) = read().await else { return (!sel.has_scope()).then_some(tree) };
-        let now = target_place(&next, sel, index);
+        let now = target_place_for(&next, sel, index, privacy_active);
         // another row, or this one read while it was changing: only a read that shows the same row again will do
         let same_row = !sel.has_scope() || (expected.is_some() && scope(&next) == expected);
         if (now == Some(was) && same_row) || now.is_none() {
@@ -128,6 +159,9 @@ pub(crate) struct TapTarget<'a> {
     pub selector: &'a crate::protocol::ElementSelector,
     /// Compile-time witness gate enforced right before submitting the tap (`A6-a`).
     pub sensitive_guard: TapSensitive<'a>,
+    /// Privacy guard context (`1A`): enforces post-unlock foreground protection and runs element matching/output
+    /// against `Tree::redacted_for_output()` when `privacy.active`, while `sensitive_guard` still inspects the raw tree.
+    pub privacy: PrivacyCtx<'a>,
 }
 
 /// Outcome of [`Daemon::tap_element`]: either finished normally or paused to ask human confirmation before tapping.
@@ -151,7 +185,7 @@ pub(super) enum SingleProbe {
     Unreadable,
 }
 
-/// Result of [`settle_scrolled_target`].
+/// Result of [`settle_scrolled_target_for`].
 ///
 /// The error variants carry no `Tree`, making it structurally impossible for callers (`tap_element`) to proceed with a
 /// provably stale or overlay-free tree.
@@ -173,7 +207,7 @@ pub(super) enum ScrollSettleOutcome {
     ScopeUnverified,
 }
 
-/// Injectable I/O operations for [`settle_scrolled_target`] so production code and unit tests share one state machine.
+/// Injectable I/O operations for [`settle_scrolled_target_for`] so production code and unit tests share one state machine.
 pub(super) trait ScrollSettleOps {
     fn probe_single(&mut self) -> impl std::future::Future<Output = SingleProbe>;
     fn attach_overlays(&mut self, tree: Tree) -> impl std::future::Future<Output = Option<Tree>>;
@@ -210,22 +244,36 @@ pub(super) fn single_rest_target(
 /// - `SingleProbe::AtRest` skips a full app walk and unconditionally runs `attach_overlays` (`with_overlays_or`),
 ///   preventing tapping underneath a system alert while setting `verify_foreground = true` for `check_tap_target_context`.
 /// - `SingleProbe::Changed` (moved by >=1 pt or recycled cell with changed label/value/name/kind/object) immediately
-///   requires a fresh `read_full_tree` (continuing [`target_at_rest`] if still moving); if `read_full_tree` fails,
+///   requires a fresh `read_full_tree` (continuing [`target_at_rest_for`] if still moving); if `read_full_tree` fails,
 ///   returns [`ScrollSettleOutcome::MovedUnreadable`] instead of reusing the provably stale pre-sleep tree.
 /// - `SingleProbe::Unreadable` (probe timed out or element missing) immediately falls back to `read_full_tree` and,
 ///   only if that also fails, attaches overlays onto the last tree before returning.
+#[cfg(test)]
 pub(super) async fn settle_scrolled_target<Ops: ScrollSettleOps>(
+    tree: Tree,
+    has_overlays: bool,
+    can_probe_single: bool,
+    target: (elements::Selector<'_>, usize),
+    pace: (Duration, Duration),
+    ops: &mut Ops,
+) -> ScrollSettleOutcome {
+    settle_scrolled_target_for(tree, has_overlays, can_probe_single, target, pace, false, ops).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn settle_scrolled_target_for<Ops: ScrollSettleOps>(
     mut tree: Tree,
     mut has_overlays: bool,
     can_probe_single: bool,
     (sel, index): (elements::Selector<'_>, usize),
     (gap, max): (Duration, Duration),
+    privacy_active: bool,
     ops: &mut Ops,
 ) -> ScrollSettleOutcome {
     let started_overlay_free = !has_overlays;
     let mut full_tree_read = false;
     let mut read_err: Option<crate::error::Error> = None;
-    if let Some(was) = target_place(&tree, sel, index) {
+    if let Some(was) = target_place_for(&tree, sel, index, privacy_active) {
         if can_probe_single {
             let t0 = Instant::now();
             if t0.elapsed() < max {
@@ -236,14 +284,18 @@ pub(super) async fn settle_scrolled_target<Ops: ScrollSettleOps>(
                         Ok(next) => {
                             has_overlays = true;
                             full_tree_read = true;
-                            let still = target_place(&next, sel, index) == Some(was);
+                            let still = target_place_for(&next, sel, index, privacy_active) == Some(was);
                             tree = next;
                             if !still {
                                 let remaining = max.saturating_sub(t0.elapsed());
                                 if !remaining.is_zero() {
-                                    let rested = target_at_rest(tree, (sel, index), (gap, remaining), async || {
-                                        ops.read_full_tree().await.ok()
-                                    })
+                                    let rested = target_at_rest_for(
+                                        tree,
+                                        (sel, index),
+                                        (gap, remaining),
+                                        privacy_active,
+                                        async || ops.read_full_tree().await.ok(),
+                                    )
                                     .await;
                                     let Some(rested) = rested else { return ScrollSettleOutcome::ScopeUnverified };
                                     tree = rested;
@@ -260,14 +312,16 @@ pub(super) async fn settle_scrolled_target<Ops: ScrollSettleOps>(
                 }
             }
         } else {
-            let rested = target_at_rest(tree, (sel, index), (gap, max), async || match ops.read_full_tree().await {
-                Ok(next) => {
-                    full_tree_read = true;
-                    Some(next)
-                }
-                Err(e) => {
-                    read_err = Some(e);
-                    None
+            let rested = target_at_rest_for(tree, (sel, index), (gap, max), privacy_active, async || {
+                match ops.read_full_tree().await {
+                    Ok(next) => {
+                        full_tree_read = true;
+                        Some(next)
+                    }
+                    Err(e) => {
+                        read_err = Some(e);
+                        None
+                    }
                 }
             })
             .await;
@@ -353,6 +407,7 @@ impl Daemon {
         down: bool,
         x: Option<f64>,
         overlays: bool,
+        privacy: PrivacyCtx<'_>,
     ) -> crate::error::Result<(Tree, Option<ictl_device::ax::AxScreen>)> {
         #[cfg(test)]
         if let Some(next) = self.test_search_scroll.lock().unwrap_or_else(|p| p.into_inner()).pop_front() {
@@ -363,8 +418,14 @@ impl Daemon {
         if let Some(x) = x {
             (from.0, to.0) = (x, x);
         }
-        Box::pin(self.swipe_internal(g, Stroke { from, to, seconds: SEARCH_SWIPE_SECONDS, hold: 0.0 }, None, false))
-            .await?;
+        Box::pin(self.swipe_internal(
+            g,
+            Stroke { from, to, seconds: SEARCH_SWIPE_SECONDS, hold: 0.0 },
+            None,
+            false,
+            privacy,
+        ))
+        .await?;
         // the read that saw the list stop is the screen now: not read again (about 0.3 s a swipe, 8 to 15 a search)
         if let Some((tree, snap)) = self.swiped_with(g, overlays).await {
             if overlays || !matches!(self.route(g), Route::Native) {
@@ -401,19 +462,32 @@ impl Daemon {
         target: TapTarget<'_>,
         may_continue: &mut dyn FnMut() -> bool,
     ) -> crate::error::Result<TapResult> {
-        let TapTarget { text, index, max_age, scroll, selector, sensitive_guard } = target;
+        let TapTarget { text, index, max_age, scroll, selector, sensitive_guard, privacy } = target;
+        let privacy_active = privacy.active;
         self.ensure_unlocked(g).await.map_err(Error::preflight)?;
+        Box::pin(self.check_foreground_after_unlock(g, privacy.active, privacy.approved_task)).await?;
         let sel = ui_selector(text, selector);
         let target_desc = describe_selector(text, selector);
         // The anchor can change while the target alone still looks identical.
         let max_age = if sel.has_scope() { Duration::ZERO } else { max_age };
         // `IPHONE_CONTROL_TAP_KNOWN`: a target the last read had, checked alone and on top, is tapped by that read
-        let known = if scroll.is_none() && max_age.is_zero() { self.known_target(g, sel, index).await } else { None };
+        let known = if scroll.is_none() && max_age.is_zero() {
+            self.known_target(g, sel, index, privacy_active).await
+        } else {
+            None
+        };
         let by_known = known.is_some();
         let (mut tree, mut from_cache) = match known {
             Some(tree) => (tree, false),
             None => self.tree_with_source(g, max_age).await.map_err(Error::preflight)?,
         };
+        fn view_of<'a>(t: &'a Tree, privacy_active: bool) -> std::borrow::Cow<'a, Tree> {
+            if privacy_active {
+                std::borrow::Cow::Owned(t.redacted_for_output())
+            } else {
+                std::borrow::Cow::Borrowed(t)
+            }
+        }
         // 屏幕上没有、又要边滑边找：慢滑一小段（不带惯性，不会把要找的甩过去）、等停下再读树，
         // 找到文字完全相同的或滑到底为止。一路上记下第一次看到包含它的是滑了几次的时候
         let mut scrolled = 0;
@@ -423,8 +497,8 @@ impl Daemon {
         // The user just approved a target this search had stopped at. If it is still on this fresh read, searching for
         // a better match again would scroll it away and ask about it once more; the approval check below still
         // compares it with what was approved.
-        let approved_here =
-            matches!(&sensitive_guard, TapSensitive::Check { approved: Some(_), .. }) && reachable(&tree, sel, index);
+        let approved_here = matches!(&sensitive_guard, TapSensitive::Check { approved: Some(_), .. })
+            && reachable(&view_of(&tree, privacy_active), sel, index);
         if let Some(s) = scroll.filter(|_| !approved_here) {
             let failed_scroll = |e: Error, completed: u32| {
                 let message = ictl_l10n::trf!(
@@ -435,10 +509,11 @@ impl Daemon {
             };
             let mut partial_at = None;
             loop {
-                if reachable_exact(&tree, sel, index) {
+                let cur_view = view_of(&tree, privacy_active);
+                if reachable_exact(&cur_view, sel, index) {
                     break;
                 }
-                if partial_at.is_none() && reachable(&tree, sel, index) {
+                if partial_at.is_none() && reachable(&cur_view, sel, index) {
                     partial_at = Some(scrolled);
                 }
                 if at_end || scrolled >= s.max {
@@ -448,7 +523,7 @@ impl Daemon {
                 if !may_continue() {
                     return Err(Error::preflight(stopped_searching(scrolled)));
                 }
-                let (next, screen) = Box::pin(self.search_scroll_with(g, s.down, None, false))
+                let (next, screen) = Box::pin(self.search_scroll_with(g, s.down, None, false, privacy))
                     .await
                     .map_err(|e| failed_scroll(e, scrolled))?;
                 scrolled += 1;
@@ -457,15 +532,15 @@ impl Daemon {
                 last_screen = screen;
             }
             // 没有文字完全相同的，包含它的又已经滑过去了：往回滑到看到它的地方（多滑一次，前后两屏有重叠）
-            if !reachable_exact(&tree, sel, index)
-                && !reachable(&tree, sel, index)
+            if !reachable_exact(&view_of(&tree, privacy_active), sel, index)
+                && !reachable(&view_of(&tree, privacy_active), sel, index)
                 && let Some(k) = partial_at
             {
-                while back <= scrolled - k && !reachable(&tree, sel, index) {
+                while back <= scrolled - k && !reachable(&view_of(&tree, privacy_active), sel, index) {
                     if !may_continue() {
                         return Err(Error::preflight(stopped_searching(scrolled + back)));
                     }
-                    let (next, screen) = Box::pin(self.search_scroll_with(g, !s.down, None, false))
+                    let (next, screen) = Box::pin(self.search_scroll_with(g, !s.down, None, false, privacy))
                         .await
                         .map_err(|e| failed_scroll(e, scrolled + back))?;
                     tree = next;
@@ -478,18 +553,20 @@ impl Daemon {
         if scrolled + back > 0 {
             from_cache = false;
             let native_overlay_free = matches!(self.route(g), Route::Native);
+            let target_visible = !privacy_active || reachable(&view_of(&tree, true), sel, index);
             let single_target = last_screen
                 .as_ref()
-                .filter(|_| native_overlay_free)
+                .filter(|_| native_overlay_free && target_visible)
                 .and_then(|s| single_rest_target(&tree, s, sel, index));
             let can_probe_single = single_target.is_some();
             let mut ops = DaemonScrollSettleOps { daemon: self, g, single_target, last_screen };
-            match Box::pin(settle_scrolled_target(
+            match Box::pin(settle_scrolled_target_for(
                 tree,
                 !native_overlay_free,
                 can_probe_single,
                 (sel, index),
                 (TARGET_REST_GAP, TARGET_REST_MAX),
+                privacy_active,
                 &mut ops,
             ))
             .await
@@ -533,10 +610,11 @@ impl Daemon {
         if !by_known {
             g.cache.before_action = Some(std::mem::take(&mut g.cache.seen));
         }
-        let matches = tree.find_matching(sel);
+        let view_tree = view_of(&tree, privacy_active);
+        let matches = view_tree.find_matching(sel);
         if matches.is_empty() {
             let limited = self.snapshot_note(g, &tree);
-            let hint = if tree.scope_unsure(sel, false) {
+            let hint = if view_tree.scope_unsure(sel, false) {
                 ictl_l10n::tr!(
                     ";同一行有匹配的元素,但分不清它属不属于指定的容器,没有点击;请改用 id 或 within_kind 限定,或截图后按坐标点",
                     "; a matching element is on the same line, but whether it belongs to that container is unclear, so nothing was tapped: narrow it with id or within_kind, or tap by coordinates from a screenshot"
@@ -579,7 +657,16 @@ impl Daemon {
             )));
         }
         let e = matches[index];
-        let scope = tree.matched_scope(sel, e);
+        // Map back to the unredacted raw element at the same index so `sensitive_guard` and `ref_of` always inspect
+        // the real underlying UI element, while all user/agent-visible output (`describe`, `Moved`/`Covered` blocker
+        // names) comes strictly from `view_tree`.
+        let raw_e = view_tree
+            .elements
+            .iter()
+            .position(|x| std::ptr::eq(x, e))
+            .and_then(|idx| tree.elements.get(idx))
+            .unwrap_or(e);
+        let scope = view_tree.matched_scope(sel, e);
         if sel.has_scope() && scope.is_none() {
             return Ok(TapResult::Done((
                 ictl_l10n::tr!("无法复核目标容器，没有点击", "Could not recheck the scope, not tapped").to_owned(),
@@ -592,7 +679,7 @@ impl Daemon {
             && e.label != text
             && e.name != text;
         // 中心被悬浮栏、键盘、浮层之类盖住时，点上去会落在盖着的东西上
-        let ((x, y), moved) = match tree.tap_point(e) {
+        let ((x, y), moved) = match view_tree.tap_point(e) {
             TapPoint::Center(p) => (p, String::new()),
             TapPoint::Moved { at, by } => (
                 at,
@@ -626,7 +713,7 @@ impl Daemon {
         let permit = match sensitive_guard {
             TapSensitive::Exempt(permit) => permit,
             TapSensitive::Check { pending, approved } => {
-                match tap_element_sensitive_ask(&tree, e, x, y, &target_desc, scope.as_ref()) {
+                match tap_element_sensitive_ask(&tree, raw_e, x, y, &target_desc, scope.as_ref()) {
                     None if approved.is_some() && sel.has_scope() => {
                         return Ok(TapResult::Done((
                             ictl_l10n::tr!(
@@ -652,8 +739,8 @@ impl Daemon {
         // falling back to paste.
         if self.cfg.type_keys.is_some()
             && matches!(self.route(g), Route::Native)
-            && ictl_ax::node::is_readable_text_input(&e.kind)
-            && let Some(k) = g.cache.read.as_ref().and_then(|r| ref_of(&tree, e, &r.refs))
+            && ictl_ax::node::is_readable_text_input(&raw_e.kind)
+            && let Some(k) = g.cache.read.as_ref().and_then(|r| ref_of(&tree, raw_e, &r.refs))
         {
             g.cache.typing_into = Some((Instant::now(), k.object));
         }
@@ -708,7 +795,13 @@ impl Daemon {
     ///
     /// The target is the one the selector picked in that read: an element of the same text that appeared since
     /// isn't seen (the caller planned its taps on the screen it was shown)
-    async fn known_target(&self, g: &mut Inner, sel: elements::Selector<'_>, index: usize) -> Option<Tree> {
+    async fn known_target(
+        &self,
+        g: &mut Inner,
+        sel: elements::Selector<'_>,
+        index: usize,
+        privacy_active: bool,
+    ) -> Option<Tree> {
         // Scoped selectors (`within` / `within_kind`) must re-read the live screen so a reused list cell
         // whose label changed since the previous read can't pass a single-element check on its button alone.
         if !self.cfg.tap_known || !matches!(self.route(g), Route::Native) || sel.has_scope() {
@@ -719,10 +812,17 @@ impl Daemon {
             if read.at.elapsed() > KNOWN_READ_MAX || read.tree.app_pid != Some(read.pid) {
                 return None;
             }
-            let e = read.tree.find_matching(sel).get(index).copied()?;
+            let view = if privacy_active {
+                std::borrow::Cow::Owned(read.tree.redacted_for_output())
+            } else {
+                std::borrow::Cow::Borrowed(&read.tree)
+            };
+            let ve = view.find_matching(sel).get(index).copied()?;
             // one whose centre is covered is tapped elsewhere, by what a read says covers it
-            let TapPoint::Center(p) = read.tree.tap_point(e) else { return None };
-            (ref_of(&read.tree, e, &read.refs)?, p)
+            let TapPoint::Center(p) = view.tap_point(ve) else { return None };
+            let pos = view.elements.iter().position(|x| std::ptr::eq(x, ve))?;
+            let raw_e = read.tree.elements.get(pos)?;
+            (ref_of(&read.tree, raw_e, &read.refs)?, p)
         };
         let now = self.ax_element(g, k.object).await?;
         if !k.unchanged(&now) {

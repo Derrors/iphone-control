@@ -9,9 +9,12 @@ impl Daemon {
         &self,
         g: &mut Inner,
         scan: &ScrollCollect,
+        privacy: PrivacyCtx<'_>,
         mut may_continue: impl FnMut() -> bool,
     ) -> crate::error::Result<(String, Data)> {
+        let privacy_active = privacy.active;
         self.ensure_unlocked(g).await?;
+        Box::pin(self.check_foreground_after_unlock(g, privacy.active, privacy.approved_task)).await?;
         if let Some(x) = scan.x {
             let width = self.screen(g).await.map_err(Error::preflight)?.width;
             if !x.is_finite() || x < 0.0 || x > width {
@@ -27,14 +30,16 @@ impl Daemon {
         let limit = scan.limit;
         let mut tree = self.tree(g, Duration::ZERO).await?;
         let mut last_screen = None;
-        let mut previous = None;
+        let mut previous: Option<Tree> = None;
+        let mut prev_view: Option<Tree> = None;
         let mut rows = Vec::new();
         let mut lines = Vec::new();
         let mut scrolls = 0;
         loop {
+            let cur_view = if privacy_active { tree.redacted_for_output() } else { tree.clone() };
             let matched_found = {
-                let page = visible_page(&tree, scan.down);
-                let before = previous.as_ref().map(|t| visible_page(t, scan.down)).unwrap_or_default();
+                let page = visible_page(&cur_view, scan.down);
+                let before = prev_view.as_ref().map(|t| visible_page(t, scan.down)).unwrap_or_default();
                 for e in
                     new_rows(&before, &page).into_iter().filter(|e| e.matches_filter(&filter)).take(limit - rows.len())
                 {
@@ -65,7 +70,8 @@ impl Daemon {
                         tree = full;
                     }
                 }
-                let final_page = visible_page(&tree, scan.down);
+                let final_view = if privacy_active { tree.redacted_for_output() } else { tree.clone() };
+                let final_page = visible_page(&final_view, scan.down);
                 let matched = visible_match(&final_page, &until);
                 let why = match reason {
                     ScrollStop::Interrupted => ictl_l10n::tr!("滚动已中断", "collection interrupted"),
@@ -83,7 +89,7 @@ impl Daemon {
                     "Scrolled {scrolls} times, collected {n} rows, {why}"
                 );
                 let matched = matched.map(|e| {
-                    let point = match tree.tap_point(e) {
+                    let point = match final_view.tap_point(e) {
                         TapPoint::Center(p) | TapPoint::Moved { at: p, .. } => p,
                         TapPoint::Covered { .. } => unreachable!("visible_page excludes covered rows"),
                     };
@@ -100,7 +106,8 @@ impl Daemon {
                 return Ok((text, Data::ScrollCollection { stop_reason: reason, scrolls, rows, matched }));
             }
             previous = Some(tree);
-            (tree, last_screen) = Box::pin(self.search_scroll_with(g, scan.down, scan.x, false)).await?;
+            prev_view = Some(cur_view);
+            (tree, last_screen) = Box::pin(self.search_scroll_with(g, scan.down, scan.x, false, privacy)).await?;
             scrolls += 1;
         }
     }

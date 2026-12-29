@@ -8,8 +8,8 @@ use tokio::sync::oneshot;
 use ictl_protocol::{Request, Response, TouchPhase};
 
 use super::{
-    AdmissionKind, Asked, Task, TaskPermit, UrlSchemeClass, blocked_url_message, cancelled, classify_url_scheme,
-    ended_message, refuse,
+    AdmissionKind, Asked, PrivacyPolicy, ProtectedMatch, SecretFieldKind, Task, TaskPermit, UrlSchemeClass,
+    blocked_url_message, cancelled, classify_url_scheme, ended_message, refuse,
 };
 
 /// The home screen, the lock screen and notifications: always in a task's scope (getting back from elsewhere)
@@ -213,6 +213,39 @@ impl Task {
         self.lock().scope.clone()
     }
 
+    /// The privacy guard policy attached to this task.
+    pub fn privacy_policy(&self) -> &PrivacyPolicy {
+        &self.privacy_policy
+    }
+
+    /// Whether `bundle_id` has been explicitly approved for protected-app access in this task's lifetime
+    /// (in-memory only; never persisted across tasks or daemon restarts).
+    pub fn is_protected_approved(&self, bundle_id: &str) -> bool {
+        self.lock().protected_approved.iter().any(|b| b.eq_ignore_ascii_case(bundle_id))
+    }
+
+    /// Records `bundle_id` as approved for protected-app access in this task's lifetime only (never widens `scope`,
+    /// never persisted to disk). Restricted to `pub(crate)` so only confirmed witness gates can update it.
+    pub(crate) fn approve_protected(&self, bundle_id: &str) {
+        let trimmed = bundle_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut st = self.lock();
+        if !st.protected_approved.iter().any(|b| b.eq_ignore_ascii_case(trimmed)) {
+            st.protected_approved.push(trimmed.to_ascii_lowercase());
+        }
+    }
+
+    fn unapproved_protected(&self, st: &crate::TaskState, bundle_id: &str) -> Option<ProtectedMatch> {
+        let matched = self.privacy_policy.match_bundle(bundle_id)?;
+        if st.protected_approved.iter().any(|b| b.eq_ignore_ascii_case(&matched.bundle_id)) {
+            None
+        } else {
+            Some(matched)
+        }
+    }
+
     /// Whether `target` is within the scope now, without asking anyone.
     /// Blocked/obfuscated URL schemes are never within scope, whether or not `--app` is set.
     pub fn within_scope(&self, target: &Target) -> bool {
@@ -224,15 +257,14 @@ impl Task {
         out_of_scope(&self.lock().scope, target).is_none()
     }
 
-    /// Before an action of a task: allowed actions go on; out-of-scope actions (for scoped tasks) and always-confirm
-    /// destructive actions (`Target::Always`, sensitive URLs, even for unscoped tasks) wait for the user. Approving an
-    /// out-of-scope app lets the task into that app for the rest of it; rejecting or timing out refuses this action
-    /// only, so the agent can continue another way (unlike a rejected `Self::confirm`, the task doesn't end as
-    /// rejected). `step`: the tool call the action belongs to, shown as rejected when the user says no or times out.
-    /// Returns whether it waited.
+    /// Before an action of a task: allowed actions go on; out-of-scope actions (for scoped tasks), unapproved
+    /// protected apps (`1A`), and always-confirm destructive actions (`Target::Always`, sensitive URLs, even for
+    /// unscoped tasks) wait for the user. When a scoped action also targets an unapproved protected app, both notices
+    /// merge into ONE confirmation prompt and approval updates both `scope` and `protected_approved` atomically.
     ///
     /// Restricted to `pub(crate)` (`A6-a`) so downstream callers must obtain a verified [`TaskPermit`] /
-    /// [`PageEvalPermit`] / [`SensitivePermit`] through the compile-time witness gates rather than calling this raw.
+    /// [`PageEvalPermit`] / [`SensitivePermit`] / [`crate::PrivacyPermit`] through the compile-time witness gates
+    /// rather than calling this raw.
     pub(crate) async fn check_scope(
         &self,
         target: &Target,
@@ -247,18 +279,172 @@ impl Task {
         }
         let ask = {
             let st = self.lock();
-            out_of_scope(&st.scope, target).map(|a| (a, st.scope.join(", ")))
+            let scope_str = st.scope.join(", ");
+            let scope_ask = out_of_scope(&st.scope, target);
+            let prot_match = match target {
+                Target::Launch(b) | Target::Foreground(b) if !b.is_empty() => self.unapproved_protected(&st, b),
+                _ => None,
+            };
+            match (scope_ask, prot_match) {
+                (None, None) => None,
+                (Some((action, detail, adds_scope)), None) => Some((action, detail, adds_scope, None, scope_str)),
+                (None, Some(pm)) => {
+                    let (verb_zh, verb_en) = match target {
+                        Target::Launch(_) => ("打开受保护应用", "Open a protected app"),
+                        _ => ("在受保护应用里操作", "Act in a protected app"),
+                    };
+                    let (action, detail) = pm.task_prompt(verb_zh, verb_en, None, true);
+                    Some((action, detail, None, Some(pm.bundle_id), scope_str))
+                }
+                (Some((_, _, adds_scope)), Some(pm)) => {
+                    let within = ictl_l10n::trf!("任务范围：{scope_str}", "Task scope: {scope_str}");
+                    let (verb_zh, verb_en) = match target {
+                        Target::Launch(_) => {
+                            ("打开任务范围以外的受保护应用", "Open a protected app outside task scope")
+                        }
+                        _ => ("在任务范围以外的受保护应用里操作", "Act in a protected app outside task scope"),
+                    };
+                    let (action, detail) = pm.task_prompt(verb_zh, verb_en, Some(&within), true);
+                    Some((action, detail, adds_scope, Some(pm.bundle_id), scope_str))
+                }
+            }
         };
-        let Some(((action, detail, adds), scope)) = ask else { return Ok(false) };
+        let Some((action, detail, adds_scope, adds_protected, scope)) = ask else { return Ok(false) };
         let action_gate = scope.is_empty()
+            || adds_protected.is_some()
             || matches!(target, Target::Always { .. } | Target::AlwaysWhenScoped { .. })
             || matches!(target, Target::Url(u) if matches!(classify_url_scheme(u), UrlSchemeClass::ConfirmInTask(_)));
-        match self.ask_user(&action, &detail, gone).await {
+        self.confirm_scope_prompt(&action, &detail, adds_scope, adds_protected, &scope, action_gate, step, gone).await
+    }
+
+    /// URL-specific scope + privacy check used by [`UrlGate::confirm`].
+    ///
+    /// Returns `(waited, one_shot_protected_bundle)`:
+    /// - For `ConfirmInTask` sensitive URLs targeting a protected app, folds the protected category into the single
+    ///   confirmation card and returns `Some(bundle_id)` as a single-request one-shot approval without mutating
+    ///   `task.scope` or `task.protected_approved`.
+    /// - For normal URLs (`Web`/`Other`) resolving to an unapproved protected app, merges scope + privacy into one
+    ///   prompt and atomically updates `protected_approved` (and `scope` if applicable) on approval.
+    pub(crate) async fn check_url_scope(
+        &self,
+        url: &str,
+        resolved_bundle: Option<&str>,
+        step: Option<u64>,
+        gone: &mut Option<oneshot::Receiver<()>>,
+    ) -> Result<(bool, Option<String>), Response> {
+        let class = classify_url_scheme(url);
+        if let UrlSchemeClass::Blocked { scheme, malformed } = class {
+            return Err(refuse(&blocked_url_message(&scheme, malformed)));
+        }
+        let target = Target::Url(url.to_owned());
+        let candidate_bundle = resolved_bundle
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| matches!(class, UrlSchemeClass::Web).then_some(SAFARI));
+
+        let ask = {
+            let st = self.lock();
+            let scope_str = st.scope.join(", ");
+            let scope_ask = out_of_scope(&st.scope, &target);
+            let prot_match = candidate_bundle.and_then(|b| self.unapproved_protected(&st, b));
+            match (class, scope_ask, prot_match) {
+                (UrlSchemeClass::ConfirmInTask(_), Some((action, mut detail, _)), Some(pm)) => {
+                    let note = ictl_l10n::trf!(
+                        " 目标应用 {} 属于受保护的{}。",
+                        " Target app {} is a protected {}.",
+                        pm.bundle_id,
+                        pm.category.label()
+                    );
+                    detail.push_str(&note);
+                    Some((action, detail, None, None, Some(pm.bundle_id), scope_str, true))
+                }
+                (UrlSchemeClass::ConfirmInTask(_), Some((action, detail, _)), None) => {
+                    Some((action, detail, None, None, None, scope_str, true))
+                }
+                (UrlSchemeClass::ConfirmInTask(_), None, _) => unreachable!("ConfirmInTask always prompts"),
+                (_, None, None) => None,
+                (_, Some((action, detail, adds_scope)), None) => {
+                    Some((action, detail, adds_scope, None, None, scope_str, false))
+                }
+                (_, None, Some(pm)) => {
+                    let action = ictl_l10n::trf!(
+                        "打开受保护应用（{}：{}）的链接：{url}",
+                        "Open link in protected app ({}: {}): {url}",
+                        pm.category.label(),
+                        pm.bundle_id
+                    );
+                    let detail = ictl_l10n::trf!(
+                        "此链接会打开受保护的{}（{}）。批准后仅在本次任务内有效，不会记住，也不跨任务继承。",
+                        "This link opens a protected {} ({}). Approving allows it for this task only — not remembered across tasks.",
+                        pm.category.label(),
+                        pm.bundle_id
+                    );
+                    Some((action, detail, None, Some(pm.bundle_id), None, scope_str, true))
+                }
+                (_, Some((_, _, adds_scope)), Some(pm)) => {
+                    let within = ictl_l10n::trf!("任务范围：{scope_str}", "Task scope: {scope_str}");
+                    let action = ictl_l10n::trf!(
+                        "打开受保护应用（{}：{}，且在任务范围外）的链接：{url}",
+                        "Open link in protected app ({}: {}, outside task scope): {url}",
+                        pm.category.label(),
+                        pm.bundle_id
+                    );
+                    let detail = if adds_scope.is_some() {
+                        ictl_l10n::trf!(
+                            "此链接会打开受保护的{}（{}），且在当前任务范围外。批准后仅在本次任务内有效（不会记住），同时将其加入本次任务范围。{within}",
+                            "This link opens a protected {} ({}) outside the task's scope. Approving allows it for this task only (not remembered) and adds it to this task's scope. {within}",
+                            pm.category.label(),
+                            pm.bundle_id
+                        )
+                    } else {
+                        ictl_l10n::trf!(
+                            "此链接会打开受保护的{}（{}），且在当前任务范围外。批准后仅在本次任务内有效（不会记住），不会将其加入任务范围。{within}",
+                            "This link opens a protected {} ({}) outside the task's scope. Approving allows it for this task only (not remembered) and won't widen the task's scope. {within}",
+                            pm.category.label(),
+                            pm.bundle_id
+                        )
+                    };
+                    Some((action, detail, adds_scope, Some(pm.bundle_id), None, scope_str, true))
+                }
+            }
+        };
+
+        let Some((action, detail, adds_scope, adds_protected, one_shot, scope, action_gate)) = ask else {
+            return Ok((false, None));
+        };
+        let asked = self
+            .confirm_scope_prompt(&action, &detail, adds_scope, adds_protected, &scope, action_gate, step, gone)
+            .await?;
+        Ok((asked, one_shot))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn confirm_scope_prompt(
+        &self,
+        action: &str,
+        detail: &str,
+        adds_scope: Option<String>,
+        adds_protected: Option<String>,
+        scope: &str,
+        action_gate: bool,
+        step: Option<u64>,
+        gone: &mut Option<oneshot::Receiver<()>>,
+    ) -> Result<bool, Response> {
+        match self.ask_user(action, detail, gone).await {
             Asked::Approved => {
-                if let Some(a) = adds {
+                if adds_scope.is_some() || adds_protected.is_some() {
                     let mut st = self.lock();
-                    if !in_scope(&st.scope, &a) {
+                    if let Some(a) = adds_scope
+                        && !in_scope(&st.scope, &a)
+                    {
                         st.scope.push(a);
+                    }
+                    if let Some(p) = adds_protected {
+                        let trimmed = p.trim();
+                        if !trimmed.is_empty() && !st.protected_approved.iter().any(|b| b.eq_ignore_ascii_case(trimmed))
+                        {
+                            st.protected_approved.push(trimmed.to_ascii_lowercase());
+                        }
                     }
                 }
                 Ok(true)
@@ -304,7 +490,7 @@ impl Task {
     }
 }
 
-/// Which execution-time sensitive-button check a request requires in `Lane::Device` (`A6-a`).
+/// Which execution-time sensitive-target check a request requires in `Lane::Device` (`A6-a`, `1A`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SensitiveCheck {
     /// Coordinate-based touch/gesture (`Tap`, `LongPress`, `Touch::Down`, `Swipe`, `TapSequence`): inspected against
@@ -313,10 +499,13 @@ pub enum SensitiveCheck {
     /// Named element lookup (`TapElement`): inspected inside `Daemon::tap_element` once the live target element is
     /// resolved.
     NamedElement,
+    /// Text input (`TypeText`, `ReplaceText`): inspected against the live focused field (`SecureTextField` /
+    /// `OneTimeCode` / password field) before typing when privacy guard is enabled (`1A`).
+    TextInput,
 }
 
-/// Classifies whether a request requires an execution-time sensitive-button check inside an AI task (`A6-a`).
-/// Every [`Request`] variant is listed explicitly (no `_`), so any new touch/tap request must be classified here.
+/// Classifies whether a request requires an execution-time sensitive-button or password/OTP input check (`A6-a`, `1A`).
+/// Every [`Request`] variant is listed explicitly (no `_`), so any new touch/tap/typing request must be classified here.
 pub fn sensitive_check(req: &Request) -> Option<SensitiveCheck> {
     match req {
         Request::Tap { .. }
@@ -325,9 +514,8 @@ pub fn sensitive_check(req: &Request) -> Option<SensitiveCheck> {
         | Request::Swipe { .. }
         | Request::TapSequence { .. } => Some(SensitiveCheck::Coordinates),
         Request::TapElement { .. } => Some(SensitiveCheck::NamedElement),
+        Request::TypeText { .. } | Request::ReplaceText { .. } => Some(SensitiveCheck::TextInput),
         Request::Touch { phase: TouchPhase::Prepare | TouchPhase::Move | TouchPhase::Up, .. }
-        | Request::TypeText { .. }
-        | Request::ReplaceText { .. }
         | Request::Keys { .. }
         | Request::PressButton { .. }
         | Request::LaunchApp { .. }
@@ -445,6 +633,11 @@ impl PendingAdmission {
         };
         match check {
             Check::Always { action, detail } => {
+                let action = if let Some(pm) = task.privacy_policy.match_bundle(&detail) {
+                    ictl_l10n::trf!("{action}（受保护{}）", "{action} (protected {})", pm.category.label())
+                } else {
+                    action
+                };
                 GateStep::Confirm(ScopeGate::Always(AlwaysGate { task, target: Target::Always { action, detail } }))
             }
             Check::Page => GateStep::DeferPageEval(PendingPageEvalGate { kind: AdmissionKind::Actor(task) }),
@@ -525,7 +718,7 @@ impl AlwaysGate {
     }
 }
 
-/// Move-only witness obligation for `OpenUrl` inside a scoped task.
+/// Move-only witness obligation for `OpenUrl` inside a task.
 #[must_use]
 pub struct UrlGate {
     task: Arc<Task>,
@@ -533,14 +726,21 @@ pub struct UrlGate {
 }
 
 impl UrlGate {
-    /// Checks the URL against the task's scope (asking the user if needed) and mints a verified [`TaskPermit`].
+    /// The URL requested by `Request::OpenUrl`, so the caller can resolve its target app bundle via `app_for_url`.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Checks the URL (and its resolved target bundle ID, if known) against the task's scope and privacy policy
+    /// (asking the user once if needed) and mints a verified [`TaskPermit`].
     pub async fn confirm(
         self,
+        resolved_bundle_id: Option<String>,
         step: Option<u64>,
         gone: &mut Option<oneshot::Receiver<()>>,
     ) -> Result<(TaskPermit, bool), Response> {
-        let asked = self.task.check_scope(&Target::Url(self.url), step, gone).await?;
-        Ok((TaskPermit::new(AdmissionKind::Actor(self.task), false), asked))
+        let (asked, one_shot) = self.task.check_url_scope(&self.url, resolved_bundle_id.as_deref(), step, gone).await?;
+        Ok((TaskPermit::new_with_one_shot(AdmissionKind::Actor(self.task), false, one_shot), asked))
     }
 }
 
@@ -792,14 +992,59 @@ impl<'a> PendingSensitive<'a> {
     }
 }
 
-/// Execution-time sensitive-button gate decision for `Lane::Device` derived from a verified [`TaskPermit`] (`A6-a`).
+/// Execution-time guard handle for non-exempt standalone MCP `TypeText`/`ReplaceText` requests (`1A`).
+///
+/// Forces the caller to inspect the live focused input field before minting a [`SensitivePermit`]: if the field
+/// classifies as a password or verification-code input, the caller refuses via [`Self::deny`]; otherwise it mints
+/// [`SensitivePermit`] via [`Self::allow_clean`].
+///
+/// ```compile_fail,E0451
+/// use ictl_tasks::StandaloneTextInputGuard;
+/// let _ = StandaloneTextInputGuard { _sealed: () };
+/// ```
+///
+/// ```compile_fail,E0599
+/// use ictl_tasks::StandaloneTextInputGuard;
+/// fn duplicate(g: StandaloneTextInputGuard) {
+///     let _ = g.clone();
+/// }
+/// ```
+#[derive(Debug)]
+#[must_use]
+pub struct StandaloneTextInputGuard {
+    _sealed: (),
+}
+
+impl StandaloneTextInputGuard {
+    pub(crate) fn new() -> Self {
+        Self { _sealed: () }
+    }
+
+    /// Mints a [`SensitivePermit`] once focused-field inspection confirmed the field is not a password/OTP input.
+    pub fn allow_clean(self) -> SensitivePermit {
+        SensitivePermit::mint()
+    }
+
+    /// Consumes this guard and returns the bilingual standalone hard-denial refusal for a password/OTP field.
+    pub fn deny(self, kind: SecretFieldKind, foreground_bundle: &str) -> Response {
+        refuse(&kind.standalone_refusal(foreground_bundle))
+    }
+}
+
+/// Execution-time sensitive-target gate decision for `Lane::Device` derived from a verified [`TaskPermit`] (`A6-a`, `1A`).
 #[must_use]
 pub enum SensitiveGate<'a> {
-    /// Non-task (`Free`/`Supervisor`), `guard_sensitive == false`, or a non-touch/tap request: carries a direct
-    /// [`SensitivePermit`].
+    /// Exempt caller (`Supervisor`, watched/background `Free`), disabled guard, or a non-guarded request: carries a
+    /// direct [`SensitivePermit`].
     Exempt(SensitivePermit),
     /// Coordinate-based touch/gesture inside a guarded AI task: check live element tree before `Daemon::dispatch`.
     CheckCoordinates(PendingSensitive<'a>),
     /// Named-element tap inside a guarded AI task: check resolved live element inside `Daemon::tap_element`.
     CheckNamedElement(PendingSensitive<'a>),
+    /// Text input (`TypeText` / `ReplaceText`) inside an AI task with privacy guard enabled: inspect the focused
+    /// field and ask for zero-plaintext human confirmation if `SecretFieldKind` matches.
+    CheckTextInput(PendingSensitive<'a>),
+    /// Text input (`TypeText` / `ReplaceText`) from a non-exempt standalone MCP client with privacy guard enabled:
+    /// inspect the focused field and hard-deny if `SecretFieldKind` matches.
+    BlockTextInput(StandaloneTextInputGuard),
 }

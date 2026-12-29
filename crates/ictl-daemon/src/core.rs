@@ -770,6 +770,12 @@ pub struct Daemon {
     /// Test-only counter of full-bitrate upgrade `close_hid` triggers executed by `Viewer::drop` (A6-b).
     #[cfg(test)]
     pub(crate) test_low_bw_upgrade_closes: std::sync::atomic::AtomicUsize,
+    /// Test-only simulation flag treating the native HID session as open in `WaitAuth` Phase 1 tests (`1E` M20).
+    #[cfg(test)]
+    pub(crate) test_wait_auth_hid_open: std::sync::atomic::AtomicBool,
+    /// Test-only counter of `WaitAuth` Phase 1 `close_hid` calls (`1E` M20).
+    #[cfg(test)]
+    pub(crate) test_wait_auth_hid_closes: std::sync::atomic::AtomicUsize,
     /// Test-only scripted `(Tree, Option<AxScreen>)` queue for `Daemon::search_scroll_with` so `tap_element(scroll)`
     /// unit tests exercise real post-scroll settling, overlay attachment, and foreground-PID verification.
     #[cfg(test)]
@@ -1297,6 +1303,10 @@ impl Daemon {
             test_hid_bitrate_below_full: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             test_low_bw_upgrade_closes: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            test_wait_auth_hid_open: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            test_wait_auth_hid_closes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             test_search_scroll: std::sync::Mutex::new(std::collections::VecDeque::new()),
             #[cfg(test)]

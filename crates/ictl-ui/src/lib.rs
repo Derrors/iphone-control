@@ -196,6 +196,9 @@ pub struct Tree {
     anchors: Vec<Element>,
     /// 屏幕上有转圈的加载指示（ActivityIndicator，有没有文字都算）
     pub loading: bool,
+    /// Raw source carried lock-screen cover-sheet indicators ([`CoverSheet::Locked`], evaluated before identifier-only
+    /// `Other` nodes such as `proud-lock` or `passcode-view` are filtered out of `elements`).
+    pub locked_cover: bool,
     /// Some nodes may not have been observed. Missing text on this tree does not prove absence.
     pub incomplete: bool,
     /// Why [`Self::incomplete`] was set, when known (for example native AX element limit or timeout)
@@ -242,6 +245,7 @@ impl Tree {
             containers: self.containers.iter().map(redact_el).collect(),
             anchors: self.anchors.iter().map(redact_el).collect(),
             loading: self.loading,
+            locked_cover: self.locked_cover,
             incomplete: self.incomplete,
             incomplete_reason: self.incomplete_reason,
             screen: self.screen,

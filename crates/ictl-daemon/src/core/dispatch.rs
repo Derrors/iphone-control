@@ -691,6 +691,10 @@ impl Daemon {
         if let Err(r) = admit(req, queued_at, ctx, g.conn.device().map(|d| d.udid.as_str())) {
             return Err(r.with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
+        if g.conn.device().is_none() {
+            return Err(Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"))
+                .with_failure(Delivery::NotSent, FailureStage::Preflight));
+        }
         self.check_attachment(req, g, received_gen, ctx.expect_endpoint.as_deref())?;
         if let Err(e) = self.gate.check_open() {
             return Err(Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight));

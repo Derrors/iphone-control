@@ -174,14 +174,12 @@ fn element_matches_call_control(el: &Element, pred: fn(&str) -> bool) -> bool {
     pred(&el.label) || pred(&el.name)
 }
 
-/// High-confidence Condition B detector for an incoming-call banner hovering at the top of another app:
-/// requires BOTH an accept control (`接听`/`接受`/`Accept`/`Answer`) AND a decline control (`拒绝`/`挂断`/`Decline`/
-/// `Ignore`) in the top 30% band within the same vertical banner strip (never triggers on a single word or on
-/// SpringBoard home screen).
-pub(crate) fn detect_incoming_call_banner(tree: &Tree, springboard_front: bool) -> bool {
-    if springboard_front {
-        return false;
-    }
+/// High-confidence Condition B detector for an incoming-call banner hovering at the top of an app or the SpringBoard
+/// Home Screen: requires BOTH an accept control (`接听`/`接受`/`Accept`/`Answer`) AND a decline control
+/// (`拒绝`/`挂断`/`Decline`/`Ignore`) in the top 30% band within the same vertical banner strip, while excluding
+/// system modals (`Alert`/`Dialog`/`Sheet`), Home icons (`Icon`), navigation/status bars, and scrollable list rows
+/// (e.g. Spotlight results).
+pub(crate) fn detect_incoming_call_banner(tree: &Tree) -> bool {
     let (sw, sh) = tree.screen.map(|s| (s.width, s.height)).unwrap_or((390.0, 844.0));
     if sw <= 0.0 || sh <= 0.0 {
         return false;
@@ -195,6 +193,9 @@ pub(crate) fn detect_incoming_call_banner(tree: &Tree, springboard_front: bool) 
     for (idx, el) in tree.elements.iter().enumerate() {
         let r = el.visible;
         if r.w <= 0.0 || r.h <= 0.0 || r.y >= top_limit || r.y + r.h > bottom_limit {
+            continue;
+        }
+        if enclosed_by_excluded_container(el, tree) || enclosed_by_scrollable(el, tree) {
             continue;
         }
         if element_matches_call_control(el, is_call_accept_label) {
@@ -413,6 +414,34 @@ fn banner_dismiss_app_changed_text() -> String {
     .to_owned()
 }
 
+/// Returns `true` when `tree` displays lock-screen indicators (matching [`ictl_ui::cover_sheet`]'s `Locked` cues),
+/// used by `banner_guard` to avoid blocking or swiping lock-screen notification cards before `ensure_unlocked`.
+pub(crate) fn tree_looks_locked(tree: &Tree) -> bool {
+    tree.locked_cover || ictl_ui::passcode_field(&tree.elements).is_some()
+}
+
+/// Returns `true` when `Request::WaitAuth` Phase 1 should release an open native HID session so iOS shows the
+/// software keyboard and Face ID prompt without disrupting any active screen viewer.
+pub(crate) fn should_release_hid_for_wait_auth(is_native: bool, screen_viewers: usize, hid_open: bool) -> bool {
+    is_native && screen_viewers == 0 && hid_open
+}
+
+fn banner_dismiss_fg_unreadable_text() -> String {
+    ictl_l10n::tr!(
+        "上滑收起顶部通知横幅后无法确认当前前台应用，原目标操作未发送，请重新查看屏幕后再试",
+        "Could not verify the foreground app after dismissing the top notification banner; the original target action was not sent — inspect the screen again first"
+    )
+    .to_owned()
+}
+
+fn banner_dismiss_recheck_unreadable_text() -> String {
+    ictl_l10n::tr!(
+        "上滑收起顶部通知横幅后无法重新检查顶部浮层，原目标操作未发送，请重新查看屏幕后再试",
+        "Could not recheck top overlays after dismissing the top notification banner; the original target action was not sent — inspect the screen again first"
+    )
+    .to_owned()
+}
+
 fn banner_dismiss_still_covered_text() -> String {
     ictl_l10n::tr!(
         "已尝试上滑收起顶部通知横幅，但横幅仍在遮挡目标区域；原目标操作未发送，请重新查看屏幕后再试",
@@ -428,6 +457,8 @@ struct AuthFingerprint {
 }
 
 struct AuthProbe {
+    lock_known: bool,
+    screen_readable: bool,
     locked: bool,
     in_auth: bool,
     in_unapproved_protected: bool,
@@ -551,8 +582,8 @@ impl Daemon {
         if fg.as_deref().is_some_and(is_incall_bundle) {
             return Err(self.trigger_call_guard(g, Some(task), false));
         }
-        if let Some((cached, sb_front)) = fresh_guard_cache(g)
-            && detect_incoming_call_banner(&cached, sb_front)
+        if let Some((cached, _)) = fresh_guard_cache(g)
+            && detect_incoming_call_banner(&cached)
         {
             return Err(self.trigger_call_guard(g, Some(task), true));
         }
@@ -598,8 +629,8 @@ impl Daemon {
             return Err(self.trigger_call_guard(g, actor, false));
         }
         // Condition B1: fresh, complete post-action element cache (zero RTT).
-        if let Some((cached, sb_front)) = fresh_guard_cache(g) {
-            if detect_incoming_call_banner(&cached, sb_front) {
+        if let Some((cached, _)) = fresh_guard_cache(g) {
+            if detect_incoming_call_banner(&cached) {
                 return Err(self.trigger_call_guard(g, actor, true));
             }
             return Ok(());
@@ -610,8 +641,8 @@ impl Daemon {
         if !points.is_empty() && matches!(self.route(g), Route::Native) {
             let sh = self.oriented_screen_height(g, probe).await;
             if points.iter().any(|&(_, y)| y < TOP_GUARD_ZONE_RATIO * sh)
-                && let Some((tree, _, sb_front)) = self.capture_native_overlay(g, probe).await
-                && detect_incoming_call_banner(&tree, sb_front)
+                && let Some((tree, _, _)) = self.capture_native_overlay(g, probe).await
+                && detect_incoming_call_banner(&tree)
             {
                 return Err(self.trigger_call_guard(g, actor, true));
             }
@@ -654,15 +685,33 @@ impl Daemon {
         let Some(hit_rect) = top_points.iter().find_map(|&(x, y)| point_hits_banner(&banners, x, y)) else {
             return Ok(false);
         };
+        // `check_banner_guard_coords` runs before `ensure_unlocked`: never block or swipe lock-screen notification
+        // cards while the phone is locked; let execution fall through to `ensure_unlocked` first.
+        if tree_looks_locked(&tree) {
+            return Ok(false);
+        }
+        let sb_live = sb_front || probe.foreground_live.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(SPRINGBOARD));
+        if (sb_live || (tree.app_bundle.is_none() && probe.foreground_live.is_none()))
+            && !super::unlock_cache_fresh(g.cache.unlocked_at, g.dev.last_lock, Instant::now())
+        {
+            let locked = match self.route(g) {
+                Route::Wda { client: w, .. } => matches!(w.locked().await, Ok(true)),
+                Route::Native => matches!(self.native_locked(g).await, Ok(true)),
+                Route::Hid | Route::Unavailable => false,
+            };
+            if locked {
+                g.cache.unlocked_at = None;
+                return Ok(false);
+            }
+        }
         match self.cfg.banner_guard {
             BannerGuardMode::Off => Ok(false),
             BannerGuardMode::Block => {
                 Err(Response::error(banner_blocked_text()).with_failure(Delivery::NotSent, FailureStage::Preflight))
             }
             BannerGuardMode::Dismiss => {
-                self.dismiss_banner_and_recheck(g, hit_rect, &top_points, probe)
-                    .await
-                    .map_err(|msg| Response::error(msg).with_failure(Delivery::NotSent, FailureStage::Preflight))?;
+                let actor = admission.actor().map(std::sync::Arc::as_ref);
+                self.dismiss_banner_and_recheck(g, hit_rect, &top_points, actor, probe).await?;
                 Ok(true)
             }
         }
@@ -693,7 +742,7 @@ impl Daemon {
         // 1. Condition B incoming-call banner check on `TapElement`'s own tree (zero RTT), plus a bounded native
         //    overlay probe when the tree came from cache/`by_known` and the tap lands in the top 30% zone.
         if self.cfg.call_guard {
-            if detect_incoming_call_banner(tree, sb_front) {
+            if detect_incoming_call_banner(tree) {
                 let r = self.trigger_call_guard(g, actor_task, true);
                 let msg = match r {
                     Response::Error { message, .. } => message,
@@ -704,8 +753,8 @@ impl Daemon {
             if from_cache_or_known
                 && in_top_zone
                 && matches!(self.route(g), Route::Native)
-                && let Some((ov_tree, _, ov_sb)) = self.capture_native_overlay(g, &mut probe).await
-                && detect_incoming_call_banner(&ov_tree, ov_sb)
+                && let Some((ov_tree, _, _)) = self.capture_native_overlay(g, &mut probe).await
+                && detect_incoming_call_banner(&ov_tree)
             {
                 let r = self.trigger_call_guard(g, actor_task, true);
                 let msg = match r {
@@ -740,7 +789,14 @@ impl Daemon {
                 if !allow_dismiss {
                     return Err(Error::preflight(banner_dismiss_still_covered_text()));
                 }
-                self.dismiss_banner_and_recheck(g, hit_rect, &[(x, y)], &mut probe).await.map_err(Error::preflight)?;
+                if let Err(resp) = self.dismiss_banner_and_recheck(g, hit_rect, &[(x, y)], actor_task, &mut probe).await
+                {
+                    let msg = match resp {
+                        Response::Error { message, .. } => message,
+                        _ => String::new(),
+                    };
+                    return Err(Error::preflight(msg));
+                }
                 Ok(TapElementGuardOutcome::Dismissed)
             }
         }
@@ -757,7 +813,8 @@ impl Daemon {
             Route::Native => self.capture_native_overlay(g, probe).await,
             Route::Wda { client: w, .. } => {
                 let tree = w.tree().await.ok()?;
-                let sb_front = is_springboard_tree(&tree, g);
+                let sb_front = is_springboard_tree(&tree, g)
+                    || probe.foreground_live.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(SPRINGBOARD));
                 Some((tree, false, sb_front))
             }
             Route::Hid | Route::Unavailable => None,
@@ -769,37 +826,62 @@ impl Daemon {
         g: &mut Inner,
         banner_rect: Rect,
         points: &[(f64, f64)],
+        actor_task: Option<&Task>,
         probe: &mut LockProbeCache,
-    ) -> Result<(), String> {
+    ) -> Result<(), Response> {
         let fg_before = self.live_foreground_cached(g, probe).await;
         let (from, to) = banner_dismiss_stroke(banner_rect);
         let swipe_res = self.raw_banner_dismiss_swipe(g, from, to, 0.15).await;
         g.cache.elements = None;
+        g.cache.screenshot = None;
+        g.cache.swiped_tree = None;
+        g.cache.swiped_snap = None;
+        g.cache.acted_at = Some(Instant::now());
         g.bump_screen_gen();
         probe.overlay = None;
         probe.foreground_live = None;
         if let Err(e) = swipe_res {
-            return Err(banner_dismiss_failed_text(&e.to_string()));
+            return Err(Response::error(banner_dismiss_failed_text(&e.to_string()))
+                .with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
         tokio::time::sleep(BANNER_DISMISS_SETTLE).await;
 
-        if let Some(before) = fg_before
-            && let Some(after) = self.live_foreground_cached(g, probe).await
-            && !after.eq_ignore_ascii_case(&before)
-        {
-            return Err(banner_dismiss_app_changed_text());
+        let fg_after = self.live_foreground_cached(g, probe).await;
+        if self.cfg.call_guard && fg_after.as_deref().is_some_and(is_incall_bundle) {
+            return Err(self.trigger_call_guard(g, actor_task, false));
         }
-        if let Some((tree, overlays_only, sb_front)) = self.acquire_banner_tree(g, probe).await {
-            let banners = detect_top_banner_rects(&tree, overlays_only, sb_front);
-            if points.iter().any(|&(x, y)| point_hits_banner(&banners, x, y).is_some()) {
-                return Err(banner_dismiss_still_covered_text());
+        if let Some(before) = fg_before {
+            match fg_after {
+                Some(after) if after.eq_ignore_ascii_case(&before) => {}
+                Some(_) => {
+                    return Err(Response::error(banner_dismiss_app_changed_text())
+                        .with_failure(Delivery::NotSent, FailureStage::Preflight));
+                }
+                None => {
+                    return Err(Response::error(banner_dismiss_fg_unreadable_text())
+                        .with_failure(Delivery::NotSent, FailureStage::Preflight));
+                }
             }
+        }
+        let Some((tree, overlays_only, sb_front)) = self.acquire_banner_tree(g, probe).await else {
+            return Err(Response::error(banner_dismiss_recheck_unreadable_text())
+                .with_failure(Delivery::NotSent, FailureStage::Preflight));
+        };
+        if self.cfg.call_guard && detect_incoming_call_banner(&tree) {
+            return Err(self.trigger_call_guard(g, actor_task, true));
+        }
+        let banners = detect_top_banner_rects(&tree, overlays_only, sb_front);
+        if points.iter().any(|&(x, y)| point_hits_banner(&banners, x, y).is_some()) {
+            return Err(Response::error(banner_dismiss_still_covered_text())
+                .with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
         Ok(())
     }
 
     /// Lightweight read-only authentication probe for `Request::WaitAuth`.
-    /// NEVER calls `ensure_unlocked` and NEVER reads or echoes an unapproved protected app's tree/bundle ID.
+    /// NEVER calls `ensure_unlocked`, NEVER reads or echoes an unapproved protected app's tree/bundle ID, and fails
+    /// closed (`lock_known = false` / `screen_readable = false`) on read errors, incomplete trees, unknown foreground
+    /// under `privacy_active`, or `Route::Hid | Route::Unavailable`.
     async fn probe_auth_state(
         &self,
         g: &mut Inner,
@@ -807,11 +889,6 @@ impl Daemon {
         approved_task: Option<&Task>,
         expect_text: Option<&str>,
     ) -> AuthProbe {
-        let locked = match self.route(g) {
-            Route::Wda { client: w, .. } => w.locked().await.unwrap_or(false),
-            Route::Native => self.native_locked(g).await.unwrap_or(false),
-            Route::Hid | Route::Unavailable => false,
-        };
         let fg = self.foreground_app_now(g).await.unwrap_or_default();
         let in_unapproved_protected = privacy_active
             && !fg.is_empty()
@@ -821,34 +898,12 @@ impl Daemon {
                 .match_bundle(&fg)
                 .is_some_and(|m| !approved_task.is_some_and(|t| t.is_protected_approved(&m.bundle_id)));
 
-        if locked {
-            return AuthProbe {
-                locked: true,
-                in_auth: false,
-                in_unapproved_protected,
-                fg_bundle: if in_unapproved_protected { String::new() } else { fg.clone() },
-                secret_field: false,
-                loading: false,
-                expect_matched: false,
-                fingerprint: AuthFingerprint { foreground: "locked".into(), elements: Vec::new() },
-            };
-        }
-        if is_core_auth_bundle(&fg) {
-            return AuthProbe {
-                locked: false,
-                in_auth: true,
-                in_unapproved_protected: false,
-                fg_bundle: fg.clone(),
-                secret_field: false,
-                loading: false,
-                expect_matched: false,
-                fingerprint: AuthFingerprint { foreground: fg.to_ascii_lowercase(), elements: Vec::new() },
-            };
-        }
-        // 1A isolation: never read an unapproved protected app's element tree, never match `expect_text`, and never
-        // echo its bundle ID.
+        // 1A isolation: never read an unapproved protected app's element tree (even indirectly via WDA `cover_tree`),
+        // never match `expect_text`, and never echo its bundle ID.
         if in_unapproved_protected {
             return AuthProbe {
+                lock_known: false,
+                screen_readable: false,
                 locked: false,
                 in_auth: false,
                 in_unapproved_protected: true,
@@ -859,7 +914,78 @@ impl Daemon {
                 fingerprint: AuthFingerprint { foreground: "protected".into(), elements: Vec::new() },
             };
         }
+        if is_core_auth_bundle(&fg) {
+            return AuthProbe {
+                lock_known: false,
+                screen_readable: false,
+                locked: false,
+                in_auth: true,
+                in_unapproved_protected: false,
+                fg_bundle: fg.clone(),
+                secret_field: false,
+                loading: false,
+                expect_matched: false,
+                fingerprint: AuthFingerprint { foreground: fg.to_ascii_lowercase(), elements: Vec::new() },
+            };
+        }
+        // Must-Fix #2: when privacy guard is active and foreground app could not be identified (`fg == ""`), fail
+        // closed without reading any UI tree or matching `expect_text` (only check raw lock status without `/source`).
+        if privacy_active && fg.is_empty() {
+            let (lock_known, locked) = match self.route(g) {
+                Route::Wda { client: w, .. } => match w.wda_reports_locked().await {
+                    Ok(l) => (true, l),
+                    Err(_) => (false, false),
+                },
+                Route::Native => match self.native_locked(g).await {
+                    Ok(l) => (true, l),
+                    Err(_) => (false, false),
+                },
+                Route::Hid | Route::Unavailable => (false, false),
+            };
+            return AuthProbe {
+                lock_known,
+                screen_readable: false,
+                locked,
+                in_auth: false,
+                in_unapproved_protected: false,
+                fg_bundle: String::new(),
+                secret_field: false,
+                loading: false,
+                expect_matched: false,
+                fingerprint: AuthFingerprint {
+                    foreground: if locked { "locked".into() } else { String::new() },
+                    elements: Vec::new(),
+                },
+            };
+        }
 
+        let (lock_known, locked) = match self.route(g) {
+            Route::Wda { client: w, .. } => match w.check_lock(None, false).await {
+                Ok(c) => (!c.uncertain, c.locked),
+                Err(_) => (false, false),
+            },
+            Route::Native => match self.native_locked(g).await {
+                Ok(l) => (true, l),
+                Err(_) => (false, false),
+            },
+            Route::Hid | Route::Unavailable => (false, false),
+        };
+        if locked {
+            return AuthProbe {
+                lock_known: true,
+                screen_readable: false,
+                locked: true,
+                in_auth: false,
+                in_unapproved_protected: false,
+                fg_bundle: fg,
+                secret_field: false,
+                loading: false,
+                expect_matched: false,
+                fingerprint: AuthFingerprint { foreground: "locked".into(), elements: Vec::new() },
+            };
+        }
+
+        let mut screen_readable = false;
         let mut in_auth = false;
         let mut secret_field = false;
         let mut loading = false;
@@ -877,16 +1003,20 @@ impl Daemon {
                             .any(|e| classify_ax_secret_input(e).is_some());
                     }
                     if let Ok(raw_tree) = Box::pin(self.snapshot_tree(g, &screen)).await {
+                        let complete = !raw_tree.incomplete;
                         let view = if privacy_active { raw_tree.redacted_for_output() } else { raw_tree };
                         in_auth = is_system_auth_overlay(&view, false);
                         loading = view.loading;
-                        if let Some(exp) = expect_text
-                            && !in_auth
-                        {
-                            let sel = ictl_ui::Selector::text(exp);
-                            expect_matched = !view.find_shown_matching(sel).is_empty();
+                        if complete {
+                            screen_readable = true;
+                            if let Some(exp) = expect_text
+                                && !in_auth
+                            {
+                                let sel = ictl_ui::Selector::text(exp);
+                                expect_matched = !view.find_shown_matching(sel).is_empty();
+                            }
+                            fingerprint = tree_fingerprint(&fg, &view);
                         }
-                        fingerprint = tree_fingerprint(&fg, &view);
                     }
                 }
             }
@@ -909,22 +1039,28 @@ impl Daemon {
                     }
                 }
                 if let Ok(raw_tree) = w.tree().await {
+                    let complete = !raw_tree.incomplete;
                     let view = if privacy_active { raw_tree.redacted_for_output() } else { raw_tree };
                     in_auth = is_system_auth_overlay(&view, false);
                     loading = view.loading;
-                    if let Some(exp) = expect_text
-                        && !in_auth
-                    {
-                        let sel = ictl_ui::Selector::text(exp);
-                        expect_matched = !view.find_shown_matching(sel).is_empty();
+                    if complete {
+                        screen_readable = true;
+                        if let Some(exp) = expect_text
+                            && !in_auth
+                        {
+                            let sel = ictl_ui::Selector::text(exp);
+                            expect_matched = !view.find_shown_matching(sel).is_empty();
+                        }
+                        fingerprint = tree_fingerprint(&fg, &view);
                     }
-                    fingerprint = tree_fingerprint(&fg, &view);
                 }
             }
             Route::Hid | Route::Unavailable => {}
         }
 
         AuthProbe {
+            lock_known,
+            screen_readable,
             locked: false,
             in_auth,
             in_unapproved_protected: false,
@@ -961,8 +1097,9 @@ impl Daemon {
         let approved_task = admission.actor().map(std::sync::Arc::as_ref);
         let deadline = Instant::now() + timeout;
 
-        // Phase 1: short lock acquisition for validation, releasing idle HID, initial probe, and Event::AuthRequired.
-        let (baseline_fp, mut saw_auth, immediate_done) = {
+        // Phase 1: short lock acquisition for validation, task-state check, releasing idle HID, initial probe, and
+        // `Event::AuthRequired`.
+        let (mut baseline_fp, mut saw_auth, mut saw_held) = {
             let t_lock = Instant::now();
             let mut g = match crate::core::acquire_inner(&self.inner, &mut ctx.gone).await {
                 Ok(g) => g,
@@ -973,49 +1110,81 @@ impl Daemon {
             if let Err(r) = self.preflight_wait_auth_lock(&g, req, queued_at, received_gen, ctx, true) {
                 return r;
             }
-            // Release idle native HID media stream when no viewer watches so iOS shows the software keyboard / Face ID.
-            if matches!(self.route(&mut g), Route::Native)
-                && g.session.screen_viewers == 0
-                && g.session.tunnel.as_ref().is_some_and(ictl_device::Tunnel::hid_open)
-            {
-                close_hid(&mut g).await;
+            // Must-Fix #3a: inspect owning task state before closing HID, probing, or sending `Event::AuthRequired`.
+            let phase1_held = if let Some(t) = approved_task {
+                match t.wait_state() {
+                    TaskWaitState::Ended => {
+                        return ictl_tasks::ended_refusal().with_failure(Delivery::NotSent, FailureStage::Preflight);
+                    }
+                    TaskWaitState::Said => {
+                        if let Some(r) = t.said_refusal(&mut ctx.gone) {
+                            return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+                        }
+                        false
+                    }
+                    TaskWaitState::Held => true,
+                    TaskWaitState::Running => false,
+                }
+            } else {
+                false
+            };
+            if phase1_held {
+                (None, false, true)
+            } else {
+                // Release idle native HID media stream when no viewer watches so iOS shows the software keyboard /
+                // Face ID.
+                let is_native = matches!(self.route(&mut g), Route::Native);
+                #[cfg(test)]
+                let hid_open = g.session.tunnel.as_ref().is_some_and(ictl_device::Tunnel::hid_open)
+                    || self.test_wait_auth_hid_open.load(std::sync::atomic::Ordering::Acquire);
+                #[cfg(not(test))]
+                let hid_open = g.session.tunnel.as_ref().is_some_and(ictl_device::Tunnel::hid_open);
+                if should_release_hid_for_wait_auth(is_native, g.session.screen_viewers, hid_open) {
+                    close_hid(&mut g).await;
+                    #[cfg(test)]
+                    {
+                        self.test_wait_auth_hid_open.store(false, std::sync::atomic::Ordering::Release);
+                        self.test_wait_auth_hid_closes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let t_obs = Instant::now();
+                let init = self.probe_auth_state(&mut g, privacy_active, approved_task, expect_text).await;
+                timing.observe = timing.observe.saturating_add(t_obs.elapsed());
+
+                if expect_text.is_some()
+                    && init.lock_known
+                    && init.screen_readable
+                    && !init.locked
+                    && !init.in_auth
+                    && !init.in_unapproved_protected
+                    && init.expect_matched
+                {
+                    let resp = self.finish_wait_auth(
+                        &mut g,
+                        received_gen,
+                        approved_task,
+                        &init.fg_bundle,
+                        privacy_active,
+                        Duration::ZERO,
+                    );
+                    return resp;
+                }
+
+                let title = approved_task
+                    .map(|t| t.title().to_owned())
+                    .unwrap_or_else(|| ictl_l10n::tr!("独立操作", "Standalone action").into());
+                let clean_reason = ictl_ui::redact::redact_diagnostics(reason).0;
+                self.notify(&mut g, Event::AuthRequired { title, reason: clean_reason });
+
+                let saw = init.in_auth || init.secret_field || init.locked || init.in_unapproved_protected;
+                let base = init.screen_readable.then_some(init.fingerprint);
+                (base, saw, false)
             }
-            let t_obs = Instant::now();
-            let init = self.probe_auth_state(&mut g, privacy_active, approved_task, expect_text).await;
-            timing.observe = timing.observe.saturating_add(t_obs.elapsed());
-
-            if expect_text.is_some()
-                && init.expect_matched
-                && !init.locked
-                && !init.in_auth
-                && !init.in_unapproved_protected
-            {
-                let resp = self.finish_wait_auth(
-                    &mut g,
-                    received_gen,
-                    approved_task,
-                    &init.fg_bundle,
-                    privacy_active,
-                    Duration::ZERO,
-                );
-                return resp;
-            }
-
-            let title = approved_task
-                .map(|t| t.title().to_owned())
-                .unwrap_or_else(|| ictl_l10n::tr!("独立操作", "Standalone action").into());
-            let clean_reason = ictl_ui::redact::redact_diagnostics(reason).0;
-            self.notify(&mut g, Event::AuthRequired { title, reason: clean_reason });
-
-            let saw = init.in_auth || init.secret_field || init.locked || init.in_unapproved_protected;
-            (init.fingerprint, saw, false)
         };
-        let _ = immediate_done;
 
         // Phase 2: off-lock polling loop (never holds `self.inner` or a `gate::Pass` while sleeping).
         let started = Instant::now();
         let mut consecutive_clear: u8 = 0;
-        let mut saw_held = false;
 
         loop {
             // Prepare task change waiter BEFORE checking `wait_state()` so no stop/say/handback notification is lost.
@@ -1126,6 +1295,11 @@ impl Daemon {
                 consecutive_clear = 0;
                 continue;
             }
+            // Must-Fix #1 & #2: fail closed whenever lock status or complete UI tree could not be verified.
+            if !probe.lock_known || !probe.screen_readable {
+                consecutive_clear = 0;
+                continue;
+            }
 
             if expect_text.is_some() {
                 if probe.expect_matched {
@@ -1151,7 +1325,14 @@ impl Daemon {
                 consecutive_clear = 0;
                 continue;
             }
-            let changed = probe.fingerprint != baseline_fp;
+            let changed = match baseline_fp.as_ref() {
+                Some(base) => probe.fingerprint != *base,
+                None => {
+                    // First readable post-start snapshot becomes the baseline instead of falsely counting as changed.
+                    baseline_fp = Some(probe.fingerprint);
+                    false
+                }
+            };
             if saw_auth || saw_held || changed {
                 consecutive_clear = consecutive_clear.saturating_add(1);
                 if consecutive_clear >= 2 {
@@ -1240,16 +1421,15 @@ mod tests {
         assert!(!is_incall_bundle("com.apple.Preferences"));
         assert!(is_core_auth_bundle("com.apple.CoreAuthUI"));
 
-        // Paired Chinese Accept + Decline buttons in top 30% -> true.
+        // Paired Chinese Accept + Decline buttons in top 30% -> true (including when SpringBoard is frontmost).
         let zh_call = parse_tree(
-            r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="390" height="844">
+            r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" bundleId="com.apple.springboard" x="0" y="0" width="390" height="844">
                 <XCUIElementTypeButton type="XCUIElementTypeButton" label="拒绝" x="260" y="64" width="44" height="44"/>
                 <XCUIElementTypeButton type="XCUIElementTypeButton" label="接听" x="320" y="64" width="44" height="44"/>
             </XCUIElementTypeApplication>"#,
             PORTRAIT,
         );
-        assert!(detect_incoming_call_banner(&zh_call, false));
-        assert!(!detect_incoming_call_banner(&zh_call, true), "SpringBoard home screen must not trigger Condition B");
+        assert!(detect_incoming_call_banner(&zh_call), "SpringBoard top incoming-call banner must be detected");
 
         // Paired English Accept + Decline -> true.
         let en_call = parse_tree(
@@ -1259,7 +1439,42 @@ mod tests {
             </XCUIElementTypeApplication>"#,
             PORTRAIT,
         );
-        assert!(detect_incoming_call_banner(&en_call, false));
+        assert!(detect_incoming_call_banner(&en_call));
+
+        // Home screen icons, Spotlight scrollable lists, and system Alerts MUST NOT trigger Condition B.
+        let home_icons = parse_tree(
+            r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" bundleId="com.apple.springboard" x="0" y="0" width="390" height="844">
+                <XCUIElementTypeIcon type="XCUIElementTypeIcon" label="Accept" x="40" y="80" width="60" height="60"/>
+                <XCUIElementTypeIcon type="XCUIElementTypeIcon" label="Decline" x="120" y="80" width="60" height="60"/>
+            </XCUIElementTypeApplication>"#,
+            PORTRAIT,
+        );
+        assert!(!detect_incoming_call_banner(&home_icons), "Home icons must not trigger Condition B");
+
+        let spotlight_list = parse_tree(
+            r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" bundleId="com.apple.springboard" x="0" y="0" width="390" height="844">
+                <XCUIElementTypeTable type="XCUIElementTypeTable" x="0" y="60" width="390" height="600">
+                    <XCUIElementTypeButton type="XCUIElementTypeButton" label="接听" x="20" y="80" width="120" height="44"/>
+                    <XCUIElementTypeButton type="XCUIElementTypeButton" label="拒绝" x="160" y="80" width="120" height="44"/>
+                </XCUIElementTypeTable>
+            </XCUIElementTypeApplication>"#,
+            PORTRAIT,
+        );
+        assert!(
+            !detect_incoming_call_banner(&spotlight_list),
+            "scrollable Spotlight rows must not trigger Condition B"
+        );
+
+        let top_alert = parse_tree(
+            r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="390" height="844">
+                <XCUIElementTypeAlert type="XCUIElementTypeAlert" label="Terms" x="40" y="50" width="310" height="160">
+                    <XCUIElementTypeButton type="XCUIElementTypeButton" label="Decline" x="50" y="150" width="130" height="44"/>
+                    <XCUIElementTypeButton type="XCUIElementTypeButton" label="Accept" x="200" y="150" width="130" height="44"/>
+                </XCUIElementTypeAlert>
+            </XCUIElementTypeApplication>"#,
+            PORTRAIT,
+        );
+        assert!(!detect_incoming_call_banner(&top_alert), "system Alert buttons must not trigger Condition B");
 
         // Single word alone MUST NOT trigger (prevents false positives on ordinary screens).
         let single_accept = parse_tree(
@@ -1268,7 +1483,7 @@ mod tests {
             </XCUIElementTypeApplication>"#,
             PORTRAIT,
         );
-        assert!(!detect_incoming_call_banner(&single_accept, false));
+        assert!(!detect_incoming_call_banner(&single_accept));
 
         // Paired Accept + Decline in the lower half of the screen (e.g. a terms dialog) MUST NOT trigger.
         let lower_pair = parse_tree(
@@ -1278,7 +1493,7 @@ mod tests {
             </XCUIElementTypeApplication>"#,
             PORTRAIT,
         );
-        assert!(!detect_incoming_call_banner(&lower_pair, false));
+        assert!(!detect_incoming_call_banner(&lower_pair));
 
         // Request scope: Touch(Up) and non-actions are exempt from call_guard.
         assert!(req_subject_to_call_guard(&Request::Tap { x: 10.0, y: 10.0, count: 1 }));
@@ -1376,5 +1591,36 @@ mod tests {
             PORTRAIT,
         );
         assert!(is_system_auth_overlay(&face_id_sheet, false));
+    }
+
+    #[test]
+    fn wait_auth_hid_release_matrix_and_lock_tree_detection() {
+        // All 8 combinations of (is_native, screen_viewers, hid_open).
+        assert!(should_release_hid_for_wait_auth(true, 0, true));
+        assert!(!should_release_hid_for_wait_auth(true, 1, true));
+        assert!(!should_release_hid_for_wait_auth(true, 2, true));
+        assert!(!should_release_hid_for_wait_auth(true, 0, false));
+        assert!(!should_release_hid_for_wait_auth(true, 1, false));
+        assert!(!should_release_hid_for_wait_auth(false, 0, true));
+        assert!(!should_release_hid_for_wait_auth(false, 1, true));
+        assert!(!should_release_hid_for_wait_auth(false, 0, false));
+        assert!(!should_release_hid_for_wait_auth(false, 1, false));
+
+        let locked = parse_tree(
+            r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" bundleId="com.apple.springboard" x="0" y="0" width="390" height="844">
+                <XCUIElementTypeOther type="XCUIElementTypeOther" name="proud-lock" x="175" y="40" width="40" height="40"/>
+                <XCUIElementTypeOther type="XCUIElementTypeOther" name="NotificationShortLookView" label="Mail" x="16" y="100" width="358" height="84"/>
+            </XCUIElementTypeApplication>"#,
+            PORTRAIT,
+        );
+        assert!(tree_looks_locked(&locked));
+
+        let unlocked_home = parse_tree(
+            r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" bundleId="com.apple.springboard" x="0" y="0" width="390" height="844">
+                <XCUIElementTypeOther type="XCUIElementTypeOther" name="NotificationShortLookView" label="Mail" x="16" y="54" width="358" height="84"/>
+            </XCUIElementTypeApplication>"#,
+            PORTRAIT,
+        );
+        assert!(!tree_looks_locked(&unlocked_home));
     }
 }

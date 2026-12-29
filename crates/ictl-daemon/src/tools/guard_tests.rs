@@ -29,6 +29,12 @@ struct Screen {
     page_after_actions: Option<String>,
     /// When set, the next `POST .../actions` switches `front` to this bundle ID (simulates app switch on dismiss).
     front_after_actions: Option<String>,
+    /// Fault-injection toggles for fail-closed guard testing (`1E` Round-2).
+    fail_source: bool,
+    fail_locked: bool,
+    fail_active_app: bool,
+    fail_active_app_after_actions: bool,
+    source_calls: usize,
     /// Optional artificial delay for `GET /source` (observe stage testing).
     source_delay: Duration,
     /// Optional artificial delay for `POST .../actions` (tap dispatch stage testing).
@@ -60,6 +66,10 @@ fn answer(screen: &std::sync::Mutex<Screen>, png: &str, method: &str, path: &str
             if let Some(next_front) = s.front_after_actions.take() {
                 s.front = next_front;
             }
+            if s.fail_active_app_after_actions {
+                s.fail_active_app_after_actions = false;
+                s.fail_active_app = true;
+            }
         }
     }
     let value = if path == "/status" {
@@ -67,6 +77,9 @@ fn answer(screen: &std::sync::Mutex<Screen>, png: &str, method: &str, path: &str
     } else if path == "/session" {
         json!({"sessionId": "s"})
     } else if ends("/wda/locked") {
+        if s.fail_locked {
+            return (500, json!({"value": {"error": "unknown error", "message": "locked check failed"}}));
+        }
         json!(s.locked)
     } else if ends("/wda/screen") {
         json!({"screenSize": {"width": 430, "height": 932}})
@@ -75,8 +88,15 @@ fn answer(screen: &std::sync::Mutex<Screen>, png: &str, method: &str, path: &str
     } else if ends("/screenshot") {
         json!(png)
     } else if path.starts_with("/source") {
+        s.source_calls += 1;
+        if s.fail_source {
+            return (500, json!({"value": {"error": "unknown error", "message": "source failed"}}));
+        }
         json!(s.page.as_deref().unwrap_or(PAGE))
     } else if ends("/wda/activeAppInfo") {
+        if s.fail_active_app {
+            return (500, json!({"value": {"error": "unknown error", "message": "activeAppInfo failed"}}));
+        }
         match s.leaving {
             Some(0) => {
                 s.leaving = None;
@@ -117,6 +137,11 @@ async fn phone_with_cfg(name: &str, f: impl FnOnce(&mut crate::config::Config)) 
         acted: Vec::new(),
         page_after_actions: None,
         front_after_actions: None,
+        fail_source: false,
+        fail_locked: false,
+        fail_active_app: false,
+        fail_active_app_after_actions: false,
+        source_calls: 0,
         source_delay: Duration::ZERO,
         actions_delay: Duration::ZERO,
     }));
@@ -1440,4 +1465,603 @@ async fn wait_auth_expect_text_takeover_say_stop_cancel_privacy_and_timeout() {
     stopper.await.unwrap();
     assert!(t_st.elapsed() < Duration::from_secs(1));
     assert!(matches!(&r_stop, Response::Error { .. }), "{r_stop:?}");
+}
+
+#[tokio::test]
+async fn wait_auth_fails_closed_on_errors_unknown_fg_disconnected_phase1_states_and_releases_native_hid() {
+    use std::sync::atomic::Ordering;
+
+    const LOGIN_PAGE: &str = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="App" x="0" y="0" width="430" height="932"><XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Please sign in" x="20" y="200" width="200" height="40"/></XCUIElementTypeApplication>"#;
+    const DONE_PAGE: &str = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="App" x="0" y="0" width="430" height="932"><XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Welcome Home" x="20" y="200" width="200" height="40"/></XCUIElementTypeApplication>"#;
+    const INCOMPLETE_DONE_PAGE: &str = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="App" x="0" y="0" width="430" height="932"><XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Welcome Home" x="20" y="200" width="200" height="40"/><broken"#;
+
+    let p = phone("wait-auth-fail-closed").await;
+    let free = ictl_tasks::TaskPermit::test_free();
+    let req_no_exp = Request::WaitAuth { reason: "Face ID".into(), timeout_ms: 10_000, expect_text: None };
+    let req_exp =
+        Request::WaitAuth { reason: "Face ID".into(), timeout_ms: 10_000, expect_text: Some("Welcome Home".into()) };
+    let mut ctx = CallCtx::default();
+    let mut timing = ictl_tasks::StepTimingDelta::default();
+
+    // 1. Must-Fix #1a: consecutive `/source` failures MUST NOT trigger false completion (even when baseline existed
+    //    or after `CoreAuthUI` set `saw_auth`).
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.front = SETTINGS.into();
+        s.page = Some(LOGIN_PAGE.into());
+        s.fail_source = true;
+    }
+    let sg_before = p.d.inner.lock().await.screen_gen;
+    let r_src_err =
+        p.d.run_wait_auth(
+            &req_no_exp,
+            "Face ID",
+            Duration::from_millis(120),
+            Duration::from_millis(25),
+            None,
+            Instant::now(),
+            p.d.gate.generation(),
+            &mut ctx,
+            &free,
+            false,
+            &mut timing,
+        )
+        .await;
+    assert!(matches!(&r_src_err, Response::Error { .. }), "source errors must time out, not complete: {r_src_err:?}");
+    assert_eq!(p.d.inner.lock().await.screen_gen, sg_before, "timeout must not bump screen_gen");
+
+    // 2. Must-Fix #1b: `/wda/locked` failure (`lock_known = false`) MUST NOT complete `expect_text` even if page matches.
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.fail_source = false;
+        s.fail_locked = true;
+        s.page = Some(DONE_PAGE.into());
+    }
+    let r_lock_err =
+        p.d.run_wait_auth(
+            &req_exp,
+            "Face ID",
+            Duration::from_millis(120),
+            Duration::from_millis(25),
+            Some("Welcome Home"),
+            Instant::now(),
+            p.d.gate.generation(),
+            &mut ctx,
+            &free,
+            false,
+            &mut timing,
+        )
+        .await;
+    assert!(matches!(&r_lock_err, Response::Error { .. }), "unknown lock state must not complete: {r_lock_err:?}");
+
+    // 3. Must-Fix #1c: incomplete/truncated tree containing `expect_text` (`screen_readable = false`) MUST NOT complete.
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.fail_locked = false;
+        s.page = Some(INCOMPLETE_DONE_PAGE.into());
+    }
+    let r_incomp =
+        p.d.run_wait_auth(
+            &req_exp,
+            "Face ID",
+            Duration::from_millis(120),
+            Duration::from_millis(25),
+            Some("Welcome Home"),
+            Instant::now(),
+            p.d.gate.generation(),
+            &mut ctx,
+            &free,
+            false,
+            &mut timing,
+        )
+        .await;
+    assert!(matches!(&r_incomp, Response::Error { .. }), "incomplete tree must not complete WaitAuth: {r_incomp:?}");
+
+    // 4. Must-Fix #1d: Phase 1 read failure followed by Phase 2 restoring a static login screen must record the first
+    //    readable screen as baseline instead of misclassifying it as `changed = true`.
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.page = Some(LOGIN_PAGE.into());
+        s.fail_source = true;
+    }
+    let sc_restore = Arc::clone(&p.screen);
+    let restorer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        sc_restore.lock().unwrap().fail_source = false;
+    });
+    let r_base =
+        p.d.run_wait_auth(
+            &req_no_exp,
+            "Face ID",
+            Duration::from_millis(140),
+            Duration::from_millis(25),
+            None,
+            Instant::now(),
+            p.d.gate.generation(),
+            &mut ctx,
+            &free,
+            false,
+            &mut timing,
+        )
+        .await;
+    restorer.await.unwrap();
+    assert!(
+        matches!(&r_base, Response::Error { .. }),
+        "first readable frame after Phase 1 failure must anchor baseline, not complete: {r_base:?}"
+    );
+
+    // 5. Must-Fix #2: `privacy_active == true` with `foreground_app_now` failing (`fg == ""`) MUST fail closed
+    //    without reading `/source` and without matching `expect_text`.
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.fail_source = false;
+        s.fail_locked = false;
+        s.fail_active_app = true;
+        s.page = Some(DONE_PAGE.into());
+        s.source_calls = 0;
+    }
+    let r_unknown_fg =
+        p.d.run_wait_auth(
+            &req_exp,
+            "Unlock vault",
+            Duration::from_millis(120),
+            Duration::from_millis(25),
+            Some("Welcome Home"),
+            Instant::now(),
+            p.d.gate.generation(),
+            &mut ctx,
+            &free,
+            false,
+            &mut timing,
+        )
+        .await;
+    assert!(
+        matches!(&r_unknown_fg, Response::Error { .. }),
+        "unknown foreground under privacy_active must fail closed: {r_unknown_fg:?}"
+    );
+    assert_eq!(p.screen.lock().unwrap().source_calls, 0, "privacy_active + unknown foreground must NEVER read /source");
+
+    // 6. Must-Fix #3a: Phase 1 task-state checks (`Held`, `Said`, `Ended`).
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.fail_active_app = false;
+        s.front = SETTINGS.into();
+        s.page = Some(DONE_PAGE.into());
+        s.source_calls = 0;
+    }
+    let (task, token) = p.d.tasks.open("Phase1 Guard", "claude", Some(UDID), vec![], None).unwrap();
+    let actor = ictl_tasks::TaskPermit::test_actor(task.clone());
+    let mut tctx = CallCtx { task: Some(token.clone()), ..Default::default() };
+
+    // 6a. Task already `Held` (`Takeover`): skips Phase 1 immediate `expect_text` completion and waits for handback.
+    task_ctrl(&p.d.tasks, task.id(), "takeover", None, false, None).await;
+    let d_hb = Arc::clone(&p.d);
+    let tid_hb = task.id().to_owned();
+    let handbacker = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        task_ctrl(&d_hb.tasks, &tid_hb, "handback", None, false, None).await;
+    });
+    let t_held = Instant::now();
+    let r_held =
+        p.d.run_wait_auth(
+            &req_exp,
+            "Enter password",
+            Duration::from_secs(2),
+            Duration::from_millis(25),
+            Some("Welcome Home"),
+            Instant::now(),
+            p.d.gate.generation(),
+            &mut tctx,
+            &actor,
+            false,
+            &mut timing,
+        )
+        .await;
+    handbacker.await.unwrap();
+    assert!(matches!(&r_held, Response::Text { .. }), "Held WaitAuth should complete after handback: {r_held:?}");
+    assert!(
+        t_held.elapsed() >= Duration::from_millis(50),
+        "Held task must NOT complete immediately in Phase 1 before handback (elapsed {:?})",
+        t_held.elapsed()
+    );
+
+    // 6b. Task already `Said`: returns user message immediately in Phase 1 with 0 `/source` reads.
+    p.screen.lock().unwrap().source_calls = 0;
+    task_ctrl(&p.d.tasks, task.id(), "say", None, false, Some("stop login")).await;
+    let r_p1_said =
+        p.d.run_wait_auth(
+            &req_exp,
+            "Enter password",
+            Duration::from_secs(2),
+            Duration::from_millis(25),
+            Some("Welcome Home"),
+            Instant::now(),
+            p.d.gate.generation(),
+            &mut tctx,
+            &actor,
+            false,
+            &mut timing,
+        )
+        .await;
+    assert!(
+        matches!(&r_p1_said, Response::Error { message, .. } if message.contains("stop login")),
+        "Phase 1 Said must immediately return user message: {r_p1_said:?}"
+    );
+    assert_eq!(p.screen.lock().unwrap().source_calls, 0, "Phase 1 Said must not probe screen");
+
+    // 6c. Task already `Ended`: returns ended refusal immediately in Phase 1 with 0 `/source` reads.
+    task.end(ictl_tasks::End::Cancelled, "stopped");
+    let r_p1_ended =
+        p.d.run_wait_auth(
+            &req_exp,
+            "Enter password",
+            Duration::from_secs(2),
+            Duration::from_millis(25),
+            Some("Welcome Home"),
+            Instant::now(),
+            p.d.gate.generation(),
+            &mut tctx,
+            &actor,
+            false,
+            &mut timing,
+        )
+        .await;
+    assert!(matches!(&r_p1_ended, Response::Error { .. }), "{r_p1_ended:?}");
+    assert_eq!(p.screen.lock().unwrap().source_calls, 0, "Phase 1 Ended must not probe screen");
+
+    // 7. Must-Fix #1e (`Route::Unavailable`) & Must-Fix #3b (disconnected device fails immediately).
+    let ud = crate::core::tests::test_daemon("wait-auth-unavailable-and-disconnected");
+    // 7a. Disconnected device (`g.conn.device().is_none()`): fails immediately (< 500 ms) without waiting for timeout.
+    let t_disc = Instant::now();
+    let r_disc = ud
+        .run_wait_auth(
+            &req_no_exp,
+            "Face ID",
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+            None,
+            Instant::now(),
+            ud.gate.generation(),
+            &mut CallCtx::default(),
+            &free,
+            false,
+            &mut timing,
+        )
+        .await;
+    assert!(t_disc.elapsed() < Duration::from_millis(500), "disconnected WaitAuth must fail immediately");
+    assert!(
+        matches!(&r_disc, Response::Error { failure: Some(f), .. } if f.delivery == Delivery::NotSent && f.stage == FailureStage::Preflight),
+        "disconnected WaitAuth must return NotSent/Preflight: {r_disc:?}"
+    );
+
+    // 7b. Connected iOS 26 device with no WDA (`Route::Unavailable`): must NOT falsely complete.
+    {
+        let mut g = ud.inner.lock().await;
+        let ep = ictl_device::Endpoint {
+            udid: "UNAVAIL-AUTH-TEST".into(),
+            device_id: 999_998,
+            link: ictl_device::Link::Usb,
+            network_address: None,
+        };
+        g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+        g.conn.info = Some(ictl_device::DeviceInfo {
+            udid: ep.udid.clone(),
+            name: "iPhone".into(),
+            product_type: "iPhone14,2".into(),
+            product_version: "26.4".into(),
+        });
+        g.conn.state = crate::machine::DeviceState::Ready;
+    }
+    let r_unavail = ud
+        .run_wait_auth(
+            &req_no_exp,
+            "Face ID",
+            Duration::from_millis(100),
+            Duration::from_millis(25),
+            None,
+            Instant::now(),
+            ud.gate.generation(),
+            &mut CallCtx::default(),
+            &free,
+            false,
+            &mut timing,
+        )
+        .await;
+    assert!(
+        matches!(&r_unavail, Response::Error { .. }),
+        "Route::Unavailable must not falsely complete: {r_unavail:?}"
+    );
+
+    // 8. M20 (kills `M20_daemon_wait_auth_no_close_hid`): Native-mode `run_wait_auth` Phase 1 releases open idle HID
+    //    when `screen_viewers == 0` (clearing `g.session.hid.used` and calling `close_hid`), keeps HID open when
+    //    `screen_viewers > 0`, and skips `close_hid` when the owning task is already `Ended`.
+    let nd = crate::core::tests::test_daemon("wait-auth-native-hid-release");
+    let (mut tunnel, _peer) = ictl_device::Tunnel::for_test_duplex();
+    let ax_srv = tunnel
+        .attach_test_ax(
+            Some(39),
+            || ictl_device::ax::TestAxFrontmost::Ok(ictl_ax::ObjectRef { pid: 50, id: 1, is_app: true }),
+            move |obj| match (obj.pid, obj.id) {
+                (50, 1) => Some(ictl_device::ax::TestAxNode {
+                    object: obj,
+                    label: "Settings".into(),
+                    identifier: String::new(),
+                    value: String::new(),
+                    xc_type: 2,
+                    frame: Some((0.0, 0.0, 430.0, 932.0)),
+                    children: Vec::new(),
+                }),
+                (39, 1) => Some(ictl_device::ax::TestAxNode {
+                    object: obj,
+                    label: "SpringBoard".into(),
+                    identifier: String::new(),
+                    value: String::new(),
+                    xc_type: 2,
+                    frame: Some((0.0, 0.0, 430.0, 932.0)),
+                    children: Vec::new(),
+                }),
+                _ => None,
+            },
+        )
+        .await;
+    {
+        let mut g = nd.inner.lock().await;
+        let ep = ictl_device::Endpoint {
+            udid: "NATIVE-AUTH-HID".into(),
+            device_id: 999_999,
+            link: ictl_device::Link::Usb,
+            network_address: None,
+        };
+        g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+        g.conn.info = Some(ictl_device::DeviceInfo {
+            udid: ep.udid.clone(),
+            name: "iPhone".into(),
+            product_type: "iPhone16,2".into(),
+            product_version: "27.3".into(),
+        });
+        g.conn.state = crate::machine::DeviceState::Ready;
+        g.dev.bundles.insert(50, SETTINGS.into());
+        g.session.tunnel = Some(tunnel);
+        g.session.screen_viewers = 1;
+        g.session.hid.used = Some(Instant::now());
+    }
+    nd.test_wait_auth_hid_open.store(true, Ordering::Release);
+    let r_v1 = nd
+        .run_wait_auth(
+            &req_no_exp,
+            "Face ID",
+            Duration::from_millis(60),
+            Duration::from_millis(25),
+            None,
+            Instant::now(),
+            nd.gate.generation(),
+            &mut CallCtx::default(),
+            &free,
+            false,
+            &mut timing,
+        )
+        .await;
+    assert!(matches!(&r_v1, Response::Error { .. }), "stub native WaitAuth must time out cleanly: {r_v1:?}");
+    assert_eq!(nd.test_wait_auth_hid_closes.load(Ordering::SeqCst), 0, "active viewer must prevent HID close");
+    assert!(nd.inner.lock().await.session.hid.used.is_some(), "active viewer must keep hid.used intact");
+
+    // Now drop viewers to 0 -> Phase 1 MUST call `close_hid` (clearing `g.session.hid.used` and bumping counter).
+    {
+        let mut g = nd.inner.lock().await;
+        g.session.screen_viewers = 0;
+        g.session.hid.used = Some(Instant::now());
+    }
+    nd.test_wait_auth_hid_open.store(true, Ordering::Release);
+    let r_v0 = nd
+        .run_wait_auth(
+            &req_no_exp,
+            "Face ID",
+            Duration::from_millis(60),
+            Duration::from_millis(25),
+            None,
+            Instant::now(),
+            nd.gate.generation(),
+            &mut CallCtx::default(),
+            &free,
+            false,
+            &mut timing,
+        )
+        .await;
+    assert!(matches!(&r_v0, Response::Error { .. }), "stub native WaitAuth must time out cleanly: {r_v0:?}");
+    assert_eq!(nd.test_wait_auth_hid_closes.load(Ordering::SeqCst), 1, "viewers==0 must release native HID");
+    assert!(
+        nd.inner.lock().await.session.hid.used.is_none(),
+        "close_hid must clear g.session.hid.used when viewers == 0"
+    );
+
+    // Phase 1 `Ended` task must NOT close HID even when `screen_viewers == 0`.
+    let (ended_task, ended_tok) =
+        nd.tasks.open("Ended Native", "claude", Some("NATIVE-AUTH-HID"), vec![], None).unwrap();
+    ended_task.end(ictl_tasks::End::Cancelled, "done");
+    {
+        let mut g = nd.inner.lock().await;
+        g.session.screen_viewers = 0;
+        g.session.hid.used = Some(Instant::now());
+    }
+    nd.test_wait_auth_hid_open.store(true, Ordering::Release);
+    let r_nd_end = nd
+        .run_wait_auth(
+            &req_no_exp,
+            "Face ID",
+            Duration::from_secs(2),
+            Duration::from_millis(25),
+            None,
+            Instant::now(),
+            nd.gate.generation(),
+            &mut CallCtx { task: Some(ended_tok), ..Default::default() },
+            &ictl_tasks::TaskPermit::test_actor(ended_task),
+            false,
+            &mut timing,
+        )
+        .await;
+    assert!(matches!(&r_nd_end, Response::Error { .. }), "{r_nd_end:?}");
+    assert_eq!(nd.test_wait_auth_hid_closes.load(Ordering::SeqCst), 1, "Ended task must not call close_hid");
+    assert!(nd.inner.lock().await.session.hid.used.is_some(), "Ended task must preserve hid.used");
+    ax_srv.abort();
+}
+
+#[tokio::test]
+async fn banner_guard_skips_lock_screen_rechecks_after_dismiss_and_call_guard_catches_springboard_banner() {
+    const SB_CALL_BANNER: &str = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" bundleId="com.apple.springboard" label="SpringBoard" x="0" y="0" width="430" height="932">
+        <XCUIElementTypeButton type="XCUIElementTypeButton" label="拒绝" x="260" y="64" width="44" height="44"/>
+        <XCUIElementTypeButton type="XCUIElementTypeButton" label="接听" x="320" y="64" width="44" height="44"/>
+    </XCUIElementTypeApplication>"#;
+    const LOCK_NOTIF_BANNER: &str = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" bundleId="com.apple.springboard" label="SpringBoard" x="0" y="0" width="430" height="932">
+        <XCUIElementTypeOther type="XCUIElementTypeOther" name="NotificationShortLookView" label="Messages: Hey" x="16" y="54" width="398" height="84"/>
+    </XCUIElementTypeApplication>"#;
+    const LOCK_CUE_BANNER: &str = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" bundleId="com.apple.springboard" label="SpringBoard" x="0" y="0" width="430" height="932">
+        <XCUIElementTypeOther type="XCUIElementTypeOther" name="proud-lock" x="195" y="20" width="40" height="40"/>
+        <XCUIElementTypeOther type="XCUIElementTypeOther" name="NotificationShortLookView" label="Messages: Hey" x="16" y="70" width="398" height="84"/>
+    </XCUIElementTypeApplication>"#;
+    const APP_BANNER: &str = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" bundleId="com.apple.Preferences" label="Settings" x="0" y="0" width="430" height="932">
+        <XCUIElementTypeOther type="XCUIElementTypeOther" name="NotificationShortLookView" label="SecretMsg: hello" x="16" y="54" width="398" height="84"/>
+        <XCUIElementTypeButton type="XCUIElementTypeButton" label="Back" x="20" y="76" width="80" height="44"/>
+    </XCUIElementTypeApplication>"#;
+    const APP_CLEAR: &str = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" bundleId="com.apple.Preferences" label="Settings" x="0" y="0" width="430" height="932">
+        <XCUIElementTypeButton type="XCUIElementTypeButton" label="Back" x="20" y="76" width="80" height="44"/>
+    </XCUIElementTypeApplication>"#;
+
+    // 1. Must-Fix #4 (E2E): incoming-call banner hovering on SpringBoard Home Screen is caught by `call_guard`.
+    let p_sb = phone("sb-call-banner").await;
+    {
+        let mut s = p_sb.screen.lock().unwrap();
+        s.front = SPRINGBOARD.into();
+        s.page = Some(SB_CALL_BANNER.into());
+    }
+    // Seed fresh element cache (simulating prior observation or Native overlay).
+    let list_r = p_sb
+        .ask(
+            Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: true },
+            CallCtx::default(),
+        )
+        .await;
+    assert!(matches!(list_r, Response::Text { .. }), "{list_r:?}");
+    p_sb.acted();
+    let tap = Request::Tap { x: 200.0, y: 500.0, count: 1 };
+    let r_sb_call = p_sb.ask(tap.clone(), CallCtx::default()).await;
+    assert!(matches!(&r_sb_call, Response::Error { .. }), "SpringBoard call banner must block tap: {r_sb_call:?}");
+    assert_eq!(r_sb_call.delivery(&tap), Delivery::NotSent);
+    assert_eq!(r_sb_call.failure_stage(), Some(FailureStage::Preflight));
+    assert!(!p_sb.acted().iter().any(|a| a == "actions"), "zero tap actions must be sent");
+
+    // 2. Must-Fix #5a: locked phone with lock-screen `NotificationShortLookView` MUST NOT be blocked in Block mode
+    //    or swiped in Dismiss mode by `check_banner_guard_coords`.
+    for mode in [crate::config::BannerGuardMode::Block, crate::config::BannerGuardMode::Dismiss] {
+        let p_lock = phone_with_cfg("banner-locked-skip", |cfg| cfg.banner_guard = mode).await;
+        {
+            let mut s = p_lock.screen.lock().unwrap();
+            s.front = SPRINGBOARD.into();
+            s.locked = true;
+            s.page = Some(LOCK_NOTIF_BANNER.into());
+        }
+        p_lock.acted();
+        let top_tap = Request::Tap { x: 100.0, y: 90.0, count: 1 };
+        let free = ictl_tasks::TaskPermit::test_free();
+        let mut g = p_lock.d.inner.lock().await;
+        g.cache.unlocked_at = None;
+        let mut probe =
+            crate::tools::env_guard::LockProbeCache { foreground_live: Some(SPRINGBOARD.into()), overlay: None };
+        let res = p_lock.d.check_banner_guard_coords(&mut g, &top_tap, &free, false, false, &mut probe).await;
+        assert_eq!(res, Ok(false), "locked phone must skip banner_guard ({mode:?}): {res:?}");
+        assert!(
+            !p_lock.acted().iter().any(|a| a == "actions"),
+            "locked phone must not receive any dismiss swipe ({mode:?})"
+        );
+
+        // Also when tree carries explicit `proud-lock` cue (even if `/wda/locked` claims unlocked).
+        {
+            let mut s = p_lock.screen.lock().unwrap();
+            s.locked = false;
+            s.page = Some(LOCK_CUE_BANNER.into());
+        }
+        probe.overlay = None;
+        g.cache.elements = None;
+        let res_cue = p_lock.d.check_banner_guard_coords(&mut g, &top_tap, &free, false, false, &mut probe).await;
+        assert_eq!(res_cue, Ok(false), "proud-lock cue must skip banner_guard ({mode:?}): {res_cue:?}");
+    }
+
+    // 3. Must-Fix #5b: `Dismiss` clears screenshot/swiped caches + updates `acted_at`, fails closed when
+    //    `fg_after == None`, and triggers `call_guard` if dismissing reveals `InCallService`.
+    let p_dis = phone_with_cfg("banner-dismiss-hardened", |cfg| {
+        cfg.banner_guard = crate::config::BannerGuardMode::Dismiss;
+    })
+    .await;
+    let top_tap = Request::Tap { x: 100.0, y: 90.0, count: 1 };
+
+    // 3a. `fg_after == None` (activeAppInfo fails after dismiss swipe) -> fail-closed NotSent/Preflight, only 1 swipe,
+    //     and screenshot/swiped caches cleared + `acted_at` updated.
+    {
+        let mut s = p_dis.screen.lock().unwrap();
+        s.front = SETTINGS.into();
+        s.page = Some(APP_BANNER.into());
+        s.page_after_actions = Some(APP_CLEAR.into());
+        s.fail_active_app_after_actions = true;
+        s.acted.clear();
+    }
+    let t_before_dismiss = Instant::now();
+    {
+        let raw_png = imaging::solid_png_for_test(4, 4, [40, 80, 120, 255]);
+        let (decoded, thumb) = imaging::decode_with_thumb(&raw_png).unwrap();
+        let mut g = p_dis.d.inner.lock().await;
+        g.cache.screenshot = Some(crate::core::CachedShot {
+            at: Instant::now(),
+            img: Arc::new(decoded),
+            thumb,
+            png_len: raw_png.len(),
+            via: "WDA",
+            foreground_bundle: Some(SETTINGS.into()),
+        });
+        g.cache.swiped_tree = Some(crate::core::Swiped::now(
+            ictl_ui::parse_tree(APP_BANNER, ScreenSize { width: 430.0, height: 932.0 }),
+            true,
+        ));
+        g.cache.acted_at = None;
+    }
+    let r_fg_err = p_dis.ask(top_tap.clone(), CallCtx::default()).await;
+    assert!(matches!(&r_fg_err, Response::Error { .. }), "unreadable fg_after must fail closed: {r_fg_err:?}");
+    assert_eq!(r_fg_err.delivery(&top_tap), Delivery::NotSent);
+    assert_eq!(r_fg_err.failure_stage(), Some(FailureStage::Preflight));
+    assert_eq!(
+        p_dis.screen.lock().unwrap().acted.iter().filter(|a| a.as_str() == "actions").count(),
+        1,
+        "only dismiss swipe should be sent; original tap must not fire"
+    );
+    {
+        let g = p_dis.d.inner.lock().await;
+        assert!(g.cache.screenshot.is_none(), "dismiss must clear cached screenshot");
+        assert!(g.cache.swiped_tree.is_none(), "dismiss must clear swiped_tree");
+        assert!(g.cache.swiped_snap.is_none(), "dismiss must clear swiped_snap");
+        assert!(g.cache.acted_at.is_some_and(|t| t >= t_before_dismiss), "dismiss must update acted_at");
+    }
+
+    // 3b. Dismiss reveals `InCallService` inside an AI task -> `call_guard` pauses task and blocks original tap!
+    {
+        let mut s = p_dis.screen.lock().unwrap();
+        s.fail_active_app = false;
+        s.front = SETTINGS.into();
+        s.page = Some(APP_BANNER.into());
+        s.page_after_actions = Some(APP_CLEAR.into());
+        s.front_after_actions = Some(crate::tools::env_guard::INCALL_SERVICE_BUNDLE.into());
+        s.acted.clear();
+    }
+    let (task, token) = p_dis.d.tasks.open("Dismiss Call Guard", "claude", Some(UDID), vec![], None).unwrap();
+    let r_incall = p_dis.ask(top_tap.clone(), CallCtx { task: Some(token), ..Default::default() }).await;
+    assert!(
+        matches!(&r_incall, Response::Error { message, .. } if message.contains("InCallService")),
+        "dismiss revealing InCallService must trigger call_guard: {r_incall:?}"
+    );
+    assert_eq!(r_incall.delivery(&top_tap), Delivery::NotSent);
+    assert_eq!(r_incall.failure_stage(), Some(FailureStage::Preflight));
+    assert_eq!(task.wait_state(), ictl_tasks::TaskWaitState::Held, "call_guard after dismiss must pause AI task");
+    assert_eq!(
+        p_dis.screen.lock().unwrap().acted.iter().filter(|a| a.as_str() == "actions").count(),
+        1,
+        "only dismiss swipe should be sent; original tap must not fire into InCallService"
+    );
+    task.end(ictl_tasks::End::Completed, "done");
 }

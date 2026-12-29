@@ -1121,11 +1121,11 @@ mod tests {
     #[test]
     fn a_mac_whose_usbmuxd_stops_listing_the_phone_is_told_of_the_daemons_own_discovery() {
         let mac = still_missing_hint(true);
-        assert!(mac.contains("ICTL_WIFI_DISCOVERY=self"), "{mac}");
+        assert!(mac.contains(&format!("{}=self", crate::protocol::env::WIFI_DISCOVERY)), "{mac}");
         assert!(mac.contains("iphone-control service restart"), "{mac}");
         // the setting it names turns it on
         assert!(crate::config::own_wifi_discovery(Some("self")));
-        assert!(!still_missing_hint(false).contains("ICTL_WIFI_DISCOVERY"));
+        assert!(!still_missing_hint(false).contains(crate::protocol::env::WIFI_DISCOVERY));
     }
 
     /// S1: slow non-controlled Wi-Fi endpoints are probed off-lock (allowing concurrent `Request::Status` and

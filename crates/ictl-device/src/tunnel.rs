@@ -493,61 +493,46 @@ impl Tunnel {
         }
     }
 
-    /// 在后台启动一个 App（DVT processcontrol，选项 `ActivateSuspended`），先结束已在运行的实例，返回进程号；
-    /// 并复接同一条 DVT `RemoteServerClient` 连接打开 `DeviceInfoClient` 读新进程的启动时间（`startDate`），省去
-    /// 第二次 DVT RSD 握手。
+    /// 在后台启动一个 App（CoreDevice appservice，平台选项 `__ActivateSuspended`），先结束已在运行的实例，返回进程号
+    /// 和新进程的启动时间（[`Self::process_starts`]）。锁屏时也能启动（前台启动会被 SpringBoard 拒绝：
+    /// `RequestDenied … Locked`）。
     ///
-    /// 不带启动参数。前台启动（CoreDevice appservice，或 processcontrol 不带 `ActivateSuspended`）
-    /// 锁屏时会被 SpringBoard 拒绝（`RequestDenied … Locked`），后台启动不会（iPhone16,2 / iOS 27.0.1 真机）。
-    /// 用来启动 WDA 时，runner 自己合成测试配置，不需要主机持有 XCTest 会话（见 `docs/dev/archive/wda-dependency-research.md`）。
-    /// `env` 是这个进程的环境变量（WDA 的 `USE_IP` 就靠它）。
+    /// 不能用 DVT processcontrol：它把 App 的 stdout、stderr 接到 DTServiceHub 建的具名管道上，主机断开几分钟后
+    /// DTServiceHub 退出，管道再没人读；WDA 里 XCTest 每一步都往 stderr 写日志，写满后主线程永远停在 `write()`，
+    /// WDA 就卡死了（回归用例 #103）。appservice 不给 stdio 时不接管道。
     ///
-    /// 60 秒时限只覆盖 DVT 建连与启动本身；启动成功后读启动时间在 60 秒之外独立限时 20 秒，失败或超时仅降级为
+    /// 用来启动 WDA 时，runner 自己合成测试配置，不需要主机持有 XCTest 会话（见
+    /// `docs/dev/archive/wda-dependency-research.md`）。`env` 是这个进程的环境变量（WDA 的 `USE_IP` 就靠它）。
+    ///
+    /// 60 秒时限只覆盖连接与启动本身，而且不重试：重试会把刚启动的又结束掉。启动时间另有时限，读不到仅降级为
     /// `(pid, None)`，绝不把已成功的启动报成失败。
     pub async fn launch_in_background_with_start(
         &mut self,
         bundle_id: &str,
         env: &[(&str, &str)],
     ) -> Result<(u64, Option<String>)> {
-        use idevice::dvt::{
-            device_info::DeviceInfoClient, errors::DvtError, process_control::ProcessControlClient,
-            remote_server::RemoteServerClient,
-        };
-        let (mut dvt, pid) = limit(
+        let pid = limit(
             ictl_l10n::text!("后台启动 App", "launch an app in the background"),
             Duration::from_secs(60),
             async {
-                let mut dvt: RemoteServerClient<Box<dyn idevice::ReadWrite>> =
-                    RemoteServerClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
-                let mut pc = ProcessControlClient::new(&mut dvt).await?;
-                let mut opts = plist::Dictionary::new();
-                opts.insert("StartSuspendedKey".into(), plist::Value::Boolean(false));
-                opts.insert("ActivateSuspended".into(), plist::Value::Boolean(true));
-                opts.insert("KillExisting".into(), plist::Value::Boolean(true));
-                let pid = match pc.launch_with_options(bundle_id, environment(env), Vec::new(), opts).await {
-                    Ok(pid) => pid,
-                    Err(IdeviceError::Dvt(DvtError::LaunchFailed(info))) => {
-                        return Err(DeviceError::LaunchRefused(format_launch_error(&info)));
+                let mut c = AppServiceClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
+                let r = c
+                    .launch_application(bundle_id, &[], true, false, Some(environment(env)), Some(background()), None)
+                    .await;
+                match r {
+                    Ok(resp) => {
+                        self.app_service = Some(kept::Held::new(c));
+                        Ok(u64::from(resp.pid))
                     }
-                    Err(e) => return Err(e.into()),
-                };
-                Ok((dvt, pid))
+                    Err(e) => Err(launch_error(e)),
+                }
             },
         )
         .await?;
-        let started = match tokio::time::timeout(Duration::from_secs(20), async {
-            let mut info = DeviceInfoClient::new(&mut dvt).await?;
-            info.running_processes().await
-        })
-        .await
-        {
-            Ok(Ok(procs)) => process_starts_of(&procs).remove(&pid),
-            Ok(Err(e)) => {
-                tracing::debug!("reading launched process start time on reused DVT failed: {e}");
-                None
-            }
-            Err(_) => {
-                tracing::debug!("reading launched process start time on reused DVT timed out");
+        let started = match self.process_starts().await {
+            Ok(mut starts) => starts.remove(&pid),
+            Err(e) => {
+                tracing::debug!("reading the launched process's start time failed: {e}");
                 None
             }
         };
@@ -757,18 +742,27 @@ fn is_app_service_transport_error(e: &IdeviceError) -> bool {
     )
 }
 
-/// Formats a structured `NSError` from `ProcessControlClient::launch_with_options`, keeping the numeric
-/// `NSError code` visible whenever present alongside any decoded domain/description.
-fn format_launch_error(info: &idevice::utils::ns_error::NsErrorInfo) -> String {
-    match (info.format_message(), info.code) {
-        (Some(msg), Some(code)) if !msg.contains(&format!("code {code}")) => format!("NSError code {code}: {msg}"),
-        (Some(msg), _) => msg,
-        (None, Some(code)) => format!("NSError code {code}"),
-        (None, None) => "NSError".into(),
+/// FrontBoard's option for launching an app without bringing it to the front. The leading underscores matter: DVT's
+/// spelling without them is ignored by the appservice, and the app comes to the front (iPad mini 5, iPadOS 26.7.4)
+const ACTIVATE_SUSPENDED: &str = "__ActivateSuspended";
+
+/// The appservice's platform options for a launch in the background
+fn background() -> plist::Dictionary {
+    [(ACTIVATE_SUSPENDED.to_owned(), plist::Value::Boolean(true))].into_iter().collect()
+}
+
+/// The phone's own answer to a launch (untrusted or revoked signature, not installed) is [`DeviceError::LaunchRefused`],
+/// with its text; a broken connection stays what it is
+fn launch_error(e: IdeviceError) -> DeviceError {
+    match e {
+        IdeviceError::CoreDevice(idevice::core_device::CoreDeviceError::DeviceError(text)) => {
+            DeviceError::LaunchRefused(text)
+        }
+        e => e.into(),
     }
 }
 
-/// A launch's environment as processcontrol takes it
+/// A launch's environment as the appservice takes it
 fn environment(env: &[(&str, &str)]) -> plist::Dictionary {
     env.iter().map(|(k, v)| ((*k).to_owned(), plist::Value::String((*v).to_owned()))).collect()
 }
@@ -869,40 +863,27 @@ mod tests {
         assert_eq!(truncate_utf8("😀x", 4), "😀");
     }
 
+    /// The phone's refusal keeps its text and is told apart from a broken connection, which may be tried again
     #[test]
-    fn launch_refused_formats_structured_ns_error_info() {
-        use idevice::utils::ns_error::NsErrorInfo;
-
-        let code_only = NsErrorInfo {
-            domain: None,
-            code: Some(3),
-            localized_description: None,
-            localized_failure_reason: None,
-            underlying: None,
-        };
-        assert_eq!(format_launch_error(&code_only), "NSError code 3");
-
-        let with_desc = NsErrorInfo {
-            domain: Some("FBSOpenApplicationServiceErrorDomain".into()),
-            code: Some(1),
-            localized_description: Some("The request to open failed.".into()),
-            localized_failure_reason: None,
-            underlying: None,
-        };
-        assert_eq!(format_launch_error(&with_desc), "NSError code 1: The request to open failed.");
-
-        let domain_and_code = NsErrorInfo {
-            domain: Some("DTXErrorDomain".into()),
-            code: Some(7),
-            localized_description: None,
-            localized_failure_reason: None,
-            underlying: None,
-        };
-        assert_eq!(format_launch_error(&domain_and_code), "DTXErrorDomain (code 7)");
-
-        let err = DeviceError::LaunchRefused(format_launch_error(&with_desc));
+    fn a_refused_background_launch_is_told_apart_from_a_broken_connection() {
+        let refused = IdeviceError::CoreDevice(idevice::core_device::CoreDeviceError::DeviceError(
+            "The application failed to launch.".into(),
+        ));
+        let err = launch_error(refused);
+        assert!(matches!(err, DeviceError::LaunchRefused(_)), "{err:?}");
         let zh = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || err.to_string());
-        assert_eq!(zh, "手机拒绝启动（NSError code 1: The request to open failed.）");
+        assert_eq!(zh, "手机拒绝启动（The application failed to launch.）");
+
+        let dropped = IdeviceError::Socket(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"));
+        assert!(!matches!(launch_error(dropped), DeviceError::LaunchRefused(_)));
+    }
+
+    /// Without the underscores the app would come to the front (and be refused while the phone is locked)
+    #[test]
+    fn a_background_launch_asks_not_to_come_to_the_front() {
+        let o = background();
+        assert_eq!(o.get("__ActivateSuspended").and_then(plist::Value::as_boolean), Some(true));
+        assert_eq!(o.len(), 1);
     }
 
     #[tokio::test]

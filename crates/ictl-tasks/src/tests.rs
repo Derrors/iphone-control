@@ -2711,3 +2711,47 @@ async fn auto_step_redacts_text_input_when_privacy_guard_enabled() {
     let ev = log_off.iter().find(|e| e.event == "step" && e.data["id"].as_u64() == Some(s3)).unwrap();
     assert_eq!(ev.data["args"]["text"].as_str(), Some("hello"));
 }
+
+/// Kills mutation M4: `PendingPrivacy::confirm_in_task(..., remember_for_task = false, ...)` authorizes the single
+/// operation via `ApprovedPrivacy::verify` while leaving `task.is_protected_approved(...) == false` and `task.scope()`
+/// untouched (used for `AppLogs` and `CrashReports`).
+#[tokio::test]
+async fn one_shot_privacy_confirm_does_not_add_to_protected_approved() {
+    let ts = Arc::new(tasks());
+    let policy = PrivacyPolicy::default();
+    let task = ts.open("读日志任务", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap().0;
+    let req = Request::AppLogs {
+        process: "1Password".into(),
+        grep: String::new(),
+        since_secs: 60,
+        limit: 50,
+        errors_only: false,
+    };
+    let permit = admit_permit(admit(&ts, &req, Some(&task.token)).await.unwrap().0);
+    let PrivacyGate::Check { check: PrivacyCheck::Logs, pending } = permit.privacy_gate(&req, &policy, false) else {
+        panic!("AppLogs in AI task must require Logs privacy check");
+    };
+    let PrivacyDecision::Confirm(matched) = pending.check_bundle("com.1password.1password") else {
+        panic!("expected Confirm for unapproved 1Password");
+    };
+    answer_soon(&task, true).await;
+    let approved = pending
+        .confirm_in_task(
+            &matched,
+            "com.1password.1password".to_owned(),
+            "读取应用日志",
+            "Read app logs",
+            false,
+            Some(9),
+            &mut None,
+        )
+        .await
+        .expect("approval mints one-shot ApprovedPrivacy");
+    let approved = approved.verify(&"com.apple.Passbook".to_owned()).expect_err("drift must be rejected");
+    let _p: PrivacyPermit = approved.verify(&"com.1password.1password".to_owned()).expect("matching target verifies");
+    assert!(
+        !task.is_protected_approved("com.1password.1password"),
+        "remember_for_task=false MUST NOT write into task.protected_approved"
+    );
+    assert_eq!(task.scope(), scope(&["com.apple.Preferences"]), "one-shot privacy approval MUST NOT widen task.scope");
+}

@@ -756,6 +756,10 @@ pub struct Daemon {
     /// unit tests exercise real post-scroll settling, overlay attachment, and foreground-PID verification.
     #[cfg(test)]
     pub(crate) test_search_scroll: std::sync::Mutex<std::collections::VecDeque<TestScrollStep>>,
+    /// Test-only crash-report backend (`list` + `read`) so unit tests exercise `Lane::Apart` + `Daemon::crash_reports`
+    /// privacy filtering, `.ips` header `bundleID` checks, and OTP redaction without a real USB device.
+    #[cfg(test)]
+    pub(crate) test_crash_reports: std::sync::Mutex<Option<TestCrashBackend>>,
 }
 
 #[cfg(test)]
@@ -800,6 +804,19 @@ pub(crate) type TestWebEvalFn = dyn Fn(&ictl_webinspector::Page, &str, Duration)
 pub(crate) struct TestWebBackend {
     pub(crate) list_pages: Arc<TestWebListPagesFn>,
     pub(crate) evaluate: Arc<TestWebEvalFn>,
+}
+
+#[cfg(test)]
+pub(crate) type TestCrashListFn = dyn Fn() -> crate::error::Result<Vec<String>> + Send + Sync;
+
+#[cfg(test)]
+pub(crate) type TestCrashReadFn = dyn Fn(&str) -> crate::error::Result<Vec<u8>> + Send + Sync;
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestCrashBackend {
+    pub(crate) list: Arc<TestCrashListFn>,
+    pub(crate) read: Arc<TestCrashReadFn>,
 }
 
 #[cfg(test)]
@@ -1260,6 +1277,8 @@ impl Daemon {
             test_low_bw_upgrade_closes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             test_search_scroll: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            #[cfg(test)]
+            test_crash_reports: std::sync::Mutex::new(None),
         })
     }
 

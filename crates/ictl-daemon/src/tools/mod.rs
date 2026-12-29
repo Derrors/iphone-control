@@ -10,6 +10,7 @@ pub(crate) mod privacy;
 mod scroll;
 
 pub(crate) use input::{Stroke, TapResult, TapSensitive, TapTarget};
+pub(crate) use privacy::PrivacyCtx;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1284,8 +1285,12 @@ mod tests {
         g.conn.info = Some(ictl_device::DeviceInfo { product_version: "26.7.3".into(), ..Default::default() });
         g.conn.state = crate::machine::DeviceState::WdaStarting { last_error: None };
         let down = |e: &str| e.contains("没有 HID 后备路线") || e.contains("no HID fallback");
-        let tap =
-            d.tap(&mut g, 20., 50., 1, None, ictl_tasks::SensitivePermit::test_permit()).await.unwrap_err().to_string();
+        let pctx = PrivacyCtx::default();
+        let tap = d
+            .tap(&mut g, 20., 50., 1, None, pctx, ictl_tasks::SensitivePermit::test_permit())
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(down(&tap), "{tap}");
         let swipe = d
             .swipe(
@@ -1293,6 +1298,7 @@ mod tests {
                 Stroke { from: (20., 50.), to: (20., 300.), seconds: 0.3, hold: 0.0 },
                 None,
                 false,
+                pctx,
                 ictl_tasks::SensitivePermit::test_permit(),
             )
             .await
@@ -1300,7 +1306,8 @@ mod tests {
             .to_string();
         assert!(down(&swipe), "{swipe}");
         // a finger: the same, and the page may still send the whole gesture once WDA is back
-        match d.touch(&mut g, TouchPhase::Down, 20., 50., None, ictl_tasks::SensitivePermit::test_permit()).await {
+        match d.touch(&mut g, TouchPhase::Down, 20., 50., None, pctx, ictl_tasks::SensitivePermit::test_permit()).await
+        {
             Err(Response::Error { message, retry_as_gesture: true, .. }) => assert!(down(&message), "{message}"),
             other => panic!("{other:?}"),
         }
@@ -1883,7 +1890,15 @@ mod tests {
 
         let err_wait = ictl_l10n::scope(
             ictl_l10n::Lang::En,
-            d.wait_for(&mut g, "Target", &Default::default(), Duration::from_secs(2), true, false, &mut || true),
+            d.wait_for(
+                &mut g,
+                "Target",
+                &Default::default(),
+                Duration::from_secs(2),
+                true,
+                PrivacyCtx::default(),
+                &mut || true,
+            ),
         )
         .await
         .unwrap_err();
@@ -1895,7 +1910,15 @@ mod tests {
         passcode_locked.store(false, Ordering::SeqCst);
         let ok_wait = ictl_l10n::scope(
             ictl_l10n::Lang::En,
-            d.wait_for(&mut g, "Target", &Default::default(), Duration::from_secs(2), true, false, &mut || true),
+            d.wait_for(
+                &mut g,
+                "Target",
+                &Default::default(),
+                Duration::from_secs(2),
+                true,
+                PrivacyCtx::default(),
+                &mut || true,
+            ),
         )
         .await
         .unwrap();
@@ -1905,7 +1928,15 @@ mod tests {
 
         let ok_wait_fast = ictl_l10n::scope(
             ictl_l10n::Lang::En,
-            d.wait_for(&mut g, "Target", &Default::default(), Duration::from_secs(2), true, false, &mut || true),
+            d.wait_for(
+                &mut g,
+                "Target",
+                &Default::default(),
+                Duration::from_secs(2),
+                true,
+                PrivacyCtx::default(),
+                &mut || true,
+            ),
         )
         .await
         .unwrap();
@@ -2029,7 +2060,7 @@ mod tests {
         // 2) Phone unfolds to inner display while rotation stays Portrait and HID is closed:
         //    a viewer touch carrying the cover display's view token must be rejected and update geometry + view token.
         g.session.tunnel.as_mut().unwrap().seed_displays_for_test(&duo(true));
-        let err = d.prepare_coordinates(&mut g, Some(&cover_view_id), true).await.unwrap_err();
+        let err = d.prepare_coordinates(&mut g, Some(&cover_view_id), true, PrivacyCtx::default()).await.unwrap_err();
         assert!(!err.to_string().is_empty());
         assert_eq!(g.persisted.screen_for(Some(&ep.udid)), Some(inner_size));
         let inner_view = g.dev.display.as_ref().expect("new display view minted");
@@ -2038,7 +2069,10 @@ mod tests {
 
         // A touch with the new inner view token succeeds.
         let inner_view_id = inner_view.id.clone();
-        assert_eq!(d.prepare_coordinates(&mut g, Some(&inner_view_id), true).await.unwrap(), Some(Rotation::Portrait));
+        assert_eq!(
+            d.prepare_coordinates(&mut g, Some(&inner_view_id), true, PrivacyCtx::default()).await.unwrap(),
+            Some(Rotation::Portrait)
+        );
 
         // 3) Direct record_display_size after folding back invalidates g.dev.display and updates persisted screen once.
         g.session.tunnel.as_mut().unwrap().seed_displays_for_test(&duo(false));

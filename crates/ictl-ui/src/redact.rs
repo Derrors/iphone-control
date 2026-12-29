@@ -65,7 +65,9 @@ const WINDOW_AFTER_CHARS: usize = 56;
 /// Lock-screen passcode progress indicators that must NEVER be touched (defense-in-depth alongside internal unredacted trees).
 fn is_lockscreen_progress(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    text.contains("位数") || lower.contains("values entered") || lower.contains("digit passcode")
+    text.contains("位数")
+        || lower.contains("values entered")
+        || (lower.contains("digit passcode") && lower.contains("entered"))
 }
 
 /// Finds all byte spans `(start, end)` of OTP context cues in `text`.
@@ -337,6 +339,11 @@ mod tests {
         assert_eq!(r.text, "Your OTP is [OTP_REDACTED]");
         assert_eq!(r.redacted_count, 1);
 
+        // English OTP mentioning "6-digit passcode" (without "entered") MUST be redacted rather than treated as lockscreen progress.
+        let r = redact_otp("Your 6-digit passcode is 482910");
+        assert_eq!(r.text, "Your 6-digit passcode is [OTP_REDACTED]");
+        assert_eq!(r.redacted_count, 1);
+
         // Standalone Google code without extra English words still triggers via `G-123456`.
         let r = redact_otp("G-123456");
         assert_eq!(r.text, "[OTP_REDACTED]");
@@ -356,6 +363,7 @@ mod tests {
             "共6位数，已输入0位",
             "0 of 6 values entered",
             "6-digit passcode, 2 entered",
+            "6-digit passcode, 2 of 6 values entered",
             "hotpot 123456",
             "footprint 654321",
             "型号 PG-123456",

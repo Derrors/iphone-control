@@ -743,6 +743,8 @@ mod tests {
         assert_eq!(classify_secret_input_field("StaticText", "请输入密码", "", ""), None);
 
         // Search bars and normal chat/note drafts must NOT false-trigger
+        assert_eq!(classify_secret_input_field("SearchField", "密码", "", ""), None);
+        assert_eq!(classify_secret_input_field("SearchField", "Password", "", ""), None);
         assert_eq!(classify_secret_input_field("SearchField", "搜索密码", "", ""), None);
         assert_eq!(classify_secret_input_field("SearchField", "Search Passwords", "", ""), None);
         assert_eq!(classify_secret_input_field("TextField", "hotpot order", "", ""), None);

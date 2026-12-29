@@ -863,6 +863,11 @@ impl Daemon {
         let (src, size, _) = self.ax_render(g, s).await?;
         let mut tree = Tree::of(&src, size);
         apply_ax_completeness(&mut tree, s);
+        if tree.app_bundle.is_none()
+            && let Some(bundle) = g.dev.bundles.get(s.app_pid)
+        {
+            tree.app_bundle = Some(bundle.clone());
+        }
         // what a tap by text may go by (`IPHONE_CONTROL_TAP_KNOWN`), and typing as keys finds its field among
         // (`IPHONE_CONTROL_TYPE_KEYS`); the alert check reads no app elements and leaves the last read as it was
         if (self.cfg.tap_known || self.cfg.type_keys.is_some()) && !s.app.is_empty() {
@@ -1181,8 +1186,11 @@ pub(super) fn react_wait(
     target.checked_sub(elapsed).filter(|d| !d.is_zero())
 }
 
-pub(super) fn apply_ax_completeness(tree: &mut Tree, s: &ictl_device::ax::AxScreen) {
+pub(in crate::tools) fn apply_ax_completeness(tree: &mut Tree, s: &ictl_device::ax::AxScreen) {
     tree.app_pid = Some(s.app_pid);
+    if s.springboard_front {
+        tree.app_bundle = Some(SPRINGBOARD.to_owned());
+    }
     tree.incomplete |= !s.app_complete || !s.overlays_complete;
     if tree.incomplete_reason.is_none() {
         tree.incomplete_reason = s

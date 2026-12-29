@@ -434,9 +434,17 @@ async fn a_touch_cannot_continue_on_a_different_connection() {
     d.gate.advance_attachment_for_test();
     assert!(d.check_attachment(&req, &g, old_gen, None).is_err());
     assert!(
-        d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None, ictl_tasks::SensitivePermit::test_permit())
-            .await
-            .is_err()
+        d.touch(
+            &mut g,
+            crate::protocol::TouchPhase::Move,
+            1.,
+            2.,
+            None,
+            crate::tools::PrivacyCtx::default(),
+            ictl_tasks::SensitivePermit::test_permit(),
+        )
+        .await
+        .is_err()
     );
     assert!(g.session.hid.touch_rotation.is_none());
     assert!(g.session.hid.touch_device_id.is_none());
@@ -455,7 +463,15 @@ async fn touch_move_distinguishes_closed_hid_from_changed_connection() {
     close_hid(&mut g).await;
     let after_close = ictl_l10n::scope(
         ictl_l10n::Lang::Zh,
-        d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None, ictl_tasks::SensitivePermit::test_permit()),
+        d.touch(
+            &mut g,
+            crate::protocol::TouchPhase::Move,
+            1.,
+            2.,
+            None,
+            crate::tools::PrivacyCtx::default(),
+            ictl_tasks::SensitivePermit::test_permit(),
+        ),
     )
     .await
     .unwrap_err();
@@ -470,7 +486,15 @@ async fn touch_move_distinguishes_closed_hid_from_changed_connection() {
     g.session.hid.touch_device_id = Some(5);
     let after_swap = ictl_l10n::scope(
         ictl_l10n::Lang::Zh,
-        d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None, ictl_tasks::SensitivePermit::test_permit()),
+        d.touch(
+            &mut g,
+            crate::protocol::TouchPhase::Move,
+            1.,
+            2.,
+            None,
+            crate::tools::PrivacyCtx::default(),
+            ictl_tasks::SensitivePermit::test_permit(),
+        ),
     )
     .await
     .unwrap_err();
@@ -536,7 +560,9 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
     });
 
     ictl_l10n::scope(ictl_l10n::Lang::Zh, async {
-        let tap_err = d.tap(&mut g, 10., 20., 1, None, ictl_tasks::SensitivePermit::test_permit()).await.unwrap_err();
+        let pctx = crate::tools::PrivacyCtx::default();
+        let tap_err =
+            d.tap(&mut g, 10., 20., 1, None, pctx, ictl_tasks::SensitivePermit::test_permit()).await.unwrap_err();
         assert!(
             matches!(
                 &tap_err,
@@ -550,11 +576,13 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
         );
 
         let seq_err =
-            d.tap_sequence(&mut g, &[(10., 20.)], ictl_tasks::SensitivePermit::test_permit()).await.unwrap_err();
+            d.tap_sequence(&mut g, &[(10., 20.)], pctx, ictl_tasks::SensitivePermit::test_permit()).await.unwrap_err();
         assert!(seq_err.to_string().contains("WDA 不可用"), "tap_sequence on Unavailable: {seq_err:?}");
 
-        let lp_err =
-            d.long_press(&mut g, 10., 20., 0.5, None, ictl_tasks::SensitivePermit::test_permit()).await.unwrap_err();
+        let lp_err = d
+            .long_press(&mut g, 10., 20., 0.5, None, pctx, ictl_tasks::SensitivePermit::test_permit())
+            .await
+            .unwrap_err();
         assert!(
             matches!(
                 &lp_err,
@@ -573,6 +601,7 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
                 crate::tools::Stroke { from: (10., 20.), to: (10., 80.), seconds: 0.3, hold: 0.0 },
                 None,
                 false,
+                pctx,
                 ictl_tasks::SensitivePermit::test_permit(),
             )
             .await
@@ -596,6 +625,7 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
                 10.,
                 20.,
                 None,
+                pctx,
                 ictl_tasks::SensitivePermit::test_permit(),
             )
             .await
@@ -609,7 +639,7 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
         );
 
         let mut outcome = crate::protocol::Outcome::default();
-        let type_err = d.type_text(&mut g, "hi", false, false, &mut outcome).await.unwrap_err();
+        let type_err = d.type_text(&mut g, "hi", false, false, pctx, &mut outcome).await.unwrap_err();
         assert!(
             matches!(
                 &type_err,
@@ -623,7 +653,7 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
         );
 
         let mut outcome = crate::protocol::Outcome::default();
-        let rep_err = d.replace_text(&mut g, "hi", false, false, &mut outcome).await.unwrap_err();
+        let rep_err = d.replace_text(&mut g, "hi", false, false, pctx, &mut outcome).await.unwrap_err();
         assert!(
             matches!(
                 &rep_err,
@@ -649,7 +679,7 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
         g.conn.info.as_mut().unwrap().product_version = "27.2.1".into();
         assert_eq!(d.after_wda(&g), After::Hid);
         let mut outcome = crate::protocol::Outcome::default();
-        let rep_hid = d.replace_text(&mut g, "hi", false, false, &mut outcome).await.unwrap_err();
+        let rep_hid = d.replace_text(&mut g, "hi", false, false, pctx, &mut outcome).await.unwrap_err();
         assert!(
             matches!(
                 &rep_hid,
@@ -1431,10 +1461,28 @@ async fn drag_continuations_only_validate_the_existing_view() {
     // No WDA in this fixture: resampling would invalidate the geometry before the HID path.
     for phase in [crate::protocol::TouchPhase::Move, crate::protocol::TouchPhase::Up] {
         g.session.hid.touch_rotation = Some(Rotation::Portrait);
-        let _ = d.touch(&mut g, phase, 20., 50., Some(&id), ictl_tasks::SensitivePermit::test_permit()).await;
+        let _ = d
+            .touch(
+                &mut g,
+                phase,
+                20.,
+                50.,
+                Some(&id),
+                crate::tools::PrivacyCtx::default(),
+                ictl_tasks::SensitivePermit::test_permit(),
+            )
+            .await;
         assert_eq!(g.dev.display.as_ref().unwrap().id, id);
         let stale = d
-            .touch(&mut g, phase, 20., 50., Some("old"), ictl_tasks::SensitivePermit::test_permit())
+            .touch(
+                &mut g,
+                phase,
+                20.,
+                50.,
+                Some("old"),
+                crate::tools::PrivacyCtx::default(),
+                ictl_tasks::SensitivePermit::test_permit(),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -1495,6 +1543,7 @@ async fn observe_rotation_without_display_sample_invalidates_stale_view_and_touc
             20.,
             50.,
             Some(&old_id),
+            crate::tools::PrivacyCtx::default(),
             ictl_tasks::SensitivePermit::test_permit(),
         ),
     )
@@ -1506,7 +1555,15 @@ async fn observe_rotation_without_display_sample_invalidates_stale_view_and_touc
     );
     let err_start = ictl_l10n::scope(
         ictl_l10n::Lang::Zh,
-        d.tap(&mut g, 20., 50., 1, Some(&old_id), ictl_tasks::SensitivePermit::test_permit()),
+        d.tap(
+            &mut g,
+            20.,
+            50.,
+            1,
+            Some(&old_id),
+            crate::tools::PrivacyCtx::default(),
+            ictl_tasks::SensitivePermit::test_permit(),
+        ),
     )
     .await
     .unwrap_err();

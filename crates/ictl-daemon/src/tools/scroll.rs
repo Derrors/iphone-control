@@ -9,10 +9,12 @@ impl Daemon {
         &self,
         g: &mut Inner,
         scan: &ScrollCollect,
-        privacy_active: bool,
+        privacy: PrivacyCtx<'_>,
         mut may_continue: impl FnMut() -> bool,
     ) -> crate::error::Result<(String, Data)> {
+        let privacy_active = privacy.active;
         self.ensure_unlocked(g).await?;
+        Box::pin(self.check_foreground_after_unlock(g, privacy.active, privacy.approved_task)).await?;
         if let Some(x) = scan.x {
             let width = self.screen(g).await.map_err(Error::preflight)?.width;
             if !x.is_finite() || x < 0.0 || x > width {
@@ -105,7 +107,7 @@ impl Daemon {
             }
             previous = Some(tree);
             prev_view = Some(cur_view);
-            (tree, last_screen) = Box::pin(self.search_scroll_with(g, scan.down, scan.x, false)).await?;
+            (tree, last_screen) = Box::pin(self.search_scroll_with(g, scan.down, scan.x, false, privacy)).await?;
             scrolls += 1;
         }
     }

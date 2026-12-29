@@ -9,9 +9,12 @@ impl Daemon {
         text: &str,
         submit: bool,
         secret_field: bool,
+        privacy: PrivacyCtx<'_>,
         outcome: &mut crate::protocol::Outcome,
     ) -> crate::error::Result<String> {
         self.ensure_unlocked(g).await.map_err(Error::preflight)?;
+        Box::pin(self.check_foreground_after_unlock(g, privacy.active, privacy.approved_task)).await?;
+        Box::pin(self.check_secret_input_after_unlock(g, privacy)).await?;
         let n = text.chars().count();
         outcome.field_verified = (!text.is_empty()).then_some(false);
         let fallback = match self.route(g) {
@@ -83,9 +86,12 @@ impl Daemon {
         text: &str,
         submit: bool,
         secret_field: bool,
+        privacy: PrivacyCtx<'_>,
         outcome: &mut crate::protocol::Outcome,
     ) -> crate::error::Result<(String, Delivery)> {
         self.ensure_unlocked(g).await.map_err(Error::preflight)?;
+        Box::pin(self.check_foreground_after_unlock(g, privacy.active, privacy.approved_task)).await?;
+        Box::pin(self.check_secret_input_after_unlock(g, privacy)).await?;
         match self.route(g) {
             Route::Wda { client: w, then } => match wda_replace(w, text, submit, secret_field).await {
                 Ok(m) => {
@@ -461,8 +467,9 @@ pub(super) fn mismatch_message(before: Option<&str>, now: &str, text: &str, subm
     mismatch_message_for(before, now, text, submit, false)
 }
 
-/// Like [`mismatch_message`], suppressing `{old}`, `{now}`, and `{text}` plaintext echoes when `secret_field` is true
-/// (password / verification-code inputs, `1A` §3.5).
+/// Formats a [`Typed::Mismatch`] error without claiming `now` fails to match `text` when the field was non-empty
+/// beforehand, suppressing `{old}`, `{now}`, and `{text}` plaintext echoes when `secret_field` is true (password /
+/// verification-code inputs, `1A` §3.5).
 pub(super) fn mismatch_message_for(
     before: Option<&str>,
     now: &str,

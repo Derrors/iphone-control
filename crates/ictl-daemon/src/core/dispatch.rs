@@ -195,17 +195,10 @@ impl Daemon {
                 let (permit, asked) = match gate {
                     ScopeGate::Always(g) | ScopeGate::AlwaysWhenScoped(g) => g.confirm(step, gone).await?,
                     ScopeGate::Url(g) => {
-                        let resolved = if expected.is_some() {
+                        let resolved = {
                             let mut inner = self.lock_counted(gone, endpoint).await?;
                             self.check_expected_app(&mut inner, expected).await?;
                             Box::pin(self.resolve_url_bundle_best_effort(&mut inner, g.url())).await
-                        } else {
-                            match self.lock_counted(gone, endpoint).await {
-                                Ok(mut inner) => {
-                                    Box::pin(self.resolve_url_bundle_best_effort(&mut inner, g.url())).await
-                                }
-                                Err(_) => None,
-                            }
                         };
                         g.confirm(resolved, step, gone).await?
                     }
@@ -899,6 +892,7 @@ impl Daemon {
                                 &g,
                                 &self.cfg.privacy_policy,
                                 admission.actor().map(Arc::as_ref),
+                                None,
                             );
                             (device, resp_dev, pass, protected_procs)
                         };
@@ -1102,6 +1096,7 @@ impl Daemon {
                 return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
             }
             // Execution-time privacy guard witness (`1A`): strictly BEFORE cache reads, sensitive checks, and dispatch.
+            let mut one_shot_privacy_bundle: Option<String> = None;
             let privacy_permit = match admission.privacy_gate(&req, &self.cfg.privacy_policy, privacy_exempt_caller) {
                 ictl_tasks::PrivacyGate::Exempt(permit) => permit,
                 ictl_tasks::PrivacyGate::Check { check, pending } => {
@@ -1119,7 +1114,12 @@ impl Daemon {
                             action_en,
                             remember_for_task,
                         } => match approved_privacy.take().and_then(|a| a.verify(&target_key).ok()) {
-                            Some(permit) => permit,
+                            Some(permit) => {
+                                if !remember_for_task {
+                                    one_shot_privacy_bundle = Some(target_key);
+                                }
+                                permit
+                            }
                             None => {
                                 drop(g_guard);
                                 let approved = match pending
@@ -1273,6 +1273,7 @@ impl Daemon {
                             admission,
                             privacy_permit,
                             privacy_active,
+                            one_shot_privacy_bundle.as_deref(),
                             secret_field_active,
                             dispatch_sensitive,
                             &mut tap_ask,
@@ -1332,6 +1333,7 @@ impl Daemon {
                     admission,
                     privacy_permit,
                     privacy_active,
+                    one_shot_privacy_bundle.as_deref(),
                     secret_field_active,
                     dispatch_sensitive,
                     &mut tap_ask,
@@ -1401,11 +1403,13 @@ impl Daemon {
         permit: &ictl_tasks::TaskPermit,
         _privacy: ictl_tasks::PrivacyPermit,
         privacy_active: bool,
+        one_shot_privacy_bundle: Option<&str>,
         secret_field: bool,
         sensitive: DispatchSensitive<'_>,
         tap_ask: &mut Option<crate::tools::SensitiveAsk>,
     ) -> Response {
         let approved_task = permit.actor().map(Arc::as_ref);
+        let pctx = crate::tools::PrivacyCtx { active: privacy_active, approved_task };
         // what the text reports, for clients that act on it (Response::Text.outcome)
         let mut outcome = crate::protocol::Outcome::default();
         // the same facts as data, for programs (Response::Text.data)
@@ -1459,13 +1463,13 @@ impl Daemon {
                 })
             }
             Request::ScrollCollect(ref scan) => {
-                self.scroll_collect(g, scan, privacy_active, || may_continue(&req)).await.map(|(text, collection)| {
+                self.scroll_collect(g, scan, pctx, || may_continue(&req)).await.map(|(text, collection)| {
                     data = Some(collection);
                     text
                 })
             }
             Request::Tap { x, y, count } => {
-                let res = self.tap(g, x, y, count, view, sensitive.into_cleared()).await;
+                let res = self.tap(g, x, y, count, view, pctx, sensitive.into_cleared()).await;
                 if res.is_ok() {
                     g.cache.last_tap = Some((x, y));
                 }
@@ -1473,7 +1477,7 @@ impl Daemon {
             }
             Request::TapSequence { points } => {
                 let last = points.last().copied();
-                let res = self.tap_sequence(g, &points, sensitive.into_cleared()).await;
+                let res = self.tap_sequence(g, &points, pctx, sensitive.into_cleared()).await;
                 if res.is_ok() {
                     g.cache.last_tap = last;
                 }
@@ -1487,7 +1491,7 @@ impl Daemon {
                     scroll,
                     selector,
                     sensitive_guard: sensitive.into_tap_sensitive(),
-                    privacy_active,
+                    privacy: pctx,
                 };
                 match self.tap_element(g, target, &mut || may_continue(&req)).await {
                     Ok(crate::tools::TapResult::Done((t, missed))) => {
@@ -1507,19 +1511,28 @@ impl Daemon {
                 }
             }
             Request::LongPress { x, y, seconds } => {
-                let res = self.long_press(g, x, y, seconds, view, sensitive.into_cleared()).await;
+                let res = self.long_press(g, x, y, seconds, view, pctx, sensitive.into_cleared()).await;
                 if res.is_ok() {
                     g.cache.last_tap = Some((x, y));
                 }
                 res
             }
             Request::Swipe { from, to, seconds, hold } => {
-                self.swipe(g, crate::tools::Stroke { from, to, seconds, hold }, view, watched, sensitive.into_cleared())
-                    .await
+                self.swipe(
+                    g,
+                    crate::tools::Stroke { from, to, seconds, hold },
+                    view,
+                    watched,
+                    pctx,
+                    sensitive.into_cleared(),
+                )
+                .await
             }
-            Request::TypeText { text, submit } => self.type_text(g, &text, submit, secret_field, &mut outcome).await,
+            Request::TypeText { text, submit } => {
+                self.type_text(g, &text, submit, secret_field, pctx, &mut outcome).await
+            }
             Request::ReplaceText { text, submit } => {
-                Box::pin(self.replace_text(g, &text, submit, secret_field, &mut outcome)).await.map(
+                Box::pin(self.replace_text(g, &text, submit, secret_field, pctx, &mut outcome)).await.map(
                     |(message, delivery)| {
                         outcome.delivery = Some(delivery);
                         message
@@ -1538,7 +1551,7 @@ impl Daemon {
             }
             Request::Touch { phase, x, y } => {
                 return self
-                    .touch(g, phase, x, y, view, sensitive.into_cleared())
+                    .touch(g, phase, x, y, view, pctx, sensitive.into_cleared())
                     .await
                     .map(|()| Response::text_with("", outcome))
                     .unwrap_or_else(|e| e);
@@ -1600,13 +1613,13 @@ impl Daemon {
                 text
             }),
             Request::WaitFor { ref text, timeout_ms, ref selector } => {
-                self.wait_for(g, text, selector, Duration::from_millis(timeout_ms), false, privacy_active, &mut || {
+                self.wait_for(g, text, selector, Duration::from_millis(timeout_ms), false, pctx, &mut || {
                     may_continue(&req)
                 })
                 .await
             }
             Request::WaitForDisappearance { ref text, timeout_ms, ref selector } => {
-                self.wait_for(g, text, selector, Duration::from_millis(timeout_ms), true, privacy_active, &mut || {
+                self.wait_for(g, text, selector, Duration::from_millis(timeout_ms), true, pctx, &mut || {
                     may_continue(&req)
                 })
                 .await
@@ -1632,6 +1645,7 @@ impl Daemon {
                     errors_only,
                     privacy_active,
                     approved_task,
+                    one_shot_privacy_bundle,
                 )
                 .await
             }

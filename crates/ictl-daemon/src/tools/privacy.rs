@@ -21,6 +21,14 @@ const FOCUS_PROBE_BUDGET: Duration = Duration::from_millis(1200);
 /// Padding in screen points added around detected notification banners / switcher cards before clipping to screen.
 const MASK_PADDING_PT: f64 = 4.0;
 
+/// Execution-time privacy guard context passed into device tools for post-unlock foreground & secret-field rechecks,
+/// OTP output redaction, and screenshot privacy mask collection (`1A`).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PrivacyCtx<'a> {
+    pub(crate) active: bool,
+    pub(crate) approved_task: Option<&'a Task>,
+}
+
 /// Snapshot of protected process / executable names for off-lock filtering (`CrashReports` in `Lane::Apart` and
 /// `AppLogs` in `Lane::Device`), built from cached app lists plus [`ictl_tasks::CORE_PROTECTED_PROCESSES`].
 #[derive(Debug, Clone, Default)]
@@ -31,16 +39,26 @@ pub(crate) struct ProtectedProcesses {
 
 impl ProtectedProcesses {
     /// Builds a snapshot from currently cached installed app buckets (without forcing a `list_apps` refresh) merged
-    /// with active built-in core system process names, excluding any bundle already approved in `approved_task`.
-    pub(crate) fn from_cached(g: &Inner, policy: &PrivacyPolicy, approved_task: Option<&Task>) -> Self {
+    /// with active built-in core system process names, excluding any bundle already approved in `approved_task` or
+    /// explicitly granted one-shot clearance for this single request via `one_shot_approved_bundle`.
+    pub(crate) fn from_cached(
+        g: &Inner,
+        policy: &PrivacyPolicy,
+        approved_task: Option<&Task>,
+        one_shot_approved_bundle: Option<&str>,
+    ) -> Self {
         if !policy.enabled {
             return Self::default();
         }
+        let is_approved = |bid: &str| {
+            approved_task.is_some_and(|t| t.is_protected_approved(bid))
+                || one_shot_approved_bundle.is_some_and(|b| b.eq_ignore_ascii_case(bid))
+        };
         let mut entries: Vec<(String, ProtectedMatch)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
         for (proc_name, matched) in policy.active_core_processes() {
-            if approved_task.is_some_and(|t| t.is_protected_approved(&matched.bundle_id)) {
+            if is_approved(&matched.bundle_id) {
                 continue;
             }
             let key = proc_name.to_ascii_lowercase();
@@ -53,7 +71,7 @@ impl ProtectedProcesses {
             let Some(apps) = g.dev.cached_apps(include_system) else { continue };
             for app in apps {
                 let Some(matched) = policy.match_bundle(&app.bundle_id) else { continue };
-                if approved_task.is_some_and(|t| t.is_protected_approved(&matched.bundle_id)) {
+                if is_approved(&matched.bundle_id) {
                     continue;
                 }
                 if !app.executable.is_empty() {
@@ -344,6 +362,54 @@ fn matches_protected_app_name(text: &str, protected_names: &[String]) -> bool {
     false
 }
 
+fn has_notification_banner_traits(el: &Element, tree: &Tree, sh: f64, screen_area: f64) -> bool {
+    let is_notif_name = |s: &str| {
+        let l = s.to_ascii_lowercase();
+        l.contains("notification") || l.contains("banner") || l.contains("shortlook") || l.contains("bulletin")
+    };
+    if el.kind == "Alert" || is_notif_name(&el.name) {
+        return true;
+    }
+    if el.label.contains('\n') {
+        return true;
+    }
+    let has_notif_text = |s: &str| {
+        let lower = s.to_lowercase();
+        lower.contains("通知")
+            || lower.contains("notification")
+            || lower.contains("刚刚")
+            || lower.contains("分钟前")
+            || lower.contains("小时前")
+            || lower.contains("来自")
+            || lower.contains("m ago")
+            || lower.contains("h ago")
+            || lower.contains("s ago")
+            || lower.ends_with(", now")
+            || lower.ends_with(" now")
+            || lower.contains("· now")
+    };
+    if has_notif_text(&el.label) || has_notif_text(&el.value) {
+        return true;
+    }
+    for c in tree.containers().iter().chain(tree.anchors().iter()) {
+        if std::ptr::eq(c, el) {
+            continue;
+        }
+        let cw = c.visible.w;
+        let ch = c.visible.h;
+        let carea = cw * ch;
+        if cw <= 0.0 || ch <= 0.0 || ch >= 0.35 * sh || carea >= 0.35 * screen_area {
+            continue;
+        }
+        if contains_rect(c.visible, el.visible)
+            && (c.kind == "Alert" || is_notif_name(&c.name) || is_notif_name(&c.label))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_notification_candidate(el: &Element, springboard_front: bool, sh: f64, overlays_only: bool) -> bool {
     let r = el.visible;
     if r.w < 20.0 || r.h < 8.0 || r.h >= 0.45 * sh {
@@ -459,14 +525,23 @@ pub(crate) fn detect_privacy_masks_from_tree(
             && (matches_protected_app_name(&el.label, protected_names)
                 || matches_protected_app_name(&el.name, protected_names))
         {
-            // Avoid masking small Home Screen icons when SpringBoard is frontmost (icons lack subtitle/banner shape).
-            let looks_like_home_icon = springboard_front
-                && el.visible.w < 110.0
-                && el.visible.h < 110.0
-                && el.value.is_empty()
-                && !el.name.to_ascii_lowercase().contains("notification")
-                && !el.label.contains('\n');
-            if !looks_like_home_icon {
+            // Under a full app tree (`!overlays_only && !springboard_front`, e.g. warm cache or WDA inside Settings),
+            // ordinary top-35% menu rows like "密码" / "Passwords" / "钱包" / "Wallet" MUST NOT be mistaken for
+            // SpringBoard notification banners: require explicit notification banner traits.
+            let is_confirmed_banner = if overlays_only && !springboard_front {
+                true
+            } else if springboard_front {
+                let looks_like_home_icon = el.kind == "Icon"
+                    || (el.visible.w < 110.0
+                        && el.visible.h < 110.0
+                        && el.value.is_empty()
+                        && !el.name.to_ascii_lowercase().contains("notification")
+                        && !el.label.contains('\n'));
+                !looks_like_home_icon
+            } else {
+                has_notification_banner_traits(el, tree, sh, screen_area)
+            };
+            if is_confirmed_banner {
                 let rect = expand_notification_rect(el, tree, sw, sh, screen_area);
                 push_dedup_mask(&mut masks, MaskRegion { rect, kind: MaskKind::ProtectedNotification });
             }
@@ -556,13 +631,17 @@ impl Daemon {
             return Vec::new();
         }
         let protected_names = active_protected_names(g, &self.cfg.privacy_policy, approved_task);
-        let is_sb =
-            |t: &Tree| t.app_bundle.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(ictl_wda::client::SPRINGBOARD));
+        let is_sb = |t: &Tree, bundles: &crate::core::PidCache<String>| {
+            t.app_bundle.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(ictl_wda::client::SPRINGBOARD))
+                || t.app_pid
+                    .and_then(|pid| bundles.get(pid))
+                    .is_some_and(|b| b.eq_ignore_ascii_case(ictl_wda::client::SPRINGBOARD))
+        };
         if let Some((at, cached)) = g.cache.elements.as_ref()
             && at.elapsed() <= MASK_CACHE_MAX_AGE
             && !cached.incomplete
         {
-            return detect_privacy_masks_from_tree(cached, &protected_names, false, is_sb(cached));
+            return detect_privacy_masks_from_tree(cached, &protected_names, false, is_sb(cached, &g.dev.bundles));
         }
         match self.route(g) {
             Route::Native => {
@@ -588,7 +667,7 @@ impl Daemon {
                     };
                     t
                 };
-                detect_privacy_masks_from_tree(&tree, &protected_names, false, is_sb(&tree))
+                detect_privacy_masks_from_tree(&tree, &protected_names, false, is_sb(&tree, &g.dev.bundles))
             }
             Route::Hid | Route::Unavailable => Vec::new(),
         }
@@ -653,8 +732,8 @@ impl Daemon {
     }
 
     /// Defense-in-depth post-unlock foreground check: if a request started on the lock screen (`SpringBoard`), called
-    /// `ensure_unlocked`, and unlocked directly into an unapproved protected app, refuse before capturing pixels or
-    /// reading UI elements.
+    /// `ensure_unlocked`, and unlocked directly into an unapproved protected app, refuse before capturing pixels,
+    /// reading UI elements, scrolling, tapping, or typing.
     pub(crate) async fn check_foreground_after_unlock(
         &self,
         g: &mut Inner,
@@ -670,13 +749,46 @@ impl Daemon {
         {
             let msg = if approved_task.is_some() {
                 ictl_l10n::trf!(
-                    "解锁后前台为受保护应用（{}：{}），未返回画面或元素；请重试本次调用以向用户请求单次确认",
-                    "Unlocked directly into a protected app ({}: {}); nothing returned — retry to request one-time user confirmation",
+                    "解锁后前台为受保护应用（{}：{}），未执行本次操作；请重试以向用户请求单次确认",
+                    "Unlocked directly into a protected app ({}: {}); request was not carried out — retry to request one-time user confirmation",
                     matched.category.label(),
                     matched.bundle_id,
                 )
             } else {
                 matched.standalone_refusal()
+            };
+            return Err(crate::error::Error::preflight(msg));
+        }
+        Ok(())
+    }
+
+    /// Defense-in-depth post-unlock secret-field check for `TypeText` / `ReplaceText`: if `ensure_unlocked` unlocked
+    /// directly into an unprotected app whose focused input is a password or verification-code field, refuse before
+    /// sending any keys or clipboard paste (`1A` §3.5).
+    pub(crate) async fn check_secret_input_after_unlock(
+        &self,
+        g: &mut Inner,
+        privacy: PrivacyCtx<'_>,
+    ) -> crate::error::Result<()> {
+        if !privacy.active
+            || !self.cfg.privacy_policy.enabled
+            || self.cfg.skip_keyboard_check
+            || g.dev.unlocked.is_none()
+        {
+            return Ok(());
+        }
+        if let Some((kind, fg, _)) = Box::pin(self.detect_secret_input_field(g)).await {
+            let msg = if privacy.approved_task.is_some() {
+                let fg_label =
+                    if fg.trim().is_empty() { ictl_l10n::tr!("未知应用", "unknown app") } else { fg.trim() };
+                ictl_l10n::trf!(
+                    "解锁后焦点位于{}（前台：{}），未输入内容；请重试本次调用以发起零明文人工确认",
+                    "Unlocked directly into a {} (foreground: {}); nothing typed — retry to request zero-plaintext human confirmation",
+                    kind.label(),
+                    fg_label,
+                )
+            } else {
+                kind.standalone_refusal(&fg)
             };
             return Err(crate::error::Error::preflight(msg));
         }
@@ -1318,6 +1430,423 @@ mod tests {
 
                 task.end(ictl_tasks::End::Completed, "done");
                 server.abort();
+            })
+            .await;
+    }
+
+    /// Regression for Items 5a & 5b:
+    /// - Native `apply_ax_completeness` stamps `app_bundle = Some(SPRINGBOARD)` when `springboard_front == true`,
+    ///   and `collect_privacy_masks` also consults `g.dev.bundles` by `app_pid` so warm `<1s` native cached trees
+    ///   mask protected App Switcher cards while never masking Home Screen icons;
+    /// - Normal apps (such as Settings) with top-35% single-line rows named "密码" / "Passwords" / "钱包" / "Wallet"
+    ///   are NOT falsely masked, while genuine notification banners ARE masked.
+    #[tokio::test]
+    async fn native_cached_tree_sets_springboard_bundle_masks_switcher_and_ignores_home_icons_and_settings_rows() {
+        let d = crate::core::tests::test_daemon("native-cached-masks");
+        let mut g = d.inner.lock().await;
+        g.dev.insert_apps(
+            false,
+            vec![AppInfo {
+                bundle_id: "com.1password.1password".into(),
+                name: "1Password".into(),
+                executable: "1Password".into(),
+                path: String::new(),
+                schemes: Vec::new(),
+                hidden: false,
+            }],
+        );
+
+        // 1. Native `apply_ax_completeness` with `springboard_front = true` stamps `app_bundle = SPRINGBOARD`.
+        let card = node("Button", "1Password", "AppSwitcherCard", (60.0, 140.0, 270.0, 520.0), vec![]);
+        let icon = node("Icon", "1Password", "1Password", (24.0, 80.0, 60.0, 60.0), vec![]);
+        let wallet_icon = node("Icon", "钱包", "钱包", (104.0, 80.0, 60.0, 60.0), vec![]);
+        let sb_root = node("Application", "SpringBoard", "", (0.0, 0.0, 390.0, 844.0), vec![card, icon, wallet_icon]);
+        let mut sb_tree = make_tree(vec![sb_root], (390.0, 844.0));
+        let sb_screen = ictl_device::ax::AxScreen {
+            app: Vec::new(),
+            app_complete: true,
+            app_cutoff: None,
+            overlays: Vec::new(),
+            overlays_complete: true,
+            overlays_cutoff: None,
+            app_pid: 20,
+            springboard_front: true,
+            at: std::time::Instant::now(),
+        };
+        crate::tools::native::apply_ax_completeness(&mut sb_tree, &sb_screen);
+        assert_eq!(sb_tree.app_bundle.as_deref(), Some(ictl_wda::client::SPRINGBOARD));
+
+        g.cache.elements = Some((std::time::Instant::now(), sb_tree.clone()));
+        let masks = d.collect_privacy_masks(&mut g, true, None).await;
+        assert_eq!(masks.len(), 1, "must mask only the App Switcher card, not top Home Screen icons: {masks:?}");
+        assert_eq!(masks[0].kind, MaskKind::ProtectedAppCard);
+
+        // Fallback via `g.dev.bundles` when `app_bundle` is `None` (defensive PID lookup).
+        let mut sb_no_bundle = sb_tree;
+        sb_no_bundle.app_bundle = None;
+        g.dev.bundles.insert(20, ictl_wda::client::SPRINGBOARD.into());
+        g.cache.elements = Some((std::time::Instant::now(), sb_no_bundle));
+        let masks_pid = d.collect_privacy_masks(&mut g, true, None).await;
+        assert_eq!(masks_pid.len(), 1, "PID fallback must identify SpringBoard and mask switcher card: {masks_pid:?}");
+        assert_eq!(masks_pid[0].kind, MaskKind::ProtectedAppCard);
+
+        // 2. Settings (`com.apple.Preferences`) warm cached tree with top-35% rows "密码" / "Passwords" / "钱包" / "Wallet":
+        //    must NOT be falsely masked as `ProtectedNotification`!
+        let settings_root = node(
+            "Application",
+            "设置",
+            "",
+            (0.0, 0.0, 390.0, 844.0),
+            vec![
+                node("Cell", "密码", "PASSWORDS", (16.0, 100.0, 358.0, 44.0), vec![]),
+                node("Cell", "Passwords", "", (16.0, 148.0, 358.0, 44.0), vec![]),
+                node("Cell", "钱包", "", (16.0, 196.0, 358.0, 44.0), vec![]),
+                node("Button", "Wallet", "", (16.0, 244.0, 358.0, 44.0), vec![]),
+            ],
+        );
+        let mut settings_tree = make_tree(vec![settings_root], (390.0, 844.0));
+        settings_tree.app_bundle = Some("com.apple.Preferences".into());
+        g.cache.elements = Some((std::time::Instant::now(), settings_tree));
+        let settings_masks = d.collect_privacy_masks(&mut g, true, None).await;
+        assert!(
+            settings_masks.is_empty(),
+            "Settings menu rows must NOT be falsely masked as notifications: {settings_masks:?}"
+        );
+
+        // 3. Real notification banner inside a normal app's full tree IS still masked.
+        let banner = node(
+            "StaticText",
+            "支付宝\n收款 100.00 元",
+            "NotificationShortLookView",
+            (16.0, 56.0, 358.0, 80.0),
+            vec![],
+        );
+        let with_banner_root = node("Application", "设置", "", (0.0, 0.0, 390.0, 844.0), vec![banner]);
+        let mut with_banner_tree = make_tree(vec![with_banner_root], (390.0, 844.0));
+        with_banner_tree.app_bundle = Some("com.apple.Preferences".into());
+        g.cache.elements = Some((std::time::Instant::now(), with_banner_tree));
+        let banner_masks = d.collect_privacy_masks(&mut g, true, None).await;
+        assert_eq!(banner_masks.len(), 1);
+        assert_eq!(banner_masks[0].kind, MaskKind::ProtectedNotification);
+    }
+
+    /// Kills mutation M15: `screenshot_with` MUST NEVER reuse `g.cache.screenshot` for a restricted caller
+    /// (`privacy_active = true`) when `foreground_bundle` is `None` or a protected bundle ID, while still reusing
+    /// confirmed unprotected cached shots and allowing exempt callers (`privacy_active = false`).
+    #[tokio::test]
+    async fn screenshot_with_never_reuses_unknown_or_protected_cached_shot_for_restricted_caller() {
+        let d = crate::core::tests::test_daemon("shot-cache-privacy-m15");
+        let png = ictl_imaging::solid_png_for_test(40, 80, [30, 120, 210, 255]);
+        let png_len = png.len();
+        let (decoded, thumb) = ictl_imaging::decode_with_thumb(&png).unwrap();
+        let img = std::sync::Arc::new(decoded);
+        let mut g = d.inner.lock().await;
+        g.persisted = serde_json::from_str(r#"{"screen":{"width":40.0,"height":80.0}}"#).unwrap();
+        g.cache.unlocked_at = Some(std::time::Instant::now());
+
+        // 1. `foreground_bundle: None` -> restricted caller refuses cache (falls through to unavailable backend).
+        g.cache.screenshot = Some(crate::core::CachedShot {
+            at: std::time::Instant::now(),
+            img: std::sync::Arc::clone(&img),
+            thumb: thumb.clone(),
+            png_len,
+            via: "CoreDevice",
+            foreground_bundle: None,
+        });
+        assert!(
+            d.screenshot_with(&mut g, None, Duration::from_secs(2), false, false, true, None).await.is_err(),
+            "restricted caller must NOT reuse CachedShot with foreground_bundle=None"
+        );
+        // Exempt caller (`privacy_active = false`) CAN reuse the same cached frame.
+        assert!(
+            d.screenshot_with(&mut g, None, Duration::from_secs(2), false, false, false, None).await.is_ok(),
+            "exempt caller should reuse cached frame"
+        );
+
+        // 2. `foreground_bundle: Some("com.apple.Passbook")` -> restricted caller refuses cache.
+        g.cache.screenshot = Some(crate::core::CachedShot {
+            at: std::time::Instant::now(),
+            img: std::sync::Arc::clone(&img),
+            thumb: thumb.clone(),
+            png_len,
+            via: "CoreDevice",
+            foreground_bundle: Some("com.apple.Passbook".into()),
+        });
+        assert!(
+            d.screenshot_with(&mut g, None, Duration::from_secs(2), false, false, true, None).await.is_err(),
+            "restricted caller must NOT reuse CachedShot of a protected app"
+        );
+
+        // 3. `foreground_bundle: Some("com.apple.Preferences")` -> restricted caller CAN reuse cache.
+        g.cache.screenshot = Some(crate::core::CachedShot {
+            at: std::time::Instant::now(),
+            img,
+            thumb,
+            png_len,
+            via: "CoreDevice",
+            foreground_bundle: Some("com.apple.Preferences".into()),
+        });
+        assert!(
+            d.screenshot_with(&mut g, None, Duration::from_secs(2), false, false, true, None).await.is_ok(),
+            "restricted caller should reuse confirmed unprotected CachedShot"
+        );
+    }
+
+    /// Kills mutation M16 & verifies Item 3 fix:
+    /// - When a request starts on the lock screen (`SpringBoard`) and `ensure_unlocked` unlocks directly into an
+    ///   unapproved protected app (`com.apple.Passbook`), EVERY observation/action tool (`Screenshot`, `ListElements`,
+    ///   `ElementAt`, `WaitFor`, `ScrollCollect`, `TapElement`, `Tap`, `TapSequence`, `LongPress`, `Swipe`,
+    ///   `Touch(Down)`, `TypeText`, `ReplaceText`) refuses with `Delivery::NotSent + FailureStage::Preflight` and
+    ///   emits ZERO screenshots/taps/keys;
+    /// - When unlocking directly into an unprotected app whose focused input is `SecureTextField`, `TypeText` and
+    ///   `ReplaceText` refuse post-unlock with `Delivery::NotSent + FailureStage::Preflight` and ZERO keys sent.
+    #[tokio::test]
+    async fn post_unlock_blocks_protected_foreground_and_secret_field_across_all_tools() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let state = std::sync::Arc::new(std::sync::Mutex::new(MockWdaState {
+                    front: "com.apple.Passbook".into(),
+                    source_xml: r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" bundleId="com.apple.Passbook" x="0" y="0" width="390" height="844"><XCUIElementTypeButton type="XCUIElementTypeButton" label="Card" x="20" y="100" width="120" height="44"/></XCUIElementTypeApplication>"#.into(),
+                    focused_kind: String::new(),
+                    focused_placeholder: String::new(),
+                    focused_label: String::new(),
+                    focused_value: String::new(),
+                    screenshot_hits: 0,
+                    source_hits: 0,
+                    keys_hits: 0,
+                    tap_hits: 0,
+                }));
+                let (d, server) = spawn_privacy_wda_daemon("post-unlock-guard", std::sync::Arc::clone(&state)).await;
+                let pctx = PrivacyCtx { active: true, approved_task: None };
+
+                // Simulate every tool immediately after `ensure_unlocked` transitioned from lock screen (`g.dev.unlocked = Some(...)`)
+                // directly into protected `com.apple.Passbook`: every single one must refuse preflight with 0 actions/shots.
+                fn assert_preflight_err<T>(res: Result<T, crate::error::Error>, name: &str) {
+                    let Err(err) = res else {
+                        panic!("{name} must refuse post-unlock");
+                    };
+                    assert!(
+                        matches!(
+                            err,
+                            crate::error::Error::Action {
+                                delivery: crate::protocol::Delivery::NotSent,
+                                stage: crate::protocol::FailureStage::Preflight,
+                                ..
+                            }
+                        ),
+                        "{name} expected preflight error, got {err:?}"
+                    );
+                }
+
+                {
+                    let mut g = d.inner.lock().await;
+                    let arm_unlocked = |g: &mut Inner| {
+                        g.cache.unlocked_at = Some(std::time::Instant::now());
+                        g.dev.unlocked = Some(Duration::from_millis(50));
+                    };
+
+                    arm_unlocked(&mut g);
+                    assert_preflight_err(
+                        d.screenshot_with(&mut g, None, Duration::ZERO, false, false, true, None).await,
+                        "screenshot_with",
+                    );
+                    arm_unlocked(&mut g);
+                    assert_preflight_err(
+                        d.list_elements(&mut g, "", 50, Duration::ZERO, false, true, None).await,
+                        "list_elements",
+                    );
+                    arm_unlocked(&mut g);
+                    assert_preflight_err(d.element_at(&mut g, 50.0, 110.0, true, None).await, "element_at");
+                    arm_unlocked(&mut g);
+                    assert_preflight_err(
+                        d.wait_for(&mut g, "Card", &Default::default(), Duration::from_millis(50), false, pctx, &mut || true)
+                            .await,
+                        "wait_for",
+                    );
+                    arm_unlocked(&mut g);
+                    let scan = crate::protocol::ScrollCollect {
+                        down: true,
+                        max_scrolls: 1,
+                        limit: 10,
+                        filter: String::new(),
+                        until: String::new(),
+                        x: None,
+                    };
+                    assert_preflight_err(d.scroll_collect(&mut g, &scan, pctx, || true).await, "scroll_collect");
+                    arm_unlocked(&mut g);
+                    let empty_sel = crate::protocol::ElementSelector::default();
+                    let target = crate::tools::TapTarget {
+                        text: "Card",
+                        index: 0,
+                        max_age: Duration::ZERO,
+                        scroll: None,
+                        selector: &empty_sel,
+                        sensitive_guard: crate::tools::TapSensitive::Exempt(ictl_tasks::SensitivePermit::test_permit()),
+                        privacy: pctx,
+                    };
+                    assert_preflight_err(d.tap_element(&mut g, target, &mut || true).await, "tap_element");
+                    arm_unlocked(&mut g);
+                    assert_preflight_err(
+                        d.tap(&mut g, 50.0, 110.0, 1, None, pctx, ictl_tasks::SensitivePermit::test_permit()).await,
+                        "tap",
+                    );
+                    arm_unlocked(&mut g);
+                    assert_preflight_err(
+                        d.tap_sequence(&mut g, &[(50.0, 110.0)], pctx, ictl_tasks::SensitivePermit::test_permit()).await,
+                        "tap_sequence",
+                    );
+                    arm_unlocked(&mut g);
+                    assert_preflight_err(
+                        d.long_press(&mut g, 50.0, 110.0, 0.5, None, pctx, ictl_tasks::SensitivePermit::test_permit())
+                            .await,
+                        "long_press",
+                    );
+                    arm_unlocked(&mut g);
+                    assert_preflight_err(
+                        d.swipe(
+                            &mut g,
+                            crate::tools::Stroke { from: (50.0, 300.0), to: (50.0, 100.0), seconds: 0.3, hold: 0.0 },
+                            None,
+                            false,
+                            pctx,
+                            ictl_tasks::SensitivePermit::test_permit(),
+                        )
+                        .await,
+                        "swipe",
+                    );
+                    arm_unlocked(&mut g);
+                    let touch_err = d
+                        .touch(
+                            &mut g,
+                            crate::protocol::TouchPhase::Down,
+                            50.0,
+                            110.0,
+                            None,
+                            pctx,
+                            ictl_tasks::SensitivePermit::test_permit(),
+                        )
+                        .await
+                        .expect_err("touch Down must refuse post-unlock into Passbook");
+                    assert_eq!(touch_err.failure_stage(), Some(crate::protocol::FailureStage::Preflight));
+
+                    let mut outcome = crate::protocol::Outcome::default();
+                    arm_unlocked(&mut g);
+                    assert_preflight_err(
+                        d.type_text(&mut g, "abc", false, false, pctx, &mut outcome).await,
+                        "type_text (Passbook)",
+                    );
+                    arm_unlocked(&mut g);
+                    assert_preflight_err(
+                        d.replace_text(&mut g, "abc", false, false, pctx, &mut outcome).await,
+                        "replace_text (Passbook)",
+                    );
+
+                    // Verify ZERO screenshots, taps, or keys reached WDA.
+                    {
+                        let st = state.lock().unwrap();
+                        assert_eq!(st.screenshot_hits, 0, "0 screenshots allowed after unlock into Passbook");
+                        assert_eq!(st.tap_hits, 0, "0 taps allowed after unlock into Passbook");
+                        assert_eq!(st.keys_hits, 0, "0 keys allowed after unlock into Passbook");
+                    }
+
+                    // Now unlock into an UNPROTECTED app (`com.example.login`) with a focused `SecureTextField`:
+                    // BOTH `type_text` and `replace_text` MUST refuse post-unlock for standalone MCP and AI task!
+                    {
+                        let mut st = state.lock().unwrap();
+                        st.front = "com.example.login".into();
+                        st.focused_kind = "SecureTextField".into();
+                        st.focused_placeholder = "Password".into();
+                    }
+                    arm_unlocked(&mut g);
+                    assert_preflight_err(
+                        d.type_text(&mut g, "my-pw", false, false, pctx, &mut outcome).await,
+                        "type_text (SecureTextField standalone)",
+                    );
+                    arm_unlocked(&mut g);
+                    assert_preflight_err(
+                        d.replace_text(&mut g, "my-pw", false, false, pctx, &mut outcome).await,
+                        "replace_text (SecureTextField standalone)",
+                    );
+
+                    let (task, _) = d
+                        .tasks
+                        .open("锁屏解锁进密码框", "test", Some("00008020-00AA00AA00AA00AA"), Vec::new(), None)
+                        .unwrap();
+                    let task_pctx = PrivacyCtx { active: true, approved_task: Some(&task) };
+                    arm_unlocked(&mut g);
+                    let err_task = d
+                        .type_text(&mut g, "my-pw", false, false, task_pctx, &mut outcome)
+                        .await
+                        .expect_err("AI task type_text post-unlock into SecureTextField must refuse and ask retry");
+                    assert!(err_task.to_string().contains("确认") || err_task.to_string().contains("confirm"), "{err_task}");
+                    assert_eq!(state.lock().unwrap().keys_hits, 0, "0 keys allowed post-unlock into SecureTextField");
+                    task.end(ictl_tasks::End::Completed, "done");
+                }
+
+                server.abort();
+            })
+            .await;
+    }
+
+    /// Regression for Item 4: cancellation while `ScopeGate::Url` awaits `self.inner` must propagate `Err(cancelled)`
+    /// cleanly without double-polling `oneshot::Receiver` (no panic) and without emitting a confirm prompt; endpoint
+    /// mismatch must likewise refuse cleanly without prompting.
+    #[tokio::test]
+    async fn scope_gate_url_propagates_cancellation_and_endpoint_mismatch_without_panic() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let d = crate::core::tests::test_daemon("url-gate-cancel");
+                let udid = "00008020-00FF00FF00FF00FF";
+                let (task, tok) = d.tasks.open("链接取消测试", "test", Some(udid), Vec::new(), None).unwrap();
+
+                // 1. Hold `d.inner` so `ScopeGate::Url` blocks inside `lock_counted`, then fire `gone`.
+                let held = d.inner.lock().await;
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let d_ref = std::sync::Arc::clone(&d);
+                let tok1 = tok.clone();
+                let req = Request::OpenUrl { url: "prefs:root=General".into() };
+                let req_clone = req.clone();
+                let call = tokio::task::spawn_local(async move {
+                    d_ref
+                        .handle(
+                            req_clone,
+                            std::time::Instant::now(),
+                            crate::core::CallCtx { task: Some(tok1), gone: Some(rx), ..Default::default() },
+                        )
+                        .await
+                });
+                tokio::task::yield_now().await;
+                let _ = tx.send(());
+                let resp = call.await.expect("cancelled ScopeGate::Url must NEVER panic on double-polled gone");
+                drop(held);
+                assert!(matches!(resp, crate::protocol::Response::Error { .. }), "{resp:?}");
+                assert_eq!(resp.delivery(&req), crate::protocol::Delivery::NotSent);
+                assert_eq!(resp.failure_stage(), Some(crate::protocol::FailureStage::Preflight));
+
+                // 2. Endpoint mismatch in `ScopeGate::Url` refuses immediately without emitting a confirm prompt.
+                let resp_ep = d
+                    .handle(
+                        req.clone(),
+                        std::time::Instant::now(),
+                        crate::core::CallCtx {
+                            task: Some(tok),
+                            expect_endpoint: Some("stale-boot:999".into()),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                assert!(matches!(resp_ep, crate::protocol::Response::Error { .. }), "{resp_ep:?}");
+                assert_eq!(resp_ep.delivery(&req), crate::protocol::Delivery::NotSent);
+                assert_eq!(resp_ep.failure_stage(), Some(crate::protocol::FailureStage::Preflight));
+
+                let sub = task.subscribe().await;
+                assert!(
+                    !sub.events.iter().any(|(_, e)| e.event == "confirm"),
+                    "cancelled / stale-endpoint ScopeGate::Url must NEVER emit confirm events"
+                );
+                task.end(ictl_tasks::End::Completed, "done");
             })
             .await;
     }

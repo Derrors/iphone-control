@@ -438,10 +438,12 @@ impl Daemon {
         selector: &crate::protocol::ElementSelector,
         timeout: Duration,
         disappeared: bool,
-        privacy_active: bool,
+        privacy: PrivacyCtx<'_>,
         may_continue: &mut dyn FnMut() -> bool,
     ) -> crate::error::Result<String> {
+        let privacy_active = privacy.active;
         self.ensure_unlocked(g).await?;
+        Box::pin(self.check_foreground_after_unlock(g, privacy.active, privacy.approved_task)).await?;
         let t0 = Instant::now();
         let device = g.conn.device().cloned();
         let w = match self.route(g) {

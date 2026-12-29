@@ -942,7 +942,7 @@ async fn tap_element_scroll_real_wiring_verifies_probe_foreground_and_overlay_gu
             scroll: Some(crate::protocol::ScrollSearch { down: true, max: 2 }),
             selector,
             sensitive_guard: TapSensitive::Exempt(ictl_tasks::SensitivePermit::test_permit()),
-            privacy_active: false,
+            privacy: PrivacyCtx::default(),
         }
     }
 

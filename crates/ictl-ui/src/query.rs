@@ -3,6 +3,11 @@
 use super::*;
 
 impl Tree {
+    /// A Keyboard is on screen. Not to be looked for in [`Tree::elements`]: it has no text, so it isn't listed there
+    pub fn has_keyboard(&self) -> bool {
+        self.containers.iter().any(|c| c.kind == "Keyboard")
+    }
+
     /// 和另一棵树看起来一样：元素一一对应、文字相同，位置最多差 `tol` 点。
     /// 列表惯性滚动的尾巴每次只挪一两点，按完全相同判断要多等一两秒
     pub fn close_to(&self, o: &Tree, tol: i64) -> bool {

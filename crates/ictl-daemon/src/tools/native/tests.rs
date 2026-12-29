@@ -3962,3 +3962,79 @@ async fn run_ax_retry_with_skips_timeout_tunnel_rebuild_when_disabled() {
     assert_eq!(ops.drops, 1, "genuine TunnelClosed must still rebuild once");
     assert_eq!(ops.restarts, 0);
 }
+
+/// The App Store's "Write a Review" sheet (iPhone16,2, iOS 27.3): another process shows it, and its elements can't be
+/// placed on the screen. The keyboard's keys come from that process too, before their host, or at other times aren't
+/// among the app's elements at all. Either way the field being edited takes typing (#502)
+#[test]
+fn a_field_of_another_process_sheet_takes_typing() {
+    let el = |pid, id, xc_type, label: &str, frame| ictl_ax::Element {
+        object: Some(ictl_ax::ObjectRef { pid, id, is_app: id == 1 }),
+        parent: (id != 1).then_some(0),
+        xc_type,
+        label: label.into(),
+        frame: Some(frame),
+        enabled: true,
+        visible: true,
+        ..Default::default()
+    };
+    let read = |app: &[ictl_ax::Element]| {
+        let src = ictl_ax::node::to_node(app, &[], 430.0, 932.0, &Default::default(), false);
+        let screen = ictl_device::ax::AxScreen {
+            app: app.to_vec(),
+            app_complete: true,
+            app_cutoff: None,
+            overlays: Vec::new(),
+            overlays_complete: true,
+            overlays_cutoff: None,
+            app_pid: 10,
+            springboard_front: false,
+            at: Instant::now(),
+        };
+        (screen, Tree::of(&src, ScreenSize { width: 430.0, height: 932.0 }))
+    };
+    let app = el(10, 1, 2, "App Store", (0.0, 0.0, 430.0, 932.0));
+    let title = el(20, 2, 48, "撰写评论", (38.0, 74.0, 107.0, 34.0));
+    let field = el(20, 3, 52, "", (54.0, 333.0, 318.0, 23.0));
+    let edited = |mut f: ictl_ax::Element| {
+        f.focused = true;
+        f.traits = ictl_ax::tree::trait_bit::IS_EDITING;
+        f
+    };
+
+    // no field tapped yet
+    let (screen, tree) = read(&[app.clone(), title.clone(), field.clone()]);
+    assert!(!takes_typing(&screen, &tree));
+
+    // the keys aren't among the app's elements
+    let (screen, tree) = read(&[app.clone(), title.clone(), edited(field.clone())]);
+    assert!(!keyboard_up(&tree));
+    assert!(takes_typing(&screen, &tree));
+
+    // they are, but can't be placed: a Keyboard without keys
+    let mut sheet = vec![app.clone(), title, field];
+    for (i, c) in "qwertyuiop".chars().enumerate() {
+        sheet.push(el(20, 10 + i as u64, 20, &c.to_string(), (4.0 + i as f64 * 42.0, 636.0, 42.0, 56.0)));
+    }
+    let mut host = el(20, 30, 0, "", (0.0, 629.0, 430.0, 303.0));
+    host.traits = ictl_ax::tree::trait_bit::REMOTE_HOST;
+    sheet.push(host);
+    let (_, tree) = read(&sheet);
+    assert!(tree.elements.iter().all(|e| e.kind != "Key" && e.kind != "Keyboard"), "{:?}", tree.elements);
+    assert!(keyboard_up(&tree));
+
+    // the app's own field: its keyboard would be among the app's elements
+    let (screen, tree) = read(&[app, edited(el(10, 4, 49, "", (54.0, 333.0, 318.0, 23.0)))]);
+    assert!(!takes_typing(&screen, &tree));
+}
+
+/// "No keyboard" names the switch that skips the check, after what it always said
+#[test]
+fn a_missing_keyboard_names_the_switch_that_skips_the_check() {
+    for (lang, what) in [(ictl_l10n::Lang::Zh, "屏幕上没有键盘"), (ictl_l10n::Lang::En, "No keyboard on screen")]
+    {
+        let said = ictl_l10n::with_lang(lang, || no_keyboard(what).to_string());
+        assert!(said.starts_with(what), "{said}");
+        assert!(said.contains(crate::protocol::env::SKIP_KEYBOARD_CHECK), "{said}");
+    }
+}

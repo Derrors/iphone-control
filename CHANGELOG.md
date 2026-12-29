@@ -9,6 +9,11 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 ### Improvements
 
 - When a phone drops off Wi-Fi on a Mac and stays unreachable after unlocking it, `doctor` and the FAQ now explain how to get it back without a cable (#500).
+- When typing is refused because no keyboard was found, the message now names the setting that skips the check, for when the keyboard is in fact open (iOS 27 and later) (#503).
+
+### Fixes
+
+- Typing now works in sheets shown by another process, such as the App Store's “Write a Review”: it was refused with “No keyboard on screen” although the keyboard was open (iOS 27 and later) (#502, #503).
 
 ## [0.6.1] - 2026-12-29
 

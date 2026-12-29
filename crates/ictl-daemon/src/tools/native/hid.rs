@@ -499,9 +499,29 @@ pub(super) fn append_seen(
 }
 
 /// The on-screen keyboard is up: a Keyboard element, or its keys (the keyboard's process reads as the app's own
-/// elements at times, then no Keyboard is made of them, `ictl_ax::node`)
-fn keyboard_up(tree: &Tree) -> bool {
-    tree.elements.iter().any(|e| e.kind == "Keyboard") || tree.elements.iter().filter(|e| e.kind == "Key").count() >= 8
+/// elements at times, then no Keyboard is made of them, `ictl_ax::node`). The Keyboard may have no keys: those of a
+/// sheet another process shows (the App Store's "Write a Review") can't be placed on the screen (#502)
+pub(super) fn keyboard_up(tree: &Tree) -> bool {
+    tree.has_keyboard() || tree.elements.iter().filter(|e| e.kind == "Key").count() >= 8
+}
+
+/// Typed text has somewhere to go: the keyboard is up, or a field of another process's sheet is being edited. The keys
+/// over such a sheet are at times among SpringBoard's elements only, not the app's (#502); over the app's own fields
+/// they always are the app's
+pub(super) fn takes_typing(screen: &ictl_device::ax::AxScreen, tree: &Tree) -> bool {
+    use ictl_ax::node;
+    let app = screen.app.first().map(ictl_ax::Element::pid);
+    keyboard_up(tree)
+        || screen.app.iter().any(|e| Some(e.pid()) != app && node::editing(e) && node::is_text_input(node::kind(e)))
+}
+
+/// [`takes_typing`] says no: `what` to do about it, and the way out when the keyboard is there but can't be read
+pub(super) fn no_keyboard(what: &str) -> Error {
+    let switch = crate::protocol::env::SKIP_KEYBOARD_CHECK;
+    Error::preflight(ictl_l10n::trf!(
+        "{what}。如果截图里键盘已经开着，是没读到它：可以请用户在设置文件里加 {switch}=1 并重启服务，跳过这项检查（对所有输入生效，之后不再核对输入框内容）",
+        "{what}. If a screenshot shows the keyboard is already up, it couldn't be read: the user can set {switch}=1 in the settings file and restart the service to skip this check (it applies to all typing, and fields are no longer read back)"
+    ))
 }
 
 /// The paste prompt's "Allow Paste" button ("“Notes” would like to paste from “dtpasteboardd”"), when it is up. Known
@@ -954,7 +974,7 @@ impl Daemon {
         }
         // `IPHONE_CONTROL_TYPE_KEYS`, for text keys can give: the field being edited is asked alone
         // ([`Self::editing_field`]); when that doesn't tell, the screen is read
-        let keys = self.typing_keys(g, text);
+        let mut keys = self.typing_keys(g, text);
         let known = match keys {
             Some(_) => self.editing_field(g, left).await,
             None => None,
@@ -963,11 +983,16 @@ impl Daemon {
             Some((app, object, state)) => (None, Some(app), object, state.text),
             None => {
                 let before = self.ax_snapshot(g, self.ax_wait(), false).await.map_err(Error::preflight)?;
-                if !keyboard_up(&self.snapshot_tree(g, &before).await.map_err(Error::preflight)?) {
-                    return Err(Error::preflight(ictl_l10n::tr!(
+                let tree = self.snapshot_tree(g, &before).await.map_err(Error::preflight)?;
+                if !takes_typing(&before, &tree) {
+                    return Err(no_keyboard(ictl_l10n::tr!(
                         "屏幕上没有键盘，先点一下要替换的输入框",
                         "No keyboard on screen; tap the field you want to replace first"
                     )));
+                }
+                // the keys can't be read, so neither can whether they compose (Pinyin): paste
+                if !keyboard_up(&tree) {
+                    keys = None;
                 }
                 let app = before.app.first().and_then(|e| e.object);
                 let (target, old) = focused_text_field(&before)
@@ -1737,8 +1762,8 @@ pub(super) async fn run_native_type_with<Ops: NativeTypeOps>(
         }
     } else {
         let (before, before_tree) = ops.preflight_screen().await?;
-        if !keyboard_up(&before_tree) {
-            return Err(Error::preflight(ictl_l10n::tr!(
+        if !takes_typing(&before, &before_tree) {
+            return Err(no_keyboard(ictl_l10n::tr!(
                 "屏幕上没有键盘(没有输入框获得焦点),什么都没输;先点一下输入框,截图确认键盘出来了再输入",
                 "No keyboard on screen (no text field has focus), nothing typed; tap a text field first and check with a screenshot that the keyboard is up"
             )));

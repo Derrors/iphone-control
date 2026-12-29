@@ -176,7 +176,8 @@
   - 「UI 自动化」密码框靠手机系统日志识别；一直不输、等满 60 秒的那条路没在真机上看到过。
   - 设置文件里留着的 `ICTL_WDA_DETACHED` 不再起作用（包括 `=0`），也不报错；设了非空值时，守护进程启动日志和 `doctor` 会给出已移除的温和提示。
 - **重新评估**：iPad 或 iOS 17～26 的设备上卡死、起不来的报告多于以前用 XCTest 会话启动时，恢复那条路（代码在 `WdaRunner::start`）。
-- **补充（2026-11-16）**：iPad 上的对照做了。iPad mini 5（iPadOS 26.7.3），同一份程序，两种启动方式交替各 30 分钟 × 2，跑同一套回归脚本：后台启动 66 分钟卡死 0 次，XCTest 会话启动 67 分钟 2 次（算上之前的两轮：后台约 91 分钟 2 次，XCTest 约 82 分钟 2 次）。卡死时手机日志里 testmanagerd 突然没了输出（平时每 10 秒上千行），重启 WDA 后恢复。所以卡在 testmanagerd，和 WDA 怎么启动无关；上面「没有和 XCTest 会话启动做过对照」这条不再成立。
+- **补充（2026-11-16）**：iPad 上的对照做了。iPad mini 5（iPadOS 26.7.3），同一份程序，两种启动方式交替各 30 分钟 × 2，跑同一套回归脚本：后台启动 66 分钟卡死 0 次，XCTest 会话启动 67 分钟 2 次（算上之前的两轮：后台约 91 分钟 2 次，XCTest 约 82 分钟 2 次）。卡死时手机日志里 testmanagerd 突然没了输出（平时每 10 秒上千行），重启 WDA 后恢复。上面「没有和 XCTest 会话启动做过对照」这条不再成立。当时由此断定「卡在 testmanagerd」，是错的，见下一条。
+- **补充（2026-12-29）**：查清了卡死的原因（iPad mini 5，iPadOS 26.7.4；卡住时附加调试器读线程栈）。DVT processcontrol 把 WDA 的 stdout、stderr 接到 DTServiceHub 建的具名管道（`/private/var/tmp/instruments_*/stdio.pipe`）；主机断开几分钟后 DTServiceHub 自己退出，管道没人读，而 WDA 是以读写方式打开它的，写不会报错。XCTest 每一步都往 stderr 写日志，写满后主线程永远停在 `write()`。testmanagerd 没有输出，只是因为 WDA 不再向它提请求。改为经 CoreDevice appservice 启动（平台选项 `__ActivateSuspended`，留在后台），不接 stdio，stdout、stderr 都是 `/dev/null`。卡死检测和自动重启保留，作兜底。XCTest 会话启动也卡过，多半同因，没有验证。
 
 ## D19：一台主机同时控制多台设备：每台设备一个守护进程（多实例，2026-11-29）
 

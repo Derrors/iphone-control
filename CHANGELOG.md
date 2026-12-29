@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### Fixes
+
+- On iOS 17–26, WebDriverAgent no longer freezes after a few minutes of use, which made the phone unavailable for up to a minute and often asked for the passcode again on the device. A WebDriverAgent that was already running before the update is replaced the next time it restarts (#497).
+
 ## [0.6.0] - 2026-12-29
 
 Type on the phone from your browser, faster auto-unlock, stricter approval of web page scripts in AI tasks, and Apple ID sign-in fixed again.

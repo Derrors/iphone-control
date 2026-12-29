@@ -493,7 +493,7 @@ impl Tunnel {
         }
     }
 
-    /// 在后台启动一个 App（CoreDevice appservice，平台选项 [`ACTIVATE_SUSPENDED`]），先结束已在运行的实例，返回进程号
+    /// 在后台启动一个 App（CoreDevice appservice，平台选项 `__ActivateSuspended`），先结束已在运行的实例，返回进程号
     /// 和新进程的启动时间（[`Self::process_starts`]）。锁屏时也能启动（前台启动会被 SpringBoard 拒绝：
     /// `RequestDenied … Locked`）。
     ///

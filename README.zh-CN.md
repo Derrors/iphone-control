@@ -39,12 +39,12 @@ https://github.com/user-attachments/assets/c30c1eff-f016-4837-b8bc-9b90bc41b01a
 ## 亮点
 
 <p align="center">
-  <img src="docs/images/features.zh-CN.svg" alt="设备控制（核心）：iOS 27 原生控制、USB 与 Wi-Fi 控制、18 个工具与批处理、多设备与多实例并行、人工把关与运行中纠偏、无人值守与自检告警。接入：本机接入、远程接入。控制台（可选）：60 fps 实时控制台" width="900">
+  <img src="docs/images/features.zh-CN.svg" alt="设备控制（核心）：iOS 27 原生控制、USB 与 Wi-Fi 控制、19 个工具与批处理、多设备与多实例并行、人工把关与运行中纠偏、无人值守与自检告警。接入：本机接入、远程接入。控制台（可选）：60 fps 实时控制台" width="900">
 </p>
 
 - **手机上什么都不用装（iOS 27+）**：原生控制，读界面用系统的无障碍服务，点按和按键走 HID，启动 App 走 CoreDevice，几秒就绪。iOS 17–26 用 WebDriverAgent，用免费 Apple ID 签名，到期前自动重签。
 - **USB 或 Wi-Fi**：插线时运行一次 `wifi on`，拔线后几秒内同一个 MCP 会话就切到 Wi-Fi 继续。
-- **为 agent 设计**：18 个 MCP 工具。可以按文字点元素，输入的文字会读回核对，每个操作都能顺带返回稳定后的屏幕，`iphone_batch` 一次最多执行 20 步。
+- **为 agent 设计**：19 个 MCP 工具。可以按文字点元素，输入的文字会读回核对，每个操作都能顺带返回稳定后的屏幕，`iphone_batch` 一次最多执行 20 步。
 - **人始终说了算**：运行中的任务可以随时暂停、接管或插话改方向。付款、删除、发消息前必须等你确认，agent 也不能批准自己的任务。
 - **无人值守**：拔插、重启、断连、USB 和 Wi-Fi 互切后都能自动恢复。可以经 Telegram 或 Bark 告警，`doctor` 逐层体检。
 - **横向扩展**：可以在多台设备间切换，也可以给每台设备建一个独立的命名实例，让多个 agent 同时干活。
@@ -133,7 +133,7 @@ iphone-control
 
 | 分组 | 工具 |
 | --- | --- |
-| 看 | `iphone_status` · `iphone_screenshot`（可局部放大） · `iphone_list_elements` · `iphone_wait_for` |
+| 看 | `iphone_status` · `iphone_screenshot`（可局部放大） · `iphone_list_elements` · `iphone_wait_for` · `iphone_wait_auth` |
 | 操作 | `iphone_tap` · `iphone_tap_element` · `iphone_swipe` · `iphone_long_press` · `iphone_type_text` · `iphone_press_button` |
 | App | `iphone_list_apps` · `iphone_launch_app` · `iphone_terminate_app` · `iphone_open_url` |
 | 流程 | `iphone_batch`（最多 20 步） · `iphone_scroll_collect` |

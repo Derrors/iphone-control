@@ -120,6 +120,7 @@ impl Tree {
         for r in &source.roots {
             w.walk(r);
         }
+        w.tree.locked_cover = crate::cover_sheet(source) == crate::CoverSheet::Locked;
         w.tree.incomplete = source.incomplete;
         w.tree.screen = Some(view.screen);
         w.tree.app_pid = source.app_pid;

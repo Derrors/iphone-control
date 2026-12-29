@@ -50,6 +50,15 @@ pub enum Event {
         title: String,
         action: String,
     },
+    /// 来电/通话保护触发：已阻止操作并暂停 AI 任务。只带任务标题（或“独立操作”），严禁携带来电人姓名/号码等 PII
+    CallPaused {
+        title: String,
+    },
+    /// `iphone_wait_auth` 请求人工完成 Face ID / 验证码 / 登录等认证。`reason` 须经脱敏与截断，绝不经第三方转发明文敏感信息
+    AuthRequired {
+        title: String,
+        reason: String,
+    },
 }
 
 /// Which device a notification is about: its name for the title, and its kind for the words iOS itself shows
@@ -98,6 +107,8 @@ impl Event {
             Self::CertificateChanged { .. } => "cert",
             Self::DaemonRestarted { .. } => "daemon",
             Self::TaskWaiting { .. } => "task-waiting",
+            Self::CallPaused { .. } => "call-paused",
+            Self::AuthRequired { .. } => "auth-required",
         }
     }
 
@@ -118,6 +129,12 @@ impl Event {
             Self::TaskWaiting {
                 title: ictl_l10n::tr!("（测试）给妈妈发消息", "(test) Message Mom").into(),
                 action: ictl_l10n::tr!("发送消息", "Send a message").into(),
+            },
+            Self::CallPaused { title: ictl_l10n::tr!("（测试）给妈妈发消息", "(test) Message Mom").into() },
+            Self::AuthRequired {
+                title: ictl_l10n::tr!("（测试）登录银行 App", "(test) Sign in to banking app").into(),
+                reason: ictl_l10n::tr!("（测试）需要完成 Face ID 认证", "(test) Complete Face ID authentication")
+                    .into(),
             },
         ]
     }
@@ -171,6 +188,27 @@ impl Event {
                     ictl_l10n::trf!(
                         "任务「{title}」要做：{action}\n打开控制台同意或拒绝；不答复的话任务会一直等着。",
                         "Task “{title}” wants to: {action}\nOpen the viewer to approve or reject it; the task waits until you answer."
+                    ),
+                )
+            }
+            Self::CallPaused { title } => {
+                let title = short(title, 80);
+                (
+                    ictl_l10n::trf!("{name}：来电保护已暂停操作", "{name}: paused by incoming-call guard"),
+                    ictl_l10n::trf!(
+                        "检测到手机来电或通话界面，已暂停「{title}」并阻止操作，避免误点接听/挂断。通话结束后请在控制台恢复任务。",
+                        "Detected an incoming or active call; paused “{title}” and blocked actions to avoid accidental taps. Resume the task in the viewer after the call."
+                    ),
+                )
+            }
+            Self::AuthRequired { title, reason } => {
+                let title = short(title, 80);
+                let reason = short(&ictl_ui::redact::redact_diagnostics(reason).0, 120);
+                (
+                    ictl_l10n::trf!("{name}：需要你手动完成认证", "{name}: manual authentication required"),
+                    ictl_l10n::trf!(
+                        "「{title}」等待人工认证：{reason}\n请在手机上完成 Face ID / 验证码 / 登录操作，完成后自动化会自动继续。",
+                        "“{title}” is waiting for manual authentication: {reason}\nComplete Face ID / verification / sign-in on the phone; automation will resume automatically once finished."
                     ),
                 )
             }
@@ -241,6 +279,10 @@ fn cooldown(e: &Event) -> Option<Duration> {
         | Event::CertificateChanged { .. } => Some(Duration::ZERO),
         // each question is told once by the task (`ictl_tasks::Unanswered`), and every one of them waits for an answer
         Event::TaskWaiting { .. } => Some(Duration::ZERO),
+        // call guard uses a 60 s storm-prevention cooldown so repeated retries during the same call don't spam
+        Event::CallPaused { .. } => Some(Duration::from_secs(60)),
+        // every explicit `iphone_wait_auth` call needs to reach the human immediately
+        Event::AuthRequired { .. } => Some(Duration::ZERO),
         // each device is disabled once (it isn't unlocked again until unlock-reset), and another device failing later
         // must be told too
         Event::UnlockDisabled => Some(Duration::ZERO),
@@ -353,7 +395,29 @@ mod tests {
         uniq.dedup();
         assert_eq!(uniq.len(), names.len());
         // 新增事件时这里的数字要跟着改，提醒同时补样例
-        assert_eq!(names.len(), 10);
+        assert_eq!(names.len(), 12);
+    }
+
+    #[test]
+    fn call_paused_has_60s_cooldown_and_auth_required_redacts_and_passes() {
+        let mut d = Dedup::default();
+        let t = Instant::now();
+        let cp = Event::CallPaused { title: "支付账单".into() };
+        assert!(d.should_send(&cp, t));
+        assert!(!d.should_send(&cp, t + Duration::from_secs(30)));
+        assert!(d.should_send(&cp, t + Duration::from_secs(61)));
+
+        let ar = Event::AuthRequired {
+            title: "登录".into(),
+            reason: format!("Authorization: Bearer secret-token-123456 验证码 482910 {}", "验证".repeat(90)),
+        };
+        assert!(d.should_send(&ar, t));
+        assert!(d.should_send(&ar, t), "AuthRequired must have zero cooldown");
+        let (title, body) = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || ar.title_body(&Target::sample()));
+        assert!(title.contains("认证"), "{title}");
+        assert!(!body.contains("secret-token-123456"), "AuthRequired must redact bearer token: {body}");
+        assert!(!body.contains("482910"), "AuthRequired must redact OTP code: {body}");
+        assert!(body.contains('…'), "long AuthRequired reason must be truncated: {body}");
     }
 
     #[test]

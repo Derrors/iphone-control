@@ -541,17 +541,18 @@ fn alert_check_after_actions_but_not_buttons_or_reads() {
 #[test]
 fn toolkit_tools_plus_wait_for_batch_and_devices() {
     let names: Vec<_> = tools().iter().map(|t| t.name.to_string()).collect();
-    assert_eq!(names.len(), 18);
+    assert_eq!(names.len(), 19);
     // the developer tools only with IPHONE_CONTROL_DEV_TOOLS
-    let dev: Vec<_> = tools_with(true).iter().skip(18).map(|t| t.name.to_string()).collect();
+    let dev: Vec<_> = tools_with(true).iter().skip(19).map(|t| t.name.to_string()).collect();
     assert_eq!(dev, DEV_TOOLS);
-    assert_eq!(tools_with(false).len(), 18);
+    assert_eq!(tools_with(false).len(), 19);
     for n in [
         "iphone_status",
         "iphone_screenshot",
         "iphone_scroll_collect",
         "iphone_tap_element",
         "iphone_open_url",
+        "iphone_wait_auth",
         "iphone_list_devices",
         "iphone_select_device",
     ] {
@@ -2544,4 +2545,90 @@ async fn iphone_batch_unified_delivery_unknown_hard_stop_and_edge_cases() {
     };
 
     tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(daemon, client) }).await.unwrap();
+}
+
+#[tokio::test]
+async fn iphone_wait_auth_validation_binding_and_screen_gen() {
+    use serde_json::{Map, json};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    // 1. Schema & binding classification.
+    let tool = tools().into_iter().find(|t| t.name == "iphone_wait_auth").expect("iphone_wait_auth listed");
+    assert_eq!(tool.annotations.as_ref().and_then(|a| a.read_only_hint), Some(true));
+    assert!(observes_device_tool("iphone_wait_auth"));
+    assert!(!requires_session_device("iphone_wait_auth"));
+    assert!(!BATCH_TOOLS.contains(&"iphone_wait_auth"));
+
+    // 2. Argument validation.
+    let mut m = Map::new();
+    m.insert("reason".into(), json!("Complete Face ID"));
+    assert_eq!(
+        to_request("iphone_wait_auth", &m).unwrap(),
+        Request::WaitAuth { reason: "Complete Face ID".into(), timeout_ms: 120_000, expect_text: None }
+    );
+    m.insert("timeout".into(), json!(300));
+    m.insert("expect_text".into(), json!("Balance"));
+    assert_eq!(
+        to_request("iphone_wait_auth", &m).unwrap(),
+        Request::WaitAuth {
+            reason: "Complete Face ID".into(),
+            timeout_ms: 300_000,
+            expect_text: Some("Balance".into()),
+        }
+    );
+
+    // Reject blank reason, >200 char reason, out-of-range timeout, blank/non-string expect_text.
+    for bad in [
+        json!({"reason": "   "}),
+        json!({"reason": "a".repeat(201)}),
+        json!({"reason": "Face ID", "timeout": 5}),
+        json!({"reason": "Face ID", "timeout": 601}),
+        json!({"reason": "Face ID", "expect_text": "  "}),
+        json!({"reason": "Face ID", "expect_text": 123}),
+    ] {
+        let obj = bad.as_object().unwrap();
+        assert!(to_request("iphone_wait_auth", obj).is_err(), "must reject {bad}");
+    }
+
+    // 3. End-to-end MCP tool call propagates `screen_gen` in `structuredContent` and observes device binding.
+    let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let sock = dir.path().join("ctl.sock");
+    let listener = ictl_protocol::ipc::Listener::bind(&sock).unwrap();
+
+    let daemon = tokio::spawn(async move {
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let mut line = String::new();
+        tokio::io::BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+        let env = ictl_protocol::RequestEnvelope::from_slice(line.as_bytes()).unwrap();
+        assert_eq!(
+            env.request,
+            Request::WaitAuth {
+                reason: "Confirm Face ID".into(),
+                timeout_ms: 45_000,
+                expect_text: Some("Done".into()),
+            }
+        );
+        let resp = Response::text("Manual authentication completed (2.0 s)")
+            .with_device(Some(ictl_protocol::ResponseDevice { udid: "PHONE-AUTH".into(), name: "iPhone".into() }))
+            .with_screen_gen(42);
+        let mut out = serde_json::to_string(&resp).unwrap();
+        out.push('\n');
+        peer.write_all(out.as_bytes()).await.unwrap();
+    });
+
+    let srv = McpServer::new(sock, false, None);
+    let mut args = Map::new();
+    args.insert("reason".into(), json!("Confirm Face ID"));
+    args.insert("timeout".into(), json!(45));
+    args.insert("expect_text".into(), json!("Done"));
+    let CallToolResponse::Complete(res) =
+        srv.call_tool_inner(CallToolRequestParams::new("iphone_wait_auth").with_arguments(args)).await.unwrap()
+    else {
+        panic!("expected Complete")
+    };
+    daemon.await.unwrap();
+
+    assert_ne!(res.is_error, Some(true), "unexpected error: {res:?}");
+    let sc = res.structured_content.expect("structuredContent with screen_gen");
+    assert_eq!(sc["screen_gen"], 42);
 }

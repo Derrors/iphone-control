@@ -51,6 +51,7 @@ pub fn wants_alert_check(req: &Request) -> bool {
         | Request::ForegroundApp { .. }
         | Request::WaitFor { .. }
         | Request::WaitForDisappearance { .. }
+        | Request::WaitAuth { .. }
         | Request::Daemon
         | Request::Doctor
         | Request::Resign { .. }

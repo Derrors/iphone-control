@@ -28,7 +28,7 @@ features:
     details: USB 授权一次后拔线续连；Linux 守护进程自行发现保活，不要求 usbmuxd 支持网络设备。
   - icon: 🤖
     title: 为 AI Agent 设计
-    details: 18 个 MCP 工具加 6 个开发者工具，支持 20 步批处理、列表采集与操作后界面回传。
+    details: 19 个 MCP 工具加 6 个开发者工具，支持 20 步批处理、列表采集与操作后界面回传。
   - icon: 📱
     title: 多设备与并行实例
     details: 随时切换多台 USB / Wi-Fi 设备，或用命名实例让多个 agent 同时各控一台。

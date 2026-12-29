@@ -54,6 +54,7 @@ pub fn observes_device_tool(name: &str) -> bool {
             | "iphone_screenshot"
             | "iphone_list_elements"
             | "iphone_wait_for"
+            | "iphone_wait_auth"
             | "iphone_list_apps"
             | "iphone_app_logs"
             | "iphone_crash_reports"

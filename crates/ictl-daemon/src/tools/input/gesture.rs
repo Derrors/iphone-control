@@ -436,6 +436,36 @@ impl Daemon {
         };
         Ok(ictl_l10n::trf!("已滑动 {desc}{note}", "Swiped {desc}{note}"))
     }
+
+    /// Direct fast upward swipe used exclusively by `banner_guard` (`BannerGuardMode::Dismiss`) to clear a top
+    /// notification banner. Bypasses `banner_guard`, `sensitive_gate`, and scroll-inertia settling so it can never
+    /// recurse or stall for 2.5 s.
+    pub(in crate::tools) async fn raw_banner_dismiss_swipe(
+        &self,
+        g: &mut Inner,
+        from: (f64, f64),
+        to: (f64, f64),
+        seconds: f64,
+    ) -> crate::error::Result<()> {
+        match self.route(g) {
+            Route::Wda { client: w, then } => {
+                match w.swipe_into_polling(from, to, 0, (seconds * 1000.0) as u64).await {
+                    Ok(()) => {
+                        w.end_polling().await;
+                        return Ok(());
+                    }
+                    Err(WdaError::Unavailable(_)) if then.has_hid() => {}
+                    Err(e) => return Err(Error::wda_input(e)),
+                }
+            }
+            Route::Native | Route::Hid => {}
+            Route::Unavailable => {
+                return Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref())));
+            }
+        }
+        self.hid_do_rotated(g, None, move |h| Box::pin(async move { h.drag(from, to, seconds).await })).await?;
+        Ok(())
+    }
 }
 
 /// 滑动后等列表停下（最多 [`SCROLL_SETTLE`]）：沿滑动方向的位置连续两次差不超过 [`STILL_TOLERANCE`]。

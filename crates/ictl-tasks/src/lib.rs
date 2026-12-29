@@ -607,7 +607,26 @@ pub fn observes(req: &Request) -> bool {
             | Request::ListElements { .. }
             | Request::WaitFor { .. }
             | Request::WaitForDisappearance { .. }
+            | Request::WaitAuth { .. }
     )
+}
+
+/// Snapshot of a task's control state for off-lock wait loops (such as [`Request::WaitAuth`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskWaitState {
+    /// Active and running with no pending user `say` messages.
+    Running,
+    /// Active and running, with at least one pending user `say` message waiting to be delivered.
+    Said,
+    /// Paused, taken over by a human, or waiting on another confirmation: keep waiting patiently.
+    Held,
+    /// Finished, stopped, cancelled, or abandoned: stop waiting immediately.
+    Ended,
+}
+
+/// Standard refusal response returned when a task has ended while an off-lock wait loop was polling.
+pub fn ended_refusal() -> Response {
+    refuse(ended_message())
 }
 
 /// Tools that only look at the phone, at once: the user's messages go along with them ([`Request::TaskStep`]'s `steer`),

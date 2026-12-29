@@ -99,6 +99,7 @@ pub fn scope_check(req: &Request) -> Option<Check> {
         | Request::ForegroundApp { .. }
         | Request::WaitFor { .. }
         | Request::WaitForDisappearance { .. }
+        | Request::WaitAuth { .. }
         | Request::Daemon
         | Request::Doctor
         | Request::Resign { .. }
@@ -537,6 +538,7 @@ pub fn sensitive_check(req: &Request) -> Option<SensitiveCheck> {
         | Request::ForegroundApp { .. }
         | Request::WaitFor { .. }
         | Request::WaitForDisappearance { .. }
+        | Request::WaitAuth { .. }
         | Request::Daemon
         | Request::Doctor
         | Request::Resign { .. }
@@ -726,6 +728,11 @@ pub struct UrlGate {
 }
 
 impl UrlGate {
+    /// The owning AI task for pre-confirmation system guards (e.g., `call_guard` pausing the task on incoming call).
+    pub fn task(&self) -> &Task {
+        &self.task
+    }
+
     /// The URL requested by `Request::OpenUrl`, so the caller can resolve its target app bundle via `app_for_url`.
     pub fn url(&self) -> &str {
         &self.url
@@ -752,6 +759,11 @@ pub struct LaunchGate {
 }
 
 impl LaunchGate {
+    /// The owning AI task for pre-confirmation system guards (e.g., `call_guard` pausing the task on incoming call).
+    pub fn task(&self) -> &Task {
+        &self.task
+    }
+
     /// The app name or bundle ID requested by `Request::LaunchApp`, to resolve under the device lock before confirming.
     pub fn app(&self) -> &str {
         &self.app
@@ -776,6 +788,11 @@ pub struct ForegroundGate {
 }
 
 impl ForegroundGate {
+    /// The owning AI task for pre-confirmation system guards (e.g., `call_guard` pausing the task on incoming call).
+    pub fn task(&self) -> &Task {
+        &self.task
+    }
+
     /// Checks `foreground_bundle_id` (empty string when unknown) against the task's scope and mints [`TaskPermit`],
     /// automatically recording `unknown_foreground_approved` inside the sealed witness when the user approved an
     /// unidentified screen.

@@ -1,10 +1,10 @@
 ---
-description: "Complete reference for all 18 core iphone-control MCP tools and 6 opt-in developer tools (logs, crash reports, app install/remove, and Web Inspector)."
+description: "Complete reference for all 19 core iphone-control MCP tools and 6 opt-in developer tools (logs, crash reports, app install/remove, and Web Inspector)."
 ---
 
 # Tools
 
-The MCP server provides 18 tools, 24 with the [developer tools](#developer-tools-opt-in). Coordinates are in **points**, matching the pixels of a full-screen screenshot (430×932 on an iPhone 15 Pro Max), so the agent can tap what it reads off a screenshot. Coordinates follow the screen orientation: after a rotation the same spot has different coordinates, so take a new screenshot. Screen sizes differ per device; an iPad mini 5 is 768×1024 in portrait.
+The MCP server provides 19 tools, 25 with the [developer tools](#developer-tools-opt-in). Coordinates are in **points**, matching the pixels of a full-screen screenshot (430×932 on an iPhone 15 Pro Max), so the agent can tap what it reads off a screenshot. Coordinates follow the screen orientation: after a rotation the same spot has different coordinates, so take a new screenshot. Screen sizes differ per device; an iPad mini 5 is 768×1024 in portrait.
 
 ## Looking at the screen
 
@@ -14,9 +14,10 @@ The MCP server provides 18 tools, 24 with the [developer tools](#developer-tools
 | `iphone_screenshot` | Screenshot; with `x`, `y`, `width`, `height` it returns an enlarged region for small text and icons. `grid` overlays a point-coordinate grid; `mark_last_tap` marks the last tap or long press with a red cross |
 | `iphone_list_elements` | Elements with text: type, text, center, size; `filter` by text or type. Structured output includes `matched_count` in the observed tree and `truncated` when `limit` omitted matches; when a native accessibility read stops early, it also sets `incomplete: true` and `incomplete_reason` (`element_limit` / `timeout` / `depth_limit` / `unreadable` / `overlays_incomplete`). These fields are also returned with action and batch `then: "elements"`. |
 | `iphone_wait_for` | Wait for text to appear by default, with optional `kind` (element type), `id` (exact accessibility identifier), `match` (`auto` / `exact` / `contains`), and `within` / `within_kind` (scope matches to a row, dialog, or container); `text` may be `""` when `kind` or `id` is given. With `state: "disappeared"`, wait for a screen without a match. Edited values in input fields do not count. `timeout` defaults to 5 seconds, max 30 |
+| `iphone_wait_auth` | Pause automation and send a redacted `auth-required` notification so a person can complete Face ID / Touch ID / password / 2FA / sign-in on the phone (`reason` required ≤ 200 chars, `timeout` default 120 s in 10–600 s, optional `expect_text` completes as soon as matched); polls off-lock, releases idle native HID sessions when no viewer is open, tolerates `Takeover`/`Paused`, wakes immediately on `stop`/`say`, and returns the updated `screen_gen` |
 | `iphone_list_apps` | Installed apps; read-only, no `then` |
 
-With [auto-unlock](./auto-unlock) on, `iphone_screenshot`, `iphone_list_elements` and `iphone_wait_for` also unlock a locked phone first. They are marked read-only because they don't change what's on screen. `iphone_status` and `iphone_list_apps` don't unlock it.
+With [auto-unlock](./auto-unlock) on, `iphone_screenshot`, `iphone_list_elements` and `iphone_wait_for` also unlock a locked phone first. They are marked read-only because they don't change what's on screen. `iphone_status`, `iphone_wait_auth` and `iphone_list_apps` don't unlock it.
 
 ## Acting
 

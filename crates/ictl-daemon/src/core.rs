@@ -1651,6 +1651,16 @@ impl Daemon {
         if g.session.runner.as_ref().is_some_and(|r| r.alive()) { g.session.wda.as_mut() } else { None }
     }
 
+    /// True once shutdown has begun: `serve()` cancels `bg` right after SIGTERM/SIGINT, before the 3 s
+    /// `SHUTDOWN_CONN_DRAIN` window, and [`Daemon::shutdown`] cancels it again (idempotent). Post-action waits that
+    /// only observe the screen end as soon as this is true, so the in-flight request returns at once and the HID
+    /// screen media stream (which iOS blacks camera frames behind) drops ~20 ms after the signal instead of after
+    /// the request's settle/expect waits: measured 555-1064 ms (median 758 ms, once 2790 ms) on iPhone 15 Pro Max,
+    /// iOS 27.2.1, native control, versus ~20 ms when the daemon was idle.
+    pub(crate) fn shutting_down(&self) -> bool {
+        self.bg.token().is_cancelled()
+    }
+
     /// Fallback route when WDA is absent or turns out unreachable ([`After`])
     pub(crate) fn after_wda(&self, g: &Inner) -> After {
         if self.native(g) {

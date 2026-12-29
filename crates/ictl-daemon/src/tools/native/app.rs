@@ -57,6 +57,11 @@ pub(in crate::tools) trait NativeLaunchOps: super::LeaveOps {
     /// Probes system alerts, distinguishing query errors and incomplete overlays from a verified clean screen.
     fn alert(&mut self) -> impl std::future::Future<Output = crate::error::Result<AlertProbe>>;
     fn now(&self) -> Instant;
+    /// Daemon shutdown under way (SIGTERM/SIGINT): the launch was already sent, so the wait for the app to reach the
+    /// foreground is cut short rather than kept up to [`LAUNCH_WAIT`] (8 s).
+    fn shutting_down(&self) -> bool {
+        false
+    }
 }
 
 async fn finish_native_launch<Ops: NativeLaunchOps>(ops: &mut Ops, launch: ictl_wda::Launch) -> LaunchOutcome {
@@ -85,6 +90,11 @@ pub(in crate::tools) async fn run_native_launch<Ops: NativeLaunchOps>(
     let launched_pid = super::close_ax_and_leave(LAUNCH_QUIET, &mut ops, async |o| o.launch_foreground().await).await?;
     let launched_pid = i64::try_from(launched_pid).ok().filter(|&p| p > 0);
     loop {
+        // daemon stopping: the launch RPC was already sent; report what is known now (`Slow` keeps the client's
+        // "check with a screenshot" wording and the launch is not repeated)
+        if ops.shutting_down() {
+            return Ok(LaunchOutcome { launch: ictl_wda::Launch::Slow, alert_checked: false });
+        }
         // Poll foreground PID with a single-RTT FRONTMOST_APP request instead of a full 400+ element tree walk.
         let front_pid = ops.frontmost_pid().await?;
         let elapsed = ops.now().saturating_duration_since(t0);
@@ -162,6 +172,10 @@ impl NativeLaunchOps for DaemonNativeLaunchOps<'_> {
 
     fn now(&self) -> Instant {
         Instant::now()
+    }
+
+    fn shutting_down(&self) -> bool {
+        self.daemon.shutting_down()
     }
 }
 

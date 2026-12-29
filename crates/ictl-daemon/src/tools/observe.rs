@@ -163,38 +163,54 @@ impl Daemon {
     ///   截图约 0.2 秒一张，两帧之间再隔一点，避免两帧落在同一段静止的过渡里
     ///
     /// 屏幕上有弹窗时在结果里提醒（读树时顺带看，不多花时间）
+    /// `may_continue`: asked between reads/frames; when it says no (daemon stopping, task paused, caller gone) the
+    /// wait ends at once with a short note, since it only observes the screen and the action already happened.
     pub(crate) async fn settle(
         &self,
         g: &mut Inner,
         max: Duration,
         privacy_active: bool,
+        may_continue: &mut dyn FnMut() -> bool,
     ) -> crate::error::Result<String> {
         let t0 = Instant::now();
         // 刚滑完读到的树：只作比较的起点，是不是真稳定还要看下一次读到的
         // a starting point only, confirmed or not: it still has to be read the same again
         let seed = g.cache.swiped_tree.take().filter(|s| s.at.elapsed() < SWIPED_TREE_FRESH).map(|s| s.read);
         let native_seed = g.cache.swiped_snap.take().filter(|s| s.at.elapsed() < SWIPED_TREE_FRESH).map(|s| s.read);
+        if !may_continue() {
+            return Ok(settle_cut_short());
+        }
         let w = match self.route(g) {
             Route::Wda { client: w, .. } => w,
-            Route::Native => return Box::pin(self.settle_native(g, t0, max, native_seed, privacy_active)).await,
+            Route::Native => {
+                return Box::pin(self.settle_native(g, t0, max, native_seed, privacy_active, may_continue)).await;
+            }
             Route::Hid | Route::Unavailable => {
                 tokio::time::sleep(max.min(Duration::from_millis(500))).await;
                 return Ok(ictl_l10n::tr!("WDA 不可用,等了 0.5 秒", "WDA unavailable, waited 0.5 s").into());
             }
         };
         w.begin_polling().await?;
-        let r = poll_stable(w, t0, max, seed).await;
+        let r = poll_stable(w, t0, max, seed, may_continue).await;
         w.end_polling().await;
         let (msg, settled, tree) = match r? {
             Polled::FewElements(first) => {
                 // 元素很少：改看画面
                 let note = maybe_redact_note(alert_note(&first), privacy_active);
-                let msg = self.settle_visually(g, t0, max).await?;
+                let msg = self.settle_visually(g, t0, max, may_continue).await?;
                 let change = self.change_note(g, None).await;
                 return Ok(msg + &change + &note);
             }
             Polled::Done { msg, settled, tree } => (msg, settled, tree),
         };
+        // cut short (daemon stopping): no further look at the picture (`motion_note`, `change_note`) is worth waiting
+        // for; the tree read so far is still the latest state and stays cached for `then=elements`
+        if !may_continue() {
+            let note = maybe_redact_note(alert_note(&tree), privacy_active);
+            g.cache.seen.saw_tree(&tree);
+            g.cache.elements = Some((Instant::now(), tree));
+            return Ok(msg + &note);
+        }
         let note = maybe_redact_note(alert_note(&tree), privacy_active);
         // 自己画的加载圈（不是 ActivityIndicator）不在树里，树稳定了页面可能还在加载。
         // 加载中的页面中间是空的：只在这种时候多看一眼画面（约 0.5 秒），平常不多花时间
@@ -223,15 +239,25 @@ impl Daemon {
         max: Duration,
         seed: Option<ictl_device::ax::AxScreen>,
         privacy_active: bool,
+        may_continue: &mut dyn FnMut() -> bool,
     ) -> crate::error::Result<String> {
-        let (msg, settled, tree) = Box::pin(self.native_settle(g, max, seed)).await?;
+        let (msg, settled, tree) = Box::pin(self.native_settle(g, max, seed, may_continue)).await?;
         let note = maybe_redact_note(alert_note(&tree), privacy_active);
         // no word from it: a screen with few elements that stay the same (a game, a map), judged by the picture
         if msg.is_empty() {
             let left = max.saturating_sub(t0.elapsed()).max(Duration::from_millis(600));
-            let msg = self.settle_visually(g, Instant::now(), left).await?;
+            let msg = self.settle_visually(g, Instant::now(), left, may_continue).await?;
             let change = self.change_note(g, None).await;
             return Ok(msg + &change + &note);
+        }
+        // cut short (daemon stopping): skip the extra picture look below, the tree read so far is returned as is
+        // (it may be empty when the stop came before the first read: then the cache is left untouched)
+        if !may_continue() {
+            if !tree.elements.is_empty() {
+                g.cache.seen.saw_tree(&tree);
+                g.cache.elements = Some((Instant::now(), tree));
+            }
+            return Ok(msg + &note);
         }
         let msg = if settled {
             let height = match tree.screen {
@@ -314,6 +340,7 @@ impl Daemon {
         g: &mut Inner,
         t0: Instant,
         max: Duration,
+        may_continue: &mut dyn FnMut() -> bool,
     ) -> crate::error::Result<String> {
         // When native control already has an open HID media stream and `ffmpeg` is available, track
         // stillness directly from the live 60 fps HEVC feed (reusing the warm decoder) and store the
@@ -321,7 +348,7 @@ impl Daemon {
         // fetching an extra 3–5 MB CoreDevice PNG.
         if let Some(feed) = self.native_screen_feed(g)
             && let Some((msg, thumb)) =
-                feed_settle::settle_from_feed(&mut g.session.hid.feed_decoder, feed, t0, max).await
+                feed_settle::settle_from_feed(&mut g.session.hid.feed_decoder, feed, t0, max, may_continue).await
         {
             g.session.hid.used = Some(Instant::now());
             g.cache.seen.saw_thumb(thumb);
@@ -330,6 +357,9 @@ impl Daemon {
         let deadline = t0 + max;
         let mut prev: Option<Vec<u8>> = None;
         loop {
+            if !may_continue() {
+                return Ok(settle_cut_short());
+            }
             let cur = self.capture_thumb(g, true).await?;
             // 最后一帧就是操作后的画面：和操作前比（[`Self::change_note`]），也是下一个操作的「操作前」
             g.cache.seen.saw_thumb(cur.clone());
@@ -818,14 +848,26 @@ pub(super) fn middle_is_empty(tree: &Tree, screen_h: f64) -> bool {
     tree.elements.iter().filter(|e| e.center.1 > top && e.center.1 < bottom).count() <= 1
 }
 
+/// Message returned when a settle was cut short by `may_continue` (daemon stopping, task paused, caller gone): the
+/// screen was still being watched, the caller gets the state read so far instead of waiting out `max`.
+pub(super) fn settle_cut_short() -> String {
+    ictl_l10n::tr!(
+        "界面还没稳定(守护进程正在停止或等待被打断),按现在的状态返回",
+        "The screen had not settled yet (the daemon is stopping or the wait was interrupted), returning the current state"
+    )
+    .into()
+}
+
 /// 轮询元素树直到连续两次一样（位置差不超过 [`STILL_TOLERANCE`]，且没有加载圈）或到 `max`。返回第一次读到的树，以及 (结果说明, 最后的树)；
 /// 第一次读到的元素很少（游戏、地图）时第二项是 None，由调用方改看画面。
 /// 不中途丢弃请求：丢掉的请求手机上仍在执行，后面的请求要排在它后面
-pub(super) async fn poll_stable(
-    w: &mut WdaClient<DeviceTransport>,
+/// `may_continue` is asked between reads: when it says no the poll ends at once with [`settle_cut_short`]
+pub(super) async fn poll_stable<T: ictl_wda::http::Transport>(
+    w: &mut WdaClient<T>,
     t0: Instant,
     max: Duration,
     seed: Option<Tree>,
+    may_continue: &mut dyn FnMut() -> bool,
 ) -> crate::error::Result<Polled> {
     let view = w.view().await?;
     let first = match seed {
@@ -837,6 +879,10 @@ pub(super) async fn poll_stable(
     }
     let mut prev = first;
     let (msg, settled) = loop {
+        // stop between reads once asked to: one tree read is ~0.2 s, far less than the settle budget
+        if !may_continue() {
+            break (settle_cut_short(), false);
+        }
         if t0.elapsed() >= max {
             let msg = if prev.loading {
                 ictl_l10n::trf!(
@@ -1325,5 +1371,125 @@ pub(super) fn alert_note(tree: &Tree) -> String {
             )
         }
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod shutdown_settle_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// Fake WDA transport for `poll_stable`: a minimal session and a screen tree whose button's label changes on every
+    /// read (so the screen never settles) or stays the same (so it settles on the second read). `sleep` in the poll
+    /// loop is real, so a run that is not cut short would sleep ~30 ms per round.
+    struct MovingWda {
+        reads: AtomicUsize,
+        changing: AtomicBool,
+        tree: Mutex<String>,
+        calls: Mutex<VecDeque<String>>,
+    }
+
+    impl MovingWda {
+        fn new(changing: bool) -> Self {
+            Self {
+                reads: AtomicUsize::new(0),
+                changing: AtomicBool::new(changing),
+                tree: Mutex::new(String::new()),
+                calls: Mutex::new(VecDeque::new()),
+            }
+        }
+    }
+
+    impl ictl_wda::http::Transport for &MovingWda {
+        async fn send(
+            &self,
+            _method: &str,
+            path: &str,
+            _body: Option<Vec<u8>>,
+            _timeout: Duration,
+        ) -> std::io::Result<(u16, Vec<u8>)> {
+            self.calls.lock().unwrap().push_back(path.to_owned());
+            let body = if path == "/session" {
+                r#"{"sessionId":"s1","value":{"sessionId":"s1"}}"#.to_owned()
+            } else if path.ends_with("/appium/settings") {
+                r#"{"value":{"waitForIdleTimeout":10,"animationCoolOffTimeout":2}}"#.to_owned()
+            } else if path == "/wda/screen" {
+                r#"{"value":{"screenSize":{"width":390,"height":844}}}"#.to_owned()
+            } else if path.ends_with("/orientation") {
+                r#"{"value":"PORTRAIT"}"#.to_owned()
+            } else if path.starts_with("/source") {
+                // a fresh label per read keeps `close_to` false, so the poll keeps going until its `max`
+                let n = self.reads.fetch_add(1, Ordering::SeqCst);
+                let suffix = if self.changing.load(Ordering::SeqCst) { format!(" {n}") } else { String::new() };
+                // 12+ elements: fewer than `VISUAL_SETTLE_BELOW` would take the picture-based path instead
+                let buttons: String = (0..14)
+                    .map(|i| {
+                        format!(
+                            r#"<Button label="Button {i}{suffix}" x="10" y="{}" width="80" height="40"/>"#,
+                            10 + i * 50
+                        )
+                    })
+                    .collect();
+                let mut xml = self.tree.lock().unwrap();
+                *xml = format!(r#"<Application x="0" y="0" width="390" height="844">{buttons}</Application>"#);
+                serde_json::json!({"value": *xml}).to_string()
+            } else {
+                r#"{"value":null}"#.to_owned()
+            };
+            Ok((200, body.into_bytes()))
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_stable_returns_within_100ms_once_may_continue_says_stop() {
+        let ms = Duration::from_millis;
+        let phone = MovingWda::new(true);
+        let mut w = WdaClient::new(&phone);
+        let stop = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let mut go = || !stop.load(Ordering::SeqCst);
+        let fut = poll_stable(&mut w, t0, Duration::from_secs(3), None, &mut go);
+        tokio::pin!(fut);
+        // the first read has happened: now shutdown arrives
+        tokio::select! {
+            r = &mut fut => { let _ = r; panic!("settle must not have finished before it was asked to stop"); }
+            () = async {
+                while phone.reads.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(ms(2)).await;
+                }
+            } => {}
+        }
+        let asked = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        let Polled::Done { msg, settled, .. } = fut.await.unwrap() else { panic!("expected Done") };
+        assert!(asked.elapsed() < ms(100), "poll_stable must stop within 100 ms, took {:?}", asked.elapsed());
+        assert!(!settled, "cut short is not settled");
+        assert!(msg.contains("not settled") || msg.contains("还没稳定"), "{msg}");
+        let reads = phone.reads.load(Ordering::SeqCst);
+        assert!(reads >= 2, "it had already read the screen more than once: {reads}");
+        assert!(t0.elapsed() < ms(1500), "must be far below the 3 s max: {:?}", t0.elapsed());
+    }
+
+    #[tokio::test]
+    async fn poll_stable_waits_out_max_when_may_continue_always_says_yes() {
+        // unchanged behaviour for callers that never stop: a moving screen runs until `max`
+        let phone = MovingWda::new(true);
+        let mut w = WdaClient::new(&phone);
+        let t0 = Instant::now();
+        let r = poll_stable(&mut w, t0, Duration::from_millis(200), None, &mut || true).await.unwrap();
+        let Polled::Done { msg, settled, .. } = r else { panic!("expected Done") };
+        assert!(!settled);
+        assert!(t0.elapsed() >= Duration::from_millis(200), "{:?}", t0.elapsed());
+        assert!(msg.contains("kept changing") || msg.contains("一直在变"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn may_continue_stops_being_true_once_the_daemon_shutdown_token_is_cancelled() {
+        let d = crate::core::tests::test_daemon("may-continue-shutdown");
+        assert!(!d.shutting_down(), "not shutting down before SIGTERM");
+        d.bg.cancel();
+        assert!(d.shutting_down(), "bg.cancel() (serve() right after SIGTERM) makes may_continue stop waits at once");
     }
 }

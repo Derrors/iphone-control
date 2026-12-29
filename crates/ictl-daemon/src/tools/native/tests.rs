@@ -4038,3 +4038,66 @@ fn a_missing_keyboard_names_the_switch_that_skips_the_check() {
         assert!(said.contains(crate::protocol::env::SKIP_KEYBOARD_CHECK), "{said}");
     }
 }
+
+/// #510: once shutdown has begun (SIGTERM/SIGINT) the wait for a launched app to reach the foreground ends at once
+/// instead of polling up to `LAUNCH_WAIT` (8 s), so the request lets go of the device lock and the HID screen media
+/// stream can be dropped promptly. The launch RPC itself was already sent.
+#[tokio::test]
+async fn native_launch_wait_stops_at_once_when_the_daemon_is_shutting_down() {
+    use std::collections::VecDeque;
+
+    struct ShutdownOps {
+        base: Instant,
+        elapsed: Duration,
+        front_pids: VecDeque<i64>,
+        sleeps: usize,
+        polls: usize,
+        shutting_down: bool,
+    }
+
+    impl super::LeaveOps for &mut ShutdownOps {
+        async fn close_ax(&mut self) {}
+        async fn sleep(&mut self, dur: Duration) {
+            self.sleeps += 1;
+            self.elapsed += dur;
+        }
+    }
+
+    impl NativeLaunchOps for &mut ShutdownOps {
+        async fn launch_foreground(&mut self) -> crate::error::Result<u64> {
+            self.shutting_down = true;
+            Ok(512)
+        }
+        async fn frontmost_pid(&mut self) -> crate::error::Result<i64> {
+            self.polls += 1;
+            Ok(self.front_pids.pop_front().unwrap_or(999))
+        }
+        fn record_bundle_pid(&mut self, _pid: i64, _bundle_id: &str) {}
+        async fn bundle_of_pid(&mut self, _pid: i64) -> Option<String> {
+            None
+        }
+        async fn alert(&mut self) -> crate::error::Result<AlertProbe> {
+            Ok(AlertProbe { alert: None, complete: true })
+        }
+        fn now(&self) -> Instant {
+            self.base + self.elapsed
+        }
+        fn shutting_down(&self) -> bool {
+            self.shutting_down
+        }
+    }
+
+    // the outgoing app stays in front (999): without the shutdown check this would poll for 8 s
+    let mut ops = ShutdownOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        front_pids: VecDeque::new(),
+        sleeps: 0,
+        polls: 0,
+        shutting_down: false,
+    };
+    let r = run_native_launch("com.apple.mobiletimer", &mut ops).await.unwrap();
+    assert_eq!(r, LaunchOutcome { launch: ictl_wda::Launch::Slow, alert_checked: false });
+    assert_eq!(ops.polls, 0, "no foreground poll after shutdown: the wait stops at the top of the loop");
+    assert!(ops.elapsed < Duration::from_secs(8), "stopped well before the 8 s launch wait: {:?}", ops.elapsed);
+}

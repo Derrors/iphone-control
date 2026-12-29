@@ -755,6 +755,7 @@ impl Daemon {
         g: &mut Inner,
         max: Duration,
         seed: Option<ictl_device::ax::AxScreen>,
+        may_continue: &mut dyn FnMut() -> bool,
     ) -> crate::error::Result<(String, bool, Tree)> {
         let t0 = Instant::now();
         let pre_now = Instant::now();
@@ -767,6 +768,11 @@ impl Daemon {
         };
         if let Some(left) = react_wait(g.cache.acted_at, seed.is_some(), sparse_hint, pre_now) {
             tokio::time::sleep(left).await;
+        }
+        // asked to stop (daemon stopping, task paused, caller gone) before any read: nothing to observe, return now
+        // with no tree read (the caller keeps its previous cache)
+        if !may_continue() {
+            return Ok((super::observe::settle_cut_short(), false, Tree::default()));
         }
         let mut snap = match seed {
             Some(s) => s,
@@ -826,6 +832,11 @@ impl Daemon {
             }
         }
         loop {
+            // stop between reads once asked to: a tree read is ~0.2 s, far less than the settle budget
+            if !may_continue() {
+                let tree = self.with_overlays_or(g, snap, prev).await?;
+                return Ok((super::observe::settle_cut_short(), false, tree));
+            }
             if t0.elapsed() >= max {
                 let msg = if prev.loading {
                     ictl_l10n::trf!(

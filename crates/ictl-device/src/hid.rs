@@ -527,6 +527,7 @@ impl HidSession {
         let touch = &mut self.touch;
         let recovery = &mut self.recovery;
         limit(ictl_l10n::text!("HID 拖动", "HID drag"), d, async {
+            release_stale_contacts(recovery, touch).await?;
             send_drag_samples(recovery, (x1, y1), (x2, y2), steps, Duration::from_millis(20), touch).await
         })
         .await
@@ -930,12 +931,45 @@ async fn send_multitouch_release<S: TouchSender>(
     Ok(())
 }
 
+/// Zero-overhead cleanup before starting a discrete touch gesture on an already-open [`HidSession`]:
+/// if no confirmed or tentative contacts remain from an earlier cancelled gesture, returns `Ok(())` with zero
+/// allocations and zero wire I/O. Otherwise sends a single- or multi-finger `touching: false` release report for
+/// every leftover slot and clears `recovery.contacts` / `tentative_contacts` only after the release succeeds.
+async fn release_stale_contacts<S: TouchSender>(recovery: &mut InputRecovery, sender: &mut S) -> Result<()> {
+    if recovery.contacts == [None, None] && recovery.tentative_contacts == [None, None] {
+        return Ok(());
+    }
+    let slot0 = recovery.contacts[0].or(recovery.tentative_contacts[0]);
+    let slot1 = recovery.contacts[1].or(recovery.tentative_contacts[1]);
+    match (slot0, slot1) {
+        (None, None) => return Ok(()),
+        (Some((x, y)), None) => {
+            sender.send_touch(TOUCHSCREEN_STATE_RELEASE, x, y).await?;
+        }
+        (Some((x0, y0)), Some((x1, y1))) => {
+            let frame = [
+                TouchscreenContact { identity: 0, touching: false, x: x0, y: y0 },
+                TouchscreenContact { identity: 1, touching: false, x: x1, y: y1 },
+            ];
+            sender.send_multitouch(&frame).await?;
+        }
+        (None, Some((x1, y1))) => {
+            let frame = [TouchscreenContact { identity: 1, touching: false, x: x1, y: y1 }];
+            sender.send_multitouch(&frame).await?;
+        }
+    }
+    recovery.contacts = [None, None];
+    recovery.tentative_contacts = [None, None];
+    Ok(())
+}
+
 type HidPair = ((u16, u16), (u16, u16));
 
 /// Sends a complete two-finger pinch/rotation sequence in HID coordinates:
-/// 1. Two-frame start hold (`hold_start`, typically 50 ms) so iOS `UIPinchGestureRecognizer` locks onto both fingers;
-/// 2. Synchronized two-finger interpolated trajectory (`samples[1..]`) spaced by `step_delay`;
-/// 3. Simultaneous two-finger release (`touching: false`) at the final pair.
+/// 1. Releases any stale contacts left by an earlier cancelled gesture on the same open session;
+/// 2. Two-frame start hold (`hold_start`, typically 50 ms) so iOS `UIPinchGestureRecognizer` locks onto both fingers;
+/// 3. Synchronized two-finger interpolated trajectory (`samples[1..]`) spaced by `step_delay`;
+/// 4. Simultaneous two-finger release (`touching: false`) at the final pair.
 async fn send_pinch_samples<S: TouchSender>(
     recovery: &mut InputRecovery,
     samples: &[HidPair],
@@ -946,6 +980,7 @@ async fn send_pinch_samples<S: TouchSender>(
     let Some(&(start0, start1)) = samples.first() else {
         return Ok(());
     };
+    release_stale_contacts(recovery, sender).await?;
     send_multitouch_contact(recovery, start0, start1, sender).await?;
     let half_hold = hold_start / 2;
     let rest_hold = hold_start.saturating_sub(half_hold);
@@ -980,6 +1015,7 @@ async fn send_finish_contacts<S: TouchSender>(
     if let [(0, x, y)] = contacts {
         return send_tap(recovery, *x, *y, hold, sender).await;
     }
+    release_stale_contacts(recovery, sender).await?;
     let mut prev_tentative = [None; 2];
     for &(id, x, y) in contacts {
         let slot = usize::from(id);
@@ -1034,6 +1070,7 @@ async fn send_tap<S: TouchSender>(
     hold: Duration,
     sender: &mut S,
 ) -> Result<()> {
+    release_stale_contacts(recovery, sender).await?;
     send_contact(recovery, x, y, sender).await?;
     if !hold.is_zero() {
         tokio::time::sleep(hold).await;
@@ -1049,6 +1086,7 @@ async fn send_long_press<S: TouchSender>(
     held: Duration,
     sender: &mut S,
 ) -> Result<()> {
+    release_stale_contacts(recovery, sender).await?;
     let end = tokio::time::Instant::now() + held;
     send_contact(recovery, x, y, sender).await?;
     while tokio::time::Instant::now() < end {
@@ -1069,6 +1107,7 @@ async fn send_held_drag<S: TouchSender>(
     delay: Duration,
     sender: &mut S,
 ) -> Result<()> {
+    release_stale_contacts(recovery, sender).await?;
     let end = tokio::time::Instant::now() + held;
     send_contact(recovery, x1, y1, sender).await?;
     while tokio::time::Instant::now() < end {
@@ -1079,7 +1118,8 @@ async fn send_held_drag<S: TouchSender>(
 }
 
 /// Sends a single live-touch sample (`contact = true` puts/moves the finger, `false` lifts it) while keeping
-/// `recovery` consistent across mid-write cancellation and release failures.
+/// `recovery` consistent across mid-write cancellation and release failures. If a previous multi-touch gesture left
+/// finger identity 1 stuck down on this open session, releases stale contacts first before sending identity 0.
 async fn send_touch_sample<S: TouchSender>(
     recovery: &mut InputRecovery,
     contact: bool,
@@ -1087,6 +1127,9 @@ async fn send_touch_sample<S: TouchSender>(
     y: u16,
     sender: &mut S,
 ) -> Result<()> {
+    if recovery.contacts[1].is_some() || recovery.tentative_contacts[1].is_some() {
+        release_stale_contacts(recovery, sender).await?;
+    }
     if contact { send_contact(recovery, x, y, sender).await } else { send_release(recovery, x, y, sender).await }
 }
 
@@ -3030,5 +3073,55 @@ mod tests {
             ]
         );
         w2.close().await;
+
+        // 5. Same-session reuse after mid-pinch cancellation (WITHOUT calling `close()`):
+        //    calling `tap` on the SAME open `HidSession` MUST emit a two-finger `touching: false` release for the
+        //    stale pinch identities BEFORE the new tap's contact frame, leaving `contacts()` empty.
+        let mut w3 = WireSession::open().await;
+        let plan3 = ictl_types::PinchPlan::compute((215.0, 466.0), SCREEN, 0.5, -30.0, 400).unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(80), w3.session().pinch(&plan3)).await.is_err());
+        let stuck3 = w3.session().contacts();
+        assert_eq!(stuck3.len(), 2, "both fingers must be stuck before same-session tap");
+        let before_tap_frames = decode_multitouch_wire(&w3.touch_bytes.lock().unwrap()).len();
+        let (tx, ty) = to_hid(100.0, 200.0, SCREEN);
+        w3.session().tap(100.0, 200.0).await.unwrap();
+        assert!(w3.session().contacts().is_empty(), "same-session tap must clear all active contacts");
+        let frames3 = decode_multitouch_wire(&w3.touch_bytes.lock().unwrap());
+        let single_id = TOUCHSCREEN_STATE_CONTACT & 0x3F;
+        assert_eq!(
+            &frames3[before_tap_frames..],
+            &[
+                vec![(0, false, stuck3[0].1, stuck3[0].2), (1, false, stuck3[1].1, stuck3[1].2)],
+                vec![(single_id, true, tx, ty)],
+                vec![(single_id, false, tx, ty)],
+            ],
+            "same-session tap after cancelled pinch must release both stale fingers first"
+        );
+        w3.close().await;
+
+        // 6. Same-session `touch(true)` + `touch(false)` after mid-pinch cancellation (WITHOUT calling `close()`):
+        //    slot-1 guard in `send_touch_sample` MUST lift both stale pinch fingers BEFORE starting the single touch.
+        let mut w4 = WireSession::open().await;
+        let plan4 = ictl_types::PinchPlan::compute((215.0, 466.0), SCREEN, 2.0, 30.0, 400).unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(80), w4.session().pinch(&plan4)).await.is_err());
+        let stuck4 = w4.session().contacts();
+        assert_eq!(stuck4.len(), 2, "both fingers must be stuck before same-session touch");
+        let before_touch_frames = decode_multitouch_wire(&w4.touch_bytes.lock().unwrap()).len();
+        let (tx4, ty4) = to_hid(120.0, 240.0, SCREEN);
+        w4.session().touch(true, 120.0, 240.0).await.unwrap();
+        assert_eq!(w4.session().contacts(), vec![(0, tx4, ty4)]);
+        w4.session().touch(false, 120.0, 240.0).await.unwrap();
+        assert!(w4.session().contacts().is_empty(), "touch(false) must leave zero active contacts");
+        let frames4 = decode_multitouch_wire(&w4.touch_bytes.lock().unwrap());
+        assert_eq!(
+            &frames4[before_touch_frames..],
+            &[
+                vec![(0, false, stuck4[0].1, stuck4[0].2), (1, false, stuck4[1].1, stuck4[1].2)],
+                vec![(single_id, true, tx4, ty4)],
+                vec![(single_id, false, tx4, ty4)],
+            ],
+            "same-session touch(true) after cancelled pinch must release both stale fingers first"
+        );
+        w4.close().await;
     }
 }

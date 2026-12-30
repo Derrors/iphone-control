@@ -3883,6 +3883,29 @@ async fn pr2_pinch_ax_method_and_afc_tools_schemas_batch_and_wire_envelopes() {
         .is_ok(),
         "templated iphone_pinch must validate cleanly in iphone_batch"
     );
+    // Pure-rotation templated `iphone_pinch` (only `rotation_deg` templated, `scale` omitted -> default 1.0)
+    // must pass static `batch_steps` preflight (synthetic `rotation_deg = 45.0`), while templating only `x`
+    // with default `scale=1.0, rotation_deg=0.0` is still rejected statically as a no-op!
+    assert!(
+        batch_steps(&args(json!({
+            "steps": [
+                {"tool": "read_field", "text": "Angle", "into": "angle", "required": false, "default": "0"},
+                {"tool": "iphone_pinch", "x": 200, "y": 400, "rotation_deg": "{{angle}}"}
+            ]
+        })))
+        .is_ok(),
+        "pure-rotation templated iphone_pinch must pass static batch preflight"
+    );
+    assert!(
+        batch_steps(&args(json!({
+            "steps": [
+                {"tool": "read_field", "text": "Map", "field": "center_x", "into": "cx"},
+                {"tool": "iphone_pinch", "x": "{{cx}}", "y": 400}
+            ]
+        })))
+        .is_err(),
+        "no-op iphone_pinch (neither scale nor rotation_deg given) must still fail static batch preflight"
+    );
     assert!(
         batch_steps(&args(json!({
             "one_gesture": true,
@@ -3932,21 +3955,24 @@ async fn pr2_pinch_ax_method_and_afc_tools_schemas_batch_and_wire_envelopes() {
         }
     );
 
-    // Verify real IPC wire encoding for `iphone_tap_element(method: "ax", within: "Row", expect_screen_gen: 7)`.
+    // Verify real IPC wire encoding for `iphone_tap_element(method: "ax", within: "Row", expect_screen_gen: 7)`,
+    // `iphone_pinch`, runtime no-op pure-rotation `iphone_batch` (Must-Fix #2), AND end-to-end `iphone_pull` /
+    // `iphone_push` through `call_tool_inner` (Must-Fix #1: dev-tools gate + `Data::AfcTransfer` + `screen_gen`).
     let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = _dir.path().join("pr2-wire.sock");
     let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
-    let server = McpServer::new(socket, false, None);
+    let server = McpServer::new(socket.clone(), false, None).with_dev_tools(true);
+    let server_no_dev = McpServer::new(socket, false, None).with_dev_tools(false);
     let daemon = async {
         let mut seen_tap_wire = None;
-        for step in 0..4 {
+        for step in 0..10 {
             let (mut peer, _) = listener.accept().await.unwrap();
             let mut line = String::new();
             BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
             let req: Value = serde_json::from_str(&line).unwrap();
             let reply = match step {
-                0 | 2 => {
-                    assert_eq!(req["op"], "daemon");
+                0 | 2 | 4 | 6 | 8 => {
+                    assert_eq!(req["op"], "daemon", "step {step}: {req}");
                     Response::text(json!({"device": {"udid": "A"}, "endpoint_id": "usb:1"}).to_string())
                 }
                 1 => {
@@ -3956,12 +3982,54 @@ async fn pr2_pinch_ax_method_and_afc_tools_schemas_batch_and_wire_envelopes() {
                         protocol::Outcome { alert_checked: true, screen_gen: Some(8), ..Default::default() },
                     )
                 }
-                _ => {
+                3 => {
                     assert_eq!(req["op"], protocol::ON_ENDPOINT);
                     assert_eq!(req["request"]["op"], "pinch");
                     Response::text_with(
                         "Pinched (215,466) scale 2x",
                         protocol::Outcome { alert_checked: true, screen_gen: Some(9), ..Default::default() },
+                    )
+                }
+                5 => {
+                    // Runtime pure-rotation batch: `read_field` misses -> binds default "0"; NO `Request::Pinch` sent!
+                    assert_eq!(req["op"], protocol::ON_ENDPOINT);
+                    assert_eq!(req["request"]["op"], "query_element");
+                    Response::text_data(
+                        "No element",
+                        protocol::Outcome { screen_gen: Some(9), ..Default::default() },
+                        Some(protocol::Data::Element { element: None, absence_unverified: false }),
+                    )
+                }
+                7 => {
+                    assert_eq!(req["op"], "afc_push");
+                    assert_eq!(req["expect_udid"], "A");
+                    Response::text_data(
+                        "Pushed upload.txt -> /Downloads/a.bin (42 bytes)",
+                        protocol::Outcome { screen_gen: Some(11), ..Default::default() },
+                        Some(protocol::Data::AfcTransfer(Box::new(protocol::AfcTransferData {
+                            direction: protocol::AfcDirection::Push,
+                            remote_path: "/Downloads/a.bin".into(),
+                            local_rel_path: "upload.txt".into(),
+                            host_path: "/tmp/files/upload.txt".into(),
+                            bytes: 42,
+                            sha256: "deadbeef".into(),
+                        }))),
+                    )
+                }
+                _ => {
+                    assert_eq!(req["op"], "afc_pull");
+                    assert_eq!(req["expect_udid"], "A");
+                    Response::text_data(
+                        "Pulled /Downloads/a.bin -> pull/a.bin (42 bytes)",
+                        protocol::Outcome::default(),
+                        Some(protocol::Data::AfcTransfer(Box::new(protocol::AfcTransferData {
+                            direction: protocol::AfcDirection::Pull,
+                            remote_path: "/Downloads/a.bin".into(),
+                            local_rel_path: "pull/a.bin".into(),
+                            host_path: "/tmp/files/pull/a.bin".into(),
+                            bytes: 42,
+                            sha256: "deadbeef".into(),
+                        }))),
                     )
                 }
             };
@@ -3970,6 +4038,19 @@ async fn pr2_pinch_ax_method_and_afc_tools_schemas_batch_and_wire_envelopes() {
         seen_tap_wire.unwrap()
     };
     let client = async {
+        // Without dev tools enabled, `iphone_pull` and `iphone_push` fail immediately without contacting daemon.
+        for (tool, a) in [
+            ("iphone_pull", json!({"remote_path": "/Downloads/a.bin"})),
+            ("iphone_push", json!({"local_path": "upload.txt", "remote_path": "/Downloads/a.bin"})),
+        ] {
+            let r =
+                server_no_dev.call_tool_inner(CallToolRequestParams::new(tool).with_arguments(args(a))).await.unwrap();
+            let CallToolResponse::Complete(res) = r else { panic!() };
+            assert_eq!(res.is_error, Some(true), "{tool} must be refused without DEV_TOOLS");
+            let txt = res.content[0].as_text().unwrap().text.as_str();
+            assert!(txt.contains("IPHONE_CONTROL_DEV_TOOLS=1"), "expected DEV_TOOLS hint for {tool}: {txt}");
+        }
+
         let r1 = server
             .call_tool_inner(CallToolRequestParams::new("iphone_tap_element").with_arguments(args(json!({
                 "text": "Alarm",
@@ -3993,6 +4074,61 @@ async fn pr2_pinch_ax_method_and_afc_tools_schemas_batch_and_wire_envelopes() {
         let CallToolResponse::Complete(res2) = r2 else { panic!() };
         assert_ne!(res2.is_error, Some(true), "{res2:?}");
         assert_eq!(res2.structured_content.as_ref().unwrap()["delivery"], "sent");
+
+        // Pure-rotation templated batch where runtime `angle` resolves to "0" -> fails cleanly at runtime
+        // (`invalid_var_value`, `delivery == "not_sent"`) without sending `Request::Pinch`.
+        let r3 = server
+            .call_tool_inner(CallToolRequestParams::new("iphone_batch").with_arguments(args(json!({
+                "steps": [
+                    {"tool": "read_field", "text": "MissingAngle", "into": "angle", "required": false, "default": "0"},
+                    {"tool": "iphone_pinch", "x": 200, "y": 400, "rotation_deg": "{{angle}}"}
+                ]
+            }))))
+            .await
+            .unwrap();
+        let CallToolResponse::Complete(res3) = r3 else { panic!() };
+        assert_eq!(res3.is_error, Some(true), "runtime angle=0 pinch must fail: {res3:?}");
+        let sc3 = res3.structured_content.as_ref().unwrap();
+        assert_eq!(sc3["delivery"], "not_sent");
+        assert_eq!(sc3["batch"]["stopped_reason"], "invalid_var_value");
+        assert_eq!(sc3["batch"]["failed_step"], 2);
+
+        // End-to-end `iphone_push` through `call_tool_inner` MUST preserve `Data::AfcTransfer` AND `screen_gen`!
+        let r4 = server
+            .call_tool_inner(CallToolRequestParams::new("iphone_push").with_arguments(args(json!({
+                "local_path": "upload.txt",
+                "remote_path": "/Downloads/a.bin"
+            }))))
+            .await
+            .unwrap();
+        let CallToolResponse::Complete(res4) = r4 else { panic!() };
+        assert_ne!(res4.is_error, Some(true), "iphone_push failed: {res4:?}");
+        let sc4 = res4.structured_content.as_ref().expect("iphone_push must preserve structured_content");
+        assert_eq!(sc4["type"], "afc_transfer");
+        assert_eq!(sc4["direction"], "push");
+        assert_eq!(sc4["remote_path"], "/Downloads/a.bin");
+        assert_eq!(sc4["local_rel_path"], "upload.txt");
+        assert_eq!(sc4["host_path"], "/tmp/files/upload.txt");
+        assert_eq!(sc4["bytes"], 42);
+        assert_eq!(sc4["sha256"], "deadbeef");
+        assert_eq!(sc4["screen_gen"], 11);
+
+        // End-to-end `iphone_pull` through `call_tool_inner` preserves `Data::AfcTransfer`.
+        let r5 = server
+            .call_tool_inner(CallToolRequestParams::new("iphone_pull").with_arguments(args(json!({
+                "remote_path": "/Downloads/a.bin"
+            }))))
+            .await
+            .unwrap();
+        let CallToolResponse::Complete(res5) = r5 else { panic!() };
+        assert_ne!(res5.is_error, Some(true), "iphone_pull failed: {res5:?}");
+        let sc5 = res5.structured_content.as_ref().expect("iphone_pull must preserve structured_content");
+        assert_eq!(sc5["type"], "afc_transfer");
+        assert_eq!(sc5["direction"], "pull");
+        assert_eq!(sc5["remote_path"], "/Downloads/a.bin");
+        assert_eq!(sc5["local_rel_path"], "pull/a.bin");
+        assert_eq!(sc5["bytes"], 42);
+        assert_eq!(sc5["sha256"], "deadbeef");
     };
     let (wire_tap, ()) =
         tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
@@ -4001,24 +4137,4 @@ async fn pr2_pinch_ax_method_and_afc_tools_schemas_batch_and_wire_envelopes() {
     assert_eq!(wire_tap["request"]["op"], "tap_element");
     assert_eq!(wire_tap["request"]["method"], "ax");
     assert_eq!(wire_tap["request"]["selector"]["within"], "Row");
-
-    // 5. `Data::AfcTransfer` surfaces cleanly in `structuredContent`.
-    let afc_resp = Response::text_data(
-        "Pulled /Downloads/a.bin",
-        protocol::Outcome::default(),
-        Some(protocol::Data::AfcTransfer(Box::new(protocol::AfcTransferData {
-            direction: protocol::AfcDirection::Pull,
-            remote_path: "/Downloads/a.bin".into(),
-            local_rel_path: "pull/a.bin".into(),
-            host_path: "/tmp/files/pull/a.bin".into(),
-            bytes: 42,
-            sha256: "abc123".into(),
-        }))),
-    );
-    let afc_res = to_result(afc_resp);
-    let sc = afc_res.structured_content.unwrap();
-    assert_eq!(sc["type"], "afc_transfer");
-    assert_eq!(sc["direction"], "pull");
-    assert_eq!(sc["bytes"], 42);
-    assert_eq!(sc["sha256"], "abc123");
 }

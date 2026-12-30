@@ -451,11 +451,14 @@ fn map_afc_error(err: DeviceError, op_zh: &str, op_en: &str, mutating: bool) -> 
 }
 
 /// Test-only injectable AFC transport so unit tests exercise the full production host sandbox, `Lane::Apart`,
-/// `scope_check`, SHA-256 hashing, atomic temp cleanup, and `Data::AfcTransfer` formatting without a physical device.
+/// `scope_check`, SHA-256 hashing, mid-transfer cancellation, atomic temp cleanup, and `Data::AfcTransfer` formatting
+/// without a physical device.
 #[cfg(test)]
-pub(crate) type TestAfcPullFn = dyn Fn(&str, &mut dyn Write, u64) -> ictl_device::Result<u64> + Send + Sync;
+pub(crate) type TestAfcPullFn =
+    dyn Fn(&str, &mut dyn Write, u64, &mut dyn FnMut() -> bool) -> ictl_device::Result<u64> + Send + Sync;
 #[cfg(test)]
-pub(crate) type TestAfcPushFn = dyn Fn(&str, &mut dyn Read, u64) -> ictl_device::Result<u64> + Send + Sync;
+pub(crate) type TestAfcPushFn =
+    dyn Fn(&str, &mut dyn Read, u64, &mut dyn FnMut() -> bool) -> ictl_device::Result<u64> + Send + Sync;
 
 #[cfg(test)]
 #[derive(Clone)]
@@ -465,21 +468,29 @@ pub(crate) struct TestAfcBackend {
 }
 
 impl Daemon {
-    /// Streams a device file into `<data_dir>/files/` (atomic `.tmp-afc-*` + `0600` + SHA-256), checking `gone`
-    /// between chunks so caller cancellation cleans up any partial host file immediately.
+    /// Streams a device file into `<data_dir>/files/` (atomic `.tmp-afc-*` + `0600` + SHA-256), checking
+    /// `may_continue` before opening, between chunks, and before atomic rename so caller cancellation, task
+    /// pause/takeover/stop, or device lease invalidation cleans up any partial host file immediately.
     pub(crate) async fn afc_pull(
         &self,
         device: &Device,
         rsd: Option<AfcRsdTarget>,
         remote_path: &str,
         local_rel_path: Option<&str>,
-        gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+        mut may_continue: impl FnMut() -> bool,
     ) -> crate::error::Result<(String, AfcTransferData)> {
         let remote = normalize_remote_path(remote_path).map_err(|e| Error::preflight(e.to_string()))?;
         let rel_segs = match local_rel_path {
             Some(rel) => normalize_local_rel_path(rel).map_err(Error::preflight)?,
             None => default_pull_rel_segments(&remote).map_err(Error::preflight)?,
         };
+        if !may_continue() {
+            return Err(Error::action(
+                Delivery::NotSent,
+                FailureStage::Preflight,
+                ictl_l10n::tr!("传输已取消", "Transfer cancelled"),
+            ));
+        }
         let max_bytes = MAX_AFC_FILE_BYTES;
         let (canon_root, parent_dir, target, tmp_path, file, mut guard) =
             create_sandbox_pull_temp(&self.cfg.data_dir, &rel_segs)?;
@@ -490,7 +501,7 @@ impl Daemon {
         let test_backend = self.test_afc.lock().unwrap_or_else(|p| p.into_inner()).clone();
         #[cfg(test)]
         let bytes = if let Some(backend) = test_backend {
-            (backend.pull)(&remote, &mut writer, max_bytes)
+            (backend.pull)(&remote, &mut writer, max_bytes, &mut may_continue)
                 .map_err(|e| map_afc_error(e, "拉取设备文件", "AFC pull", false))?
         } else {
             let mut conn = device.open_afc(rsd).await.map_err(|e| {
@@ -500,10 +511,7 @@ impl Daemon {
                     ictl_l10n::trf!("连接设备 AFC 服务失败：{e}", "Failed to connect to device AFC service: {e}"),
                 )
             })?;
-            let res = afc_pull_stream(&mut conn.client, &remote, &mut writer, max_bytes, || {
-                !gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok())
-            })
-            .await;
+            let res = afc_pull_stream(&mut conn.client, &remote, &mut writer, max_bytes, &mut may_continue).await;
             conn.finish().await;
             res.map_err(|e| map_afc_error(e, "拉取设备文件", "AFC pull", false))?.bytes
         };
@@ -517,13 +525,18 @@ impl Daemon {
                     ictl_l10n::trf!("连接设备 AFC 服务失败：{e}", "Failed to connect to device AFC service: {e}"),
                 )
             })?;
-            let res = afc_pull_stream(&mut conn.client, &remote, &mut writer, max_bytes, || {
-                !gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok())
-            })
-            .await;
+            let res = afc_pull_stream(&mut conn.client, &remote, &mut writer, max_bytes, &mut may_continue).await;
             conn.finish().await;
             res.map_err(|e| map_afc_error(e, "拉取设备文件", "AFC pull", false))?.bytes
         };
+
+        if !may_continue() {
+            return Err(Error::action(
+                Delivery::NotSent,
+                FailureStage::Send,
+                ictl_l10n::tr!("传输已取消", "Transfer cancelled"),
+            ));
+        }
 
         let (file, sha256) = writer.into_inner_and_hex();
         file.sync_all().map_err(|e| {
@@ -573,17 +586,26 @@ impl Daemon {
         Ok((summary, data))
     }
 
-    /// Streams a regular host file strictly inside `<data_dir>/files/` up to an allowlisted device Media path.
+    /// Streams a regular host file strictly inside `<data_dir>/files/` up to an allowlisted device Media path,
+    /// checking `may_continue` before opening and between chunks so task pause/takeover/stop or lease loss aborts
+    /// promptly and removes any partial remote file.
     pub(crate) async fn afc_push(
         &self,
         device: &Device,
         rsd: Option<AfcRsdTarget>,
         local_rel_path: &str,
         remote_path: &str,
-        gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+        mut may_continue: impl FnMut() -> bool,
     ) -> crate::error::Result<(String, AfcTransferData)> {
         let remote = validate_push_remote_path(remote_path).map_err(|e| Error::preflight(e.to_string()))?;
         let rel_segs = normalize_local_rel_path(local_rel_path).map_err(Error::preflight)?;
+        if !may_continue() {
+            return Err(Error::action(
+                Delivery::NotSent,
+                FailureStage::Preflight,
+                ictl_l10n::tr!("传输已取消", "Transfer cancelled"),
+            ));
+        }
         let max_bytes = MAX_AFC_FILE_BYTES;
         let (canon_host, file) = open_sandbox_file_for_read(&self.cfg.data_dir, &rel_segs, max_bytes)?;
 
@@ -593,7 +615,7 @@ impl Daemon {
         let test_backend = self.test_afc.lock().unwrap_or_else(|p| p.into_inner()).clone();
         #[cfg(test)]
         let bytes = if let Some(backend) = test_backend {
-            (backend.push)(&remote, &mut reader, max_bytes)
+            (backend.push)(&remote, &mut reader, max_bytes, &mut may_continue)
                 .map_err(|e| map_afc_error(e, "推送文件到设备", "AFC push", true))?
         } else {
             let mut conn = device.open_afc(rsd).await.map_err(|e| {
@@ -603,10 +625,7 @@ impl Daemon {
                     ictl_l10n::trf!("连接设备 AFC 服务失败：{e}", "Failed to connect to device AFC service: {e}"),
                 )
             })?;
-            let res = afc_push_stream(&mut conn.client, &mut reader, &remote, max_bytes, || {
-                !gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok())
-            })
-            .await;
+            let res = afc_push_stream(&mut conn.client, &mut reader, &remote, max_bytes, &mut may_continue).await;
             conn.finish().await;
             res.map_err(|e| map_afc_error(e, "推送文件到设备", "AFC push", true))?.bytes
         };
@@ -620,10 +639,7 @@ impl Daemon {
                     ictl_l10n::trf!("连接设备 AFC 服务失败：{e}", "Failed to connect to device AFC service: {e}"),
                 )
             })?;
-            let res = afc_push_stream(&mut conn.client, &mut reader, &remote, max_bytes, || {
-                !gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok())
-            })
-            .await;
+            let res = afc_push_stream(&mut conn.client, &mut reader, &remote, max_bytes, &mut may_continue).await;
             conn.finish().await;
             res.map_err(|e| map_afc_error(e, "推送文件到设备", "AFC push", true))?.bytes
         };

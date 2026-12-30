@@ -742,12 +742,16 @@ impl Daemon {
                 TapPoint::Center(p) => (p, String::new()),
                 TapPoint::Moved { at, by } => (
                     at,
-                    ictl_l10n::trf!(
-                        ";它的中心被「{by}」盖住,改点没被盖住的 ({},{})",
-                        "; its center is covered by “{by}”, tapped an uncovered part at ({},{}) instead",
-                        fmt_g(at.0),
-                        fmt_g(at.1)
-                    ),
+                    if method == crate::protocol::TapMethod::Ax {
+                        String::new()
+                    } else {
+                        ictl_l10n::trf!(
+                            ";它的中心被「{by}」盖住,改点没被盖住的 ({},{})",
+                            "; its center is covered by “{by}”, tapped an uncovered part at ({},{}) instead",
+                            fmt_g(at.0),
+                            fmt_g(at.1)
+                        )
+                    },
                 ),
                 TapPoint::Covered { by } => {
                     return Ok(TapResult::Done((

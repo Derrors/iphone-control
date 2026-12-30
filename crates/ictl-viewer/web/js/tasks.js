@@ -457,6 +457,7 @@ function describeStep(s) {
     case 'iphone_tap_element': return tr('点击') + q(a.text);
     case 'iphone_long_press': return tr('长按屏幕');
     case 'iphone_swipe': return tr('滑动屏幕');
+    case 'iphone_pinch': return tr('双指缩放或旋转屏幕');
     case 'iphone_type_text': return tr('输入') + q(a.text);
     case 'iphone_press_button': return ({ home: tr('按主屏幕键'), lock: tr('锁屏'), volume_up: tr('音量加'), volume_down: tr('音量减') })[a.button] || tr('按键');
     case 'iphone_launch_app': return tr('打开 App') + q(appLabel(a.app));

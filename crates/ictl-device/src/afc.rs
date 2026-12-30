@@ -168,9 +168,35 @@ impl Device {
     }
 }
 
+/// Verifies every intermediate parent component of `remote` is an actual directory (`S_IFDIR`), preventing a
+/// device-side symlink directory (e.g. `/Downloads/link_dir -> /PhotoData`) from bypassing path prefix guards.
+async fn verify_remote_parents_are_dirs(client: &mut AfcClient, remote: &str) -> Result<()> {
+    let segs: Vec<&str> = remote[1..].split('/').collect();
+    if segs.len() < 2 {
+        return Ok(());
+    }
+    let mut cur = String::new();
+    for seg in &segs[..segs.len() - 1] {
+        cur.push('/');
+        cur.push_str(seg);
+        let info = limit(ictl_l10n::text!("检查设备父目录", "stat device parent directory"), AFC_IO_TIMEOUT, async {
+            Ok(client.get_file_info(&cur).await?)
+        })
+        .await?;
+        if info.st_ifmt != "S_IFDIR" {
+            return Err(DeviceError::InvalidInput(ictl_l10n::textf!(
+                "设备父路径 {cur} 不是目录（{}），拒绝拉取",
+                "Device parent path {cur} is not a directory ({}); refusing pull",
+                info.st_ifmt
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Streams a single regular device file `remote_path` in [`AFC_CHUNK_BYTES`] chunks into `writer`, enforcing
-/// `max_bytes` (default [`MAX_AFC_FILE_BYTES`]), rejecting directories/symlinks up front via `get_file_info`, and
-/// aborting promptly if `may_continue()` turns `false`.
+/// `max_bytes` (default [`MAX_AFC_FILE_BYTES`]), verifying every parent directory is `S_IFDIR`, rejecting
+/// directories/symlinks up front via `get_file_info`, and aborting promptly if `may_continue()` turns `false`.
 pub async fn afc_pull_stream<W: Write>(
     client: &mut AfcClient,
     remote_path: &str,
@@ -179,6 +205,7 @@ pub async fn afc_pull_stream<W: Write>(
     mut may_continue: impl FnMut() -> bool,
 ) -> Result<AfcTransferSummary> {
     let remote = normalize_remote_path(remote_path).map_err(DeviceError::InvalidInput)?;
+    verify_remote_parents_are_dirs(client, &remote).await?;
     let info = limit(ictl_l10n::text!("读取设备文件信息", "stat device file"), AFC_IO_TIMEOUT, async {
         Ok(client.get_file_info(&remote).await?)
     })
@@ -214,6 +241,9 @@ pub async fn afc_pull_stream<W: Write>(
                 Ok(fd.read_n(AFC_CHUNK_BYTES).await?)
             })
             .await?;
+            if !may_continue() {
+                return Err(DeviceError::Idevice(ictl_l10n::tr!("传输已取消", "Transfer cancelled").into()));
+            }
             if chunk.is_empty() {
                 break;
             }
@@ -318,6 +348,9 @@ pub async fn afc_push_stream<R: Read>(
                 return Err(DeviceError::Idevice(ictl_l10n::tr!("传输已取消", "Transfer cancelled").into()));
             }
             let n = reader.read(&mut buf)?;
+            if !may_continue() {
+                return Err(DeviceError::Idevice(ictl_l10n::tr!("传输已取消", "Transfer cancelled").into()));
+            }
             if n == 0 {
                 break;
             }
@@ -415,10 +448,14 @@ mod tests {
 
         assert!(is_sensitive_afc_pull_path("/DCIM/100APPLE/IMG_0001.JPG"));
         assert!(is_sensitive_afc_pull_path("dcim/100APPLE/IMG_0001.JPG"));
+        assert!(is_sensitive_afc_pull_path("./DCIM/1.jpg"));
+        assert!(is_sensitive_afc_pull_path("/./PhotoData/a"));
+        assert!(is_sensitive_afc_pull_path("/Downloads/./a"));
         assert!(is_sensitive_afc_pull_path("/PhotoData/Mutations/a"));
         assert!(is_sensitive_afc_pull_path("/Downloads/../DCIM/1.jpg"));
         assert!(!is_sensitive_afc_pull_path("/Downloads/report.json"));
         assert!(!is_sensitive_afc_pull_path("/Documents/notes.txt"));
+        assert!(!is_sensitive_afc_pull_path("/Downloads/.hidden"));
     }
 
     #[derive(Clone)]
@@ -606,6 +643,14 @@ mod tests {
                 "/Downloads/link.bin".into(),
                 MockEntry { ifmt: "S_IFLNK".into(), data: Vec::new(), reported_size: None },
             );
+            m.insert(
+                "/Downloads/link_dir".into(),
+                MockEntry { ifmt: "S_IFLNK".into(), data: Vec::new(), reported_size: None },
+            );
+            m.insert(
+                "/Downloads/link_dir/secret.db".into(),
+                MockEntry { ifmt: "S_IFREG".into(), data: b"top-secret".to_vec(), reported_size: None },
+            );
             // Multi-chunk payload (> 2 * AFC_CHUNK_BYTES) to prove true chunked streaming.
             let payload: Vec<u8> = (0..(AFC_CHUNK_BYTES * 2 + 1234)).map(|i| (i % 251) as u8).collect();
             m.insert(
@@ -629,7 +674,7 @@ mod tests {
         assert_eq!(out, expected_data);
         assert_eq!(res.bytes, expected_data.len() as u64);
 
-        // 2. Pulling a directory or symlink is refused before opening.
+        // 2. Pulling a directory, symlink, or file behind a symlinked parent directory is refused before opening.
         assert!(
             afc_pull_stream(&mut client, "/Downloads", &mut Vec::new(), MAX_AFC_FILE_BYTES, || true).await.is_err()
         );
@@ -637,6 +682,12 @@ mod tests {
             afc_pull_stream(&mut client, "/Downloads/link.bin", &mut Vec::new(), MAX_AFC_FILE_BYTES, || true)
                 .await
                 .is_err()
+        );
+        assert!(
+            afc_pull_stream(&mut client, "/Downloads/link_dir/secret.db", &mut Vec::new(), MAX_AFC_FILE_BYTES, || true)
+                .await
+                .is_err(),
+            "pull through S_IFLNK parent directory must be refused"
         );
 
         // 3. Size cap rejects both declared oversize and mid-stream oversize.
@@ -657,7 +708,7 @@ mod tests {
         assert_eq!(push_res.bytes, push_bytes.len() as u64);
         assert_eq!(store.lock().unwrap().get("/Downloads/sub/up.bin").unwrap().data, push_bytes);
 
-        // Refuses pushing over a symlink or directory.
+        // Refuses pushing over a symlink or through a symlinked parent directory.
         assert!(
             afc_push_stream(
                 &mut client,
@@ -668,6 +719,18 @@ mod tests {
             )
             .await
             .is_err()
+        );
+        assert!(
+            afc_push_stream(
+                &mut client,
+                &mut std::io::Cursor::new(b"x"),
+                "/Downloads/link_dir/evil.txt",
+                MAX_AFC_FILE_BYTES,
+                || true
+            )
+            .await
+            .is_err(),
+            "push through S_IFLNK parent directory must be refused"
         );
 
         // Oversize push cleans up partial remote file.

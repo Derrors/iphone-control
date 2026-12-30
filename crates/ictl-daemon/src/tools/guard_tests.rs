@@ -2581,10 +2581,44 @@ async fn pinch_wda_dispatch_edge_preflight_banner_guard_and_sensitive_check() {
     assert!(p.screen.lock().unwrap().acted.is_empty());
 
     let (r_approved, ()) = tokio::join!(
-        p.ask(sens_pinch, CallCtx { task: Some(token), ..Default::default() }),
+        p.ask(sens_pinch, CallCtx { task: Some(token.clone()), ..Default::default() }),
         answer_next_confirm(&p.d, task.id(), &mut sub, true)
     );
     assert!(matches!(r_approved, Response::Text { .. }), "approved sensitive pinch must succeed: {r_approved:?}");
+    assert!(p.screen.lock().unwrap().acted.iter().any(|a| a == "actions"));
+
+    // 5b. Kills `M10`: pinch whose center `(215, 480)` is in empty space, while finger start `s1 = (292.4, 480)`
+    //     (`scale = 0.5` on 430x932 -> `r0 = 77.4`) lands inside `"立即支付"` (`x=265..355, y=455..505`), MUST still
+    //     trigger human confirmation and block WDA `/actions` when denied.
+    let endpoint_pay_xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="Shop" x="0" y="0" width="430" height="932">
+        <XCUIElementTypeButton type="XCUIElementTypeButton" label="立即支付" x="265" y="455" width="90" height="50"/>
+    </XCUIElementTypeApplication>"#;
+    p.screen.lock().unwrap().page = Some(endpoint_pay_xml.into());
+    p.screen.lock().unwrap().acted.clear();
+    p.d.inner.lock().await.cache.elements = None;
+    let endpoint_pinch = Request::Pinch { x: 215.0, y: 480.0, scale: 0.5, rotation_deg: 0.0, duration_ms: 350 };
+    let (r_ep_denied, ()) = tokio::join!(
+        p.ask(endpoint_pinch.clone(), CallCtx { task: Some(token.clone()), ..Default::default() }),
+        answer_next_confirm(&p.d, task.id(), &mut sub, false)
+    );
+    assert!(
+        matches!(r_ep_denied, Response::Error { .. }),
+        "pinch hitting sensitive button only at finger endpoint s1 must prompt & fail when denied: {r_ep_denied:?}"
+    );
+    assert_eq!(r_ep_denied.delivery(&endpoint_pinch), Delivery::NotSent);
+    assert!(
+        !p.screen.lock().unwrap().acted.iter().any(|a| a == "actions"),
+        "denied endpoint-hit pinch must not send WDA /actions"
+    );
+
+    let (r_ep_approved, ()) = tokio::join!(
+        p.ask(endpoint_pinch, CallCtx { task: Some(token), ..Default::default() }),
+        answer_next_confirm(&p.d, task.id(), &mut sub, true)
+    );
+    assert!(
+        matches!(r_ep_approved, Response::Text { .. }),
+        "approved endpoint-hit sensitive pinch must succeed: {r_ep_approved:?}"
+    );
     assert!(p.screen.lock().unwrap().acted.iter().any(|a| a == "actions"));
     task.end(ictl_tasks::End::Completed, "done");
 }
@@ -2613,7 +2647,8 @@ async fn tap_element_method_ax_wda_preflight_refusal_and_native_sensitive_permit
     assert!(p_wda.screen.lock().unwrap().acted.is_empty());
 
     // 2. Native iOS 27 route: seed cached tree containing `ax_object: Some(...)` for a safe button, a high-risk
-    //    button ("立即支付"), and a covered button (completely overlapped by a later modal).
+    //    button ("立即支付"), a covered button, and a partially-covered button (`TapPoint::Moved`) overlapped at its
+    //    center by `System Modal`.
     let nd = crate::core::tests::test_daemon_with("ax-method-native", |cfg| {
         cfg.guard_sensitive = true;
     });
@@ -2665,6 +2700,15 @@ async fn tap_element_method_ax_wda_preflight_refusal_and_native_sensitive_permit
                     value: String::new(),
                     frame: Rect { x: 100.0, y: 300.0, w: 120.0, h: 44.0 },
                     ax_object: Some((42, 3003, false)),
+                    children: vec![],
+                },
+                Node {
+                    kind: "Button".into(),
+                    label: "PartialBtn".into(),
+                    name: "btn_partial".into(),
+                    value: String::new(),
+                    frame: Rect { x: 10.0, y: 280.0, w: 200.0, h: 44.0 },
+                    ax_object: Some((42, 5005, false)),
                     children: vec![],
                 },
                 Node {
@@ -2728,6 +2772,40 @@ async fn tap_element_method_ax_wda_preflight_refusal_and_native_sensitive_permit
     };
     assert!(alarm_text.contains("(ax)"), "summary must indicate ax method: {alarm_text}");
     assert_eq!(*pressed.lock().unwrap(), vec![ictl_ax::ObjectRef { pid: 42, id: 1001, is_app: false }]);
+
+    // 2a-ii. Partially covered button (`TapPoint::Moved`) with `method: TapMethod::Ax` invokes `native_ax_press`
+    //        and MUST NOT claim it "tapped an uncovered part at (x, y)" since AX activates by object ref.
+    {
+        let mut g = nd.inner.lock().await;
+        g.cache.unlocked_at = Some(Instant::now());
+        g.cache.elements = Some((Instant::now(), make_native_tree()));
+    }
+    pressed.lock().unwrap().clear();
+    let r_partial = ictl_l10n::scope(
+        ictl_l10n::Lang::En,
+        nd.handle(
+            Request::TapElement {
+                text: "PartialBtn".into(),
+                index: 0,
+                max_age_ms: 10_000,
+                scroll: None,
+                selector: ElementSelector::default(),
+                method: TapMethod::Ax,
+            },
+            Instant::now(),
+            CallCtx::default(),
+        ),
+    )
+    .await;
+    let Response::Text { text: partial_text, .. } = r_partial else {
+        panic!("expected native ax press success on PartialBtn, got {r_partial:?}");
+    };
+    assert!(partial_text.contains("(ax)"), "summary must indicate ax method: {partial_text}");
+    assert!(
+        !partial_text.contains("uncovered part") && !partial_text.contains("改点没被盖住"),
+        "method=ax reply must not claim coordinate shift to uncovered part: {partial_text}"
+    );
+    assert_eq!(*pressed.lock().unwrap(), vec![ictl_ax::ObjectRef { pid: 42, id: 5005, is_app: false }]);
 
     // 2b. `TapPoint::Covered` button MUST still return `tapped_nothing: true` with 0 `native_ax_press` calls.
     {
@@ -2859,16 +2937,26 @@ async fn afc_lane_apart_pull_push_sandbox_allowlist_and_task_confirmations() {
     let p = phone("afc-lane-apart").await;
     let store: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>> = Arc::new(std::sync::Mutex::new(HashMap::new()));
     let fail_pull: Arc<std::sync::atomic::AtomicBool> = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pause_on_pull: Arc<std::sync::Mutex<Option<Arc<ictl_tasks::Task>>>> = Arc::new(std::sync::Mutex::new(None));
+    let pause_on_push: Arc<std::sync::Mutex<Option<Arc<ictl_tasks::Task>>>> = Arc::new(std::sync::Mutex::new(None));
     let calls: Arc<std::sync::atomic::AtomicUsize> = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     {
         let s_pull = store.clone();
         let s_push = store.clone();
         let fp = fail_pull.clone();
+        let pp_pull = pause_on_pull.clone();
+        let pp_push = pause_on_push.clone();
         let c_pull = calls.clone();
         let c_push = calls.clone();
         *p.d.test_afc.lock().unwrap() = Some(crate::afc::TestAfcBackend {
-            pull: Arc::new(move |remote, w, max_bytes| {
+            pull: Arc::new(move |remote, w, max_bytes, may_continue| {
                 c_pull.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(t) = pp_pull.lock().unwrap().take() {
+                    let _ = w.write_all(b"partial-chunk-before-pause");
+                    t.pause_by_system("test pause mid-pull");
+                    assert!(!may_continue(), "may_continue() must immediately turn false after mid-pull task pause");
+                    return Err(ictl_device::DeviceError::Idevice("aborted mid-stream on task pause".into()));
+                }
                 if fp.load(std::sync::atomic::Ordering::SeqCst) {
                     let _ = w.write_all(b"partial-bytes");
                     return Err(ictl_device::DeviceError::Idevice("simulated mid-stream abort".into()));
@@ -2883,8 +2971,13 @@ async fn afc_lane_apart_pull_push_sandbox_allowlist_and_task_confirmations() {
                 w.write_all(&data)?;
                 Ok(data.len() as u64)
             }),
-            push: Arc::new(move |remote, r, max_bytes| {
+            push: Arc::new(move |remote, r, max_bytes, may_continue| {
                 c_push.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(t) = pp_push.lock().unwrap().take() {
+                    t.pause_by_system("test pause mid-push");
+                    assert!(!may_continue(), "may_continue() must immediately turn false after mid-push task pause");
+                    return Err(ictl_device::DeviceError::Idevice("aborted mid-stream on task pause".into()));
+                }
                 let mut buf = Vec::new();
                 r.read_to_end(&mut buf)?;
                 if buf.len() as u64 > max_bytes {
@@ -3011,4 +3104,87 @@ async fn afc_lane_apart_pull_push_sandbox_allowlist_and_task_confirmations() {
     }
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), calls_before, "denied AFC ops must not hit backend");
     task.end(ictl_tasks::End::Completed, "done");
+
+    // 5. Must-Fix #4a: queued-on-`afc_lock` AI task pause MUST drop `afc_lock` before awaiting `wait_running` so
+    //    manual CLI `AfcPull` runs immediately without starvation, and stopping the paused task returns `NotSent`
+    //    with 0 backend calls for the AI request.
+    let (task2, token2) = p.d.tasks.open("AFC Queue Lock Test", "claude", Some(UDID), vec![], None).unwrap();
+    let calls_before_q = calls.load(std::sync::atomic::Ordering::SeqCst);
+    let held_afc = p.d.afc_lock.lock().await;
+    let ai_req_sample = Request::AfcPull {
+        remote_path: "/Downloads/hello.txt".into(),
+        local_rel_path: Some("pull/ai-queued.txt".into()),
+    };
+    let (r_ai_stopped, r_manual) =
+        tokio::join!(p.ask(ai_req_sample.clone(), CallCtx { task: Some(token2), ..Default::default() }), async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            task_ctrl(&p.d.tasks, task2.id(), "pause", None, false, None).await;
+            drop(held_afc);
+
+            // Manual non-task pull MUST succeed immediately even though `task2` is paused and waiting to resume!
+            let r_manual = tokio::time::timeout(
+                Duration::from_secs(2),
+                p.ask(
+                    Request::AfcPull {
+                        remote_path: "/Downloads/hello.txt".into(),
+                        local_rel_path: Some("pull/manual-unblocked.txt".into()),
+                    },
+                    CallCtx::default(),
+                ),
+            )
+            .await
+            .expect("manual CLI AfcPull must not be starved while paused AI task waits to resume");
+
+            task_ctrl(&p.d.tasks, task2.id(), "stop", None, false, None).await;
+            r_manual
+        });
+    assert!(matches!(r_manual, Response::Text { .. }), "manual AfcPull should succeed: {r_manual:?}");
+    assert!(matches!(r_ai_stopped, Response::Error { .. }), "stopped AI pull must fail: {r_ai_stopped:?}");
+    assert_eq!(r_ai_stopped.delivery(&ai_req_sample), Delivery::NotSent);
+    assert_eq!(r_ai_stopped.failure_stage(), Some(FailureStage::Preflight));
+    assert!(!files_root.join("pull/ai-queued.txt").exists(), "stopped AI pull must not write local file");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        calls_before_q + 1,
+        "only the manual pull may hit the AFC backend (0 calls for stopped AI pull)"
+    );
+
+    // 6. Must-Fix #4b: mid-stream task pause immediately flips `may_continue()` to `false`, aborting `AfcPull`
+    //    (cleaning up `.tmp-afc-*` with zero target file) and `AfcPush` (never committing remote write).
+    let (task3, token3) = p.d.tasks.open("AFC Midstream Pause", "claude", Some(UDID), vec![], None).unwrap();
+    *pause_on_pull.lock().unwrap() = Some(task3.clone());
+    let r_mid_pull = p
+        .ask(
+            Request::AfcPull {
+                remote_path: "/Downloads/hello.txt".into(),
+                local_rel_path: Some("pull/paused-mid.bin".into()),
+            },
+            CallCtx { task: Some(token3.clone()), ..Default::default() },
+        )
+        .await;
+    assert!(matches!(r_mid_pull, Response::Error { .. }), "mid-pull pause must abort: {r_mid_pull:?}");
+    assert!(!files_root.join("pull/paused-mid.bin").exists());
+    for ent in std::fs::read_dir(files_root.join("pull")).unwrap() {
+        let name = ent.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with(".tmp-afc-"), "mid-pull pause must clean up temp file: {name}");
+    }
+
+    task_ctrl(&p.d.tasks, task3.id(), "resume", None, false, None).await;
+    // `pause_by_system` sets `recheck = true` so the agent re-observes before acting again.
+    task3.observed();
+    let mut sub3 = task3.subscribe().await;
+    *pause_on_push.lock().unwrap() = Some(task3.clone());
+    let (r_mid_push, ()) = tokio::join!(
+        p.ask(
+            Request::AfcPush { local_rel_path: "upload.txt".into(), remote_path: "/Downloads/paused-push.txt".into() },
+            CallCtx { task: Some(token3), ..Default::default() },
+        ),
+        answer_next_confirm(&p.d, task3.id(), &mut sub3, true)
+    );
+    assert!(matches!(r_mid_push, Response::Error { .. }), "mid-push pause must abort: {r_mid_push:?}");
+    assert!(
+        !store.lock().unwrap().contains_key("/Downloads/paused-push.txt"),
+        "aborted mid-push must not commit remote file"
+    );
+    task3.end(ictl_tasks::End::Completed, "done");
 }

@@ -322,7 +322,7 @@ fn synthetic_numeric_value(tool: &str, key: &str, obj: &Map<String, Value>) -> V
         (_, "index") => json!(0),
         ("iphone_swipe", "hold") => json!(0.0),
         ("iphone_pinch", "scale") => json!(2.0),
-        ("iphone_pinch", "rotation_deg") => json!(0.0),
+        ("iphone_pinch", "rotation_deg") => json!(45.0),
         ("iphone_pinch", "seconds") => json!(0.35),
         ("assert", "timeout") => {
             let static_nonzero_index = obj.get("index").and_then(number).is_some_and(|v| v > 0.0);

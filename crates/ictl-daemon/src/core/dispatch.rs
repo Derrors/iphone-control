@@ -860,6 +860,106 @@ impl Daemon {
         response
     }
 
+    /// Acquires `self.afc_lock` and validates task state, attachment, device lease, and RSD target under `self.inner`,
+    /// never holding `self.afc_lock` or `self.inner` while waiting for a paused/taken-over AI task to resume.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    async fn acquire_afc_transfer<'a>(
+        &'a self,
+        req: &Request,
+        admission: &ictl_tasks::TaskPermit,
+        queued_at: &mut Instant,
+        received_gen: u64,
+        ctx: &mut CallCtx,
+        timing: &mut ictl_tasks::StepTimingDelta,
+    ) -> Result<
+        (
+            tokio::sync::MutexGuard<'a, ()>,
+            Device,
+            Option<crate::protocol::ResponseDevice>,
+            crate::admission::Pass,
+            Option<ictl_device::afc::AfcRsdTarget>,
+        ),
+        Response,
+    > {
+        loop {
+            // 1. Acquire `afc_lock` via `lock_admitted_timed`: if the task was paused/taken-over while waiting behind
+            //    another transfer, `lock_admitted_timed` drops `afc_lock` before awaiting `wait_running` so human CLI
+            //    `pull`/`push` is never starved.
+            let afc_guard = self
+                .lock_admitted_timed(
+                    &self.afc_lock,
+                    req,
+                    admission.queue_check(),
+                    queued_at,
+                    &mut ctx.gone,
+                    false,
+                    Some(timing),
+                )
+                .await
+                .map_err(|r| r.with_failure(Delivery::NotSent, FailureStage::Preflight))?;
+
+            // 2. While holding `afc_lock`, briefly acquire `inner` (lock order: `afc_lock` -> `inner`, acyclic globally)
+            //    to re-check task state, attachment/endpoint/screen_gen/device, take `Pass`, and snapshot RSD target.
+            let waiting = Waiting::new(self);
+            let t_lock = Instant::now();
+            let g_res = acquire(&self.inner, &mut ctx.gone).await;
+            timing.lock_wait = timing.lock_wait.saturating_add(t_lock.elapsed());
+            let g = match g_res {
+                Ok(g) => g,
+                Err(r) => return Err(r.with_failure(Delivery::NotSent, FailureStage::Preflight)),
+            };
+            drop(waiting);
+
+            match self.preflight_task_check(req, admission.queue_check(), &mut ctx.gone) {
+                TaskCheck::Admitted => {}
+                TaskCheck::Refused(r) => return Err(r),
+                TaskCheck::Retry => {
+                    drop(g);
+                    drop(afc_guard);
+                    continue;
+                }
+                TaskCheck::Wait(t) => {
+                    drop(g);
+                    drop(afc_guard);
+                    let t_wait = Instant::now();
+                    let w_res = t.wait_running(&mut ctx.gone).await;
+                    let dt = t_wait.elapsed();
+                    timing.admit = timing.admit.saturating_add(dt);
+                    timing.human_wait = timing.human_wait.saturating_add(dt);
+                    w_res.map_err(|r| r.with_failure(Delivery::NotSent, FailureStage::Preflight))?;
+                    *queued_at = Instant::now();
+                    continue;
+                }
+            }
+
+            let (device, resp_dev, pass) = self.admit_pass(&g, req, *queued_at, received_gen, ctx, None)?;
+            let rsd = g.session.tunnel.as_ref().and_then(ictl_device::Tunnel::afc_rsd_target);
+            drop(g);
+
+            match self.preflight_task_check(req, admission.queue_check(), &mut ctx.gone) {
+                TaskCheck::Admitted => return Ok((afc_guard, device, resp_dev, pass, rsd)),
+                TaskCheck::Refused(r) => return Err(r),
+                TaskCheck::Retry => {
+                    drop(pass);
+                    drop(afc_guard);
+                    continue;
+                }
+                TaskCheck::Wait(t) => {
+                    drop(pass);
+                    drop(afc_guard);
+                    let t_wait = Instant::now();
+                    let w_res = t.wait_running(&mut ctx.gone).await;
+                    let dt = t_wait.elapsed();
+                    timing.admit = timing.admit.saturating_add(dt);
+                    timing.human_wait = timing.human_wait.saturating_add(dt);
+                    w_res.map_err(|r| r.with_failure(Delivery::NotSent, FailureStage::Preflight))?;
+                    *queued_at = Instant::now();
+                    continue;
+                }
+            }
+        }
+    }
+
     /// A task's scope from names or bundle IDs: the bundle IDs, each once. `Err` names the app that isn't there
     pub(crate) async fn resolve_scope(
         &self,
@@ -1413,57 +1513,38 @@ impl Daemon {
                 }
                 Request::AfcPull { remote_path, local_rel_path } => {
                     let (remote_path, local_rel_path) = (remote_path.clone(), local_rel_path.clone());
-                    let (device, resp_dev, pass, rsd) = loop {
-                        let g = match self
-                            .lock_admitted_timed(
-                                &self.inner,
-                                &req,
-                                admission.queue_check(),
-                                &mut queued_at,
-                                &mut ctx.gone,
-                                true,
-                                Some(timing),
-                            )
-                            .await
-                        {
-                            Ok(g) => g,
-                            Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
-                        };
-                        let (device, resp_dev, pass) =
-                            match self.admit_pass(&g, &req, queued_at, received_gen, &ctx, None) {
-                                Ok(v) => v,
-                                Err(r) => return r,
-                            };
-                        let rsd = g.session.tunnel.as_ref().and_then(ictl_device::Tunnel::afc_rsd_target);
-                        drop(g);
-                        match self.preflight_task_check(&req, admission.queue_check(), &mut ctx.gone) {
-                            TaskCheck::Admitted => break (device, resp_dev, pass, rsd),
-                            TaskCheck::Refused(r) => return r,
-                            TaskCheck::Retry => {
-                                drop(pass);
-                                continue;
-                            }
-                            TaskCheck::Wait(t) => {
-                                drop(pass);
-                                let t_wait = Instant::now();
-                                let w_res = t.wait_running(&mut ctx.gone).await;
-                                let dt = t_wait.elapsed();
-                                timing.admit = timing.admit.saturating_add(dt);
-                                timing.human_wait = timing.human_wait.saturating_add(dt);
-                                if let Err(r) = w_res {
-                                    return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
-                                }
-                                queued_at = Instant::now();
-                                continue;
-                            }
-                        }
+                    let (afc_guard, device, resp_dev, pass, rsd) = match self
+                        .acquire_afc_transfer(&req, admission, &mut queued_at, received_gen, &mut ctx, timing)
+                        .await
+                    {
+                        Ok(v) => v,
+                        Err(r) => return r,
                     };
-                    let _afc_guard = match acquire(&self.afc_lock, &mut ctx.gone).await {
-                        Ok(guard) => guard,
-                        Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
-                    };
+                    let mut gone_fired = false;
                     let t_disp = Instant::now();
-                    let res = self.afc_pull(&device, rsd, &remote_path, local_rel_path.as_deref(), &mut ctx.gone).await;
+                    let res = self
+                        .afc_pull(&device, rsd, &remote_path, local_rel_path.as_deref(), || {
+                            if !gone_fired && let Some(rx) = ctx.gone.as_mut() {
+                                match rx.try_recv() {
+                                    Ok(()) => {
+                                        gone_fired = true;
+                                        ctx.gone = None;
+                                    }
+                                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                                        ctx.gone = None;
+                                    }
+                                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                                }
+                            }
+                            !gone_fired
+                                && pass.same_lease()
+                                && matches!(
+                                    self.tasks.still(admission.queue_check(), &req),
+                                    ictl_tasks::Still::Admitted
+                                )
+                        })
+                        .await;
+                    drop(afc_guard);
                     timing.dispatch = timing.dispatch.saturating_add(t_disp.elapsed());
                     self.check_wifi_identity(&device).await;
                     drop(pass);
@@ -1479,57 +1560,38 @@ impl Daemon {
                 }
                 Request::AfcPush { local_rel_path, remote_path } => {
                     let (local_rel_path, remote_path) = (local_rel_path.clone(), remote_path.clone());
-                    let (device, resp_dev, pass, rsd) = loop {
-                        let g = match self
-                            .lock_admitted_timed(
-                                &self.inner,
-                                &req,
-                                admission.queue_check(),
-                                &mut queued_at,
-                                &mut ctx.gone,
-                                true,
-                                Some(timing),
-                            )
-                            .await
-                        {
-                            Ok(g) => g,
-                            Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
-                        };
-                        let (device, resp_dev, pass) =
-                            match self.admit_pass(&g, &req, queued_at, received_gen, &ctx, None) {
-                                Ok(v) => v,
-                                Err(r) => return r,
-                            };
-                        let rsd = g.session.tunnel.as_ref().and_then(ictl_device::Tunnel::afc_rsd_target);
-                        drop(g);
-                        match self.preflight_task_check(&req, admission.queue_check(), &mut ctx.gone) {
-                            TaskCheck::Admitted => break (device, resp_dev, pass, rsd),
-                            TaskCheck::Refused(r) => return r,
-                            TaskCheck::Retry => {
-                                drop(pass);
-                                continue;
-                            }
-                            TaskCheck::Wait(t) => {
-                                drop(pass);
-                                let t_wait = Instant::now();
-                                let w_res = t.wait_running(&mut ctx.gone).await;
-                                let dt = t_wait.elapsed();
-                                timing.admit = timing.admit.saturating_add(dt);
-                                timing.human_wait = timing.human_wait.saturating_add(dt);
-                                if let Err(r) = w_res {
-                                    return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
-                                }
-                                queued_at = Instant::now();
-                                continue;
-                            }
-                        }
+                    let (afc_guard, device, resp_dev, pass, rsd) = match self
+                        .acquire_afc_transfer(&req, admission, &mut queued_at, received_gen, &mut ctx, timing)
+                        .await
+                    {
+                        Ok(v) => v,
+                        Err(r) => return r,
                     };
-                    let _afc_guard = match acquire(&self.afc_lock, &mut ctx.gone).await {
-                        Ok(guard) => guard,
-                        Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
-                    };
+                    let mut gone_fired = false;
                     let t_disp = Instant::now();
-                    let res = self.afc_push(&device, rsd, &local_rel_path, &remote_path, &mut ctx.gone).await;
+                    let res = self
+                        .afc_push(&device, rsd, &local_rel_path, &remote_path, || {
+                            if !gone_fired && let Some(rx) = ctx.gone.as_mut() {
+                                match rx.try_recv() {
+                                    Ok(()) => {
+                                        gone_fired = true;
+                                        ctx.gone = None;
+                                    }
+                                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                                        ctx.gone = None;
+                                    }
+                                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                                }
+                            }
+                            !gone_fired
+                                && pass.same_lease()
+                                && matches!(
+                                    self.tasks.still(admission.queue_check(), &req),
+                                    ictl_tasks::Still::Admitted
+                                )
+                        })
+                        .await;
+                    drop(afc_guard);
                     timing.dispatch = timing.dispatch.saturating_add(t_disp.elapsed());
                     self.check_wifi_identity(&device).await;
                     drop(pass);

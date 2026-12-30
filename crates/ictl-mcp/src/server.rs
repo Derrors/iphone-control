@@ -190,6 +190,9 @@ pub struct McpServer {
     principal_devices: Option<Arc<PrincipalDevices>>,
     /// Authenticated principal captured for this HTTP session (non-task calls only).
     principal: Arc<Mutex<Option<String>>>,
+    /// Test-only override for `IPHONE_CONTROL_DEV_TOOLS` so tests can exercise dev tools without racing on process env.
+    #[cfg(test)]
+    dev_tools_override: Option<bool>,
 }
 
 impl McpServer {
@@ -201,7 +204,23 @@ impl McpServer {
             session_device: Arc::new(Mutex::new(DeviceBinding::default())),
             principal_devices: None,
             principal: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            dev_tools_override: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_dev_tools(mut self, enabled: bool) -> Self {
+        self.dev_tools_override = Some(enabled);
+        self
+    }
+
+    fn dev_tools_allowed(&self) -> bool {
+        #[cfg(test)]
+        if let Some(enabled) = self.dev_tools_override {
+            return enabled;
+        }
+        dev_tools_enabled()
     }
 
     fn new_http(socket: PathBuf, principal_devices: Arc<PrincipalDevices>) -> Self {
@@ -212,6 +231,8 @@ impl McpServer {
             session_device: Arc::new(Mutex::new(DeviceBinding::default())),
             principal_devices: Some(principal_devices),
             principal: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            dev_tools_override: None,
         }
     }
 }
@@ -690,7 +711,7 @@ impl ServerHandler for McpServer {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let mut t = tools();
+        let mut t = tools_with(self.dev_tools_allowed());
         if self.task || request_token(&context).is_some() {
             t.push(confirm_tool());
         }
@@ -847,7 +868,7 @@ impl McpServer {
         if request.name == "iphone_batch" {
             return Ok(self.batch(&args, then, expect_screen_gen, expect).await.into());
         }
-        if DEV_TOOLS.contains(&&*request.name) && !dev_tools_enabled() {
+        if DEV_TOOLS.contains(&&*request.name) && !self.dev_tools_allowed() {
             let name = &request.name;
             return Ok(to_result(Response::error(ictl_l10n::trf!(
                 "{name} 是开发者工具,要先设 IPHONE_CONTROL_DEV_TOOLS=1",
@@ -932,7 +953,7 @@ impl McpServer {
         } else {
             None
         };
-        if matches!(req, Request::ScrollCollect(_)) {
+        if matches!(req, Request::ScrollCollect(_) | Request::AfcPull { .. } | Request::AfcPush { .. }) {
             return Ok(to_result(resp).into());
         }
         Ok(match (resp, input) {

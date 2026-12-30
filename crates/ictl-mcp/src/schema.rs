@@ -30,12 +30,18 @@ pub const THEN_LIMIT: usize = 80;
 pub const THEN_SETTLE_MS: u64 = 1500;
 /// 动作后 expect 断言等待上限的默认值（毫秒）
 pub const EXPECT_TIMEOUT_MS: u64 = 3000;
-/// 一次批量最多几步
+/// 一次批量最多几步（按展开后的全部节点总数计费）
 pub const BATCH_MAX_STEPS: usize = 20;
-/// reuse_elements 时按名字点击复用多旧的元素树（毫秒）
+/// 批量 `when` 分支最大嵌套深度（顶层为 1，分支内递增，超过 3 预检拒绝）
+pub const BATCH_MAX_DEPTH: usize = 3;
+/// 单次批量最多声明的 `read_field` 变量个数
+pub const BATCH_MAX_VARS: usize = 16;
+/// 单个批量变量值的最大字符数（超出硬拒中止，绝不静默截断）
+pub const BATCH_MAX_VAR_CHARS: usize = 1024;
+/// reuse_elements 时按名字点击或只读查询复用多旧的元素树（毫秒）
 pub const BATCH_REUSE_MS: u64 = 10_000;
-/// 批量里能用的工具：改变界面的操作和等待；看界面用 then
-pub const BATCH_TOOLS: [&str; 11] = [
+/// 批量里能用的工具：改变界面的操作、等待、结构化流控与字段提取；看界面用 then
+pub const BATCH_TOOLS: [&str; 14] = [
     "iphone_tap",
     "iphone_tap_element",
     "iphone_long_press",
@@ -47,6 +53,9 @@ pub const BATCH_TOOLS: [&str; 11] = [
     "iphone_open_url",
     "iphone_wait_for",
     "wait",
+    "assert",
+    "when",
+    "read_field",
 ];
 
 /// 操作类工具共有的可选参数：操作后顺带返回界面
@@ -595,24 +604,28 @@ auto 表示取消选定、改回自动选(正在控制的那台断开才换)。\
         t(
             "iphone_batch",
             action_desc(
-                ictl_l10n::tr!("按顺序执行几步操作,一次调用完成(最多 20 步),某一步出错就停下,说明停在第几步、后面几步没执行。\n\n\
+                ictl_l10n::tr!("按顺序执行结构化批量步骤,一次调用完成(展开后总节点数最多 20 步,when 最大嵌套 3 层,无循环),某一步出错就停下,说明停在第几步、后面几步没执行。\n\n\
 steps 每项是 {\"tool\": 工具名, 其余是该工具的参数},可用:iphone_tap、iphone_tap_element、iphone_long_press、\
 iphone_swipe、iphone_type_text、iphone_press_button、iphone_launch_app、iphone_terminate_app、iphone_open_url、\
-iphone_wait_for,以及 {\"tool\": \"wait\", \"seconds\": 秒数}(不超过 5)。iphone_tap_element 没点到也会停下。\
-执行前先检查全部参数,有错一步都不执行。\n\n\
-何时用:结果确定的连续操作(按键、逐级点菜单、填表),每步省一轮往返。每步的结果不确定(点了以后不知道会跳到哪)时,还是一步步来。\
-then 在全部做完(或停下)后返回一次界面。", "Run several steps in order in one call (up to 20); stops at the first error and says which step it stopped at and how many didn't run.\n\nEach item of steps is {\"tool\": tool name, plus that tool's parameters}; allowed: iphone_tap, iphone_tap_element, iphone_long_press, iphone_swipe, iphone_type_text, iphone_press_button, iphone_launch_app, iphone_terminate_app, iphone_open_url, iphone_wait_for, and {\"tool\": \"wait\", \"seconds\": n} (up to 5). An iphone_tap_element that taps nothing also stops it. All parameters are checked first; if any is wrong, no step runs.\n\nWhen to use: sequences with predictable results (keys, menu levels, forms), saving a round trip per step. When the outcome of a step is uncertain (you don't know where a tap leads), go step by step. then returns the screen once, after the last step (or where it stopped)."),
+iphone_wait_for,以及四种批量专用步骤:\n\
+- wait:{\"tool\": \"wait\", \"seconds\": 秒数}(0 到 5)\n\
+- assert:按选择器(text/kind/id/match/within/within_kind/index)断言 state(\"present\" 默认 | \"absent\"),可选 timeout(0 到 10 秒,默认 0 即时查树;>0 走等待);不成立立刻中止(assertion_failed)\n\
+- when:按选择器即时判断 state(\"present\" 默认 | \"absent\"),命中执行 then_steps(必填非空),否则执行可选 else_steps(非空),未走分支计入 skipped_steps\n\
+- read_field:按选择器提取字段 field(\"value_or_label\" 默认 | \"value\" | \"label\" | \"id\" | \"kind\" | \"x\" | \"y\" | \"width\" | \"height\" | \"center_x\" | \"center_y\")写入变量 into(最多 16 个变量,单值 ≤ 1024 字符;命中 SecureTextField 读取 value/value_or_label 硬拒防泄密;required=false 未命中时取 default),提取结果返回在 structuredContent.batch.vars,后续步骤参数可用 {{var}} 引用(数值参数仅允许精确单占位符 \"{{cx}}\")\n\n\
+iphone_tap_element 没点到也会停下。执行前先静态校验全部步骤、配额与 {{var}} 声明,有错一步都不执行。\n\n\
+何时用:多步连续操作、顺手处理偶发弹窗(when)、提取文本/坐标立即填入下一步(read_field + {{var}})或途中状态校验(assert),大幅减少往返。\
+then 在全部做完(或停下)后返回一次界面。", "Run a structured batch of steps in order in one call (up to 20 expanded nodes total, max nesting depth 3 for when, no loops); stops at the first error and reports which step stopped and how many were skipped.\n\nEach item of steps is {\"tool\": tool name, plus that tool's parameters}; allowed: iphone_tap, iphone_tap_element, iphone_long_press, iphone_swipe, iphone_type_text, iphone_press_button, iphone_launch_app, iphone_terminate_app, iphone_open_url, iphone_wait_for, plus four batch-only primitives:\n- wait: {\"tool\": \"wait\", \"seconds\": n} (0 to 5)\n- assert: selector (text/kind/id/match/within/within_kind/index) + state (\"present\" default | \"absent\") + optional timeout (0 to 10 s, default 0 instant lookup; >0 waits); stops immediately on failure (assertion_failed)\n- when: instant selector check with state (\"present\" default | \"absent\"), running then_steps (required, non-empty) or optional else_steps (non-empty); unchosen branch nodes count in skipped_steps\n- read_field: extract field (\"value_or_label\" default | \"value\" | \"label\" | \"id\" | \"kind\" | \"x\" | \"y\" | \"width\" | \"height\" | \"center_x\" | \"center_y\") into variable `into` (up to 16 vars, <= 1024 chars each; reading value/value_or_label from SecureTextField is hard-refused; required=false falls back to default). Bound variables return in structuredContent.batch.vars and can be interpolated in later steps via {{var}} (numeric fields allow only an exact single placeholder \"{{cx}}\").\n\nAn iphone_tap_element that taps nothing also stops it. All steps, quotas, and {{var}} declarations are statically validated first; if anything is invalid, no step runs.\n\nWhen to use: multi-step flows, dismissing occasional banners/dialogs (when), extracting text/coordinates for a later step (read_field + {{var}}), or asserting state mid-flow (assert). then returns the screen once after the last step (or where it stopped)."),
                 ictl_l10n::tr!("1. iphone_launch_app → 已启动 com.apple.Preferences(每步一行)", "1. iphone_launch_app → Launched com.apple.Preferences (one line per step)"),
                 true,
             ),
             schema(
                 with_then(json!({
                     "steps": {"type": "array", "items": {"type": "object"},
-                        "description": ictl_l10n::tr!("要执行的步骤,1 到 20 个,例如 [{\"tool\": \"iphone_tap_element\", \"text\": \"通用\"}]", "the steps to run, 1 to 20, e.g. [{\"tool\": \"iphone_tap_element\", \"text\": \"General\"}]")},
+                        "description": ictl_l10n::tr!("要执行的步骤,展开后总节点数 1 到 20 个(when 最多嵌套 3 层),支持动作、wait、assert、when、read_field 与 {{var}} 插值,例如 [{\"tool\": \"when\", \"text\": \"跳过\", \"then_steps\": [{\"tool\": \"iphone_tap_element\", \"text\": \"跳过\"}]}]", "Steps to run, 1 to 20 expanded nodes total (when nested up to depth 3), supporting actions, wait, assert, when, read_field, and {{var}} interpolation, e.g. [{\"tool\": \"when\", \"text\": \"Skip\", \"then_steps\": [{\"tool\": \"iphone_tap_element\", \"text\": \"Skip\"}]}]")},
                     "reuse_elements": {"type": "boolean", "default": false,
-                        "description": ictl_l10n::tr!("这批操作不改变界面布局时(例如在同一个键盘上连按)设为 true:按名字点击复用最近读到的元素树,每步省 0.3~0.8 秒。带作用域的点击仍会重读。会跳转页面的不要用,否则可能点到旧位置", "Set to true when the steps don't change the layout (e.g. pressing keys on the same keypad): tapping by text reuses the most recent element tree, saving 0.3-0.8 s per step. Scoped taps always read a fresh screen. Don't use it for steps that navigate, or it may tap where things used to be")},
+                        "description": ictl_l10n::tr!("这批操作不改变界面布局时(例如在同一个键盘上连按,或 when/assert/read_field 连续只读查树与紧接的非作用域点击)设为 true:复用最近读到的元素树,每步省 0.3~0.8 秒。带作用域的点击仍会重读。会跳转页面的不要用,否则可能点到旧位置", "Set to true when the steps don't change the layout (e.g. pressing keys on the same keypad, or consecutive read-only when/assert/read_field checks and an immediately following unscoped tap): reuses the most recent element tree, saving 0.3-0.8 s per step. Scoped taps always read a fresh screen. Don't use it for steps that navigate, or it may tap where things used to be")},
                     "one_gesture": {"type": "boolean", "default": false,
-                        "description": ictl_l10n::tr!("步骤全是 iphone_tap 时可设为 true:这些点在一个手势里依次点完(每个点一根手指,间隔约 0.04 秒),中间不等界面空闲。用于在同一个键盘上连按,例如输入框不接受 iphone_type_text 时逐个点数字键:7 个键约 1.9 秒,分开点约 3.6 秒。点的过程中不看界面,中途跳了页面后面的点也照样点下去;点完截图或读元素核对", "Only when every step is iphone_tap: set to true to tap the points one after another in a single gesture (one finger per point, about 0.04 s apart) without waiting for the interface in between. For pressing keys on the same keyboard, e.g. digit keys one by one when a field doesn't take iphone_type_text: 7 keys in about 1.9 s instead of about 3.6 s. Nothing is checked while it taps, so if a tap navigates, the remaining points still land; check the result with a screenshot or elements afterwards")},
+                        "description": ictl_l10n::tr!("仅当步骤全是顶层静态纯坐标 iphone_tap(不含 assert/when/read_field 或 {{var}} 插值)时可设为 true:这些点在一个手势里依次点完(每个点一根手指,间隔约 0.04 秒),中间不等界面空闲。用于在同一个键盘上连按,例如输入框不接受 iphone_type_text 时逐个点数字键:7 个键约 1.9 秒,分开点约 3.6 秒。点的过程中不看界面,中途跳了页面后面的点也照样点下去;点完截图或读元素核对", "Only when every step is a top-level static coordinate iphone_tap (no assert/when/read_field or {{var}} interpolation): set to true to tap the points one after another in a single gesture (one finger per point, about 0.04 s apart) without waiting for the interface in between. For pressing keys on the same keyboard, e.g. digit keys one by one when a field doesn't take iphone_type_text: 7 keys in about 1.9 s instead of about 3.6 s. Nothing is checked while it taps, so if a tap navigates, the remaining points still land; check the result with a screenshot or elements afterwards")},
                     "stop_on_app_change": {"type": "boolean", "default": false,
                         "description": ictl_l10n::tr!("设为 true 时,批量开始前记录当前前台 App 的 Bundle ID,后续每步执行前核对前台 App 是否意外改变(如误点广告跳走或 App 闪退回桌面);若意外改变则立刻中止剩余步骤并按 then 返回当前界面。步骤里显式切换 App(iphone_launch_app、iphone_open_url、iphone_terminate_app 或按 home)成功后会自动刷新基线。不能与 one_gesture 同时使用", "When true, records the foreground app's bundle ID before starting and checks before each subsequent step that it hasn't changed unexpectedly (e.g. an ad redirect or app crash); if it changed, stops the remaining steps immediately and attaches the current screen per then. Explicit app-switching steps (iphone_launch_app, iphone_open_url, iphone_terminate_app, or pressing home) refresh the baseline on success. Cannot be combined with one_gesture")}
                 })),

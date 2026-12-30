@@ -147,6 +147,33 @@ impl Daemon {
         Ok((text, crate::protocol::Data::Element { element: hit.map(Box::new) }))
     }
 
+    /// Instant (zero-poll) element lookup on the current (or `max_age` cached) accessibility tree.
+    ///
+    /// Warms `g.cache.elements` via [`Self::tree`] so a subsequent `reuse_elements: true` `TapElement` can reuse the
+    /// same tree without a second walk. Redacts OTPs under `privacy_active` before matching (anti-oracle) and strips
+    /// `SecureTextField` values unconditionally.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn query_element(
+        &self,
+        g: &mut Inner,
+        text: &str,
+        index: usize,
+        max_age: Duration,
+        selector: &crate::protocol::ElementSelector,
+        privacy_active: bool,
+        approved_task: Option<&ictl_tasks::Task>,
+    ) -> crate::error::Result<(String, crate::protocol::Data)> {
+        self.ensure_unlocked(g).await?;
+        Box::pin(self.check_foreground_after_unlock(g, privacy_active, approved_task)).await?;
+        let raw_tree = self.tree(g, max_age).await?;
+        let tree = if privacy_active { raw_tree.redacted_for_output() } else { raw_tree };
+        let sel = ui_selector(text, selector);
+        let matched = tree.find_matching(sel).get(index).map(|e| query_hit_from_ui(e));
+        let desc = describe_selector(text, selector);
+        let summary = format_query_element(&desc, index, matched.as_ref());
+        Ok((summary, crate::protocol::Data::Element { element: matched.map(Box::new) }))
+    }
+
     /// 上一次读的元素树受了快照上限或原生无障碍截断时，接在结果后面的说明（含换行）；没有限制时为空
     pub(super) fn snapshot_note(&self, g: &mut Inner, tree: &Tree) -> String {
         let wda_note = match self.route(g) {
@@ -1083,6 +1110,67 @@ pub(super) fn hit_from_ui(e: &elements::Element) -> crate::protocol::HitElementD
         traits: None,
         enabled: None,
     }
+}
+
+/// Converts a matched [`elements::Element`] for [`Daemon::query_element`] into structured
+/// [`crate::protocol::HitElementData`].
+///
+/// Unlike [`element_data`], preserves full text (no 200-char truncation) so `read_field` can enforce its exact
+/// `BATCH_MAX_VAR_CHARS` boundary instead of silently truncating long values, and unconditionally clears `value`
+/// (and never falls back to `value` for `label`) when `kind` is `SecureTextField`.
+pub(super) fn query_hit_from_ui(e: &elements::Element) -> crate::protocol::HitElementData {
+    let is_secret = e.kind.eq_ignore_ascii_case("SecureTextField");
+    let shown_label = if is_secret {
+        [&e.label, &e.name].into_iter().find(|s| !s.is_empty()).cloned().unwrap_or_default()
+    } else {
+        [&e.label, &e.name, &e.value].into_iter().find(|s| !s.is_empty()).cloned().unwrap_or_default()
+    };
+    let (w, h) = (e.size.0 as f64, e.size.1 as f64);
+    crate::protocol::HitElementData {
+        element: ElementData {
+            kind: e.kind.clone(),
+            label: shown_label,
+            x: e.center.0 as f64 - w / 2.0,
+            y: e.center.1 as f64 - h / 2.0,
+            width: w,
+            height: h,
+        },
+        name: e.name.clone(),
+        value: if is_secret { String::new() } else { e.value.clone() },
+        pid: None,
+        object_id: None,
+        traits: None,
+        enabled: None,
+    }
+}
+
+/// Formats a concise one-line summary for [`Daemon::query_element`].
+pub(super) fn format_query_element(desc: &str, index: usize, hit: Option<&crate::protocol::HitElementData>) -> String {
+    let Some(h) = hit else {
+        return if index > 0 {
+            let ord = index + 1;
+            ictl_l10n::trf!("未找到匹配 {desc} 的第 {ord} 个元素", "No element #{ord} matching {desc}")
+        } else {
+            ictl_l10n::trf!("未找到匹配 {desc} 的元素", "No element matching {desc}")
+        };
+    };
+    let el = &h.element;
+    let mut parts = vec![el.kind.clone()];
+    if !el.label.is_empty() {
+        parts.push(format!("\"{}\"", clip_ellipsis(&el.label, 80, 60)));
+    }
+    if !h.name.is_empty() && !same_as_shown(&h.name, &el.label) {
+        parts.push(format!("id=\"{}\"", clip_ellipsis(&h.name, 48, 40)));
+    }
+    if !h.value.is_empty() && !same_as_shown(&h.value, &el.label) && h.value != h.name {
+        parts.push(format!("value=\"{}\"", clip_ellipsis(&h.value, 60, 60)));
+    }
+    let cx = (el.x + el.width / 2.0).round() as i64;
+    let cy = (el.y + el.height / 2.0).round() as i64;
+    let w = el.width.round() as i64;
+    let height = el.height.round() as i64;
+    parts.push(format!("@({cx},{cy}) {w}x{height}"));
+    parts.join(" ")
 }
 
 fn clip_ellipsis(s: &str, max: usize, keep: usize) -> String {

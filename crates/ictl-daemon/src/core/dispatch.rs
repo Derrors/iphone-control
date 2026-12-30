@@ -65,6 +65,7 @@ fn is_observe_request(req: &Request) -> bool {
         Request::Screenshot { .. }
             | Request::ListElements { .. }
             | Request::ElementAt { .. }
+            | Request::QueryElement { .. }
             | Request::ScrollCollect(_)
             | Request::Status
             | Request::ListApps { .. }
@@ -1932,6 +1933,21 @@ impl Daemon {
                     text
                 })
             }
+            Request::QueryElement { ref text, index, max_age_ms, ref selector } => self
+                .query_element(
+                    g,
+                    text,
+                    index,
+                    Duration::from_millis(max_age_ms),
+                    selector,
+                    privacy_active,
+                    approved_task,
+                )
+                .await
+                .map(|(text, hit)| {
+                    data = Some(hit);
+                    text
+                }),
             Request::ScrollCollect(ref scan) => {
                 self.scroll_collect(g, scan, pctx, || may_continue(&req)).await.map(|(text, collection)| {
                     data = Some(collection);
@@ -2217,6 +2233,7 @@ pub(super) fn lane(req: &Request) -> Lane {
         | Request::Screenshot { .. }
         | Request::ListElements { .. }
         | Request::ElementAt { .. }
+        | Request::QueryElement { .. }
         | Request::Tap { .. }
         | Request::TapSequence { .. }
         | Request::ScrollCollect(_)
@@ -2287,6 +2304,7 @@ fn attaches_screen_gen(req: &Request) -> bool {
             Request::Screenshot { .. }
                 | Request::ListElements { .. }
                 | Request::ElementAt { .. }
+                | Request::QueryElement { .. }
                 | Request::ScrollCollect(_)
                 | Request::Status
                 | Request::Settle { .. }

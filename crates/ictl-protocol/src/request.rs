@@ -101,7 +101,8 @@ impl ElementSelector {
     }
 
     pub fn has_structure(&self) -> bool {
-        self.kind.as_deref().is_some_and(|s| !s.is_empty()) || self.id.as_deref().is_some_and(|s| !s.is_empty())
+        self.kind.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.id.as_deref().is_some_and(|s| !s.trim().is_empty())
     }
 }
 
@@ -130,6 +131,10 @@ fn is_zero(v: &f64) -> bool {
 }
 
 pub(crate) fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
@@ -231,6 +236,18 @@ pub enum Request {
     ElementAt {
         x: f64,
         y: f64,
+    },
+    /// Instant (zero-poll) element lookup on the current (or `max_age_ms` cached) accessibility tree,
+    /// returning `Data::Element { element: Option<Box<HitElementData>> }` and `Outcome { screen_gen }`.
+    QueryElement {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        text: String,
+        #[serde(default, skip_serializing_if = "is_zero_usize")]
+        index: usize,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        max_age_ms: u64,
+        #[serde(flatten)]
+        selector: ElementSelector,
     },
     /// Inspect successive visible viewports, leaving a matching element on screen.
     ScrollCollect(ScrollCollect),
@@ -604,6 +621,7 @@ impl Request {
     pub(crate) fn element_selector(&self) -> Option<&ElementSelector> {
         match self {
             Self::TapElement { selector, .. }
+            | Self::QueryElement { selector, .. }
             | Self::WaitFor { selector, .. }
             | Self::WaitForDisappearance { selector, .. } => Some(selector),
             _ => None,
@@ -625,6 +643,10 @@ impl Request {
                 Err(ictl_l10n::tr!("text 不能为空", "text can't be empty").into())
             }
             Self::TapElement { text, selector, .. } if text.is_empty() && !selector.has_structure() => Err(
+                ictl_l10n::tr!("text 不能为空(或指定 kind / id)", "text can't be empty (unless kind or id is given)")
+                    .into(),
+            ),
+            Self::QueryElement { text, selector, .. } if text.trim().is_empty() && !selector.has_structure() => Err(
                 ictl_l10n::tr!("text 不能为空(或指定 kind / id)", "text can't be empty (unless kind or id is given)")
                     .into(),
             ),
@@ -679,6 +701,7 @@ impl Request {
             | Self::Screenshot { .. }
             | Self::ListElements { .. }
             | Self::ElementAt { .. }
+            | Self::QueryElement { .. }
             | Self::ListApps { .. }
             | Self::Settle { .. }
             | Self::AlertCheck

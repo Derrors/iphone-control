@@ -2065,3 +2065,264 @@ async fn banner_guard_skips_lock_screen_rechecks_after_dismiss_and_call_guard_ca
     );
     task.end(ictl_tasks::End::Completed, "done");
 }
+
+#[tokio::test]
+async fn query_element_warms_cache_keeps_screen_gen_redacts_secrets_and_enforces_privacy() {
+    use crate::protocol::{Data, ElementSelector, MatchMode};
+
+    let long_order = "ORD-".to_owned() + &"9".repeat(260);
+    let page = format!(
+        r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="Shop" x="0" y="0" width="430" height="932">
+            <XCUIElementTypeCell type="XCUIElementTypeCell" x="0" y="100" width="430" height="60">
+                <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Alice" x="16" y="110" width="120" height="40"/>
+                <XCUIElementTypeButton type="XCUIElementTypeButton" label="Delete" name="del_alice" x="320" y="110" width="90" height="40"/>
+            </XCUIElementTypeCell>
+            <XCUIElementTypeCell type="XCUIElementTypeCell" x="0" y="170" width="430" height="60">
+                <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Bob" x="16" y="180" width="120" height="40"/>
+                <XCUIElementTypeButton type="XCUIElementTypeButton" label="Delete" name="del_bob" x="320" y="180" width="90" height="40"/>
+            </XCUIElementTypeCell>
+            <XCUIElementTypeTextField type="XCUIElementTypeTextField" label="Order" name="order_id" value="{long_order}" x="20" y="260" width="380" height="44"/>
+            <XCUIElementTypeSecureTextField type="XCUIElementTypeSecureTextField" label="Password" name="pwd_labeled" value="••••••" x="20" y="320" width="380" height="44"/>
+            <XCUIElementTypeSecureTextField type="XCUIElementTypeSecureTextField" value="••••••••" x="20" y="380" width="380" height="44"/>
+            <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="验证码 482910" x="20" y="450" width="300" height="36"/>
+            <XCUIElementTypeButton type="XCUIElementTypeButton" label="Go" x="20" y="520" width="120" height="44"/>
+        </XCUIElementTypeApplication>"#
+    );
+
+    let p = phone("query-element").await;
+    p.screen.lock().unwrap().page = Some(page.clone());
+
+    let gen_before = p.d.inner.lock().await.screen_gen;
+    assert!(p.d.inner.lock().await.cache.elements.is_none());
+
+    // 1. Scoped QueryElement matches Bob's row only, returns full HitElementData, warms cache, and never bumps screen_gen.
+    let q_bob = p
+        .ask(
+            Request::QueryElement {
+                text: "Delete".into(),
+                index: 0,
+                max_age_ms: 0,
+                selector: ElementSelector { within: Some("Bob".into()), mode: MatchMode::Exact, ..Default::default() },
+            },
+            CallCtx::default(),
+        )
+        .await;
+    assert_eq!(q_bob.screen_gen(), Some(gen_before), "QueryElement must not bump screen_gen: {q_bob:?}");
+    let Response::Text { data: Some(Data::Element { element: Some(hit_bob) }), .. } = q_bob else {
+        panic!("expected matched Bob Delete button, got {q_bob:?}");
+    };
+    assert_eq!(hit_bob.name, "del_bob");
+    assert_eq!(hit_bob.element.kind, "Button");
+    assert!(p.d.inner.lock().await.cache.elements.is_some(), "QueryElement must warm g.cache.elements");
+
+    // 2. Subsequent QueryElement(max_age_ms=10_000) and TapElement(max_age_ms=10_000) reuse the warmed cache (0 RTT).
+    p.screen.lock().unwrap().source_delay = Duration::from_millis(250);
+    let t0 = Instant::now();
+    let q_long = p
+        .ask(
+            Request::QueryElement {
+                text: String::new(),
+                index: 0,
+                max_age_ms: 10_000,
+                selector: ElementSelector { id: Some("order_id".into()), ..Default::default() },
+            },
+            CallCtx::default(),
+        )
+        .await;
+    let elapsed_q = t0.elapsed();
+    assert!(elapsed_q < Duration::from_millis(120), "cached QueryElement should skip WDA walk, took {elapsed_q:?}");
+    assert_eq!(q_long.screen_gen(), Some(gen_before));
+    let Response::Text { data: Some(Data::Element { element: Some(hit_order) }), .. } = q_long else {
+        panic!("expected order_id hit, got {q_long:?}");
+    };
+    assert_eq!(hit_order.value, long_order, "QueryElement must not truncate >200 char value");
+    assert_eq!(hit_order.element.label, "Order");
+
+    // 3. Index selection & miss behavior on the same warmed cache.
+    let q_idx1 = p
+        .ask(
+            Request::QueryElement {
+                text: "Delete".into(),
+                index: 1,
+                max_age_ms: 10_000,
+                selector: ElementSelector::default(),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    let Response::Text { data: Some(Data::Element { element: Some(hit_idx1) }), .. } = q_idx1 else {
+        panic!("expected index 1 Delete, got {q_idx1:?}");
+    };
+    assert_eq!(hit_idx1.name, "del_bob");
+
+    let q_miss = p
+        .ask(
+            Request::QueryElement {
+                text: "Delete".into(),
+                index: 2,
+                max_age_ms: 10_000,
+                selector: ElementSelector::default(),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    assert!(
+        matches!(q_miss, Response::Text { data: Some(Data::Element { element: None }), .. }),
+        "out-of-range index must return None: {q_miss:?}"
+    );
+
+    // 4. SecureTextField hard redaction: value is always empty, and unlabeled SecureTextField never leaks bullets via label.
+    let q_pwd_labeled = p
+        .ask(
+            Request::QueryElement {
+                text: String::new(),
+                index: 0,
+                max_age_ms: 10_000,
+                selector: ElementSelector { kind: Some("SecureTextField".into()), ..Default::default() },
+            },
+            CallCtx::default(),
+        )
+        .await;
+    let Response::Text { text: pwd_text, data: Some(Data::Element { element: Some(hit_pwd) }), .. } = q_pwd_labeled
+    else {
+        panic!("expected labeled SecureTextField, got {q_pwd_labeled:?}");
+    };
+    assert_eq!(hit_pwd.element.kind, "SecureTextField");
+    assert_eq!(hit_pwd.element.label, "Password");
+    assert!(hit_pwd.value.is_empty(), "SecureTextField value must be cleared: {hit_pwd:?}");
+    assert!(!pwd_text.contains('•'), "summary must not leak bullets: {pwd_text}");
+
+    let q_pwd_unlabeled = p
+        .ask(
+            Request::QueryElement {
+                text: String::new(),
+                index: 1,
+                max_age_ms: 10_000,
+                selector: ElementSelector { kind: Some("SecureTextField".into()), ..Default::default() },
+            },
+            CallCtx::default(),
+        )
+        .await;
+    let Response::Text { text: pwd2_text, data: Some(Data::Element { element: Some(hit_pwd2) }), .. } = q_pwd_unlabeled
+    else {
+        panic!("expected unlabeled SecureTextField, got {q_pwd_unlabeled:?}");
+    };
+    assert!(hit_pwd2.value.is_empty(), "unlabeled SecureTextField value must be cleared: {hit_pwd2:?}");
+    assert!(
+        hit_pwd2.element.label.is_empty(),
+        "unlabeled SecureTextField label must not fall back to value: {hit_pwd2:?}"
+    );
+    assert!(!pwd2_text.contains('•'), "summary must not leak bullets: {pwd2_text}");
+
+    // 5. Immediately following `reuse_elements: true` TapElement reuses the QueryElement-warmed tree (0 RTT) and bumps screen_gen.
+    let t_tap = Instant::now();
+    let tap = p
+        .ask(
+            Request::TapElement {
+                text: "Go".into(),
+                index: 0,
+                max_age_ms: 10_000,
+                scroll: None,
+                selector: ElementSelector::default(),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    let elapsed_tap = t_tap.elapsed();
+    assert!(matches!(tap, Response::Text { .. }), "cached TapElement should succeed: {tap:?}");
+    assert!(
+        elapsed_tap < Duration::from_millis(120),
+        "TapElement after QueryElement should reuse cache, took {elapsed_tap:?}"
+    );
+    assert_eq!(tap.screen_gen(), Some(gen_before + 1));
+
+    // 6. Stale `expect_screen_gen` fails closed at preflight without bumping screen_gen.
+    let stale = p
+        .ask(
+            Request::QueryElement { text: "Go".into(), index: 0, max_age_ms: 0, selector: ElementSelector::default() },
+            CallCtx { expect_screen_gen: Some(gen_before), ..Default::default() },
+        )
+        .await;
+    assert!(stale.is_stale_screen(), "stale QueryElement must be rejected: {stale:?}");
+    assert_eq!(stale.screen_gen(), Some(gen_before + 1));
+
+    // 7. `QueryElement` clears `must_look_first` after human takeover + handback (`ictl_tasks::observes() == true`).
+    p.screen.lock().unwrap().source_delay = Duration::ZERO;
+    let (task, token) = p.d.tasks.open("Query Observes", "claude", Some(UDID), vec![], None).unwrap();
+    task_ctrl(&p.d.tasks, task.id(), "takeover", None, false, None).await;
+    task_ctrl(&p.d.tasks, task.id(), "handback", None, false, None).await;
+    let blocked_tap = p
+        .ask(Request::Tap { x: 40.0, y: 540.0, count: 1 }, CallCtx { task: Some(token.clone()), ..Default::default() })
+        .await;
+    assert!(
+        matches!(blocked_tap, Response::Error { .. }),
+        "tap before observing after handback must be blocked: {blocked_tap:?}"
+    );
+    let q_obs = p
+        .ask(
+            Request::QueryElement { text: "Go".into(), index: 0, max_age_ms: 0, selector: ElementSelector::default() },
+            CallCtx { task: Some(token.clone()), ..Default::default() },
+        )
+        .await;
+    assert!(matches!(q_obs, Response::Text { .. }), "QueryElement must be allowed after handback: {q_obs:?}");
+    let allowed_tap =
+        p.ask(Request::Tap { x: 40.0, y: 540.0, count: 1 }, CallCtx { task: Some(token), ..Default::default() }).await;
+    assert!(matches!(allowed_tap, Response::Text { .. }), "QueryElement must clear must_look_first: {allowed_tap:?}");
+    task.end(ictl_tasks::End::Completed, "done");
+
+    // 8. Privacy guard: OTP anti-oracle + protected foreground hard deny.
+    let p_priv = phone_with_cfg("query-element-privacy", |cfg| cfg.privacy_policy.enabled = true).await;
+    p_priv.screen.lock().unwrap().page = Some(page);
+
+    let q_otp_oracle = p_priv
+        .ask(
+            Request::QueryElement {
+                text: "482910".into(),
+                index: 0,
+                max_age_ms: 0,
+                selector: ElementSelector::default(),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    assert!(
+        matches!(q_otp_oracle, Response::Text { data: Some(Data::Element { element: None }), .. }),
+        "OTP must not be queryable under privacy_active (anti-oracle): {q_otp_oracle:?}"
+    );
+
+    let q_otp_label = p_priv
+        .ask(
+            Request::QueryElement {
+                text: "验证码".into(),
+                index: 0,
+                max_age_ms: 0,
+                selector: ElementSelector::default(),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    let Response::Text { data: Some(Data::Element { element: Some(hit_otp) }), .. } = q_otp_label else {
+        panic!("expected redacted OTP element, got {q_otp_label:?}");
+    };
+    assert!(!hit_otp.element.label.contains("482910"), "OTP must be redacted in QueryElement label: {hit_otp:?}");
+
+    // Protected foreground app denies QueryElement without reading the tree.
+    p_priv.screen.lock().unwrap().front = "com.alipay.iphoneclient".into();
+    let q_protected = p_priv
+        .ask(
+            Request::QueryElement { text: "Go".into(), index: 0, max_age_ms: 0, selector: ElementSelector::default() },
+            CallCtx::default(),
+        )
+        .await;
+    assert!(matches!(q_protected, Response::Error { .. }), "protected app must deny QueryElement: {q_protected:?}");
+    assert_eq!(
+        q_protected.delivery(&Request::QueryElement {
+            text: "Go".into(),
+            index: 0,
+            max_age_ms: 0,
+            selector: ElementSelector::default(),
+        }),
+        Delivery::NotSent
+    );
+    assert_eq!(q_protected.failure_stage(), Some(FailureStage::Preflight));
+}

@@ -200,7 +200,8 @@ pub enum Data {
         /// Machine-readable reason when `incomplete` is true (e.g. `element_limit`, `timeout`).
         incomplete_reason: Option<String>,
     },
-    /// Single element on top at a screen point ([`Request::ElementAt`]), or `None` when nothing is there.
+    /// Single element hit-tested at a screen point ([`Request::ElementAt`]) or matched on the current accessibility
+    /// tree ([`Request::QueryElement`]), or `None` when nothing matched.
     Element {
         element: Option<Box<HitElementData>>,
     },

@@ -605,6 +605,7 @@ pub fn observes(req: &Request) -> bool {
         req,
         Request::Screenshot { .. }
             | Request::ListElements { .. }
+            | Request::QueryElement { .. }
             | Request::WaitFor { .. }
             | Request::WaitForDisappearance { .. }
             | Request::WaitAuth { .. }

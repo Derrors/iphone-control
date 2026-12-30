@@ -2632,3 +2632,898 @@ async fn iphone_wait_auth_validation_binding_and_screen_gen() {
     let sc = res.structured_content.expect("structuredContent with screen_gen");
     assert_eq!(sc["screen_gen"], 42);
 }
+
+#[test]
+fn batch_v2_preflight_quotas_depth_templates_and_one_gesture_exclusivity() {
+    use serde_json::json;
+
+    // 1. Batch-only primitives are in BATCH_TOOLS, never listed as standalone MCP tools.
+    for prim in ["assert", "when", "read_field"] {
+        assert!(BATCH_TOOLS.contains(&prim), "{prim} must be in BATCH_TOOLS");
+        assert!(tools_with(true).iter().all(|t| t.name != prim), "{prim} must not be exposed as standalone tool");
+    }
+
+    // 2. Expanded node quota (BATCH_MAX_STEPS = 20): 20 expanded nodes pass, 21 fail.
+    let nineteen_waits: Vec<Value> = (0..19).map(|_| json!({"tool": "wait", "seconds": 0})).collect();
+    let ok_20 = batch_steps(&args(json!({"steps": [
+        {"tool": "when", "text": "Banner", "then_steps": nineteen_waits}
+    ]})))
+    .expect("1 when + 19 leaves = 20 expanded nodes must pass");
+    assert_eq!(count_steps(&ok_20), BATCH_MAX_STEPS);
+
+    let twenty_waits: Vec<Value> = (0..20).map(|_| json!({"tool": "wait", "seconds": 0})).collect();
+    let err_21 = batch_steps(&args(json!({"steps": [
+        {"tool": "when", "text": "Banner", "then_steps": twenty_waits}
+    ]})))
+    .unwrap_err();
+    assert!(err_21.contains("20"), "expected max steps error: {err_21}");
+
+    // Split across then_steps + else_steps still counts every expanded node.
+    let ten_a: Vec<Value> = (0..10).map(|_| json!({"tool": "wait", "seconds": 0})).collect();
+    let ten_b: Vec<Value> = (0..10).map(|_| json!({"tool": "wait", "seconds": 0})).collect();
+    assert!(
+        batch_steps(&args(json!({"steps": [
+            {"tool": "when", "text": "Banner", "then_steps": ten_a, "else_steps": ten_b}
+        ]})))
+        .is_err(),
+        "1 when + 10 then + 10 else = 21 must fail"
+    );
+
+    // 3. Max nesting depth (BATCH_MAX_DEPTH = 3): depth 3 leaves pass, depth 4 fails.
+    let depth_3_ok = batch_steps(&args(json!({"steps": [
+        {"tool": "when", "text": "L1", "then_steps": [
+            {"tool": "when", "text": "L2", "then_steps": [
+                {"tool": "iphone_tap", "x": 10, "y": 20}
+            ]}
+        ]}
+    ]})))
+    .expect("depth 3 leaves must be accepted");
+    assert_eq!(count_steps(&depth_3_ok), 3);
+
+    assert!(
+        batch_steps(&args(json!({"steps": [
+            {"tool": "when", "text": "L1", "then_steps": [
+                {"tool": "when", "text": "L2", "then_steps": [
+                    {"tool": "when", "text": "L3", "then_steps": [
+                        {"tool": "iphone_tap", "x": 10, "y": 20}
+                    ]}
+                ]}
+            ]}
+        ]})))
+        .is_err(),
+        "depth 4 leaves must be rejected"
+    );
+
+    // 4. Max vars (BATCH_MAX_VARS = 16) and var name regex `^[A-Za-z_][A-Za-z0-9_]{0,31}$`.
+    let mut sixteen_vars: Vec<Value> =
+        (0..16).map(|i| json!({"tool": "read_field", "text": "X", "into": format!("v_{i}")})).collect();
+    // Re-writing an existing var name doesn't consume a 17th slot.
+    sixteen_vars.push(json!({"tool": "read_field", "text": "X", "into": "v_0"}));
+    assert!(batch_steps(&args(json!({"steps": sixteen_vars}))).is_ok());
+
+    let seventeen_vars: Vec<Value> =
+        (0..17).map(|i| json!({"tool": "read_field", "text": "X", "into": format!("v_{i}")})).collect();
+    assert!(batch_steps(&args(json!({"steps": seventeen_vars}))).is_err(), "17 distinct vars must be rejected");
+
+    for ok_name in ["a", "_x1", &"A".repeat(32)] {
+        assert!(is_valid_var_name(ok_name), "{ok_name} should be valid");
+    }
+    for bad_name in ["", "1abc", "a-b", "a b", "{{x}}", &"a".repeat(33), "变量"] {
+        assert!(!is_valid_var_name(bad_name), "{bad_name} should be invalid");
+        assert!(
+            batch_steps(&args(json!({"steps": [{"tool": "read_field", "text": "X", "into": bad_name}]}))).is_err(),
+            "must reject invalid var name {bad_name:?}"
+        );
+    }
+
+    // 5. Default value > 1024 chars is rejected statically.
+    assert!(
+        batch_steps(&args(json!({"steps": [
+            {"tool": "read_field", "text": "X", "into": "v", "required": false, "default": "a".repeat(BATCH_MAX_VAR_CHARS)}
+        ]})))
+        .is_ok()
+    );
+    assert!(
+        batch_steps(&args(json!({"steps": [
+            {"tool": "read_field", "text": "X", "into": "v", "required": false, "default": "a".repeat(BATCH_MAX_VAR_CHARS + 1)}
+        ]})))
+        .is_err()
+    );
+
+    // 6. Primitive argument validation & unknown-arg guard (#158).
+    for bad_step in [
+        json!({"tool": "assert", "text": "   "}),
+        json!({"tool": "assert", "text": "OK", "state": "appeared"}),
+        json!({"tool": "assert", "text": "OK", "timeout": 10.1}),
+        json!({"tool": "assert", "text": "OK", "timeout": -0.1}),
+        json!({"tool": "assert", "text": "OK", "index": 1, "timeout": 1.0}),
+        json!({"tool": "assert", "text": "OK", "then": "elements"}),
+        json!({"tool": "assert", "text": "OK", "expect_text": "nope"}),
+        json!({"tool": "when", "text": "OK", "timeout": 1.0, "then_steps": [{"tool": "wait", "seconds": 0}]}),
+        json!({"tool": "when", "text": "OK", "then_steps": []}),
+        json!({"tool": "when", "text": "OK", "then_steps": [{"tool": "wait", "seconds": 0}], "else_steps": []}),
+        json!({"tool": "when", "text": "OK", "then_steps": [{"tool": "wait", "seconds": 0}], "else_steps": null}),
+        json!({"tool": "when", "text": "OK", "state": "disappeared", "then_steps": [{"tool": "wait", "seconds": 0}]}),
+        json!({"tool": "read_field", "text": "OK", "into": "x", "field": "unknown_field"}),
+        json!({"tool": "read_field", "text": "  ", "into": "x"}),
+        json!({"tool": "read_field", "text": "OK", "into": "x", "extra": 1}),
+    ] {
+        assert!(batch_steps(&args(json!({"steps": [bad_step]}))).is_err(), "must reject {bad_step}");
+    }
+    // `kind` or `id` alone with omitted `text` is allowed for assert / when / read_field.
+    assert!(
+        batch_steps(&args(json!({"steps": [
+            {"tool": "assert", "id": "submit_btn"},
+            {"tool": "read_field", "kind": "TextField", "into": "val"},
+            {"tool": "when", "kind": "Alert", "then_steps": [{"tool": "iphone_tap_element", "text": "OK"}]}
+        ]})))
+        .is_ok()
+    );
+
+    // 7. Template syntax, lexical declaration, numeric slot exactness, and static arg validation.
+    for bad_tpl in [
+        // Unclosed / empty / nested / invalid identifier
+        json!([{"tool": "read_field", "text": "X", "into": "a"}, {"tool": "iphone_type_text", "text": "{{a"}]),
+        json!([{"tool": "read_field", "text": "X", "into": "a"}, {"tool": "iphone_type_text", "text": "{{}}"}]),
+        json!([{"tool": "read_field", "text": "X", "into": "a"}, {"tool": "iphone_type_text", "text": "{{a{{b}}"}]),
+        json!([{"tool": "read_field", "text": "X", "into": "a"}, {"tool": "iphone_type_text", "text": "{{a-b}}"}]),
+        json!([{"tool": "read_field", "text": "X", "into": "a"}, {"tool": "iphone_type_text", "text": "{{ a }}"}]),
+        // Undeclared / later-declared / self-referential / sibling else referencing then-only var
+        json!([{"tool": "iphone_type_text", "text": "{{missing}}"}]),
+        json!([{"tool": "iphone_type_text", "text": "{{later}}"}, {"tool": "read_field", "text": "X", "into": "later"}]),
+        json!([{"tool": "read_field", "text": "{{self_ref}}", "into": "self_ref"}]),
+        json!([{"tool": "read_field", "text": "X", "into": "self_def", "required": false, "default": "{{self_def}}"}]),
+        json!([{"tool": "when", "text": "A",
+            "then_steps": [{"tool": "read_field", "text": "X", "into": "only_then"}],
+            "else_steps": [{"tool": "iphone_type_text", "text": "{{only_then}}"}]
+        }]),
+        // Numeric slot with prefix/suffix/expression is rejected
+        json!([{"tool": "read_field", "text": "X", "into": "cx"}, {"tool": "iphone_tap", "x": "{{cx}}+10", "y": 100}]),
+        json!([{"tool": "read_field", "text": "X", "into": "cx"}, {"tool": "iphone_tap", "x": " {{cx}} ", "y": 100}]),
+        json!([{"tool": "read_field", "text": "X", "into": "cx"}, {"tool": "iphone_tap", "x": "{{cx}}{{cx}}", "y": 100}]),
+        // Static-only enum/bool fields refuse templates
+        json!([{"tool": "read_field", "text": "X", "into": "st"}, {"tool": "assert", "text": "OK", "state": "{{st}}"}]),
+        json!([{"tool": "read_field", "text": "X", "into": "f"}, {"tool": "iphone_type_text", "text": "hi", "submit": "{{f}}"}]),
+        // Static validation still runs on templated steps (e.g. out-of-range count, unknown key)
+        json!([{"tool": "read_field", "text": "X", "into": "cx"}, {"tool": "iphone_tap", "x": "{{cx}}", "y": 100, "count": 99}]),
+        json!([{"tool": "read_field", "text": "X", "into": "cx"}, {"tool": "iphone_tap", "x": "{{cx}}", "y": 100, "bogus": 1}]),
+    ] {
+        assert!(batch_steps(&args(json!({"steps": bad_tpl}))).is_err(), "must reject template case: {bad_tpl}");
+    }
+
+    // Valid: `read_field` in `when.then_steps` IS lexically visible to later sibling step (runtime handles unbound_var).
+    assert!(
+        batch_steps(&args(json!({"steps": [
+            {"tool": "when", "text": "VIP", "then_steps": [
+                {"tool": "read_field", "text": "Code", "into": "vip_code"}
+            ]},
+            {"tool": "iphone_type_text", "text": "{{vip_code}}"}
+        ]})))
+        .is_ok()
+    );
+
+    // 8. `one_gesture: true` strictly rejects assert / when / read_field / templated taps.
+    for bad_og in [
+        json!([{"tool": "assert", "text": "OK"}]),
+        json!([{"tool": "when", "text": "OK", "then_steps": [{"tool": "iphone_tap", "x": 1, "y": 2}]}]),
+        json!([{"tool": "read_field", "text": "OK", "into": "cx"}, {"tool": "iphone_tap", "x": "{{cx}}", "y": 2}]),
+    ] {
+        assert!(
+            batch_steps(&args(json!({"one_gesture": true, "steps": bad_og}))).is_err(),
+            "one_gesture must reject {bad_og}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
+    use protocol::{Data, ElementData, HitElementData, Outcome};
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    fn hit(kind: &str, label: &str, name: &str, value: &str, rect: (f64, f64, f64, f64)) -> HitElementData {
+        let (x, y, width, height) = rect;
+        HitElementData {
+            element: ElementData { kind: kind.into(), label: label.into(), x, y, width, height },
+            name: name.into(),
+            value: value.into(),
+            pid: None,
+            object_id: None,
+            traits: None,
+            enabled: None,
+        }
+    }
+
+    async fn run_batch<F>(arguments: Value, mut handler: F) -> (CallToolResult, Vec<protocol::RequestEnvelope>)
+    where
+        F: FnMut(&protocol::RequestEnvelope) -> Response + Send + 'static,
+    {
+        let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+        let sock = dir.path().join("ctl.sock");
+        let listener = protocol::ipc::Listener::bind(&sock).unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_bg = seen.clone();
+
+        let daemon = tokio::spawn(async move {
+            while let Ok((mut peer, _)) = listener.accept().await {
+                let mut line = String::new();
+                if tokio::io::BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let env = protocol::RequestEnvelope::from_slice(line.as_bytes()).unwrap();
+                let resp = if matches!(env.request, Request::Daemon) {
+                    Response::text(
+                        json!({
+                            "endpoint_id": "usb:1",
+                            "device": {"udid": "PHONE-B2", "name": "iPhone"}
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    let r = handler(&env);
+                    seen_bg.lock().unwrap().push(env);
+                    r
+                };
+                let mut out = serde_json::to_string(&resp).unwrap();
+                out.push('\n');
+                let _ = peer.write_all(out.as_bytes()).await;
+            }
+        });
+
+        let srv = McpServer::new(sock, false, None);
+        let req = CallToolRequestParams::new("iphone_batch").with_arguments(args(arguments));
+        let CallToolResponse::Complete(res) = srv.call_tool_inner(req).await.unwrap() else {
+            panic!("expected Complete")
+        };
+        daemon.abort();
+        let recorded = seen.lock().unwrap().clone();
+        (res, recorded)
+    }
+
+    // --- Case 1: Full end-to-end flow: when(matched) + reuse TapElement + read_field (text, coords, default) +
+    //     {{var}} interpolation (no double-interpolation!) + assert(timeout=0) + assert(timeout>0) + expect_screen_gen +
+    //     stop_on_app_change ---
+    let (res1, seen1) = run_batch(
+        json!({
+            "reuse_elements": true,
+            "stop_on_app_change": true,
+            "expect_screen_gen": 10,
+            "steps": [
+                {
+                    "tool": "when",
+                    "text": "关闭广告",
+                    "then_steps": [{"tool": "iphone_tap_element", "text": "关闭广告"}],
+                    "else_steps": [{"tool": "iphone_tap_element", "text": "跳过"}]
+                },
+                {"tool": "read_field", "id": "order_no", "into": "oid"},
+                {"tool": "read_field", "id": "submit_btn", "field": "center_x", "into": "cx"},
+                {"tool": "read_field", "id": "submit_btn", "field": "center_y", "into": "cy"},
+                {"tool": "read_field", "text": "MissingBanner", "into": "opt", "required": false, "default": "N/A"},
+                {"tool": "iphone_type_text", "text": "单号:{{oid}}"},
+                {"tool": "iphone_tap", "x": "{{cx}}", "y": "{{cy}}"},
+                {"tool": "assert", "text": "已提交", "state": "present", "timeout": 0},
+                {"tool": "assert", "text": "加载中", "state": "absent", "timeout": 1.5}
+            ]
+        }),
+        |env| match &env.request {
+            Request::ForegroundApp { .. } => Response::text_with(
+                "com.example.shop",
+                Outcome { foreground_app: Some("com.example.shop".into()), screen_gen: Some(10), ..Default::default() },
+            ),
+            Request::QueryElement { text, selector, .. } if text == "关闭广告" && selector.is_empty() => {
+                Response::text_data(
+                    "Button \"关闭广告\"",
+                    Outcome { screen_gen: Some(10), ..Default::default() },
+                    Some(Data::Element {
+                        element: Some(Box::new(hit("Button", "关闭广告", "", "", (10.0, 20.0, 60.0, 30.0)))),
+                    }),
+                )
+            }
+            Request::TapElement { text, .. } if text == "关闭广告" => Response::text_with(
+                "已点击 关闭广告",
+                Outcome { alert_checked: true, screen_gen: Some(11), ..Default::default() },
+            ),
+            Request::QueryElement { selector, .. } if selector.id.as_deref() == Some("order_no") => {
+                // Deliberately include `{{cx}}` inside the extracted value to verify single-pass interpolation (no double expansion).
+                Response::text_data(
+                    "StaticText",
+                    Outcome { screen_gen: Some(11), ..Default::default() },
+                    Some(Data::Element {
+                        element: Some(Box::new(hit(
+                            "StaticText",
+                            "ORD-{{cx}}",
+                            "order_no",
+                            "",
+                            (10.0, 80.0, 200.0, 30.0),
+                        ))),
+                    }),
+                )
+            }
+            Request::QueryElement { selector, .. } if selector.id.as_deref() == Some("submit_btn") => {
+                Response::text_data(
+                    "Button",
+                    Outcome { screen_gen: Some(11), ..Default::default() },
+                    Some(Data::Element {
+                        element: Some(Box::new(hit("Button", "Submit", "submit_btn", "", (145.0, 500.0, 100.0, 40.0)))),
+                    }),
+                )
+            }
+            Request::QueryElement { text, .. } if text == "MissingBanner" => Response::text_data(
+                "No element",
+                Outcome { screen_gen: Some(11), ..Default::default() },
+                Some(Data::Element { element: None }),
+            ),
+            Request::TypeText { .. } => Response::text_with(
+                "已输入",
+                Outcome { alert_checked: true, screen_gen: Some(12), ..Default::default() },
+            ),
+            Request::Tap { .. } => Response::text_with(
+                "已点击",
+                Outcome { alert_checked: true, screen_gen: Some(13), ..Default::default() },
+            ),
+            Request::QueryElement { text, .. } if text == "已提交" => Response::text_data(
+                "StaticText \"已提交\"",
+                Outcome { screen_gen: Some(13), ..Default::default() },
+                Some(Data::Element {
+                    element: Some(Box::new(hit("StaticText", "已提交", "", "", (0.0, 0.0, 100.0, 20.0)))),
+                }),
+            ),
+            Request::WaitForDisappearance { text, .. } if text == "加载中" => {
+                Response::text_with("已消失", Outcome { screen_gen: Some(13), ..Default::default() })
+            }
+            other => panic!("unexpected request in Case 1: {other:?}"),
+        },
+    )
+    .await;
+
+    assert_ne!(res1.is_error, Some(true), "Case 1 must succeed: {res1:?}");
+    let sc1 = res1.structured_content.unwrap();
+    assert_eq!(sc1["delivery"], "sent");
+    assert_eq!(sc1["batch"]["total_steps"], 11);
+    assert_eq!(sc1["batch"]["completed_steps"], 10);
+    assert_eq!(sc1["batch"]["skipped_steps"], 1);
+    assert_eq!(sc1["batch"]["steps"][0]["status"], "matched");
+    assert_eq!(sc1["batch"]["steps"][0]["delivery"], "not_sent");
+    assert_eq!(sc1["batch"]["steps"][5]["status"], "defaulted");
+    assert_eq!(sc1["batch"]["vars"], json!({"cx": "195", "cy": "520", "oid": "ORD-{{cx}}", "opt": "N/A"}));
+
+    // Verify wire details: expect_screen_gen on baseline + step 1, expect_app forwarded, reuse_elements max_age_ms,
+    // single-pass interpolation, and numeric coordinate resolution.
+    assert_eq!(seen1[0].meta.expect_screen_gen, Some(10));
+    assert_eq!(seen1[1].meta.expect_screen_gen, Some(10));
+    assert_eq!(seen1[1].meta.expect_app.as_deref(), Some("com.example.shop"));
+    assert!(matches!(seen1[2].request, Request::TapElement { max_age_ms: BATCH_REUSE_MS, .. }));
+    // Second consecutive QueryElement after order_no reuses warmed cache (`max_age_ms == BATCH_REUSE_MS`).
+    assert!(matches!(seen1[3].request, Request::QueryElement { max_age_ms: 0, .. }));
+    assert!(matches!(seen1[4].request, Request::QueryElement { max_age_ms: BATCH_REUSE_MS, .. }));
+    assert!(matches!(&seen1[7].request, Request::TypeText { text, .. } if text == "单号:ORD-{{cx}}"));
+    assert!(
+        matches!(seen1[8].request, Request::Tap { x, y, count: 1 } if (x - 195.0).abs() < 1e-6 && (y - 520.0).abs() < 1e-6)
+    );
+    assert!(matches!(seen1[9].request, Request::QueryElement { max_age_ms: 0, .. }));
+    assert_eq!(seen1[9].meta.expect_app.as_deref(), Some("com.example.shop"));
+    assert!(matches!(seen1[10].request, Request::WaitForDisappearance { timeout_ms: 1500, .. }));
+
+    // --- Case 2: `when` false branch skips `then_steps`, runs `else_steps`, omits empty `vars` ---
+    let (res2, seen2) = run_batch(
+        json!({
+            "steps": [
+                {
+                    "tool": "when",
+                    "text": "Promo",
+                    "then_steps": [
+                        {"tool": "wait", "seconds": 0},
+                        {"tool": "wait", "seconds": 0}
+                    ],
+                    "else_steps": [
+                        {"tool": "iphone_tap", "x": 50, "y": 60}
+                    ]
+                }
+            ]
+        }),
+        |env| match &env.request {
+            Request::QueryElement { .. } => Response::text_data(
+                "No element",
+                Outcome { screen_gen: Some(5), ..Default::default() },
+                Some(Data::Element { element: None }),
+            ),
+            Request::Tap { .. } => Response::text_with(
+                "Tapped",
+                Outcome { alert_checked: true, screen_gen: Some(6), ..Default::default() },
+            ),
+            other => panic!("unexpected in Case 2: {other:?}"),
+        },
+    )
+    .await;
+    assert_ne!(res2.is_error, Some(true), "Case 2 must succeed: {res2:?}");
+    let sc2 = res2.structured_content.unwrap();
+    assert_eq!(sc2["batch"]["total_steps"], 4);
+    assert_eq!(sc2["batch"]["completed_steps"], 2);
+    assert_eq!(sc2["batch"]["skipped_steps"], 2);
+    assert_eq!(sc2["batch"]["steps"][0]["status"], "unmatched");
+    assert_eq!(sc2["batch"]["steps"][1]["step"], 4);
+    assert!(sc2["batch"].get("vars").is_none(), "empty vars must be omitted from JSON");
+    assert_eq!(seen2.len(), 2);
+
+    // --- Case 3: `assert` instant failure (timeout=0) and wait timeout failure (timeout>0) ---
+    let (res3a, seen3a) = run_batch(
+        json!({
+            "steps": [
+                {"tool": "assert", "text": "Expected", "state": "present", "timeout": 0},
+                {"tool": "iphone_tap", "x": 10, "y": 20}
+            ]
+        }),
+        |_| {
+            Response::text_data(
+                "No element",
+                Outcome { screen_gen: Some(7), ..Default::default() },
+                Some(Data::Element { element: None }),
+            )
+        },
+    )
+    .await;
+    assert_eq!(res3a.is_error, Some(true));
+    let sc3a = res3a.structured_content.unwrap();
+    assert_eq!(sc3a["delivery"], "not_sent");
+    assert_eq!(sc3a["batch"]["stopped_reason"], "assertion_failed");
+    assert_eq!(sc3a["batch"]["failed_step"], 1);
+    assert_eq!(sc3a["batch"]["completed_steps"], 0);
+    assert_eq!(sc3a["batch"]["skipped_steps"], 1);
+    assert_eq!(sc3a["batch"]["steps"][0]["status"], "assertion_failed");
+    assert_eq!(sc3a["batch"]["steps"][0]["delivery"], "not_sent");
+    assert_eq!(seen3a.len(), 1, "subsequent tap must not run after assert failure");
+
+    let (res3b, _) = run_batch(
+        json!({
+            "steps": [
+                {"tool": "assert", "text": "NeverAppears", "state": "present", "timeout": 1.0}
+            ]
+        }),
+        |_| Response::error("1 秒内没出现包含 \"NeverAppears\" 的元素"),
+    )
+    .await;
+    assert_eq!(res3b.is_error, Some(true));
+    let sc3b = res3b.structured_content.unwrap();
+    assert_eq!(sc3b["delivery"], "not_sent");
+    assert_eq!(sc3b["batch"]["stopped_reason"], "assertion_failed");
+    assert_eq!(sc3b["batch"]["steps"][0]["status"], "assertion_failed");
+
+    // --- Case 4: `read_field` security red lines (SecureTextField refusal, var_too_long, required miss) ---
+    for field in ["value", "value_or_label"] {
+        let (res_sec, seen_sec) = run_batch(
+            json!({
+                "steps": [
+                    {"tool": "read_field", "kind": "SecureTextField", "into": "pwd", "field": field},
+                    {"tool": "iphone_type_text", "text": "{{pwd}}"}
+                ]
+            }),
+            |_| {
+                Response::text_data(
+                    "SecureTextField",
+                    Outcome { screen_gen: Some(2), ..Default::default() },
+                    Some(Data::Element {
+                        element: Some(Box::new(hit(
+                            "SecureTextField",
+                            "Password",
+                            "pwd_box",
+                            "",
+                            (10.0, 20.0, 200.0, 44.0),
+                        ))),
+                    }),
+                )
+            },
+        )
+        .await;
+        assert_eq!(res_sec.is_error, Some(true), "SecureTextField {field} must fail");
+        let sc = res_sec.structured_content.unwrap();
+        assert_eq!(sc["delivery"], "not_sent");
+        assert_eq!(sc["batch"]["stopped_reason"], "secret_field_redacted");
+        assert!(sc["batch"].get("vars").is_none(), "secret must never be bound into vars");
+        assert_eq!(seen_sec.len(), 1);
+    }
+
+    // SecureTextField geometric/metadata fields (`center_x`, `kind`) are allowed so an agent can locate the field.
+    let (res_sec_geo, _) = run_batch(
+        json!({
+            "steps": [
+                {"tool": "read_field", "kind": "SecureTextField", "into": "px", "field": "center_x"},
+                {"tool": "read_field", "kind": "SecureTextField", "into": "k", "field": "kind"}
+            ]
+        }),
+        |_| {
+            Response::text_data(
+                "SecureTextField",
+                Outcome { screen_gen: Some(2), ..Default::default() },
+                Some(Data::Element {
+                    element: Some(Box::new(hit(
+                        "SecureTextField",
+                        "Password",
+                        "pwd_box",
+                        "",
+                        (10.0, 20.0, 200.0, 44.0),
+                    ))),
+                }),
+            )
+        },
+    )
+    .await;
+    assert_ne!(res_sec_geo.is_error, Some(true));
+    assert_eq!(res_sec_geo.structured_content.unwrap()["batch"]["vars"], json!({"k": "SecureTextField", "px": "110"}));
+
+    // > 1024 chars is hard-refused (`var_too_long`), never silently truncated.
+    let (res_long, _) = run_batch(json!({"steps": [{"tool": "read_field", "id": "huge", "into": "big"}]}), |_| {
+        Response::text_data(
+            "StaticText",
+            Outcome { screen_gen: Some(3), ..Default::default() },
+            Some(Data::Element {
+                element: Some(Box::new(hit(
+                    "StaticText",
+                    &"字".repeat(BATCH_MAX_VAR_CHARS + 1),
+                    "huge",
+                    "",
+                    (0.0, 0.0, 100.0, 20.0),
+                ))),
+            }),
+        )
+    })
+    .await;
+    assert_eq!(res_long.is_error, Some(true));
+    let sc_long = res_long.structured_content.unwrap();
+    assert_eq!(sc_long["delivery"], "not_sent");
+    assert_eq!(sc_long["batch"]["stopped_reason"], "var_too_long");
+    assert!(sc_long["batch"].get("vars").is_none());
+
+    // Required `read_field` miss stops with `not_found`.
+    let (res_miss, _) = run_batch(json!({"steps": [{"tool": "read_field", "text": "NoSuch", "into": "x"}]}), |_| {
+        Response::text_data(
+            "No element",
+            Outcome { screen_gen: Some(3), ..Default::default() },
+            Some(Data::Element { element: None }),
+        )
+    })
+    .await;
+    assert_eq!(res_miss.is_error, Some(true));
+    let sc_miss = res_miss.structured_content.unwrap();
+    assert_eq!(sc_miss["batch"]["stopped_reason"], "not_found");
+    assert_eq!(sc_miss["batch"]["steps"][0]["status"], "missed");
+
+    // --- Case 5: Runtime `unbound_var`, `invalid_var_value`, and 1B execution-point gate after interpolation ---
+    let (res_unbound, seen_unbound) = run_batch(
+        json!({
+            "steps": [
+                {"tool": "when", "text": "VIP", "then_steps": [
+                    {"tool": "read_field", "text": "Code", "into": "vip_code"}
+                ]},
+                {"tool": "iphone_type_text", "text": "{{vip_code}}"}
+            ]
+        }),
+        |_| {
+            Response::text_data(
+                "No element",
+                Outcome { screen_gen: Some(4), ..Default::default() },
+                Some(Data::Element { element: None }),
+            )
+        },
+    )
+    .await;
+    assert_eq!(res_unbound.is_error, Some(true));
+    let sc_unb = res_unbound.structured_content.unwrap();
+    assert_eq!(sc_unb["delivery"], "not_sent");
+    assert_eq!(sc_unb["stage"], "preflight");
+    assert_eq!(sc_unb["batch"]["stopped_reason"], "unbound_var");
+    assert_eq!(sc_unb["batch"]["failed_step"], 3);
+    assert_eq!(sc_unb["batch"]["completed_steps"], 1);
+    assert_eq!(sc_unb["batch"]["skipped_steps"], 1);
+    assert_eq!(seen_unbound.len(), 1, "TypeText with unbound var must never reach daemon");
+
+    // Non-finite numeric value for coordinate placeholder fails closed (`invalid_var_value`).
+    for bad_num in ["NaN", "inf", "abc", ""] {
+        let bad_val = bad_num.to_owned();
+        let (res_bad, seen_bad) = run_batch(
+            json!({
+                "steps": [
+                    {"tool": "read_field", "text": "Coord", "into": "cx"},
+                    {"tool": "iphone_tap", "x": "{{cx}}", "y": 100}
+                ]
+            }),
+            move |_| {
+                Response::text_data(
+                    "StaticText",
+                    Outcome { screen_gen: Some(4), ..Default::default() },
+                    Some(Data::Element {
+                        element: Some(Box::new(hit("StaticText", &bad_val, "", &bad_val, (0.0, 0.0, 10.0, 10.0)))),
+                    }),
+                )
+            },
+        )
+        .await;
+        assert_eq!(res_bad.is_error, Some(true), "bad numeric var {bad_num:?} must fail");
+        let sc_bad = res_bad.structured_content.unwrap();
+        assert_eq!(sc_bad["delivery"], "not_sent");
+        assert_eq!(sc_bad["stage"], "preflight");
+        assert_eq!(sc_bad["batch"]["stopped_reason"], "invalid_var_value");
+        assert_eq!(seen_bad.len(), 1, "Tap with invalid numeric var must never reach daemon");
+    }
+
+    // `{{url}}` producing `javascript:` passes through full `to_request` and is blocked at daemon execution-point 1B gate.
+    let (res_js, seen_js) = run_batch(
+        json!({
+            "steps": [
+                {"tool": "read_field", "id": "link", "into": "u"},
+                {"tool": "iphone_open_url", "url": "{{u}}"}
+            ]
+        }),
+        |env| match &env.request {
+            Request::QueryElement { .. } => Response::text_data(
+                "Link",
+                Outcome { screen_gen: Some(5), ..Default::default() },
+                Some(Data::Element {
+                    element: Some(Box::new(hit(
+                        "StaticText",
+                        "javascript:alert(1)",
+                        "link",
+                        "",
+                        (0.0, 0.0, 100.0, 20.0),
+                    ))),
+                }),
+            ),
+            Request::OpenUrl { url } => {
+                // Re-validated OpenUrl reaches the daemon execution-point 1B gate with the resolved `javascript:` scheme.
+                assert_eq!(url, "javascript:alert(1)");
+                Response::error("URL scheme blocked by 1B").with_failure(Delivery::NotSent, FailureStage::Preflight)
+            }
+            other => panic!("unexpected in js test: {other:?}"),
+        },
+    )
+    .await;
+    assert_eq!(res_js.is_error, Some(true));
+    let sc_js = res_js.structured_content.unwrap();
+    assert_eq!(sc_js["delivery"], "not_sent");
+    assert_eq!(sc_js["stage"], "preflight");
+    assert_eq!(sc_js["batch"]["stopped_reason"], "step_error");
+    assert_eq!(seen_js.len(), 2);
+
+    // When `when` itself fails (`stale_screen`), skipped_steps includes its entire then + else subtrees + trailing siblings.
+    let (res_when_stale, _) = run_batch(
+        json!({
+            "expect_screen_gen": 99,
+            "steps": [
+                {
+                    "tool": "when",
+                    "text": "Banner",
+                    "then_steps": [{"tool": "wait", "seconds": 0}, {"tool": "wait", "seconds": 0}],
+                    "else_steps": [{"tool": "wait", "seconds": 0}]
+                },
+                {"tool": "wait", "seconds": 0}
+            ]
+        }),
+        |_| Response::error("stale").with_stale_screen(100),
+    )
+    .await;
+    assert_eq!(res_when_stale.is_error, Some(true));
+    let sc_ws = res_when_stale.structured_content.unwrap();
+    assert_eq!(sc_ws["stale_screen"], true);
+    assert_eq!(sc_ws["batch"]["total_steps"], 5);
+    assert_eq!(sc_ws["batch"]["completed_steps"], 0);
+    assert_eq!(sc_ws["batch"]["failed_step"], 1);
+    assert_eq!(sc_ws["batch"]["skipped_steps"], 4);
+    assert_eq!(sc_ws["batch"]["stopped_reason"], "stale_screen");
+
+    // --- Case 6: Kill mutations on all 11 ReadFieldKind variants, absent assert/when, nested when, templated
+    //     default/wait/index/scope, preflight-vs-timeout assert errors, and stop_on_app_change after_lock ---
+    let (res_fields, _) = run_batch(
+        json!({
+            "steps": [
+                {"tool": "read_field", "id": "box1", "field": "value_or_label", "into": "f_vol"},
+                {"tool": "read_field", "id": "box1", "field": "value", "into": "f_val"},
+                {"tool": "read_field", "id": "box1", "field": "label", "into": "f_lbl"},
+                {"tool": "read_field", "id": "box1", "field": "id", "into": "f_id"},
+                {"tool": "read_field", "id": "box1", "field": "kind", "into": "f_kind"},
+                {"tool": "read_field", "id": "box1", "field": "x", "into": "f_x"},
+                {"tool": "read_field", "id": "box1", "field": "y", "into": "f_y"},
+                {"tool": "read_field", "id": "box1", "field": "width", "into": "f_w"},
+                {"tool": "read_field", "id": "box1", "field": "height", "into": "f_h"},
+                {"tool": "read_field", "id": "box1", "field": "center_x", "into": "f_cx"},
+                {"tool": "read_field", "id": "box1", "field": "center_y", "into": "f_cy"}
+            ]
+        }),
+        |_| {
+            Response::text_data(
+                "TextField",
+                Outcome { screen_gen: Some(8), ..Default::default() },
+                Some(Data::Element {
+                    element: Some(Box::new(hit("TextField", "Title", "box1", "Val99", (10.0, 20.5, 100.0, 40.0)))),
+                }),
+            )
+        },
+    )
+    .await;
+    assert_ne!(res_fields.is_error, Some(true), "all 11 fields must succeed: {res_fields:?}");
+    assert_eq!(
+        res_fields.structured_content.unwrap()["batch"]["vars"],
+        json!({
+            "f_cx": "60",
+            "f_cy": "40.5",
+            "f_h": "40",
+            "f_id": "box1",
+            "f_kind": "TextField",
+            "f_lbl": "Title",
+            "f_val": "Val99",
+            "f_vol": "Val99",
+            "f_w": "100",
+            "f_x": "10",
+            "f_y": "20.5"
+        })
+    );
+
+    // `assert(state="absent", timeout=0)` passes when None, fails with `assertion_failed` when Some.
+    let (res_abs_ok, _) =
+        run_batch(json!({"steps": [{"tool": "assert", "text": "Spinner", "state": "absent", "timeout": 0}]}), |_| {
+            Response::text_data(
+                "No element",
+                Outcome { screen_gen: Some(1), ..Default::default() },
+                Some(Data::Element { element: None }),
+            )
+        })
+        .await;
+    assert_ne!(res_abs_ok.is_error, Some(true));
+
+    let (res_abs_fail, _) =
+        run_batch(json!({"steps": [{"tool": "assert", "text": "Spinner", "state": "absent", "timeout": 0}]}), |_| {
+            Response::text_data(
+                "Spinner",
+                Outcome { screen_gen: Some(1), ..Default::default() },
+                Some(Data::Element {
+                    element: Some(Box::new(hit("StaticText", "Spinner", "", "", (0.0, 0.0, 10.0, 10.0)))),
+                }),
+            )
+        })
+        .await;
+    assert_eq!(res_abs_fail.is_error, Some(true));
+    assert_eq!(res_abs_fail.structured_content.unwrap()["batch"]["stopped_reason"], "assertion_failed");
+
+    // `assert(timeout > 0)` receiving a Preflight error (e.g. privacy denial) stops with `step_error`, NOT `assertion_failed`.
+    let (res_assert_preflight, _) =
+        run_batch(json!({"steps": [{"tool": "assert", "text": "Secret", "state": "present", "timeout": 1.0}]}), |_| {
+            Response::error("privacy denied").with_failure(Delivery::NotSent, FailureStage::Preflight)
+        })
+        .await;
+    assert_eq!(res_assert_preflight.is_error, Some(true));
+    let sc_ap = res_assert_preflight.structured_content.unwrap();
+    assert_eq!(sc_ap["batch"]["stopped_reason"], "step_error");
+    assert_eq!(sc_ap["batch"]["steps"][0]["status"], "error");
+
+    // `when(state="absent")` + nested `when` + templated `when` condition + lazy `default` not evaluated on hit.
+    let (res_nested, seen_nested) = run_batch(
+        json!({
+            "steps": [
+                {"tool": "when", "text": "Never", "then_steps": [
+                    {"tool": "read_field", "text": "Never", "into": "unused_var"}
+                ]},
+                {"tool": "when", "text": "MissingOverlay", "state": "absent", "then_steps": [
+                    {"tool": "read_field", "text": "Target", "into": "tgt"},
+                    {"tool": "when", "text": "{{tgt}}", "state": "present", "then_steps": [
+                        {"tool": "read_field", "text": "{{tgt}}", "into": "found_val", "required": false, "default": "{{unused_var}}"}
+                    ], "else_steps": [
+                        {"tool": "wait", "seconds": 0}
+                    ]}
+                ], "else_steps": [
+                    {"tool": "wait", "seconds": 0}
+                ]}
+            ]
+        }),
+        |env| match &env.request {
+            Request::QueryElement { text, .. } if text == "Never" || text == "MissingOverlay" => Response::text_data(
+                "No element",
+                Outcome { screen_gen: Some(10), ..Default::default() },
+                Some(Data::Element { element: None }),
+            ),
+            Request::QueryElement { text, .. } if text == "Target" => Response::text_data(
+                "Target",
+                Outcome { screen_gen: Some(10), ..Default::default() },
+                Some(Data::Element { element: Some(Box::new(hit("StaticText", "Clock", "", "", (0.0, 0.0, 50.0, 20.0)))) }),
+            ),
+            Request::QueryElement { text, .. } if text == "Clock" => Response::text_data(
+                "Clock",
+                Outcome { screen_gen: Some(10), ..Default::default() },
+                Some(Data::Element { element: Some(Box::new(hit("Button", "ClockTab", "", "", (0.0, 0.0, 50.0, 20.0)))) }),
+            ),
+            other => panic!("unexpected in nested test: {other:?}"),
+        },
+    )
+    .await;
+    assert_ne!(res_nested.is_error, Some(true), "nested when + lazy default on hit must pass: {res_nested:?}");
+    let sc_n = res_nested.structured_content.unwrap();
+    // Nodes: when(Never)[1]+rf[2], when(MissingOverlay)[3]+rf(Target)[4]+when({{tgt}})[5]+rf({{tgt}})[6]+else-wait[7]+outer-else-wait[8] = 8
+    // Completed: 1(unmatched) + 3(matched) + 4 + 5(matched) + 6 = 5; Skipped: 2 + 7 + 8 = 3.
+    assert_eq!(sc_n["batch"]["total_steps"], 8);
+    assert_eq!(sc_n["batch"]["completed_steps"], 5);
+    assert_eq!(sc_n["batch"]["skipped_steps"], 3);
+    assert_eq!(sc_n["batch"]["vars"], json!({"found_val": "ClockTab", "tgt": "Clock"}));
+    assert_eq!(seen_nested.len(), 5);
+
+    // Templated `default` expanding > 1024 chars is hard-refused (`var_too_long`).
+    let (res_def_long, _) = run_batch(
+        json!({
+            "steps": [
+                {"tool": "read_field", "text": "Part", "into": "p"},
+                {"tool": "read_field", "text": "Missing", "into": "joined", "required": false, "default": "{{p}}{{p}}"}
+            ]
+        }),
+        |env| match &env.request {
+            Request::QueryElement { text, .. } if text == "Part" => Response::text_data(
+                "Part",
+                Outcome { screen_gen: Some(1), ..Default::default() },
+                Some(Data::Element {
+                    element: Some(Box::new(hit("StaticText", &"x".repeat(600), "", "", (0.0, 0.0, 10.0, 10.0)))),
+                }),
+            ),
+            _ => Response::text_data(
+                "No element",
+                Outcome { screen_gen: Some(1), ..Default::default() },
+                Some(Data::Element { element: None }),
+            ),
+        },
+    )
+    .await;
+    assert_eq!(res_def_long.is_error, Some(true));
+    assert_eq!(res_def_long.structured_content.unwrap()["batch"]["stopped_reason"], "var_too_long");
+
+    // Uint slot (`index`) rejects negative/float, scope slot (`within`) rejects blank, templated `wait` rejects > 5s.
+    for (val, step) in [
+        ("-1", json!({"tool": "iphone_tap_element", "text": "OK", "index": "{{v}}"})),
+        ("1.5", json!({"tool": "iphone_tap_element", "text": "OK", "index": "{{v}}"})),
+        ("   ", json!({"tool": "iphone_tap_element", "text": "OK", "within": "{{v}}"})),
+        ("9.0", json!({"tool": "wait", "seconds": "{{v}}"})),
+    ] {
+        let v_str = val.to_owned();
+        let (res_inv, seen_inv) = run_batch(
+            json!({
+                "steps": [
+                    {"tool": "read_field", "text": "Src", "into": "v"},
+                    step
+                ]
+            }),
+            move |_| {
+                Response::text_data(
+                    "Src",
+                    Outcome { screen_gen: Some(1), ..Default::default() },
+                    Some(Data::Element {
+                        element: Some(Box::new(hit("StaticText", &v_str, "", &v_str, (0.0, 0.0, 10.0, 10.0)))),
+                    }),
+                )
+            },
+        )
+        .await;
+        assert_eq!(res_inv.is_error, Some(true), "invalid runtime value {val:?} must fail");
+        let sc = res_inv.structured_content.unwrap();
+        assert_eq!(sc["batch"]["stopped_reason"], "invalid_var_value");
+        assert_eq!(sc["delivery"], "not_sent");
+        assert_eq!(seen_inv.len(), 1);
+    }
+
+    // `stop_on_app_change: true` after `PressButton("lock")` refuses `when`/`assert`/`read_field` with `after_lock`.
+    let (res_after_lock, seen_after_lock) = run_batch(
+        json!({
+            "stop_on_app_change": true,
+            "steps": [
+                {"tool": "iphone_press_button", "button": "lock"},
+                {"tool": "when", "text": "Clock", "then_steps": [{"tool": "wait", "seconds": 0}]}
+            ]
+        }),
+        |env| match &env.request {
+            Request::PressButton { button } if button == "lock" => {
+                Response::text_with("Locked", Outcome { screen_gen: Some(2), ..Default::default() })
+            }
+            other => panic!("unexpected after lock: {other:?}"),
+        },
+    )
+    .await;
+    assert_eq!(res_after_lock.is_error, Some(true));
+    let sc_al = res_after_lock.structured_content.unwrap();
+    assert_eq!(sc_al["batch"]["stopped_reason"], "after_lock");
+    assert_eq!(sc_al["batch"]["failed_step"], 2);
+    assert_eq!(sc_al["batch"]["completed_steps"], 1);
+    assert_eq!(sc_al["batch"]["skipped_steps"], 1);
+    assert_eq!(seen_after_lock.len(), 1, "QueryElement must not be sent after lock under stop_on_app_change");
+}

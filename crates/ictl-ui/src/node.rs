@@ -118,6 +118,7 @@ impl Source {
                 name,
                 value,
                 frame: Rect { x, y, w, h },
+                ax_object: None,
                 children: Vec::new(),
             };
             if empty {

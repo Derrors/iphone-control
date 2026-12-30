@@ -189,6 +189,9 @@ pub(crate) struct TapTarget<'a> {
     pub max_age: Duration,
     pub scroll: Option<crate::protocol::ScrollSearch>,
     pub selector: &'a crate::protocol::ElementSelector,
+    /// Execution method (`Auto` / `Hid` / `Ax`). `Ax` is preflight-rejected on WDA routes and dispatches via
+    /// [`Daemon::native_ax_press`] after all guards and `SensitivePermit` verification (`2D-2`).
+    pub method: crate::protocol::TapMethod,
     /// Compile-time witness gate enforced right before submitting the tap (`A6-a`).
     pub sensitive_guard: TapSensitive<'a>,
     /// Privacy guard context (`1A`): enforces post-unlock foreground protection and runs element matching/output
@@ -502,7 +505,21 @@ impl Daemon {
         mut timing: Option<&mut TapTiming>,
     ) -> crate::error::Result<TapResult> {
         let obs_guard = ObserveGuard::new(timing.as_deref_mut().map(|t| &mut t.observe));
-        let TapTarget { text, index, max_age, scroll, selector, sensitive_guard, privacy, env_guard_active } = target;
+        let TapTarget { text, index, max_age, scroll, selector, method, sensitive_guard, privacy, env_guard_active } =
+            target;
+        if method == crate::protocol::TapMethod::Ax && !matches!(self.route(g), Route::Native) {
+            let msg = match self.route(g) {
+                Route::Wda { .. } => ictl_l10n::tr!(
+                    "method=\"ax\" 仅支持 iOS 27+ 原生控制（Native），当前设备走 WDA，请使用默认的 \"auto\" 或 \"hid\"",
+                    "method=\"ax\" is only supported on iOS 27+ Native control; this device uses WDA, so use default \"auto\" or \"hid\""
+                ),
+                _ => ictl_l10n::tr!(
+                    "method=\"ax\" 需要 iOS 27+ 原生控制（Native）通道就绪",
+                    "method=\"ax\" requires an active iOS 27+ Native control route"
+                ),
+            };
+            return Err(Error::preflight(msg));
+        }
         let privacy_active = privacy.active;
         self.ensure_unlocked(g).await.map_err(Error::preflight)?;
         Box::pin(self.check_foreground_after_unlock(g, privacy.active, privacy.approved_task)).await?;
@@ -802,7 +819,23 @@ impl Daemon {
             };
             obs_guard.finish();
             let t_disp = Instant::now();
-            let tap_res = self.tap_at_with_rotation(g, x, y, measured_rot, permit).await;
+            let tap_res = match method {
+                crate::protocol::TapMethod::Auto | crate::protocol::TapMethod::Hid => {
+                    self.tap_at_with_rotation(g, x, y, measured_rot, permit).await
+                }
+                crate::protocol::TapMethod::Ax => match raw_e.ax_object {
+                    Some((pid, id, is_app)) => {
+                        self.native_ax_press(g, ictl_ax::ObjectRef { pid, id, is_app }, permit).await
+                    }
+                    None => {
+                        drop(permit);
+                        Err(Error::preflight(ictl_l10n::tr!(
+                            "目标元素缺少无障碍对象句柄，无法使用 method=\"ax\"；请改用 \"auto\" 或 \"hid\"",
+                            "Target element has no accessibility object handle for method=\"ax\"; use \"auto\" or \"hid\" instead"
+                        )))
+                    }
+                },
+            };
             if let Some(t) = timing {
                 t.dispatch = t.dispatch.saturating_add(t_disp.elapsed());
             }
@@ -853,10 +886,11 @@ impl Daemon {
             } else {
                 ""
             };
+            let ax_tag = if method == crate::protocol::TapMethod::Ax { " (ax)" } else { "" };
             return Ok(TapResult::Done((
                 ictl_l10n::trf!(
-                    "已点击 {}{found}{note}{moved}{by_read}",
-                    "Tapped {}{found}{note}{moved}{by_read}",
+                    "已点击 {}{ax_tag}{found}{note}{moved}{by_read}",
+                    "Tapped {}{ax_tag}{found}{note}{moved}{by_read}",
                     e.describe()
                 ),
                 false,

@@ -746,7 +746,7 @@ impl RequestTemplateBytes {
     ) -> Option<Self> {
         let sentinel = ObjectRef { pid: PID_SENTINEL, id: id_sentinel, is_app: true };
         let params = [("attributes", Param::Ints(attrs.to_vec()))];
-        let inner = encode_request_dynamic(request_type, attribute, Some(sentinel), &params, client_type);
+        let inner = encode_request_dynamic(request_type, attribute, 0, Some(sentinel), &params, client_type);
         let bp = Bplist::parse(&inner)?;
         let (objects_idx, root_idx) = bp.archive_root()?;
         let trans_ref = bp.dict_lookup(root_idx, "translation")??;
@@ -929,7 +929,7 @@ pub(crate) fn emit_attr_request_data(
     .is_some()
 }
 
-/// An archived `AXPTranslatorRequest`, with the keys its `encodeWithCoder:` writes
+/// An archived `AXPTranslatorRequest`, with the keys its `encodeWithCoder:` writes (`actionType = 0`).
 pub fn encode_request(
     request_type: i64,
     attribute: i64,
@@ -937,17 +937,32 @@ pub fn encode_request(
     params: &[(&str, Param)],
     client_type: i64,
 ) -> Vec<u8> {
-    if let (Some(o), [("attributes", Param::Ints(attrs))]) = (object, params)
+    encode_request_with_action(request_type, attribute, 0, object, params, client_type)
+}
+
+/// An archived `AXPTranslatorRequest` with an explicit `actionType` (used by `request::ACTION = 7`, e.g.
+/// `action::PRESS = 5`). The cached attribute-request template fast path is only used when `action_type == 0`.
+pub fn encode_request_with_action(
+    request_type: i64,
+    attribute: i64,
+    action_type: i64,
+    object: Option<ObjectRef>,
+    params: &[(&str, Param)],
+    client_type: i64,
+) -> Vec<u8> {
+    if action_type == 0
+        && let (Some(o), [("attributes", Param::Ints(attrs))]) = (object, params)
         && let Some(bytes) = try_encode_attr_request_template(request_type, attribute, o, attrs, client_type)
     {
         return bytes;
     }
-    encode_request_dynamic(request_type, attribute, object, params, client_type)
+    encode_request_dynamic(request_type, attribute, action_type, object, params, client_type)
 }
 
 fn encode_request_dynamic(
     request_type: i64,
     attribute: i64,
+    action_type: i64,
     object: Option<ObjectRef>,
     params: &[(&str, Param)],
     client_type: i64,
@@ -957,7 +972,7 @@ fn encode_request_dynamic(
     let mut d = Dictionary::new();
     d.insert("requestType".into(), Value::Integer(request_type.into()));
     d.insert("attributeType".into(), Value::Integer(attribute.into()));
-    d.insert("actionType".into(), Value::Integer(0.into()));
+    d.insert("actionType".into(), Value::Integer(action_type.into()));
     d.insert("clientType".into(), Value::Integer(client_type.into()));
     let translation = match object {
         Some(o) => {
@@ -1155,10 +1170,27 @@ mod tests {
         let b = encode_request(6, 0, None, &[("point", Param::Point(44.0, 48.5)), ("displayId", Param::Int(2))], 2);
         let r = decode(&b).unwrap();
         assert_eq!(r.field("requestType"), Some(&Obj::Int(6)));
+        assert_eq!(r.field("actionType"), Some(&Obj::Int(0)));
         assert_eq!(r.field("translation"), Some(&Obj::Null));
         let p = r.field("parameters").unwrap();
         assert_eq!(p.field("point"), Some(&Obj::Point(44.0, 48.5)));
         assert_eq!(p.field("displayId"), Some(&Obj::Int(2)));
+    }
+
+    #[test]
+    fn action_request_encodes_action_type_and_translation_object() {
+        let o = ObjectRef { pid: 512, id: 987654321, is_app: false };
+        let b = encode_request_with_action(7, 0, 5, Some(o), &[], 2);
+        let r = decode(&b).unwrap();
+        assert_eq!(r.field("requestType"), Some(&Obj::Int(7)));
+        assert_eq!(r.field("attributeType"), Some(&Obj::Int(0)));
+        assert_eq!(r.field("actionType"), Some(&Obj::Int(5)));
+        assert_eq!(r.field("clientType"), Some(&Obj::Int(2)));
+        let tr = r.field("translation").unwrap();
+        assert_eq!(tr.field("pid"), Some(&Obj::Int(512)));
+        assert_eq!(tr.field("objectID"), Some(&Obj::Int(987654321)));
+        assert_eq!(tr.field("isApplicationElement"), Some(&Obj::Bool(false)));
+        assert_eq!(tr.field("didPopuldateAppInfo"), Some(&Obj::Bool(false)));
     }
 
     #[test]
@@ -1366,7 +1398,7 @@ mod tests {
                         let via_pub = encode_request(5, 0, Some(o), &params, 2);
                         assert_eq!(via_pub, templated);
 
-                        let dynamic = encode_request_dynamic(5, 0, Some(o), &params, 2);
+                        let dynamic = encode_request_dynamic(5, 0, 0, Some(o), &params, 2);
                         let got_obj = decode(&templated).expect("templated bplist must decode");
                         let want_obj = decode(&dynamic).expect("dynamic bplist must decode");
                         assert_eq!(got_obj, want_obj, "Obj mismatch for {o:?} attrs={attrs:?}");
@@ -1400,13 +1432,13 @@ mod tests {
         let o = ObjectRef { pid: 42, id: 99, is_app: false };
         assert!(try_encode_attr_request_template(5, 0, o, &colliding, 2).is_none());
         let params = [("attributes", Param::Ints(colliding.to_vec()))];
-        assert_eq!(encode_request(5, 0, Some(o), &params, 2), encode_request_dynamic(5, 0, Some(o), &params, 2));
+        assert_eq!(encode_request(5, 0, Some(o), &params, 2), encode_request_dynamic(5, 0, 0, Some(o), &params, 2));
 
         // Exceeding `MAX_TEMPLATE_CACHE` distinct attr lists evicts cleanly without growing unboundedly.
         for extra in 0..(MAX_TEMPLATE_CACHE + 6) {
             let list = [extra as i64 + 100];
             let got = encode_request(5, 0, Some(o), &[("attributes", Param::Ints(list.to_vec()))], 2);
-            let want = encode_request_dynamic(5, 0, Some(o), &[("attributes", Param::Ints(list.to_vec()))], 2);
+            let want = encode_request_dynamic(5, 0, 0, Some(o), &[("attributes", Param::Ints(list.to_vec()))], 2);
             assert_eq!(decode(&got).unwrap(), decode(&want).unwrap());
         }
         ATTR_TEMPLATES.with(|c| assert!(c.borrow().len() <= MAX_TEMPLATE_CACHE));
@@ -1463,7 +1495,7 @@ mod tests {
                             "combined outer template must match encode_data(&encode_request(...)) byte-for-byte for {o:?} attrs={attrs:?}"
                         );
 
-                        let expected_dynamic = encode_data(&encode_request_dynamic(5, 0, Some(o), &params, 2));
+                        let expected_dynamic = encode_data(&encode_request_dynamic(5, 0, 0, Some(o), &params, 2));
                         let Obj::Data(got_inner) = decode(emitted).expect("outer template must decode") else {
                             panic!("outer template must decode to Obj::Data");
                         };

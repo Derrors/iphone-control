@@ -349,6 +349,99 @@ impl Daemon {
         run_ax_retry_with(restart_stuck, rebuild_on_timeout, DaemonAxRetryOps { daemon: self, g, device, call }).await
     }
 
+    /// Performs a native accessibility press (`AXPTranslatorRequest` `requestType = 7`, `actionType = 5`) on `object`.
+    ///
+    /// D31 compile-time witness: consumes [`ictl_tasks::SensitivePermit`] by value so `method="ax"` can never bypass
+    /// high-risk button confirmations. Never retries after sending (prevents double-pressing on timeout); maps
+    /// [`DeviceError::AxActionFailed`] to `Delivery::NotSent` without closing the healthy `remoteAXService` session.
+    pub(in crate::tools) async fn native_ax_press(
+        &self,
+        g: &mut Inner,
+        object: ictl_ax::ObjectRef,
+        _permit: ictl_tasks::SensitivePermit,
+    ) -> crate::error::Result<()> {
+        #[cfg(test)]
+        let test_hook = self.test_ax_press.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        #[cfg(test)]
+        let res = if let Some(hook) = test_hook {
+            hook(object)
+        } else {
+            let Some(device) = g.conn.device().cloned() else {
+                return Err(Error::action(
+                    Delivery::NotSent,
+                    FailureStage::Connect,
+                    ictl_l10n::tr!("手机未连接", "Phone not connected"),
+                ));
+            };
+            let wait = self.ax_wait();
+            let t = self.ensure_tunnel(g, &device).await.map_err(|e| {
+                Error::action(
+                    Delivery::NotSent,
+                    FailureStage::Connect,
+                    ictl_l10n::trf!("无障碍点击失败（建隧道）：{e}", "Accessibility press failed (tunnel): {e}"),
+                )
+            })?;
+            let r = t.ax_press(object, wait).await;
+            if let Err(e) = &r
+                && !matches!(e, DeviceError::AxActionFailed { .. })
+            {
+                t.close_ax().await;
+            }
+            g.session.ax_used = Some(Instant::now());
+            r
+        };
+        #[cfg(not(test))]
+        let res = {
+            let Some(device) = g.conn.device().cloned() else {
+                return Err(Error::action(
+                    Delivery::NotSent,
+                    FailureStage::Connect,
+                    ictl_l10n::tr!("手机未连接", "Phone not connected"),
+                ));
+            };
+            let wait = self.ax_wait();
+            let t = self.ensure_tunnel(g, &device).await.map_err(|e| {
+                Error::action(
+                    Delivery::NotSent,
+                    FailureStage::Connect,
+                    ictl_l10n::trf!("无障碍点击失败（建隧道）：{e}", "Accessibility press failed (tunnel): {e}"),
+                )
+            })?;
+            let r = t.ax_press(object, wait).await;
+            if let Err(e) = &r
+                && !matches!(e, DeviceError::AxActionFailed { .. })
+            {
+                t.close_ax().await;
+            }
+            g.session.ax_used = Some(Instant::now());
+            r
+        };
+        match res {
+            Ok(()) => {
+                g.dev.ax_restart.record_success();
+                Ok(())
+            }
+            Err(e @ DeviceError::AxActionFailed { .. }) => {
+                Err(Error::action(Delivery::NotSent, FailureStage::Send, e.to_string()))
+            }
+            Err(e) if matches!(e.ax_stuck(), Some((ictl_device::AxStuckKind::HandshakeUnanswered, _))) => {
+                Err(Error::action(
+                    Delivery::NotSent,
+                    FailureStage::Connect,
+                    ictl_l10n::trf!(
+                        "无障碍点击失败（连接握手超时）：{e}",
+                        "Accessibility press failed (handshake timeout): {e}"
+                    ),
+                ))
+            }
+            Err(e) => Err(Error::action(
+                Delivery::Unknown,
+                FailureStage::Send,
+                ictl_l10n::trf!("无障碍点击失败：{e}", "Accessibility press failed: {e}"),
+            )),
+        }
+    }
+
     /// One read of the screen through remoteAXService, as an element tree like WDA's `/source`: the frontmost app's
     /// tree as it is now and SpringBoard's elements over the app. Returns the tree, the screen (as turned now) and the
     /// frontmost app's process

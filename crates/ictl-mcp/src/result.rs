@@ -23,6 +23,7 @@ pub fn wants_alert_check(req: &Request) -> bool {
         | Request::TapElement { .. }
         | Request::LongPress { .. }
         | Request::Swipe { .. }
+        | Request::Pinch { .. }
         | Request::TypeText { .. }
         | Request::ReplaceText { .. }
         | Request::LaunchApp { .. }
@@ -37,6 +38,8 @@ pub fn wants_alert_check(req: &Request) -> bool {
         | Request::SelectDevice { .. }
         | Request::InstallApp { .. }
         | Request::UninstallApp { .. }
+        | Request::AfcPull { .. }
+        | Request::AfcPush { .. }
         | Request::WebEval { .. }
         | Request::Status
         | Request::ScreenStream
@@ -116,7 +119,8 @@ pub(crate) fn with_element_data(mut result: CallToolResult, data: Option<protoco
         | protocol::Data::Elements { .. }
         | protocol::Data::Element { .. }
         | protocol::Data::ScrollCollection { .. }
-        | protocol::Data::AppLogs(_)),
+        | protocol::Data::AppLogs(_)
+        | protocol::Data::AfcTransfer(_)),
     ) = data
     {
         result.structured_content = serde_json::to_value(data).ok();
@@ -172,6 +176,7 @@ pub fn reports_input(name: &str) -> bool {
             | "iphone_tap_element"
             | "iphone_type_text"
             | "iphone_swipe"
+            | "iphone_pinch"
             | "iphone_long_press"
             | "iphone_batch"
     )

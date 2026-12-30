@@ -302,6 +302,7 @@ async fn every_kind_of_tap_is_marked_and_only_when_asked() {
         max_age_ms: 0,
         scroll: None,
         selector: crate::protocol::ElementSelector::default(),
+        method: Default::default(),
     };
     assert!(!p.done(by_name).await.tapped_nothing);
     assert_eq!(p.last_tap().await, Some((70.0, 122.0)), "where the tap by name landed");
@@ -465,6 +466,7 @@ async fn tap_element_splits_observe_and_dispatch_step_timings() {
                     max_age_ms: 0,
                     scroll: None,
                     selector: Default::default(),
+                    method: Default::default(),
                 },
                 CallCtx { task: Some(token.clone()), task_step: Some(step), ..Default::default() },
             )
@@ -533,6 +535,7 @@ async fn screen_gen_bumps_on_mutations_skips_not_sent_and_blocks_stale_requests(
                 max_age_ms: 0,
                 scroll: None,
                 selector: Default::default(),
+                method: Default::default(),
             },
             CallCtx::default(),
         )
@@ -845,6 +848,7 @@ async fn scroll_screen_gen_bumps_on_real_scroll_even_when_missed_and_skips_zero_
                 max_age_ms: 0,
                 scroll: Some(crate::protocol::ScrollSearch { down: true, max: 2 }),
                 selector: Default::default(),
+                method: Default::default(),
             },
             CallCtx::default(),
         )
@@ -1161,8 +1165,14 @@ async fn banner_guard_block_dismiss_swipe_from_only_tap_element_and_sensitive_sc
     assert_eq!(r4.delivery(&swipe_from_banner), Delivery::NotSent);
 
     // 5. TapElement("Go") resolving inside top banner -> BLOCKED!
-    let tap_el =
-        Request::TapElement { text: "Go".into(), index: 0, max_age_ms: 0, scroll: None, selector: Default::default() };
+    let tap_el = Request::TapElement {
+        text: "Go".into(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: None,
+        selector: Default::default(),
+        method: Default::default(),
+    };
     let r5 = p_block.ask(tap_el.clone(), CallCtx::default()).await;
     assert!(matches!(&r5, Response::Error { .. }), "TapElement hitting banner must be blocked: {r5:?}");
     assert_eq!(r5.delivery(&tap_el), Delivery::NotSent);
@@ -2237,6 +2247,7 @@ async fn query_element_warms_cache_keeps_screen_gen_redacts_secrets_and_enforces
                 max_age_ms: 10_000,
                 scroll: None,
                 selector: ElementSelector::default(),
+                method: Default::default(),
             },
             CallCtx::default(),
         )
@@ -2467,4 +2478,537 @@ async fn query_element_warms_cache_keeps_screen_gen_redacts_secrets_and_enforces
         unsure_msg.contains("作用域不明确") || unsure_msg.contains("ambiguous"),
         "summary should note scope_unsure reason: {unsure_msg}"
     );
+}
+
+async fn answer_next_confirm(d: &Arc<Daemon>, id: &str, sub: &mut ictl_tasks::Subscription, approve: bool) {
+    let confirm_step = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (_, ev) = sub.rx.recv().await.unwrap();
+            if ev.event == "confirm" {
+                return ev.data["step"].as_u64().unwrap();
+            }
+        }
+    })
+    .await
+    .expect("expected confirm event");
+    let _ = d
+        .handle(
+            Request::TaskControl {
+                id: id.to_owned(),
+                action: "confirm".into(),
+                step: Some(confirm_step),
+                approve,
+                by: Some("test".into()),
+                for_pid: None,
+                text: None,
+            },
+            Instant::now(),
+            CallCtx::default(),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn pinch_wda_dispatch_edge_preflight_banner_guard_and_sensitive_check() {
+    use crate::config::BannerGuardMode;
+    use crate::protocol::{Delivery, FailureStage};
+
+    let p = phone_with_cfg("pinch-guards", |cfg| {
+        cfg.banner_guard = BannerGuardMode::Block;
+        cfg.guard_sensitive = true;
+    })
+    .await;
+
+    // 1. Protocol-level invalid/no-op pinch fails at `check_request` (`NotSent`, `Preflight`) with 0 WDA requests.
+    for bad in [
+        Request::Pinch { x: 215.0, y: 466.0, scale: 1.0, rotation_deg: 0.0, duration_ms: 350 },
+        Request::Pinch { x: 215.0, y: 466.0, scale: 0.05, rotation_deg: 0.0, duration_ms: 350 },
+        Request::Pinch { x: 215.0, y: 466.0, scale: 2.0, rotation_deg: 0.0, duration_ms: 50 },
+        Request::Pinch { x: f64::NAN, y: 466.0, scale: 2.0, rotation_deg: 0.0, duration_ms: 350 },
+    ] {
+        let r = p.ask(bad.clone(), CallCtx::default()).await;
+        assert!(matches!(r, Response::Error { .. }), "must reject {bad:?}: {r:?}");
+        assert_eq!(r.delivery(&bad), Delivery::NotSent);
+        assert_eq!(r.failure_stage(), Some(FailureStage::Preflight));
+    }
+    assert!(p.screen.lock().unwrap().acted.is_empty());
+
+    // 2. Center too close to screen edge (`x = 15 < 28`) fails preflight with 0 `/actions` calls.
+    let edge_req = Request::Pinch { x: 15.0, y: 500.0, scale: 2.0, rotation_deg: 0.0, duration_ms: 350 };
+    let r_edge = p.ask(edge_req.clone(), CallCtx::default()).await;
+    assert!(matches!(r_edge, Response::Error { .. }), "edge center must fail: {r_edge:?}");
+    assert_eq!(r_edge.delivery(&edge_req), Delivery::NotSent);
+    assert_eq!(r_edge.failure_stage(), Some(FailureStage::Preflight));
+    assert!(p.screen.lock().unwrap().acted.is_empty());
+
+    // 3. Valid center pinch dispatches WDA W3C `/actions` and bumps `screen_gen`.
+    let gen_before = p.d.inner.lock().await.screen_gen;
+    let ok_req = Request::Pinch { x: 215.0, y: 500.0, scale: 2.0, rotation_deg: 30.0, duration_ms: 350 };
+    let r_ok = p.ask(ok_req, CallCtx::default()).await;
+    assert!(matches!(r_ok, Response::Text { .. }), "valid WDA pinch should succeed: {r_ok:?}");
+    assert_eq!(r_ok.screen_gen(), Some(gen_before + 1));
+    assert!(p.screen.lock().unwrap().acted.iter().any(|a| a == "actions"));
+
+    // 4. `banner_guard = Block`: pinch whose center is below the 30% line (`y = 300 > 279.6`) but rotates a finger up
+    //    into a top notification banner (`y < 279.6`) MUST be blocked at preflight (`Delivery::NotSent`).
+    let banner_xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="App" x="0" y="0" width="430" height="932">
+        <XCUIElementTypeOther type="XCUIElementTypeOther" name="NotificationShortLookView" label="Messages, now: hi" x="12" y="54" width="406" height="190"/>
+        <XCUIElementTypeButton type="XCUIElementTypeButton" label="OK" x="160" y="600" width="100" height="44"/>
+    </XCUIElementTypeApplication>"#;
+    p.screen.lock().unwrap().page = Some(banner_xml.into());
+    p.screen.lock().unwrap().acted.clear();
+    let banner_pinch = Request::Pinch { x: 215.0, y: 300.0, scale: 2.0, rotation_deg: 90.0, duration_ms: 350 };
+    let r_ban = p.ask(banner_pinch.clone(), CallCtx::default()).await;
+    assert!(matches!(r_ban, Response::Error { .. }), "pinch rotating into top banner must be blocked: {r_ban:?}");
+    assert_eq!(r_ban.delivery(&banner_pinch), Delivery::NotSent);
+    assert!(!p.screen.lock().unwrap().acted.iter().any(|a| a == "actions"), "blocked pinch must not send WDA /actions");
+
+    // 5. `sensitive_check`: in an AI task, a pinch hitting a high-risk button ("立即支付") triggers confirmation.
+    let pay_xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="Shop" x="0" y="0" width="430" height="932">
+        <XCUIElementTypeButton type="XCUIElementTypeButton" label="立即支付" x="150" y="450" width="130" height="60"/>
+    </XCUIElementTypeApplication>"#;
+    p.screen.lock().unwrap().page = Some(pay_xml.into());
+    p.screen.lock().unwrap().acted.clear();
+    let (task, token) = p.d.tasks.open("Pinch Sensitive Test", "claude", Some(UDID), vec![], None).unwrap();
+    let sens_pinch = Request::Pinch { x: 215.0, y: 480.0, scale: 2.0, rotation_deg: 0.0, duration_ms: 350 };
+    let mut sub = task.subscribe().await;
+    let (r_denied, ()) = tokio::join!(
+        p.ask(sens_pinch.clone(), CallCtx { task: Some(token.clone()), ..Default::default() }),
+        answer_next_confirm(&p.d, task.id(), &mut sub, false)
+    );
+    assert!(matches!(r_denied, Response::Error { .. }), "denied sensitive pinch must fail: {r_denied:?}");
+    assert_eq!(r_denied.delivery(&sens_pinch), Delivery::NotSent);
+    assert!(p.screen.lock().unwrap().acted.is_empty());
+
+    let (r_approved, ()) = tokio::join!(
+        p.ask(sens_pinch, CallCtx { task: Some(token), ..Default::default() }),
+        answer_next_confirm(&p.d, task.id(), &mut sub, true)
+    );
+    assert!(matches!(r_approved, Response::Text { .. }), "approved sensitive pinch must succeed: {r_approved:?}");
+    assert!(p.screen.lock().unwrap().acted.iter().any(|a| a == "actions"));
+    task.end(ictl_tasks::End::Completed, "done");
+}
+
+#[tokio::test]
+async fn tap_element_method_ax_wda_preflight_refusal_and_native_sensitive_permit_enforcement() {
+    use crate::protocol::{Delivery, ElementSelector, FailureStage, TapMethod};
+    use ictl_ui::{Node, Rect, Source, Tree, View};
+
+    // 1. WDA route MUST preflight-reject explicit `method: TapMethod::Ax` (`NotSent`, `Preflight`, 0 WDA requests).
+    let p_wda = phone("ax-method-wda-refusal").await;
+    p_wda.screen.lock().unwrap().source_calls = 0;
+    let ax_req = Request::TapElement {
+        text: "Go".into(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: None,
+        selector: ElementSelector::default(),
+        method: TapMethod::Ax,
+    };
+    let r_wda = p_wda.ask(ax_req.clone(), CallCtx::default()).await;
+    assert!(matches!(r_wda, Response::Error { .. }), "WDA must reject method=ax: {r_wda:?}");
+    assert_eq!(r_wda.delivery(&ax_req), Delivery::NotSent);
+    assert_eq!(r_wda.failure_stage(), Some(FailureStage::Preflight));
+    assert_eq!(p_wda.screen.lock().unwrap().source_calls, 0, "WDA must reject method=ax before reading /source");
+    assert!(p_wda.screen.lock().unwrap().acted.is_empty());
+
+    // 2. Native iOS 27 route: seed cached tree containing `ax_object: Some(...)` for a safe button, a high-risk
+    //    button ("立即支付"), and a covered button (completely overlapped by a later modal).
+    let nd = crate::core::tests::test_daemon_with("ax-method-native", |cfg| {
+        cfg.guard_sensitive = true;
+    });
+    const NATIVE_UDID: &str = "NATIVE-AX-PRESS-TEST";
+    let pressed: Arc<std::sync::Mutex<Vec<ictl_ax::ObjectRef>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fail_code: Arc<std::sync::Mutex<Option<i64>>> = Arc::new(std::sync::Mutex::new(None));
+    {
+        let pressed_c = pressed.clone();
+        let fail_c = fail_code.clone();
+        *nd.test_ax_press.lock().unwrap() = Some(Arc::new(move |obj| {
+            pressed_c.lock().unwrap().push(obj);
+            if let Some(code) = *fail_c.lock().unwrap() {
+                return Err(ictl_device::DeviceError::AxActionFailed { action: 5, code });
+            }
+            Ok(())
+        }));
+    }
+    let make_native_tree = || {
+        let root = Node {
+            kind: "Application".into(),
+            label: "Clock".into(),
+            name: String::new(),
+            value: String::new(),
+            frame: Rect { x: 0.0, y: 0.0, w: 430.0, h: 932.0 },
+            ax_object: Some((42, 1, true)),
+            children: vec![
+                Node {
+                    kind: "Button".into(),
+                    label: "Alarm".into(),
+                    name: "tab_alarm".into(),
+                    value: String::new(),
+                    frame: Rect { x: 20.0, y: 800.0, w: 90.0, h: 50.0 },
+                    ax_object: Some((42, 1001, false)),
+                    children: vec![],
+                },
+                Node {
+                    kind: "Button".into(),
+                    label: "立即支付".into(),
+                    name: "btn_pay".into(),
+                    value: String::new(),
+                    frame: Rect { x: 140.0, y: 500.0, w: 150.0, h: 50.0 },
+                    ax_object: Some((42, 2002, false)),
+                    children: vec![],
+                },
+                Node {
+                    kind: "Button".into(),
+                    label: "HiddenBtn".into(),
+                    name: "btn_hidden".into(),
+                    value: String::new(),
+                    frame: Rect { x: 100.0, y: 300.0, w: 120.0, h: 44.0 },
+                    ax_object: Some((42, 3003, false)),
+                    children: vec![],
+                },
+                Node {
+                    kind: "Alert".into(),
+                    label: "System Modal".into(),
+                    name: String::new(),
+                    value: String::new(),
+                    frame: Rect { x: 50.0, y: 260.0, w: 330.0, h: 150.0 },
+                    ax_object: Some((99, 4004, false)),
+                    children: vec![],
+                },
+            ],
+        };
+        let src = Source {
+            roots: vec![root],
+            app_bundle: Some("com.apple.mobiletimer".into()),
+            app_pid: Some(42),
+            incomplete: false,
+        };
+        Tree::of(&src, View { screen: ScreenSize { width: 430.0, height: 932.0 }, rotation: None })
+    };
+    {
+        let mut g = nd.inner.lock().await;
+        let ep = ictl_device::Endpoint {
+            udid: NATIVE_UDID.into(),
+            device_id: 1,
+            link: ictl_device::Link::Usb,
+            network_address: None,
+        };
+        g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+        g.conn.info = Some(ictl_device::DeviceInfo {
+            udid: ep.udid.clone(),
+            name: "iPhone".into(),
+            product_type: "iPhone16,2".into(),
+            product_version: "27.3".into(),
+        });
+        g.conn.state = crate::machine::DeviceState::Ready;
+        g.cache.unlocked_at = Some(Instant::now());
+        g.cache.elements = Some((Instant::now(), make_native_tree()));
+    }
+
+    // 2a. Normal button with `method: TapMethod::Ax` invokes `native_ax_press` with exact `ObjectRef(42, 1001, false)`.
+    let r_alarm = ictl_l10n::scope(
+        ictl_l10n::Lang::En,
+        nd.handle(
+            Request::TapElement {
+                text: "Alarm".into(),
+                index: 0,
+                max_age_ms: 10_000,
+                scroll: None,
+                selector: ElementSelector::default(),
+                method: TapMethod::Ax,
+            },
+            Instant::now(),
+            CallCtx::default(),
+        ),
+    )
+    .await;
+    let Response::Text { text: alarm_text, .. } = r_alarm else {
+        panic!("expected native ax press success, got {r_alarm:?}");
+    };
+    assert!(alarm_text.contains("(ax)"), "summary must indicate ax method: {alarm_text}");
+    assert_eq!(*pressed.lock().unwrap(), vec![ictl_ax::ObjectRef { pid: 42, id: 1001, is_app: false }]);
+
+    // 2b. `TapPoint::Covered` button MUST still return `tapped_nothing: true` with 0 `native_ax_press` calls.
+    {
+        let mut g = nd.inner.lock().await;
+        g.cache.unlocked_at = Some(Instant::now());
+        g.cache.elements = Some((Instant::now(), make_native_tree()));
+    }
+    pressed.lock().unwrap().clear();
+    let r_cov = ictl_l10n::scope(
+        ictl_l10n::Lang::En,
+        nd.handle(
+            Request::TapElement {
+                text: "HiddenBtn".into(),
+                index: 0,
+                max_age_ms: 10_000,
+                scroll: None,
+                selector: ElementSelector::default(),
+                method: TapMethod::Ax,
+            },
+            Instant::now(),
+            CallCtx::default(),
+        ),
+    )
+    .await;
+    assert!(
+        matches!(r_cov, Response::Text { outcome: Some(ref o), .. } if o.tapped_nothing),
+        "covered element must return tapped_nothing even with method=ax: {r_cov:?}"
+    );
+    assert!(pressed.lock().unwrap().is_empty());
+
+    // 2c. D31 witness: high-risk button ("立即支付") in an AI task with `method: TapMethod::Ax` MUST ask confirmation;
+    //     denial -> 0 press calls; approval -> consumes `SensitivePermit` and presses `ObjectRef(42, 2002, false)`.
+    let (task, token) = nd.tasks.open("AX Press Sensitive", "claude", Some(NATIVE_UDID), vec![], None).unwrap();
+    {
+        let mut g = nd.inner.lock().await;
+        g.cache.unlocked_at = Some(Instant::now());
+        g.cache.elements = Some((Instant::now(), make_native_tree()));
+    }
+    let pay_ax = Request::TapElement {
+        text: "立即支付".into(),
+        index: 0,
+        max_age_ms: 10_000,
+        scroll: None,
+        selector: ElementSelector::default(),
+        method: TapMethod::Ax,
+    };
+    let mut sub = task.subscribe().await;
+    let (r_pay_no, ()) = tokio::join!(
+        ictl_l10n::scope(
+            ictl_l10n::Lang::En,
+            nd.handle(pay_ax.clone(), Instant::now(), CallCtx { task: Some(token.clone()), ..Default::default() }),
+        ),
+        answer_next_confirm(&nd, task.id(), &mut sub, false)
+    );
+    assert!(matches!(r_pay_no, Response::Error { .. }), "denied ax press must fail: {r_pay_no:?}");
+    assert!(pressed.lock().unwrap().is_empty(), "denied sensitive ax press must never fire");
+
+    {
+        let mut g = nd.inner.lock().await;
+        g.cache.unlocked_at = Some(Instant::now());
+        g.cache.elements = Some((Instant::now(), make_native_tree()));
+    }
+    let (r_pay_yes, ()) = tokio::join!(
+        ictl_l10n::scope(
+            ictl_l10n::Lang::En,
+            nd.handle(pay_ax, Instant::now(), CallCtx { task: Some(token), ..Default::default() }),
+        ),
+        async {
+            let confirm_step = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let (_, ev) = sub.rx.recv().await.unwrap();
+                    if ev.event == "confirm" {
+                        return ev.data["step"].as_u64().unwrap();
+                    }
+                }
+            })
+            .await
+            .expect("expected confirm event");
+            // Re-seed tree cache right before approval so post-confirmation anti-TOCTOU re-check verifies live target.
+            nd.inner.lock().await.cache.elements = Some((Instant::now(), make_native_tree()));
+            let _ = nd
+                .handle(
+                    Request::TaskControl {
+                        id: task.id().to_owned(),
+                        action: "confirm".into(),
+                        step: Some(confirm_step),
+                        approve: true,
+                        by: Some("test".into()),
+                        for_pid: None,
+                        text: None,
+                    },
+                    Instant::now(),
+                    CallCtx::default(),
+                )
+                .await;
+        }
+    );
+    assert!(matches!(r_pay_yes, Response::Text { .. }), "approved ax press must succeed: {r_pay_yes:?}");
+    assert_eq!(*pressed.lock().unwrap(), vec![ictl_ax::ObjectRef { pid: 42, id: 2002, is_app: false }]);
+    task.end(ictl_tasks::End::Completed, "done");
+
+    // 2d. `DeviceError::AxActionFailed` maps cleanly to `Delivery::NotSent` + `FailureStage::Send`.
+    *fail_code.lock().unwrap() = Some(-25204);
+    {
+        let mut g = nd.inner.lock().await;
+        g.cache.unlocked_at = Some(Instant::now());
+        g.cache.elements = Some((Instant::now(), make_native_tree()));
+    }
+    let fail_req = Request::TapElement {
+        text: "Alarm".into(),
+        index: 0,
+        max_age_ms: 10_000,
+        scroll: None,
+        selector: ElementSelector::default(),
+        method: TapMethod::Ax,
+    };
+    let r_ax_err =
+        ictl_l10n::scope(ictl_l10n::Lang::En, nd.handle(fail_req.clone(), Instant::now(), CallCtx::default())).await;
+    assert!(matches!(r_ax_err, Response::Error { .. }), "AxActionFailed must return Error: {r_ax_err:?}");
+    assert_eq!(r_ax_err.delivery(&fail_req), Delivery::NotSent);
+    assert_eq!(r_ax_err.failure_stage(), Some(FailureStage::Send));
+}
+
+#[tokio::test]
+async fn afc_lane_apart_pull_push_sandbox_allowlist_and_task_confirmations() {
+    use crate::protocol::{AfcDirection, Data, Delivery, FailureStage};
+    use std::collections::HashMap;
+
+    let p = phone("afc-lane-apart").await;
+    let store: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>> = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let fail_pull: Arc<std::sync::atomic::AtomicBool> = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let calls: Arc<std::sync::atomic::AtomicUsize> = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let s_pull = store.clone();
+        let s_push = store.clone();
+        let fp = fail_pull.clone();
+        let c_pull = calls.clone();
+        let c_push = calls.clone();
+        *p.d.test_afc.lock().unwrap() = Some(crate::afc::TestAfcBackend {
+            pull: Arc::new(move |remote, w, max_bytes| {
+                c_pull.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if fp.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = w.write_all(b"partial-bytes");
+                    return Err(ictl_device::DeviceError::Idevice("simulated mid-stream abort".into()));
+                }
+                let data =
+                    s_pull.lock().unwrap().get(remote).cloned().ok_or_else(|| {
+                        ictl_device::DeviceError::InvalidInput(ictl_l10n::text!("不存在", "not found"))
+                    })?;
+                if data.len() as u64 > max_bytes {
+                    return Err(ictl_device::DeviceError::InvalidInput(ictl_l10n::text!("超限", "oversize")));
+                }
+                w.write_all(&data)?;
+                Ok(data.len() as u64)
+            }),
+            push: Arc::new(move |remote, r, max_bytes| {
+                c_push.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = Vec::new();
+                r.read_to_end(&mut buf)?;
+                if buf.len() as u64 > max_bytes {
+                    return Err(ictl_device::DeviceError::InvalidInput(ictl_l10n::text!("超限", "oversize")));
+                }
+                let n = buf.len() as u64;
+                s_push.lock().unwrap().insert(remote.to_owned(), buf);
+                Ok(n)
+            }),
+        });
+    }
+
+    // 1. Disallowed push directories and traversal paths fail at `check_request` (`NotSent`, `Preflight`, 0 calls).
+    for bad in [
+        Request::AfcPush { local_rel_path: "a.bin".into(), remote_path: "/PhotoData/Photos.sqlite".into() },
+        Request::AfcPush { local_rel_path: "a.bin".into(), remote_path: "/iTunes_Control/x".into() },
+        Request::AfcPush { local_rel_path: "../etc/passwd".into(), remote_path: "/Downloads/x".into() },
+        Request::AfcPush { local_rel_path: "/etc/passwd".into(), remote_path: "/Downloads/x".into() },
+        Request::AfcPull { remote_path: "/Downloads/../PhotoData/a".into(), local_rel_path: None },
+        Request::AfcPull { remote_path: "/Downloads/a.bin".into(), local_rel_path: Some("../../escape".into()) },
+    ] {
+        let r = p.ask(bad.clone(), CallCtx::default()).await;
+        assert!(matches!(r, Response::Error { .. }), "must reject {bad:?}: {r:?}");
+        assert_eq!(r.delivery(&bad), Delivery::NotSent);
+        assert_eq!(r.failure_stage(), Some(FailureStage::Preflight));
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 2. Round-trip push -> pull through `<data_dir>/files/`: SHA-256 matches, push bumps screen_gen, pull does not.
+    let files_root = p.d.cfg.data_dir.join(crate::afc::FILES_SUBDIR);
+    ictl_fs::ensure_private_dir(&files_root).unwrap();
+    let payload = b"batch-d-pr2-afc-payload-0123456789";
+    std::fs::write(files_root.join("upload.txt"), payload).unwrap();
+
+    let gen0 = p.d.inner.lock().await.screen_gen;
+    let r_push = p
+        .ask(
+            Request::AfcPush { local_rel_path: "upload.txt".into(), remote_path: "/Downloads/hello.txt".into() },
+            CallCtx::default(),
+        )
+        .await;
+    let Response::Text { data: Some(Data::AfcTransfer(push_data)), .. } = &r_push else {
+        panic!("expected AfcTransfer push reply, got {r_push:?}");
+    };
+    assert_eq!(push_data.direction, AfcDirection::Push);
+    assert_eq!(push_data.remote_path, "/Downloads/hello.txt");
+    assert_eq!(push_data.local_rel_path, "upload.txt");
+    assert_eq!(push_data.bytes, payload.len() as u64);
+    assert_eq!(r_push.screen_gen(), Some(gen0 + 1), "AfcPush must bump screen_gen");
+
+    let r_pull = p
+        .ask(Request::AfcPull { remote_path: "/Downloads/hello.txt".into(), local_rel_path: None }, CallCtx::default())
+        .await;
+    let Response::Text { data: Some(Data::AfcTransfer(pull_data)), .. } = &r_pull else {
+        panic!("expected AfcTransfer pull reply, got {r_pull:?}");
+    };
+    assert_eq!(pull_data.direction, AfcDirection::Pull);
+    assert_eq!(pull_data.local_rel_path, "pull/hello.txt");
+    assert_eq!(pull_data.bytes, payload.len() as u64);
+    assert_eq!(pull_data.sha256, push_data.sha256, "round-trip SHA-256 must match");
+    assert_eq!(std::fs::read(&pull_data.host_path).unwrap(), payload);
+    assert_eq!(p.d.inner.lock().await.screen_gen, gen0 + 1, "AfcPull must not bump screen_gen");
+
+    // 3. Mid-pull failure leaves NO `.tmp-afc-*` partial file behind in `<data_dir>/files/pull/`.
+    fail_pull.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r_abort = p
+        .ask(
+            Request::AfcPull {
+                remote_path: "/Downloads/hello.txt".into(),
+                local_rel_path: Some("pull/aborted.bin".into()),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    assert!(matches!(r_abort, Response::Error { .. }));
+    assert!(!files_root.join("pull/aborted.bin").exists());
+    for ent in std::fs::read_dir(files_root.join("pull")).unwrap() {
+        let name = ent.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with(".tmp-afc-"), "stale temp file left behind: {name}");
+    }
+    fail_pull.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // 4. AI task (even unscoped): `/DCIM` pull AND any push MUST prompt for human confirmation!
+    store.lock().unwrap().insert("/DCIM/100APPLE/IMG_0001.JPG".into(), b"jpeg-bytes".to_vec());
+    let (task, token) = p.d.tasks.open("AFC Task Guard", "claude", Some(UDID), vec![], None).unwrap();
+    let calls_before = calls.load(std::sync::atomic::Ordering::SeqCst);
+
+    let mut sub = task.subscribe().await;
+    for req in [
+        Request::AfcPull { remote_path: "/DCIM/100APPLE/IMG_0001.JPG".into(), local_rel_path: Some("dcim.jpg".into()) },
+        Request::AfcPush { local_rel_path: "upload.txt".into(), remote_path: "/Downloads/task.txt".into() },
+    ] {
+        let answer_fut = async {
+            let confirm_step = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let (_, ev) = sub.rx.recv().await.unwrap();
+                    if ev.event == "confirm" {
+                        return ev.data["step"].as_u64().unwrap();
+                    }
+                }
+            })
+            .await
+            .expect("expected AFC confirm event");
+            let _ =
+                p.d.handle(
+                    Request::TaskControl {
+                        id: task.id().to_owned(),
+                        action: "confirm".into(),
+                        step: Some(confirm_step),
+                        approve: false,
+                        by: Some("test".into()),
+                        for_pid: None,
+                        text: None,
+                    },
+                    Instant::now(),
+                    CallCtx::default(),
+                )
+                .await;
+        };
+        let (r, ()) =
+            tokio::join!(p.ask(req.clone(), CallCtx { task: Some(token.clone()), ..Default::default() }), answer_fut);
+        assert!(matches!(r, Response::Error { .. }), "denied task AFC op must fail: {r:?}");
+        assert_eq!(r.delivery(&req), Delivery::NotSent);
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), calls_before, "denied AFC ops must not hit backend");
+    task.end(ictl_tasks::End::Completed, "done");
 }

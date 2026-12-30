@@ -120,7 +120,13 @@ impl Daemon {
         if ctx.task.is_some()
             && (req.is_device_action()
                 || ictl_tasks::observes(&req)
-                || matches!(req, Request::ElementAt { .. } | Request::QueryElement { .. } | Request::Resign { .. }))
+                || matches!(
+                    req,
+                    Request::ElementAt { .. }
+                        | Request::QueryElement { .. }
+                        | Request::AfcPull { .. }
+                        | Request::Resign { .. }
+                ))
             && ctx.expect_endpoint.is_none()
         {
             ctx.expect_endpoint = Some(self.endpoint_id());
@@ -456,6 +462,9 @@ impl Daemon {
             Request::Swipe { from: (fx, fy), .. } => {
                 ictl_l10n::trf!("从 ({fx:.0}, {fy:.0}) 开始滑动/拖拽", "swiping/dragging from ({fx:.0}, {fy:.0})")
             }
+            Request::Pinch { x, y, .. } => {
+                ictl_l10n::trf!("在 ({x:.0}, {y:.0}) 双指缩放/旋转", "pinching/rotating at ({x:.0}, {y:.0})")
+            }
             Request::TapSequence { points } => {
                 ictl_l10n::trf!("连点序列（共 {} 个点）", "tap sequence ({} points)", points.len())
             }
@@ -486,6 +495,24 @@ impl Daemon {
                 let m = crate::tools::classify_point_on_tree(&tree, *fx, *fy)?;
                 let fp = format!("swipe:{fx:.0},{fy:.0}:{:?}:{}", m.kind, m.matched);
                 Some(crate::tools::build_sensitive_ask(&m, &gesture_desc, fp))
+            }
+            Request::Pinch { x, y, scale, rotation_deg, duration_ms } => {
+                let mut probe_pts = vec![(*x, *y)];
+                if let Some(screen) = tree.screen
+                    && let Ok(plan) =
+                        ictl_protocol::PinchPlan::compute((*x, *y), screen, *scale, *rotation_deg, *duration_ms)
+                {
+                    let (s0, s1) = plan.start_pair();
+                    probe_pts.push(s0);
+                    probe_pts.push(s1);
+                }
+                for (px, py) in probe_pts {
+                    if let Some(m) = crate::tools::classify_point_on_tree(&tree, px, py) {
+                        let fp = format!("pinch:{x:.0},{y:.0}:{:?}:{}", m.kind, m.matched);
+                        return Some(crate::tools::build_sensitive_ask(&m, &gesture_desc, fp));
+                    }
+                }
+                None
             }
             Request::TapSequence { points } => {
                 let mut hits: Vec<(usize, f64, f64, ictl_tasks::SensitiveMatch)> = Vec::new();
@@ -1384,6 +1411,155 @@ impl Daemon {
                     return text(r.map(|()| ictl_l10n::trf!("已卸载 {bid}", "Uninstalled {bid}")).map_err(Into::into))
                         .with_screen_gen(sg);
                 }
+                Request::AfcPull { remote_path, local_rel_path } => {
+                    let (remote_path, local_rel_path) = (remote_path.clone(), local_rel_path.clone());
+                    let (device, resp_dev, pass, rsd) = loop {
+                        let g = match self
+                            .lock_admitted_timed(
+                                &self.inner,
+                                &req,
+                                admission.queue_check(),
+                                &mut queued_at,
+                                &mut ctx.gone,
+                                true,
+                                Some(timing),
+                            )
+                            .await
+                        {
+                            Ok(g) => g,
+                            Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+                        };
+                        let (device, resp_dev, pass) =
+                            match self.admit_pass(&g, &req, queued_at, received_gen, &ctx, None) {
+                                Ok(v) => v,
+                                Err(r) => return r,
+                            };
+                        let rsd = g.session.tunnel.as_ref().and_then(ictl_device::Tunnel::afc_rsd_target);
+                        drop(g);
+                        match self.preflight_task_check(&req, admission.queue_check(), &mut ctx.gone) {
+                            TaskCheck::Admitted => break (device, resp_dev, pass, rsd),
+                            TaskCheck::Refused(r) => return r,
+                            TaskCheck::Retry => {
+                                drop(pass);
+                                continue;
+                            }
+                            TaskCheck::Wait(t) => {
+                                drop(pass);
+                                let t_wait = Instant::now();
+                                let w_res = t.wait_running(&mut ctx.gone).await;
+                                let dt = t_wait.elapsed();
+                                timing.admit = timing.admit.saturating_add(dt);
+                                timing.human_wait = timing.human_wait.saturating_add(dt);
+                                if let Err(r) = w_res {
+                                    return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+                                }
+                                queued_at = Instant::now();
+                                continue;
+                            }
+                        }
+                    };
+                    let _afc_guard = match acquire(&self.afc_lock, &mut ctx.gone).await {
+                        Ok(guard) => guard,
+                        Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+                    };
+                    let t_disp = Instant::now();
+                    let res = self.afc_pull(&device, rsd, &remote_path, local_rel_path.as_deref(), &mut ctx.gone).await;
+                    timing.dispatch = timing.dispatch.saturating_add(t_disp.elapsed());
+                    self.check_wifi_identity(&device).await;
+                    drop(pass);
+                    return match res {
+                        Ok((summary, transfer)) => Response::text_data(
+                            summary,
+                            crate::protocol::Outcome::default(),
+                            Some(crate::protocol::Data::AfcTransfer(Box::new(transfer))),
+                        )
+                        .with_device(resp_dev),
+                        Err(e) => e.response().with_device(resp_dev),
+                    };
+                }
+                Request::AfcPush { local_rel_path, remote_path } => {
+                    let (local_rel_path, remote_path) = (local_rel_path.clone(), remote_path.clone());
+                    let (device, resp_dev, pass, rsd) = loop {
+                        let g = match self
+                            .lock_admitted_timed(
+                                &self.inner,
+                                &req,
+                                admission.queue_check(),
+                                &mut queued_at,
+                                &mut ctx.gone,
+                                true,
+                                Some(timing),
+                            )
+                            .await
+                        {
+                            Ok(g) => g,
+                            Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+                        };
+                        let (device, resp_dev, pass) =
+                            match self.admit_pass(&g, &req, queued_at, received_gen, &ctx, None) {
+                                Ok(v) => v,
+                                Err(r) => return r,
+                            };
+                        let rsd = g.session.tunnel.as_ref().and_then(ictl_device::Tunnel::afc_rsd_target);
+                        drop(g);
+                        match self.preflight_task_check(&req, admission.queue_check(), &mut ctx.gone) {
+                            TaskCheck::Admitted => break (device, resp_dev, pass, rsd),
+                            TaskCheck::Refused(r) => return r,
+                            TaskCheck::Retry => {
+                                drop(pass);
+                                continue;
+                            }
+                            TaskCheck::Wait(t) => {
+                                drop(pass);
+                                let t_wait = Instant::now();
+                                let w_res = t.wait_running(&mut ctx.gone).await;
+                                let dt = t_wait.elapsed();
+                                timing.admit = timing.admit.saturating_add(dt);
+                                timing.human_wait = timing.human_wait.saturating_add(dt);
+                                if let Err(r) = w_res {
+                                    return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+                                }
+                                queued_at = Instant::now();
+                                continue;
+                            }
+                        }
+                    };
+                    let _afc_guard = match acquire(&self.afc_lock, &mut ctx.gone).await {
+                        Ok(guard) => guard,
+                        Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+                    };
+                    let t_disp = Instant::now();
+                    let res = self.afc_push(&device, rsd, &local_rel_path, &remote_path, &mut ctx.gone).await;
+                    timing.dispatch = timing.dispatch.saturating_add(t_disp.elapsed());
+                    self.check_wifi_identity(&device).await;
+                    drop(pass);
+                    match res {
+                        Ok((summary, transfer)) => {
+                            let sg = {
+                                let mut g = self.inner.lock().await;
+                                g.bump_screen_gen()
+                            };
+                            self.record_action();
+                            return Response::text_data(
+                                summary,
+                                crate::protocol::Outcome::default(),
+                                Some(crate::protocol::Data::AfcTransfer(Box::new(transfer))),
+                            )
+                            .with_device(resp_dev)
+                            .with_screen_gen(sg);
+                        }
+                        Err(e) => {
+                            let resp = e.response();
+                            if resp.delivery(&req) != Delivery::NotSent {
+                                let mut g = self.inner.lock().await;
+                                g.bump_screen_gen();
+                                drop(g);
+                                self.record_action();
+                            }
+                            return resp.with_device(resp_dev);
+                        }
+                    }
+                }
                 _ => unreachable!("lane"),
             },
             Lane::WaitAuth => {
@@ -1969,13 +2145,14 @@ impl Daemon {
                 }
                 res
             }
-            Request::TapElement { ref text, index, max_age_ms, scroll, ref selector } => {
+            Request::TapElement { ref text, index, max_age_ms, scroll, ref selector, method } => {
                 let target = crate::tools::TapTarget {
                     text,
                     index,
                     max_age: Duration::from_millis(max_age_ms),
                     scroll,
                     selector,
+                    method,
                     sensitive_guard: sensitive.into_tap_sensitive(),
                     privacy: pctx,
                     env_guard_active: !crate::tools::env_guard::env_guard_exempt(
@@ -2018,6 +2195,9 @@ impl Daemon {
                     sensitive.into_cleared(),
                 )
                 .await
+            }
+            Request::Pinch { x, y, scale, rotation_deg, duration_ms } => {
+                self.pinch(g, x, y, scale, rotation_deg, duration_ms, view, pctx, sensitive.into_cleared()).await
             }
             Request::TypeText { text, submit } => {
                 self.type_text(g, &text, submit, secret_field, pctx, &mut outcome).await
@@ -2156,6 +2336,8 @@ impl Daemon {
             | Request::Doctor
             | Request::CrashReports { .. }
             | Request::UninstallApp { .. }
+            | Request::AfcPull { .. }
+            | Request::AfcPush { .. }
             | Request::WebTargets
             | Request::WebEval { .. }
             | Request::TaskOpen { .. }
@@ -2214,7 +2396,10 @@ pub(super) fn lane(req: &Request) -> Lane {
         Request::WebTargets | Request::WebEval { .. } => Lane::Web,
         Request::InstallApp { .. } => Lane::Install,
         Request::Doctor => Lane::Doctor,
-        Request::CrashReports { .. } | Request::UninstallApp { .. } => Lane::Apart,
+        Request::CrashReports { .. }
+        | Request::UninstallApp { .. }
+        | Request::AfcPull { .. }
+        | Request::AfcPush { .. } => Lane::Apart,
         Request::WaitAuth { .. } => Lane::WaitAuth,
         Request::TaskOpen { .. }
         | Request::TaskEvents { .. }
@@ -2240,6 +2425,7 @@ pub(super) fn lane(req: &Request) -> Lane {
         | Request::TapElement { .. }
         | Request::LongPress { .. }
         | Request::Swipe { .. }
+        | Request::Pinch { .. }
         | Request::TypeText { .. }
         | Request::ReplaceText { .. }
         | Request::PressButton { .. }
@@ -2631,6 +2817,20 @@ pub(super) fn check_request(req: &Request) -> Result<(), String> {
             return Err(
                 ictl_l10n::tr!("起点、终点要是有效的数", "the start and end points must be valid numbers").into()
             );
+        }
+        Request::Pinch { x, y, scale, rotation_deg, duration_ms } => {
+            ictl_protocol::validate_pinch_params(*x, *y, *scale, *rotation_deg, *duration_ms)
+                .map_err(|e| e.to_string())?;
+        }
+        Request::AfcPull { remote_path, local_rel_path } => {
+            ictl_device::afc::normalize_remote_path(remote_path).map_err(|e| e.to_string())?;
+            if let Some(rel) = local_rel_path {
+                crate::afc::normalize_local_rel_path(rel)?;
+            }
+        }
+        Request::AfcPush { local_rel_path, remote_path } => {
+            crate::afc::normalize_local_rel_path(local_rel_path)?;
+            ictl_device::afc::validate_push_remote_path(remote_path).map_err(|e| e.to_string())?;
         }
         // checked before the device lock is taken and the element cache dropped: a request that can't run doesn't
         // cost the next one its cached tree

@@ -10,7 +10,8 @@ use idevice::{
     ReadWrite, RsdService,
     core_device::hid::{
         ButtonState, DIGITIZER_SURFACE_MAIN_TOUCHSCREEN, HidSurface, IndigoHidClient, TOUCHSCREEN_STATE_CONTACT,
-        TOUCHSCREEN_STATE_RELEASE, UniversalHidServiceClient, build_touchscreen_report,
+        TOUCHSCREEN_STATE_RELEASE, TouchscreenContact, UniversalHidServiceClient, build_multitouch_report,
+        build_touchscreen_report,
     },
     rsd::RsdHandshake,
     tcp::handle::AdapterHandle,
@@ -341,15 +342,18 @@ async fn surface_and_keys_ready<R: ReadWrite>(
     Ok((surface, ready))
 }
 
-/// Tracks confirmed vs. tentative finger contact, any held keyboard key (modifiers and regular keys), and any held
-/// hardware button on an active [`HidSession`].
+/// Tracks confirmed vs. tentative finger contacts (up to 2 simultaneous identities for single-touch and two-finger
+/// pinch/rotation), any held keyboard key (modifiers and regular keys), and any held hardware button on an active
+/// [`HidSession`].
 ///
-/// - `contact`: last coordinate whose `CONTACT` packet definitely completed (used BOTH for `close()`'s RELEASE and
-///   exposed via [`HidSession::contact`] -> `lost_contact` -> `finish_at` CONTACT+RELEASE on the next session).
-/// - `tentative_contact`: coordinate recorded right before awaiting a first `CONTACT` packet when no finger is down
-///   yet (`tap`, `drag`, `held_drag`, `long_press`, `touch(true)`, `finish_at`); ONLY used by `close()` to send a
-///   harmless RELEASE if that write was cancelled mid-await, and NEVER exposed via [`HidSession::contact`] so a
-///   stalled/timed-out tunnel cannot trigger a phantom tap (`finish_at`) on the next session.
+/// - `contacts`: per-identity last coordinate whose contact packet definitely completed (used BOTH for `close()`'s
+///   release and exposed via [`HidSession::contact`] / [`HidSession::contacts`] -> `lost_contacts` ->
+///   `finish_at`/`finish_contacts` on the next session).
+/// - `tentative_contacts`: per-identity coordinate recorded right before awaiting a first contact packet when that
+///   finger is not down yet (`tap`, `drag`, `held_drag`, `long_press`, `touch(true)`, `finish_at`, `pinch`,
+///   `finish_contacts`); ONLY used by `close()` to send a harmless release if that write was cancelled mid-await, and
+///   NEVER exposed via [`HidSession::contact`] / [`HidSession::contacts`] so a stalled/timed-out tunnel cannot trigger
+///   a phantom tap on the next session.
 /// - `held_key`: keyboard keys — both modifiers and regular usages (`0x04..=0xE7`), in the order they were pressed —
 ///   currently held down or potentially left down by a cancelled or failed keyboard call; released in reverse before
 ///   the next keyboard call and on [`HidSession::close`] (preventing stuck modifiers and iOS auto-repeat).
@@ -358,38 +362,53 @@ async fn surface_and_keys_ready<R: ReadWrite>(
 ///   [`HidSession::press`] and on [`HidSession::close`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct InputRecovery {
-    contact: Option<(u16, u16)>,
-    tentative_contact: Option<(u16, u16)>,
+    contacts: [Option<(u16, u16)>; 2],
+    tentative_contacts: [Option<(u16, u16)>; 2],
     held_key: Vec<u64>,
     held_button: Vec<(u64, u64)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum CloseAction {
     ReleaseButton(u64, u64),
     ReleaseKey(u64),
     LiftFinger(u16, u16),
+    LiftFingers(Vec<(u8, u16, u16)>),
 }
 
 impl InputRecovery {
-    /// Confirmed finger-down coordinate exposed to `Tunnel::hid_contact()` -> `lost_contact` -> `finish_at`.
-    /// Intentionally excludes `tentative_contact` so an unconfirmed first-contact cancellation cannot cause a phantom
+    /// Confirmed primary finger-down coordinate exposed to `Tunnel::hid_contact()` -> `finish_at`.
+    /// Intentionally excludes `tentative_contacts` so an unconfirmed first-contact cancellation cannot cause a phantom
     /// tap.
     fn confirmed_contact(&self) -> Option<(u16, u16)> {
-        self.contact
+        self.contacts[0].or(self.contacts[1])
+    }
+
+    /// All confirmed finger-down contacts `(identity, x, y)` exposed to `Tunnel::hid_contacts()` -> `finish_contacts`.
+    /// Intentionally excludes `tentative_contacts`.
+    fn confirmed_contacts(&self) -> Vec<(u8, u16, u16)> {
+        self.contacts.iter().enumerate().filter_map(|(id, p)| p.map(|(x, y)| (id as u8, x, y))).collect()
     }
 
     /// Consumes tracked recovery state into the ordered compensating events [`HidSession::close`] sends before stopping
-    /// the media stream: held hardware buttons (reverse), held keyboard keys (reverse), then a harmless finger
-    /// RELEASE for either a confirmed or tentative contact.
+    /// the media stream: held hardware buttons (reverse), held keyboard keys (reverse), then a harmless finger release
+    /// (single-finger or multi-touch) for every confirmed or tentative contact.
     fn take_close_actions(&mut self) -> Vec<CloseAction> {
         let mut actions: Vec<_> =
             self.held_button.drain(..).rev().map(|(page, code)| CloseAction::ReleaseButton(page, code)).collect();
         actions.extend(self.held_key.drain(..).rev().map(CloseAction::ReleaseKey));
-        let lift = self.contact.take().or(self.tentative_contact.take());
-        self.tentative_contact = None;
-        if let Some((x, y)) = lift {
-            actions.push(CloseAction::LiftFinger(x, y));
+        let mut lifts = Vec::with_capacity(2);
+        for id in 0..2 {
+            let p = self.contacts[id].take().or(self.tentative_contacts[id].take());
+            self.tentative_contacts[id] = None;
+            if let Some((x, y)) = p {
+                lifts.push((id as u8, x, y));
+            }
+        }
+        match lifts.as_slice() {
+            [] => {}
+            [(0, x, y)] => actions.push(CloseAction::LiftFinger(*x, *y)),
+            _ => actions.push(CloseAction::LiftFingers(lifts)),
         }
         actions
     }
@@ -543,9 +562,37 @@ impl HidSession {
         .await
     }
 
+    /// Two-finger pinch/rotation gesture following a precomputed [`ictl_types::PinchPlan`] in logical screen points.
+    ///
+    /// Maps every sampled contact pair through `Self::hid_point` (handling all 4 rotations), holds both contacts at
+    /// their start coordinates for [`ictl_types::PINCH_HOLD_START_MS`] (2 frames so iOS `UIPinchGestureRecognizer`
+    /// latches cleanly), interpolates along the trajectory, and lifts both identities together. Both finger slots are
+    /// tracked in `self.recovery` so any mid-gesture error, timeout, or cancellation releases both fingers on
+    /// [`Self::close`] and exposes confirmed contacts via [`Self::contacts`] for reconnect recovery.
+    pub async fn pinch(&mut self, plan: &ictl_types::PinchPlan) -> Result<()> {
+        let mut hid_samples = Vec::with_capacity(plan.steps + 1);
+        for (p0, p1) in plan.sample_pairs() {
+            hid_samples.push((self.hid_point(p0)?, self.hid_point(p1)?));
+        }
+        let hold_start = Duration::from_millis(ictl_types::PINCH_HOLD_START_MS);
+        let step_delay = Duration::from_secs_f64(plan.duration_ms as f64 / 1000.0 / (plan.steps.max(1) as f64));
+        let budget = Duration::from_millis(plan.duration_ms) + hold_start + Duration::from_secs(10);
+        let touch = &mut self.touch;
+        let recovery = &mut self.recovery;
+        limit(ictl_l10n::text!("HID 双指手势", "HID pinch"), budget, async {
+            send_pinch_samples(recovery, &hid_samples, hold_start, step_delay, touch).await
+        })
+        .await
+    }
+
     /// Where a finger is confirmed down (HID coordinates), if one is (excludes tentative first-contact)
     pub fn contact(&self) -> Option<(u16, u16)> {
         self.recovery.confirmed_contact()
+    }
+
+    /// All confirmed active finger contacts `(identity, x, y)` in HID coordinates (excludes tentative first-contacts).
+    pub fn contacts(&self) -> Vec<(u8, u16, u16)> {
+        self.recovery.confirmed_contacts()
     }
 
     /// Ends the gesture a session lost with its connection left with a finger down at `(x, y)` (HID coordinates): a
@@ -557,6 +604,19 @@ impl HidSession {
         let recovery = &mut self.recovery;
         limit(ictl_l10n::text!("HID 触摸", "HID touch"), Duration::from_secs(5), async {
             send_tap(recovery, x, y, Duration::from_millis(30), touch).await
+        })
+        .await
+    }
+
+    /// Ends a single- or multi-finger gesture left down when a previous HID session dropped.
+    pub async fn finish_contacts(&mut self, contacts: &[(u8, u16, u16)]) -> Result<()> {
+        if contacts.is_empty() {
+            return Ok(());
+        }
+        let touch = &mut self.touch;
+        let recovery = &mut self.recovery;
+        limit(ictl_l10n::text!("HID 触摸", "HID touch"), Duration::from_secs(5), async {
+            send_finish_contacts(recovery, contacts, Duration::from_millis(30), touch).await
         })
         .await
     }
@@ -712,11 +772,21 @@ impl Touch {
     ) -> std::result::Result<(), idevice::IdeviceError> {
         self.client.send_report(self.surface, build_touchscreen_report(state, x, y, timestamp)).await
     }
+
+    async fn send_multitouch_report(&mut self, contacts: &[TouchscreenContact], timestamp: Option<u64>) -> Result<()> {
+        let report = build_multitouch_report(contacts, timestamp)
+            .map_err(|e| DeviceError::Idevice(format!("multitouch HID report: {e}")))?;
+        Ok(self.client.send_report(self.surface, report).await?)
+    }
 }
 
 impl TouchSender for Touch {
     async fn send_touch(&mut self, state: u8, x: u16, y: u16) -> Result<()> {
         Ok(self.send_touchscreen(state, x, y, None).await?)
+    }
+
+    async fn send_multitouch(&mut self, contacts: &[TouchscreenContact]) -> Result<()> {
+        self.send_multitouch_report(contacts, None).await
     }
 }
 
@@ -746,6 +816,10 @@ async fn wait_arrived_on(answers: &mut bool, client: &mut UniversalHidServiceCli
 
 trait TouchSender: Send {
     fn send_touch(&mut self, state: u8, x: u16, y: u16) -> impl std::future::Future<Output = Result<()>> + Send;
+    fn send_multitouch(
+        &mut self,
+        contacts: &[TouchscreenContact],
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
 }
 
 trait KeySender: Send {
@@ -773,36 +847,181 @@ impl<R: ReadWrite> ButtonSender for IndigoHidClient<R> {
     }
 }
 
-/// Sends a `TOUCHSCREEN_STATE_CONTACT` at `(x, y)` and updates `recovery`:
-/// - When no finger is confirmed down yet (`recovery.contact.is_none()`), stages `(x, y)` in
-///   `recovery.tentative_contact` before awaiting so cancelling mid-write still lets `close()` send a harmless
+/// Sends a `TOUCHSCREEN_STATE_CONTACT` at `(x, y)` (finger identity 0) and updates `recovery`:
+/// - When finger 0 is not confirmed down yet (`recovery.contacts[0].is_none()`), stages `(x, y)` in
+///   `recovery.tentative_contacts[0]` before awaiting so cancelling mid-write still lets `close()` send a harmless
 ///   `RELEASE` without promoting it to `confirmed_contact()` / `lost_contact` (preventing phantom `finish_at` taps
 ///   after a stalled tunnel).
-/// - On `Ok(())`, clears `tentative_contact` and records `(x, y)` as confirmed `contact`.
-/// - On `Err`, restores any prior `tentative_contact` (leaving `contact` untouched) and returns the error.
+/// - On `Ok(())`, clears `tentative_contacts[0]` and records `(x, y)` as confirmed `contacts[0]`.
+/// - On `Err`, restores any prior `tentative_contacts[0]` (leaving `contacts[0]` untouched) and returns the error.
 async fn send_contact<S: TouchSender>(recovery: &mut InputRecovery, x: u16, y: u16, sender: &mut S) -> Result<()> {
-    let prev_tentative = if recovery.contact.is_none() { recovery.tentative_contact.replace((x, y)) } else { None };
+    let prev_tentative =
+        if recovery.contacts[0].is_none() { recovery.tentative_contacts[0].replace((x, y)) } else { None };
     match sender.send_touch(TOUCHSCREEN_STATE_CONTACT, x, y).await {
         Ok(()) => {
-            recovery.tentative_contact = None;
-            recovery.contact = Some((x, y));
+            recovery.tentative_contacts[0] = None;
+            recovery.contacts[0] = Some((x, y));
             Ok(())
         }
         Err(e) => {
-            if recovery.contact.is_none() {
-                recovery.tentative_contact = prev_tentative;
+            if recovery.contacts[0].is_none() {
+                recovery.tentative_contacts[0] = prev_tentative;
             }
             Err(e)
         }
     }
 }
 
-/// Sends a `TOUCHSCREEN_STATE_RELEASE` at `(x, y)` and clears `recovery.contact` / `tentative_contact` only after the
-/// release packet succeeds.
+/// Sends a `TOUCHSCREEN_STATE_RELEASE` at `(x, y)` and clears finger 0 in `recovery` only after the release succeeds.
 async fn send_release<S: TouchSender>(recovery: &mut InputRecovery, x: u16, y: u16, sender: &mut S) -> Result<()> {
     sender.send_touch(TOUCHSCREEN_STATE_RELEASE, x, y).await?;
-    recovery.contact = None;
-    recovery.tentative_contact = None;
+    recovery.contacts[0] = None;
+    recovery.tentative_contacts[0] = None;
+    Ok(())
+}
+
+/// Sends a two-finger `touching: true` multitouch report for identities 0 and 1, updating `recovery` around the await
+/// with the exact same tentative-vs-confirmed invariant as [`send_contact`].
+async fn send_multitouch_contact<S: TouchSender>(
+    recovery: &mut InputRecovery,
+    p0: (u16, u16),
+    p1: (u16, u16),
+    sender: &mut S,
+) -> Result<()> {
+    let prev0 = if recovery.contacts[0].is_none() { recovery.tentative_contacts[0].replace(p0) } else { None };
+    let prev1 = if recovery.contacts[1].is_none() { recovery.tentative_contacts[1].replace(p1) } else { None };
+    let frame = [
+        TouchscreenContact { identity: 0, touching: true, x: p0.0, y: p0.1 },
+        TouchscreenContact { identity: 1, touching: true, x: p1.0, y: p1.1 },
+    ];
+    match sender.send_multitouch(&frame).await {
+        Ok(()) => {
+            recovery.tentative_contacts = [None, None];
+            recovery.contacts = [Some(p0), Some(p1)];
+            Ok(())
+        }
+        Err(e) => {
+            if recovery.contacts[0].is_none() {
+                recovery.tentative_contacts[0] = prev0;
+            }
+            if recovery.contacts[1].is_none() {
+                recovery.tentative_contacts[1] = prev1;
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Sends a two-finger `touching: false` multitouch release for identities 0 and 1 and clears `recovery` only after the
+/// release packet succeeds.
+async fn send_multitouch_release<S: TouchSender>(
+    recovery: &mut InputRecovery,
+    p0: (u16, u16),
+    p1: (u16, u16),
+    sender: &mut S,
+) -> Result<()> {
+    let frame = [
+        TouchscreenContact { identity: 0, touching: false, x: p0.0, y: p0.1 },
+        TouchscreenContact { identity: 1, touching: false, x: p1.0, y: p1.1 },
+    ];
+    sender.send_multitouch(&frame).await?;
+    recovery.contacts = [None, None];
+    recovery.tentative_contacts = [None, None];
+    Ok(())
+}
+
+type HidPair = ((u16, u16), (u16, u16));
+
+/// Sends a complete two-finger pinch/rotation sequence in HID coordinates:
+/// 1. Two-frame start hold (`hold_start`, typically 50 ms) so iOS `UIPinchGestureRecognizer` locks onto both fingers;
+/// 2. Synchronized two-finger interpolated trajectory (`samples[1..]`) spaced by `step_delay`;
+/// 3. Simultaneous two-finger release (`touching: false`) at the final pair.
+async fn send_pinch_samples<S: TouchSender>(
+    recovery: &mut InputRecovery,
+    samples: &[HidPair],
+    hold_start: Duration,
+    step_delay: Duration,
+    sender: &mut S,
+) -> Result<()> {
+    let Some(&(start0, start1)) = samples.first() else {
+        return Ok(());
+    };
+    send_multitouch_contact(recovery, start0, start1, sender).await?;
+    let half_hold = hold_start / 2;
+    let rest_hold = hold_start.saturating_sub(half_hold);
+    if !half_hold.is_zero() {
+        tokio::time::sleep(half_hold).await;
+    }
+    send_multitouch_contact(recovery, start0, start1, sender).await?;
+    if !rest_hold.is_zero() {
+        tokio::time::sleep(rest_hold).await;
+    }
+    let tail = &samples[1..];
+    for (idx, &(p0, p1)) in tail.iter().enumerate() {
+        send_multitouch_contact(recovery, p0, p1, sender).await?;
+        if idx + 1 < tail.len() && !step_delay.is_zero() {
+            tokio::time::sleep(step_delay).await;
+        }
+    }
+    let &(end0, end1) = samples.last().expect("non-empty samples");
+    send_multitouch_release(recovery, end0, end1, sender).await
+}
+
+/// Re-touches and lifts one or more contacts left behind by a dropped HID session.
+async fn send_finish_contacts<S: TouchSender>(
+    recovery: &mut InputRecovery,
+    contacts: &[(u8, u16, u16)],
+    hold: Duration,
+    sender: &mut S,
+) -> Result<()> {
+    if contacts.is_empty() {
+        return Ok(());
+    }
+    if let [(0, x, y)] = contacts {
+        return send_tap(recovery, *x, *y, hold, sender).await;
+    }
+    let mut prev_tentative = [None; 2];
+    for &(id, x, y) in contacts {
+        let slot = usize::from(id);
+        if slot < 2 && recovery.contacts[slot].is_none() {
+            prev_tentative[slot] = recovery.tentative_contacts[slot].replace((x, y));
+        }
+    }
+    let down: Vec<TouchscreenContact> =
+        contacts.iter().map(|&(identity, x, y)| TouchscreenContact { identity, touching: true, x, y }).collect();
+    match sender.send_multitouch(&down).await {
+        Ok(()) => {
+            for &(id, x, y) in contacts {
+                let slot = usize::from(id);
+                if slot < 2 {
+                    recovery.tentative_contacts[slot] = None;
+                    recovery.contacts[slot] = Some((x, y));
+                }
+            }
+        }
+        Err(e) => {
+            for &(id, _, _) in contacts {
+                let slot = usize::from(id);
+                if slot < 2 && recovery.contacts[slot].is_none() {
+                    recovery.tentative_contacts[slot] = prev_tentative[slot];
+                }
+            }
+            return Err(e);
+        }
+    }
+    if !hold.is_zero() {
+        tokio::time::sleep(hold).await;
+    }
+    let up: Vec<TouchscreenContact> =
+        contacts.iter().map(|&(identity, x, y)| TouchscreenContact { identity, touching: false, x, y }).collect();
+    sender.send_multitouch(&up).await?;
+    for &(id, _, _) in contacts {
+        let slot = usize::from(id);
+        if slot < 2 {
+            recovery.contacts[slot] = None;
+            recovery.tentative_contacts[slot] = None;
+        }
+    }
     Ok(())
 }
 
@@ -965,6 +1184,13 @@ async fn run_close_actions<I: ButtonSender + KeySender, T: TouchSender>(
             }
             CloseAction::LiftFinger(x, y) => {
                 let _ = tokio::time::timeout(timeout, touch.send_touch(TOUCHSCREEN_STATE_RELEASE, x, y)).await;
+            }
+            CloseAction::LiftFingers(list) => {
+                let contacts: Vec<TouchscreenContact> = list
+                    .into_iter()
+                    .map(|(identity, x, y)| TouchscreenContact { identity, touching: false, x, y })
+                    .collect();
+                let _ = tokio::time::timeout(timeout, touch.send_multitouch(&contacts)).await;
             }
         }
     }
@@ -1300,6 +1526,21 @@ mod tests {
             let res = (self.0)(state, x, y);
             async move { res }
         }
+
+        fn send_multitouch(
+            &mut self,
+            contacts: &[TouchscreenContact],
+        ) -> impl std::future::Future<Output = Result<()>> + Send {
+            let mut res = Ok(());
+            for c in contacts {
+                let state = (if c.touching { 0xC0 } else { 0 }) | c.identity;
+                if let Err(e) = (self.0)(state, c.x, c.y) {
+                    res = Err(e);
+                    break;
+                }
+            }
+            async move { res }
+        }
     }
 
     struct FnKey<F>(F);
@@ -1324,7 +1565,7 @@ mod tests {
         });
         send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::ZERO, &mut sender).await.unwrap();
         assert_eq!(rec.confirmed_contact(), None);
-        assert_eq!(rec.tentative_contact, None);
+        assert_eq!(rec.tentative_contacts, [None, None]);
         assert_eq!(log.len(), 6);
         assert_eq!(log[0], (TOUCHSCREEN_STATE_CONTACT, 100, 200));
         assert_eq!(log[4], (TOUCHSCREEN_STATE_CONTACT, 500, 600));
@@ -1348,7 +1589,7 @@ mod tests {
             Some((300, 400)),
             "must record exact last delivered point, not None or start"
         );
-        assert_eq!(rec.tentative_contact, None);
+        assert_eq!(rec.tentative_contacts, [None, None]);
 
         // 3. Failure on the final RELEASE after final CONTACT at (500, 600): confirmed `contact` retains (500, 600).
         let mut rec = InputRecovery::default();
@@ -1377,14 +1618,19 @@ mod tests {
             assert_eq!(sent, 1);
         }
         assert_eq!(rec.confirmed_contact(), Some((100, 200)), "confirmed sample 0 stays in contact for recovery");
-        assert_eq!(rec.tentative_contact, None);
+        assert_eq!(rec.tentative_contacts, [None, None]);
 
-        // 5. Cancellation while sample 0 itself is mid-await: `contact` / `confirmed_contact()` MUST remain `None`
-        //    (so a stalled tunnel never causes a phantom `finish_at` tap on the next session), while `tentative_contact`
+        // 5. Cancellation while sample 0 itself is mid-await: `contacts` / `confirmed_contact()` MUST remain `None`
+        //    (so a stalled tunnel never causes a phantom `finish_at` tap on the next session), while `tentative_contacts`
         //    holds the start point so `close()` still sends a harmless RELEASE.
         struct PendingTouch;
         impl TouchSender for PendingTouch {
             async fn send_touch(&mut self, _state: u8, _x: u16, _y: u16) -> Result<()> {
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+
+            async fn send_multitouch(&mut self, _contacts: &[TouchscreenContact]) -> Result<()> {
                 std::future::pending::<()>().await;
                 Ok(())
             }
@@ -1395,9 +1641,13 @@ mod tests {
             let fut = send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::ZERO, &mut sender);
             assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
         }
-        assert_eq!(rec.contact, None, "unconfirmed sample 0 must NOT promote into confirmed contact");
+        assert_eq!(rec.contacts, [None, None], "unconfirmed sample 0 must NOT promote into confirmed contact");
         assert_eq!(rec.confirmed_contact(), None, "hid_contact() / lost_contact must NOT return tentative sample 0");
-        assert_eq!(rec.tentative_contact, Some((100, 200)), "sample 0 cancellation stages start in tentative_contact");
+        assert_eq!(
+            rec.tentative_contacts[0],
+            Some((100, 200)),
+            "sample 0 cancellation stages start in tentative_contacts[0]"
+        );
         assert_eq!(
             rec.take_close_actions(),
             vec![CloseAction::LiftFinger(100, 200)],
@@ -1405,28 +1655,28 @@ mod tests {
         );
         assert!(rec.take_close_actions().is_empty());
 
-        // 6. Immediate error on sample 0 leaves both `contact` and `tentative_contact` as `None`.
+        // 6. Immediate error on sample 0 leaves both `contacts` and `tentative_contacts` as `None`.
         let mut rec = InputRecovery::default();
         let mut err_sender = FnTouch(|_s, _x, _y| Err(DeviceError::Idevice("sample 0 failed".into())));
         assert!(send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::ZERO, &mut err_sender).await.is_err());
         assert_eq!(rec.confirmed_contact(), None);
-        assert_eq!(rec.tentative_contact, None);
+        assert_eq!(rec.tentative_contacts, [None, None]);
         assert!(rec.take_close_actions().is_empty());
     }
 
     /// B1-18 + S2/N1: `InputRecovery::take_close_actions` releases held hardware buttons (LIFO), then held keyboard
-    /// keys (modifiers and regular usages, LIFO), then lifts a finger using `contact.or(tentative_contact)` for
-    /// `close()`, while keeping `confirmed_contact()` strictly separate from `tentative_contact` so `lost_contact` /
+    /// keys (modifiers and regular usages, LIFO), then lifts a finger using `contacts.or(tentative_contacts)` for
+    /// `close()`, while keeping `confirmed_contact()` strictly separate from `tentative_contacts` so `lost_contact` /
     /// `finish_at` cannot phantom-tap an unconfirmed first contact.
     #[test]
     fn close_cleanup_releases_held_modifier_and_distinguishes_confirmed_vs_tentative_contact() {
         let mut tentative_only = InputRecovery {
-            contact: None,
-            tentative_contact: Some((120, 340)),
+            contacts: [None, None],
+            tentative_contacts: [Some((120, 340)), None],
             held_key: vec![KEY_LEFT_SHIFT],
             held_button: vec![(0x0C, 0x40)],
         };
-        assert_eq!(tentative_only.confirmed_contact(), None, "lost_contact must ignore tentative_contact");
+        assert_eq!(tentative_only.confirmed_contact(), None, "lost_contact must ignore tentative_contacts");
         assert_eq!(
             tentative_only.take_close_actions(),
             vec![
@@ -1438,8 +1688,8 @@ mod tests {
         assert_eq!(tentative_only, InputRecovery::default());
 
         let mut both = InputRecovery {
-            contact: Some((500, 600)),
-            tentative_contact: Some((120, 340)),
+            contacts: [Some((500, 600)), None],
+            tentative_contacts: [Some((120, 340)), None],
             held_key: vec![KEY_LEFT_SHIFT, KEY_LEFT_GUI, KEY_A],
             held_button: vec![(0x0C, 0x40), (0x0C, 0x30)],
         };
@@ -1991,8 +2241,8 @@ mod tests {
 
         // 1. Healthy channels: all 3 categories released in exact LIFO order.
         let mut rec = InputRecovery {
-            contact: Some((300, 400)),
-            tentative_contact: None,
+            contacts: [Some((300, 400)), None],
+            tentative_contacts: [None, None],
             held_key: vec![KEY_LEFT_SHIFT, KEY_LEFT_GUI, KEY_A],
             held_button: vec![(0x0C, 0x40), (0x0C, 0x30)],
         };
@@ -2018,8 +2268,8 @@ mod tests {
 
         // 2. Dead Indigo stream: first failed button skips remaining button + keys, but Touch still lifts finger.
         let mut rec = InputRecovery {
-            contact: None,
-            tentative_contact: Some((111, 222)),
+            contacts: [None, None],
+            tentative_contacts: [Some((111, 222)), None],
             held_key: vec![KEY_LEFT_SHIFT, KEY_A],
             held_button: vec![(0x0C, 0x40), (0x0C, 0x30)],
         };
@@ -2060,8 +2310,8 @@ mod tests {
             }
         }
         let mut rec = InputRecovery {
-            contact: Some((77, 88)),
-            tentative_contact: None,
+            contacts: [Some((77, 88)), None],
+            tentative_contacts: [None, None],
             held_key: vec![KEY_LEFT_SHIFT, KEY_LEFT_GUI, KEY_A],
             held_button: vec![(0x0C, 0x40), (0x0C, 0x30)],
         };
@@ -2286,11 +2536,11 @@ mod tests {
         assert!(send_touch_sample(&mut rec, true, 100, 200, &mut err_sender).await.is_err());
         assert_eq!(rec, InputRecovery::default());
 
-        // 2. Immediate error on first CONTACT restores any pre-existing tentative_contact rather than dropping it.
-        let mut rec = InputRecovery { tentative_contact: Some((55, 66)), ..InputRecovery::default() };
+        // 2. Immediate error on first CONTACT restores any pre-existing tentative_contacts rather than dropping it.
+        let mut rec = InputRecovery { tentative_contacts: [Some((55, 66)), None], ..InputRecovery::default() };
         assert!(send_touch_sample(&mut rec, true, 100, 200, &mut err_sender).await.is_err());
         assert_eq!(rec.confirmed_contact(), None);
-        assert_eq!(rec.tentative_contact, Some((55, 66)));
+        assert_eq!(rec.tentative_contacts[0], Some((55, 66)));
 
         // 3. Error on RELEASE keeps confirmed contact set across tap, long_press, and touch(false).
         let mut fail_release = FnTouch(|state, _, _| {
@@ -2302,7 +2552,7 @@ mod tests {
         let mut rec = InputRecovery::default();
         assert!(send_tap(&mut rec, 111, 222, Duration::from_millis(50), &mut fail_release).await.is_err());
         assert_eq!(rec.confirmed_contact(), Some((111, 222)));
-        assert_eq!(rec.tentative_contact, None);
+        assert_eq!(rec.tentative_contacts, [None, None]);
 
         let mut rec = InputRecovery::default();
         assert!(send_long_press(&mut rec, 333, 444, Duration::from_millis(250), &mut fail_release).await.is_err());
@@ -2652,5 +2902,133 @@ mod tests {
             ]
         );
         assert_eq!(w.touch_events(), [(TOUCHSCREEN_STATE_CONTACT, hx, hy), (TOUCHSCREEN_STATE_RELEASE, hx, hy)]);
+    }
+
+    /// Decodes every multitouch/touchscreen HID report on the XPC wire into its per-contact `(identity, touching, x, y)`
+    /// tuples so multi-finger pinch frames and two-finger releases can be verified byte-for-byte.
+    fn decode_multitouch_wire(bytes: &[u8]) -> Vec<Vec<(u8, bool, u16, u16)>> {
+        use idevice::core_device::hid::TOUCHSCREEN_REPORT_ID;
+        use idevice::xpc::XPCObject;
+        decode_h2_root_xpc_dicts(bytes)
+            .into_iter()
+            .filter_map(|d| {
+                let XPCObject::Dictionary(payload) = d.get("payload")? else { return None };
+                let XPCObject::Dictionary(send) = payload.get("send")? else { return None };
+                let XPCObject::Data(report) = send.get("_0")? else { return None };
+                if report.len() < 8 || report[0] != TOUCHSCREEN_REPORT_ID {
+                    return None;
+                }
+                let count = report[1] as usize;
+                let mut contacts = Vec::with_capacity(count);
+                for slot in 0..count {
+                    let off = 3 + slot * 5;
+                    if off + 5 > report.len() {
+                        break;
+                    }
+                    let state = report[off];
+                    let touching = (state & 0xC0) == 0xC0;
+                    let identity = state & 0x3F;
+                    let x = u16::from_le_bytes([report[off + 1], report[off + 2]]);
+                    let y = u16::from_le_bytes([report[off + 3], report[off + 4]]);
+                    contacts.push((identity, touching, x, y));
+                }
+                Some(contacts)
+            })
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hid_pinch_multitouch_wire_rotations_cancellation_and_finish_contacts() {
+        use std::sync::atomic::Ordering;
+
+        // 1. All 4 rotations: verify two-finger `build_multitouch_report` wire frames have 2-frame start hold,
+        //    rotated trajectory mapped via `map_point`, synchronized identities 0 & 1, and simultaneous release.
+        for rot in [Rotation::Portrait, Rotation::TopToRight, Rotation::UpsideDown, Rotation::TopToLeft] {
+            let mut w = WireSession::open().await;
+            w.session().rotation = rot;
+            let logical = rot.orient(SCREEN);
+            let center = (logical.width / 2.0, logical.height / 2.0);
+            let plan = ictl_types::PinchPlan::compute(center, logical, 2.0, 45.0, 200).unwrap();
+            w.session().pinch(&plan).await.unwrap();
+            assert!(w.session().contacts().is_empty(), "completed pinch leaves zero active contacts");
+            assert_eq!(w.session().contact(), None);
+
+            let frames = decode_multitouch_wire(&w.touch_bytes.lock().unwrap());
+            // 2 start hold frames + plan.steps trajectory frames + 1 final release frame.
+            assert_eq!(frames.len(), 2 + plan.steps + 1, "rotation={rot:?}");
+            let (s0, s1) = plan.start_pair();
+            let hs0 = map_point(s0, SCREEN, rot).unwrap();
+            let hs1 = map_point(s1, SCREEN, rot).unwrap();
+            assert_eq!(frames[0], vec![(0, true, hs0.0, hs0.1), (1, true, hs1.0, hs1.1)], "frame 0 hold ({rot:?})");
+            assert_eq!(frames[1], vec![(0, true, hs0.0, hs0.1), (1, true, hs1.0, hs1.1)], "frame 1 hold ({rot:?})");
+            let (e0, e1) = plan.end_pair();
+            let he0 = map_point(e0, SCREEN, rot).unwrap();
+            let he1 = map_point(e1, SCREEN, rot).unwrap();
+            assert_eq!(
+                frames[frames.len() - 2],
+                vec![(0, true, he0.0, he0.1), (1, true, he1.0, he1.1)],
+                "final contact ({rot:?})"
+            );
+            assert_eq!(
+                frames[frames.len() - 1],
+                vec![(0, false, he0.0, he0.1), (1, false, he1.0, he1.1)],
+                "final two-finger release ({rot:?})"
+            );
+            w.close().await;
+        }
+
+        // 2. Mid-pinch cancellation during start-hold stall (before frame 0 flushes):
+        //    confirmed `contacts()` MUST stay empty (no phantom finish_contacts), while `close()` emits two-finger
+        //    `touching: false` release for both tentative identities!
+        let mut w = WireSession::open().await;
+        let plan = ictl_types::PinchPlan::compute((215.0, 466.0), SCREEN, 2.0, 0.0, 300).unwrap();
+        let (s0, s1) = plan.start_pair();
+        let hs0 = to_hid(s0.0, s0.1, SCREEN);
+        let hs1 = to_hid(s1.0, s1.1, SCREEN);
+        w.touch_stall.store(true, Ordering::SeqCst);
+        assert!(tokio::time::timeout(Duration::from_millis(10), w.session().pinch(&plan)).await.is_err());
+        assert!(
+            w.session().contacts().is_empty(),
+            "unconfirmed first pinch frame must not leak into confirmed contacts"
+        );
+        w.touch_stall.store(false, Ordering::SeqCst);
+        w.close().await;
+        let frames = decode_multitouch_wire(&w.touch_bytes.lock().unwrap());
+        assert_eq!(
+            frames.last().unwrap(),
+            &vec![(0, false, hs0.0, hs0.1), (1, false, hs1.0, hs1.1)],
+            "close() must lift both tentative fingers"
+        );
+
+        // 3. Mid-pinch cancellation AFTER contacts are confirmed (during inter-frame sleep):
+        //    `contacts()` exposes BOTH confirmed identities (0 and 1) AND `close()` releases BOTH with touching:false.
+        let mut w = WireSession::open().await;
+        let plan = ictl_types::PinchPlan::compute((215.0, 466.0), SCREEN, 0.5, -30.0, 400).unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(80), w.session().pinch(&plan)).await.is_err());
+        let stuck = w.session().contacts();
+        assert_eq!(stuck.len(), 2, "both fingers must be tracked as confirmed contacts: {stuck:?}");
+        assert_eq!(stuck[0].0, 0);
+        assert_eq!(stuck[1].0, 1);
+        w.close().await;
+        let frames = decode_multitouch_wire(&w.touch_bytes.lock().unwrap());
+        assert_eq!(
+            frames.last().unwrap(),
+            &vec![(0, false, stuck[0].1, stuck[0].2), (1, false, stuck[1].1, stuck[1].2)],
+            "close() must emit two-finger release at the exact last confirmed positions"
+        );
+
+        // 4. `finish_contacts` on a fresh session re-touches and lifts BOTH identities from `stuck`.
+        let mut w2 = WireSession::open().await;
+        w2.session().finish_contacts(&stuck).await.unwrap();
+        assert!(w2.session().contacts().is_empty());
+        let finish_frames = decode_multitouch_wire(&w2.touch_bytes.lock().unwrap());
+        assert_eq!(
+            finish_frames,
+            vec![
+                vec![(0, true, stuck[0].1, stuck[0].2), (1, true, stuck[1].1, stuck[1].2)],
+                vec![(0, false, stuck[0].1, stuck[0].2), (1, false, stuck[1].1, stuck[1].2)],
+            ]
+        );
+        w2.close().await;
     }
 }

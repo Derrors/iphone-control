@@ -1392,3 +1392,50 @@ async fn screenshot_png_preserves_protocol_error_and_unanswered_contracts() {
         assert_eq!(t.sent().len(), 4);
     }
 }
+
+#[test]
+fn pinch_body_builds_tick_aligned_two_finger_w3c_actions() {
+    let body = pinch_body((200.0, 400.0), 30.0, 80.0, 90.0, 350);
+    let fingers = body["actions"].as_array().expect("actions array");
+    assert_eq!(fingers.len(), 2);
+    assert_eq!(fingers[0]["id"], "finger1");
+    assert_eq!(fingers[1]["id"], "finger2");
+    assert_eq!(fingers[0]["parameters"]["pointerType"], "touch");
+    assert_eq!(fingers[1]["parameters"]["pointerType"], "touch");
+
+    let a1 = fingers[0]["actions"].as_array().unwrap();
+    let a2 = fingers[1]["actions"].as_array().unwrap();
+    // 17 move segments + move(0) + down + pause(50) + up = 21 actions each
+    assert_eq!(a1.len(), 21);
+    assert_eq!(a2.len(), 21);
+
+    // Every tick has matching type and duration across finger1 and finger2.
+    let mut total_move_ms = 0u64;
+    for (i, (s1, s2)) in a1.iter().zip(a2.iter()).enumerate() {
+        assert_eq!(s1["type"], s2["type"], "tick {i} type mismatch");
+        assert_eq!(s1.get("duration"), s2.get("duration"), "tick {i} duration mismatch");
+        if i >= 3 && s1["type"] == "pointerMove" {
+            total_move_ms += s1["duration"].as_u64().unwrap();
+        }
+    }
+    assert_eq!(total_move_ms, 350, "segment durations must sum exactly to gesture duration_ms");
+    assert_eq!(a1[0]["type"], "pointerMove");
+    assert_eq!(a1[0]["duration"], 0);
+    assert_eq!(a1[1]["type"], "pointerDown");
+    assert_eq!(a1[2]["type"], "pause");
+    assert_eq!(a1[2]["duration"], 50);
+    assert_eq!(a1.last().unwrap()["type"], "pointerUp");
+
+    // Start horizontally symmetric (r0=30 around 200,400), end rotated 90° clockwise (r1=80: top & bottom).
+    assert!((a1[0]["x"].as_f64().unwrap() - 170.0).abs() < 1e-6);
+    assert!((a1[0]["y"].as_f64().unwrap() - 400.0).abs() < 1e-6);
+    assert!((a2[0]["x"].as_f64().unwrap() - 230.0).abs() < 1e-6);
+    assert!((a2[0]["y"].as_f64().unwrap() - 400.0).abs() < 1e-6);
+
+    let last_move1 = &a1[a1.len() - 2];
+    let last_move2 = &a2[a2.len() - 2];
+    assert!((last_move1["x"].as_f64().unwrap() - 200.0).abs() < 1e-6);
+    assert!((last_move1["y"].as_f64().unwrap() - 320.0).abs() < 1e-6);
+    assert!((last_move2["x"].as_f64().unwrap() - 200.0).abs() < 1e-6);
+    assert!((last_move2["y"].as_f64().unwrap() - 480.0).abs() < 1e-6);
+}

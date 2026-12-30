@@ -863,8 +863,14 @@ impl McpServer {
         // A task's token binds it to a phone, which can still change attachments mid-call.
         let takes_then = ARG_NAMES.get(request.name.as_ref()).is_some_and(|args| args.iter().any(|a| a == "then"));
         let pin_endpoint = takes_then || matches!(req, Request::ScrollCollect(_));
-        let pin_device =
-            matches!(req, Request::InstallApp { .. } | Request::UninstallApp { .. } | Request::WebEval { .. });
+        let pin_device = matches!(
+            req,
+            Request::InstallApp { .. }
+                | Request::UninstallApp { .. }
+                | Request::WebEval { .. }
+                | Request::AfcPull { .. }
+                | Request::AfcPush { .. }
+        );
         let target = if pin_endpoint || pin_device {
             match self.controlled_target().await {
                 Ok(mut id) => {
@@ -3307,6 +3313,7 @@ fn batch_step_delivery(req: &Request, resp: &Response) -> Delivery {
             | Request::TapElement { .. }
             | Request::TypeText { .. }
             | Request::Swipe { .. }
+            | Request::Pinch { .. }
             | Request::LongPress { .. }
             | Request::PressButton { .. }
             | Request::LaunchApp { .. }

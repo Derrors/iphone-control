@@ -210,7 +210,7 @@ pub(super) fn action(name: &str, b: &Value) -> Option<Request> {
                     Some(v) => usize::try_from(v.as_u64()?).ok()?,
                     None => 0,
                 };
-                Request::TapElement { text, index, max_age_ms: 0, scroll: None, selector }
+                Request::TapElement { text, index, max_age_ms: 0, scroll: None, selector, method: Default::default() }
             } else {
                 let timeout = if b.get("timeout").is_some() { num("timeout")? } else { 5.0 };
                 let timeout_ms = (timeout.clamp(0.5, 30.0) * 1000.0) as u64;

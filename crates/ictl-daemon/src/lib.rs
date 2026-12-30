@@ -8,6 +8,7 @@
 
 mod admission;
 mod adopt;
+pub(crate) mod afc;
 mod bg;
 mod claim;
 pub mod config;

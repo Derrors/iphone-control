@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{ON_ENDPOINT, Request, SCREEN_GUARDED};
+use crate::{ON_ENDPOINT, Request, SCREEN_GUARDED, TAP_METHOD_GUARDED};
 
 // An older daemon understands TapElement but would silently discard new selector fields.
 // An unknown operation is refused even if the daemon is replaced between batch steps.
@@ -127,14 +127,37 @@ enum WireGuardedRef<'a> {
         screen_gen: u64,
         request: &'a Request,
     },
+    TapMethod {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        endpoint: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        screen_gen: Option<u64>,
+        request: &'a Request,
+    },
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum WireGuardedOwned {
-    OnEndpoint { endpoint: String, request: Request },
-    Scoped { endpoint: Option<String>, request: Request },
-    ScreenGuarded { endpoint: Option<String>, screen_gen: u64, request: Request },
+    OnEndpoint {
+        endpoint: String,
+        request: Request,
+    },
+    Scoped {
+        endpoint: Option<String>,
+        request: Request,
+    },
+    ScreenGuarded {
+        endpoint: Option<String>,
+        screen_gen: u64,
+        request: Request,
+    },
+    TapMethod {
+        endpoint: Option<String>,
+        #[serde(default)]
+        screen_gen: Option<u64>,
+        request: Request,
+    },
 }
 
 #[derive(Serialize)]
@@ -184,6 +207,13 @@ impl RequestEnvelope {
         endpoint: Option<&str>,
         meta: &RequestMeta,
     ) -> serde_json::Result<serde_json::Value> {
+        if request.uses_explicit_tap_method() {
+            let screen_gen = meta.expect_screen_gen;
+            let mut stripped = meta.clone();
+            stripped.expect_screen_gen = None;
+            let body = WireBodyRef::Guarded(WireGuardedRef::TapMethod { endpoint, screen_gen, request });
+            return serde_json::to_value(RawWireRef { body, meta: &stripped });
+        }
         if let Some(screen_gen) = meta.expect_screen_gen {
             let mut stripped = meta.clone();
             stripped.expect_screen_gen = None;
@@ -253,7 +283,7 @@ impl<'de> Deserialize<'de> for RequestEnvelope {
         }
         let is_guarded = matches!(
             raw.body.get("op").and_then(serde_json::Value::as_str),
-            Some(ON_ENDPOINT | SCOPED | SCREEN_GUARDED)
+            Some(ON_ENDPOINT | SCOPED | SCREEN_GUARDED | TAP_METHOD_GUARDED)
         );
         let value = serde_json::Value::Object(raw.body);
         if is_guarded {
@@ -273,6 +303,23 @@ impl<'de> Deserialize<'de> for RequestEnvelope {
                         return Err(serde::de::Error::custom("conflicting expect_screen_gen and screen_gen"));
                     }
                     raw.meta.expect_screen_gen = Some(screen_gen);
+                    (request, endpoint)
+                }
+                WireGuardedOwned::TapMethod { endpoint, screen_gen, request } => {
+                    if !request.uses_explicit_tap_method() {
+                        return Err(serde::de::Error::custom(
+                            "tap_method request requires explicit non-auto method on tap_element",
+                        ));
+                    }
+                    if screen_gen == Some(0) {
+                        return Err(serde::de::Error::custom("tap_method request requires screen_gen >= 1"));
+                    }
+                    if let Some(sg) = screen_gen {
+                        if raw.meta.expect_screen_gen.is_some_and(|top| top != sg) {
+                            return Err(serde::de::Error::custom("conflicting expect_screen_gen and screen_gen"));
+                        }
+                        raw.meta.expect_screen_gen = Some(sg);
+                    }
                     (request, endpoint)
                 }
             };

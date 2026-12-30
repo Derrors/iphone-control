@@ -41,11 +41,12 @@ pub const BATCH_MAX_VAR_CHARS: usize = 1024;
 /// reuse_elements 时按名字点击或只读查询复用多旧的元素树（毫秒）
 pub const BATCH_REUSE_MS: u64 = 10_000;
 /// 批量里能用的工具：改变界面的操作、等待、结构化流控与字段提取；看界面用 then
-pub const BATCH_TOOLS: [&str; 14] = [
+pub const BATCH_TOOLS: [&str; 15] = [
     "iphone_tap",
     "iphone_tap_element",
     "iphone_long_press",
     "iphone_swipe",
+    "iphone_pinch",
     "iphone_type_text",
     "iphone_press_button",
     "iphone_launch_app",
@@ -120,13 +121,15 @@ pub(crate) fn acting(title: &str, destructive: bool, idempotent: bool) -> ToolAn
 }
 
 /// Names of the developer tools, listed only with [`dev_tools_enabled`]
-pub const DEV_TOOLS: [&str; 6] = [
+pub const DEV_TOOLS: [&str; 8] = [
     "iphone_app_logs",
     "iphone_crash_reports",
     "iphone_install_app",
     "iphone_uninstall_app",
     "iphone_web_targets",
     "iphone_web_eval",
+    "iphone_pull",
+    "iphone_push",
 ];
 
 /// `IPHONE_CONTROL_DEV_TOOLS=1` (or true/yes/on) adds the developer tools; off by default, so agents that don't
@@ -136,7 +139,7 @@ pub fn dev_tools_enabled() -> bool {
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
-/// The tools this server lists: the 19 standard ones, plus the developer tools when switched on
+/// The tools this server lists: the 20 standard ones, plus the developer tools when switched on
 pub fn tools() -> Vec<Tool> {
     tools_with(dev_tools_enabled())
 }
@@ -267,10 +270,44 @@ pub(crate) fn dev_tools() -> Vec<Tool> {
             ),
             acting(ictl_l10n::tr!("执行 JavaScript", "Run JavaScript"), true, false),
         ),
+        t(
+            "iphone_pull",
+            ictl_l10n::tr!(
+                "经 AFC 从手机 Media 目录（/var/mobile/Media）拉取单个普通文件到本机沙箱目录 <data_dir>/files/ 内。\n\n\
+何时用：把手机上的测试产物、导出文件或照片拉回本机。单文件上限 256 MiB，流式传输并校验 SHA-256，支持 USB 与 Wi-Fi。\n\n\
+安全约束：宿主落盘路径无条件限定在 <data_dir>/files/ 沙箱内（禁止绝对路径、.. 与符号链接逃逸）；AI 任务内拉取 /DCIM 或 /PhotoData 相册文件一律需要人工确认。",
+                "Pull a single regular file from the device's Media directory (/var/mobile/Media) over AFC into the host sandbox <data_dir>/files/.\n\nWhen to use: fetch exported test files, logs, or media from the phone. Streams in 256 KiB chunks up to 256 MiB with SHA-256 verification over USB or Wi-Fi.\n\nSecurity: host destination is unconditionally jailed inside <data_dir>/files/ (rejecting absolute paths, .., and symlinks); inside an AI task, pulling from /DCIM or /PhotoData always requires human confirmation."
+            ),
+            schema(
+                json!({
+                    "remote_path": {"type": "string", "description": ictl_l10n::tr!("设备 /var/mobile/Media 下的 POSIX 文件路径（如 /Downloads/test.json 或 /DCIM/100APPLE/IMG_0001.JPG）", "POSIX file path under /var/mobile/Media on the device (e.g. /Downloads/test.json or /DCIM/100APPLE/IMG_0001.JPG)")},
+                    "local_path": {"type": "string", "description": ictl_l10n::tr!("可选：<data_dir>/files/ 内的相对保存路径；省略时保存到 pull/<远端文件名>", "Optional: relative destination inside <data_dir>/files/; defaults to pull/<remote_basename>")}
+                }),
+                &["remote_path"],
+            ),
+            looking(ictl_l10n::tr!("拉取设备文件", "Pull file from device")),
+        ),
+        t(
+            "iphone_push",
+            ictl_l10n::tr!(
+                "经 AFC 将本机沙箱目录 <data_dir>/files/ 内的单个普通文件推送到手机白名单 Media 目录。\n\n\
+何时用：把测试数据、配置或媒体文件传到手机供 App 使用。单文件上限 256 MiB，流式传输并校验 SHA-256，支持 USB 与 Wi-Fi。\n\n\
+安全约束：仅允许读取 <data_dir>/files/ 内的普通文件（拒绝绝对路径、.. 与符号链接）；远端仅允许写入白名单目录（/Downloads/、/PublicStaging/、/DCIM/、/Books/、/Documents/、/Recordings/）；AI 任务内一律需要人工确认。",
+                "Push a single regular file from the host sandbox <data_dir>/files/ to an allowlisted Media directory on the device over AFC.\n\nWhen to use: send test fixtures, documents, or media to the phone. Streams in 256 KiB chunks up to 256 MiB with SHA-256 verification over USB or Wi-Fi.\n\nSecurity: only reads regular files inside <data_dir>/files/ (rejecting absolute paths, .., and symlinks); remote destination must be inside an allowlisted directory (/Downloads/, /PublicStaging/, /DCIM/, /Books/, /Documents/, /Recordings/); always requires human confirmation inside an AI task."
+            ),
+            schema(
+                json!({
+                    "local_path": {"type": "string", "description": ictl_l10n::tr!("<data_dir>/files/ 内的相对源文件路径（如 fixtures/sample.json）", "Relative source file path inside <data_dir>/files/ (e.g. fixtures/sample.json)")},
+                    "remote_path": {"type": "string", "description": ictl_l10n::tr!("设备白名单目录下的目标文件路径（如 /Downloads/sample.json）", "Target file path under an allowlisted device directory (e.g. /Downloads/sample.json)")}
+                }),
+                &["local_path", "remote_path"],
+            ),
+            acting(ictl_l10n::tr!("推送文件到设备", "Push file to device"), true, false),
+        ),
     ]
 }
 
-/// 19 个工具的定义（toolkit 的 13 个 + iphone_wait_for、iphone_wait_auth、iphone_batch、iphone_list_devices、iphone_select_device、iphone_scroll_collect）。
+/// 20 个工具的定义（toolkit 的 13 个 + iphone_pinch、iphone_wait_for、iphone_wait_auth、iphone_batch、iphone_list_devices、iphone_select_device、iphone_scroll_collect）。
 /// 描述可以改写，但工具名、参数、默认返回不改（docs/decisions.md D10）
 pub(crate) fn standard_tools() -> Vec<Tool> {
     let t = |name: &'static str, desc: String, s: Map<String, Value>, a: ToolAnnotations| {
@@ -394,7 +431,9 @@ WDA 不可用时改用 CoreDevice HID(iOS 27 起;结果里注明「经 HID」)�
                     "scroll": {"type": "string", "enum": ["down", "up"],
                         "description": ictl_l10n::tr!("当前屏幕上没有时边滑边找:down 往下找(看下面的内容),up 往上找。每次慢滑约三分之一屏、不带惯性,找到文字完全相同的就点(当前屏只有包含它的不算,接着滑;滑完都没有完全相同的才点包含它的),滑到底(界面不再变)或滑满 max_scrolls 次还没有就停下说明。用于长列表、设置页里不在当前屏的项;不给就只在当前屏幕上找", "If it isn't on the current screen, scroll and look again: down looks further down (the content below), up further up. Each scroll is a slow third of the screen without momentum; it taps as soon as the exact text is found (a row that only contains it doesn't stop the search; if no exact match turns up, one that contains it is tapped), and stops and says so at the end of the list (the screen no longer changes) or after max_scrolls. For items of long lists and settings pages that are off screen; without it only the current screen is searched")},
                     "max_scrolls": {"type": "integer", "default": 8, "minimum": 1, "maximum": ictl_protocol::MAX_SEARCH_SCROLLS,
-                        "description": ictl_l10n::tr!("带 scroll 时最多滑几次,默认 8", "with scroll: at most this many scrolls, default 8")}
+                        "description": ictl_l10n::tr!("带 scroll 时最多滑几次,默认 8", "with scroll: at most this many scrolls, default 8")},
+                    "method": {"type": "string", "enum": ["auto", "hid", "ax"], "default": "auto",
+                        "description": ictl_l10n::tr!("触发方式:auto=默认坐标点击(双栈透明工作),hid=显式坐标点击,ax=iOS 27+ 原生无障碍 Press 动作(不走模拟触屏;WDA 设备传 ax 会预检拒绝)", "Trigger method: auto = default coordinate tap (works on both Native and WDA), hid = explicit coordinate tap, ax = iOS 27+ Native accessibility perform-press action (rejected at preflight on WDA devices)")}
                 })),
                 &["text"],
             ),
@@ -444,6 +483,30 @@ WDA 不可用时改用 CoreDevice HID(iOS 27 起;结果里注明「经 HID」)�
                 &["from_x", "from_y", "to_x", "to_y"],
             ),
             acting(ictl_l10n::tr!("滑动", "Swipe"), false, false),
+        ),
+        t(
+            "iphone_pinch",
+            action_desc(
+                ictl_l10n::tr!("以屏幕坐标 (x, y) 为中心执行双指缩放与/或顺时针旋转手势（坐标单位是点）。\n\n\
+何时用：地图、相册、网页或画布里的双指放大/缩小/旋转。scale > 1 放大（两指外扩），scale < 1 缩小（两指收拢），rotation_deg 为顺时针旋转角度（正数顺时针、负数逆时针，可与 scale 组合使用）。\n\n\
+行为：自动按屏幕边界计算安全旋转半径，中心过贴边或既不缩放也不旋转时预检拒绝（不发送触摸）。iOS 27+ 走 CoreDevice 多点触控 HID，iOS 17–26 走 WDA W3C 双指手势。", "Perform a two-finger pinch zoom and/or clockwise rotation centered at (x, y) in screen points.\n\nWhen to use: zooming or rotating maps, photos, web pages, or canvases. scale > 1 zooms in (spreads fingers apart), scale < 1 zooms out (pinches inward), and rotation_deg rotates clockwise (positive clockwise, negative counter-clockwise; combinable with scale).\n\nBehavior: computes an adaptive safe radius within screen margins; rejects centers too close to the screen edge or no-op parameters at preflight without sending touch input. Uses CoreDevice multi-touch HID on iOS 27+ and WDA W3C two-finger actions on iOS 17-26."),
+                ictl_l10n::tr!("已双指操作 (215,466) 缩放 2x", "Pinched (215,466) scale 2x"),
+                true,
+            ),
+            schema(
+                with_then(json!({
+                    "x": num(ictl_l10n::tr!("双指中心 x（点）", "pinch center x (points)")),
+                    "y": num(ictl_l10n::tr!("双指中心 y（点）", "pinch center y (points)")),
+                    "scale": {"type": "number", "default": 1.0, "minimum": ictl_protocol::PINCH_MIN_SCALE, "maximum": ictl_protocol::PINCH_MAX_SCALE,
+                        "description": ictl_l10n::tr!("缩放倍率（0.1 到 10.0，默认 1.0）：>1 放大，<1 缩小", "zoom scale (0.1 to 10.0, default 1.0): >1 zooms in, <1 zooms out")},
+                    "rotation_deg": {"type": "number", "default": 0.0, "minimum": -ictl_protocol::PINCH_MAX_ROTATION_DEG, "maximum": ictl_protocol::PINCH_MAX_ROTATION_DEG,
+                        "description": ictl_l10n::tr!("顺时针旋转角度（-360 到 360，默认 0）", "clockwise rotation in degrees (-360 to 360, default 0)")},
+                    "seconds": {"type": "number", "default": 0.35, "minimum": 0.1, "maximum": 10.0,
+                        "description": ictl_l10n::tr!("手势时长（秒，0.1 到 10，默认 0.35）", "gesture duration (seconds, 0.1 to 10, default 0.35)")}
+                })),
+                &["x", "y"],
+            ),
+            acting(ictl_l10n::tr!("双指缩放/旋转", "Pinch / rotate"), false, false),
         ),
         t(
             "iphone_type_text",
@@ -606,7 +669,7 @@ auto 表示取消选定、改回自动选(正在控制的那台断开才换)。\
             action_desc(
                 ictl_l10n::tr!("按顺序执行结构化批量步骤,一次调用完成(展开后总节点数最多 20 步,when 最大嵌套 3 层,无循环),某一步出错就停下,说明停在第几步、后面几步没执行。\n\n\
 steps 每项是 {\"tool\": 工具名, 其余是该工具的参数},可用:iphone_tap、iphone_tap_element、iphone_long_press、\
-iphone_swipe、iphone_type_text、iphone_press_button、iphone_launch_app、iphone_terminate_app、iphone_open_url、\
+iphone_swipe、iphone_pinch、iphone_type_text、iphone_press_button、iphone_launch_app、iphone_terminate_app、iphone_open_url、\
 iphone_wait_for,以及四种批量专用步骤:\n\
 - wait:{\"tool\": \"wait\", \"seconds\": 秒数}(0 到 5)\n\
 - assert:按选择器(text/kind/id/match/within/within_kind/index)断言 state(\"present\" 默认 | \"absent\"),可选 timeout(0 到 10 秒,默认 0 即时查树;>0 走等待);不成立立刻中止(assertion_failed)\n\
@@ -614,7 +677,7 @@ iphone_wait_for,以及四种批量专用步骤:\n\
 - read_field:按选择器提取字段 field(\"value_or_label\" 默认 | \"value\" | \"label\" | \"id\" | \"kind\" | \"x\" | \"y\" | \"width\" | \"height\" | \"center_x\" | \"center_y\")写入变量 into(最多 16 个变量,单值 ≤ 1024 字符;命中 SecureTextField 读取 value/value_or_label 硬拒防泄密;required=false 未命中时取 default),提取结果返回在 structuredContent.batch.vars,后续步骤参数可用 {{var}} 引用(数值参数仅允许精确单占位符 \"{{cx}}\")\n\n\
 iphone_tap_element 没点到也会停下。执行前先静态校验全部步骤、配额与 {{var}} 声明,有错一步都不执行。\n\n\
 何时用:多步连续操作、顺手处理偶发弹窗(when)、提取文本/坐标立即填入下一步(read_field + {{var}})或途中状态校验(assert),大幅减少往返。\
-then 在全部做完(或停下)后返回一次界面。", "Run a structured batch of steps in order in one call (up to 20 expanded nodes total, max nesting depth 3 for when, no loops); stops at the first error and reports which step stopped and how many were skipped.\n\nEach item of steps is {\"tool\": tool name, plus that tool's parameters}; allowed: iphone_tap, iphone_tap_element, iphone_long_press, iphone_swipe, iphone_type_text, iphone_press_button, iphone_launch_app, iphone_terminate_app, iphone_open_url, iphone_wait_for, plus four batch-only primitives:\n- wait: {\"tool\": \"wait\", \"seconds\": n} (0 to 5)\n- assert: selector (text/kind/id/match/within/within_kind/index) + state (\"present\" default | \"absent\") + optional timeout (0 to 10 s, default 0 instant lookup; >0 waits); stops immediately on failure (assertion_failed)\n- when: instant selector check with state (\"present\" default | \"absent\"), running then_steps (required, non-empty) or optional else_steps (non-empty); unchosen branch nodes count in skipped_steps\n- read_field: extract field (\"value_or_label\" default | \"value\" | \"label\" | \"id\" | \"kind\" | \"x\" | \"y\" | \"width\" | \"height\" | \"center_x\" | \"center_y\") into variable `into` (up to 16 vars, <= 1024 chars each; reading value/value_or_label from SecureTextField is hard-refused; required=false falls back to default). Bound variables return in structuredContent.batch.vars and can be interpolated in later steps via {{var}} (numeric fields allow only an exact single placeholder \"{{cx}}\").\n\nAn iphone_tap_element that taps nothing also stops it. All steps, quotas, and {{var}} declarations are statically validated first; if anything is invalid, no step runs.\n\nWhen to use: multi-step flows, dismissing occasional banners/dialogs (when), extracting text/coordinates for a later step (read_field + {{var}}), or asserting state mid-flow (assert). then returns the screen once after the last step (or where it stopped)."),
+then 在全部做完(或停下)后返回一次界面。", "Run a structured batch of steps in order in one call (up to 20 expanded nodes total, max nesting depth 3 for when, no loops); stops at the first error and reports which step stopped and how many were skipped.\n\nEach item of steps is {\"tool\": tool name, plus that tool's parameters}; allowed: iphone_tap, iphone_tap_element, iphone_long_press, iphone_swipe, iphone_pinch, iphone_type_text, iphone_press_button, iphone_launch_app, iphone_terminate_app, iphone_open_url, iphone_wait_for, plus four batch-only primitives:\n- wait: {\"tool\": \"wait\", \"seconds\": n} (0 to 5)\n- assert: selector (text/kind/id/match/within/within_kind/index) + state (\"present\" default | \"absent\") + optional timeout (0 to 10 s, default 0 instant lookup; >0 waits); stops immediately on failure (assertion_failed)\n- when: instant selector check with state (\"present\" default | \"absent\"), running then_steps (required, non-empty) or optional else_steps (non-empty); unchosen branch nodes count in skipped_steps\n- read_field: extract field (\"value_or_label\" default | \"value\" | \"label\" | \"id\" | \"kind\" | \"x\" | \"y\" | \"width\" | \"height\" | \"center_x\" | \"center_y\") into variable `into` (up to 16 vars, <= 1024 chars each; reading value/value_or_label from SecureTextField is hard-refused; required=false falls back to default). Bound variables return in structuredContent.batch.vars and can be interpolated in later steps via {{var}} (numeric fields allow only an exact single placeholder \"{{cx}}\").\n\nAn iphone_tap_element that taps nothing also stops it. All steps, quotas, and {{var}} declarations are statically validated first; if anything is invalid, no step runs.\n\nWhen to use: multi-step flows, dismissing occasional banners/dialogs (when), extracting text/coordinates for a later step (read_field + {{var}}), or asserting state mid-flow (assert). then returns the screen once after the last step (or where it stopped)."),
                 ictl_l10n::tr!("1. iphone_launch_app → 已启动 com.apple.Preferences(每步一行)", "1. iphone_launch_app → Launched com.apple.Preferences (one line per step)"),
                 true,
             ),

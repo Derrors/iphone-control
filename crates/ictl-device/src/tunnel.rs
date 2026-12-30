@@ -398,6 +398,20 @@ impl Tunnel {
         self.hid.as_ref().and_then(HidSession::contact)
     }
 
+    /// All confirmed active finger contacts `(identity, x, y)` on the open HID session (supports multi-touch recovery).
+    pub fn hid_contacts(&self) -> Vec<(u8, u16, u16)> {
+        self.hid.as_ref().map_or_else(Vec::new, HidSession::contacts)
+    }
+
+    /// Returns a cloneable RSD handle for `com.apple.afc.shim.remote` if advertised by this tunnel, allowing off-lock
+    /// AFC transfers without holding the daemon's main `Inner` mutex.
+    pub fn afc_rsd_target(&self) -> Option<crate::afc::AfcRsdTarget> {
+        use idevice::RsdService as _;
+        let name = idevice::afc::AfcClient::rsd_service_name();
+        let port = self.handshake.services.get(name.as_ref())?.port;
+        Some(crate::afc::AfcRsdTarget { adapter: self.adapter.clone(), port })
+    }
+
     /// The HID session if it is already open (no request to the phone)
     pub fn open_hid(&mut self) -> Option<&mut HidSession> {
         self.hid.as_mut()

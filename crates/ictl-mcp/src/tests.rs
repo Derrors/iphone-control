@@ -328,6 +328,7 @@ fn tap_element_scroll_search_is_optional_and_checked() {
             max_age_ms: 0,
             scroll: None,
             selector: protocol::ElementSelector::default(),
+            method: protocol::TapMethod::Auto,
         }
     );
     let down = req(json!({"text": "隐私", "scroll": "down"})).unwrap();
@@ -340,6 +341,7 @@ fn tap_element_scroll_search_is_optional_and_checked() {
             max_age_ms: 0,
             scroll: s(true, 8),
             selector: protocol::ElementSelector::default(),
+            method: protocol::TapMethod::Auto,
         }
     );
     let up = req(json!({"text": "隐私", "scroll": "up", "max_scrolls": 3})).unwrap();
@@ -351,6 +353,7 @@ fn tap_element_scroll_search_is_optional_and_checked() {
             max_age_ms: 0,
             scroll: s(false, 3),
             selector: protocol::ElementSelector::default(),
+            method: protocol::TapMethod::Auto,
         }
     );
     let filtered = req(json!({
@@ -376,6 +379,7 @@ fn tap_element_scroll_search_is_optional_and_checked() {
                 within: Some("Alice".into()),
                 within_kind: Some("Cell".into()),
             },
+            method: protocol::TapMethod::Auto,
         }
     );
     assert!(
@@ -541,16 +545,17 @@ fn alert_check_after_actions_but_not_buttons_or_reads() {
 #[test]
 fn toolkit_tools_plus_wait_for_batch_and_devices() {
     let names: Vec<_> = tools().iter().map(|t| t.name.to_string()).collect();
-    assert_eq!(names.len(), 19);
+    assert_eq!(names.len(), 20);
     // the developer tools only with IPHONE_CONTROL_DEV_TOOLS
-    let dev: Vec<_> = tools_with(true).iter().skip(19).map(|t| t.name.to_string()).collect();
+    let dev: Vec<_> = tools_with(true).iter().skip(20).map(|t| t.name.to_string()).collect();
     assert_eq!(dev, DEV_TOOLS);
-    assert_eq!(tools_with(false).len(), 19);
+    assert_eq!(tools_with(false).len(), 20);
     for n in [
         "iphone_status",
         "iphone_screenshot",
         "iphone_scroll_collect",
         "iphone_tap_element",
+        "iphone_pinch",
         "iphone_open_url",
         "iphone_wait_auth",
         "iphone_list_devices",
@@ -766,6 +771,7 @@ fn reuse_elements_only_affects_tap_element_steps() {
                 max_age_ms: BATCH_REUSE_MS,
                 scroll: None,
                 selector: protocol::ElementSelector::default(),
+                method: protocol::TapMethod::Auto,
             }
         }
     );
@@ -861,6 +867,7 @@ fn wrong_typed_parameters_are_errors_not_defaults() {
             max_age_ms: 0,
             scroll: None,
             selector: protocol::ElementSelector::default(),
+            method: protocol::TapMethod::Auto,
         }
     );
     assert_eq!(
@@ -1487,6 +1494,8 @@ fn requires_session_device_matches_every_pinned_tool() {
                     | "iphone_scroll_collect"
                     | "iphone_install_app"
                     | "iphone_uninstall_app"
+                    | "iphone_pull"
+                    | "iphone_push"
                     | "iphone_web_eval"
             );
         assert_eq!(requires_session_device(name), expected_pinned, "requires_session_device mismatch for tool {name}");
@@ -3825,4 +3834,191 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
     );
     assert!(matches!(seen_wait_sg[2].request, Request::Settle { .. }));
     assert!(matches!(seen_wait_sg[3].request, Request::ListElements { .. }));
+}
+
+#[tokio::test]
+async fn pr2_pinch_ax_method_and_afc_tools_schemas_batch_and_wire_envelopes() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    // 1. Standard tools = 20 (including iphone_pinch); DEV_TOOLS = 8 (+iphone_pull, +iphone_push); total = 28.
+    let std_tools = tools_with(false);
+    let all_tools = tools_with(true);
+    assert_eq!(std_tools.len(), 20);
+    assert_eq!(all_tools.len(), 28);
+    assert!(std_tools.iter().any(|t| t.name == "iphone_pinch"));
+    assert!(!std_tools.iter().any(|t| t.name == "iphone_pull" || t.name == "iphone_push"));
+    assert!(all_tools.iter().any(|t| t.name == "iphone_pull"));
+    assert!(all_tools.iter().any(|t| t.name == "iphone_push"));
+
+    // 2. Device binding, input reporting, and alert-check classifications.
+    for name in ["iphone_pinch", "iphone_pull", "iphone_push"] {
+        assert!(binding::requires_session_device(name), "{name} must require session device pinning");
+    }
+    assert!(reports_input("iphone_pinch"));
+    assert!(wants_alert_check(&Request::Pinch { x: 200.0, y: 400.0, scale: 2.0, rotation_deg: 0.0, duration_ms: 350 }));
+    assert!(!wants_alert_check(&Request::AfcPull { remote_path: "/Downloads/a.bin".into(), local_rel_path: None }));
+    assert!(!wants_alert_check(&Request::AfcPush {
+        local_rel_path: "a.bin".into(),
+        remote_path: "/Downloads/a.bin".into()
+    }));
+
+    // 3. `iphone_pinch` arg parsing, no-op rejection, `iphone_batch` interpolation, and `one_gesture` exclusion.
+    assert_eq!(
+        to_request(
+            "iphone_pinch",
+            &args(json!({"x": 215, "y": 466, "scale": 2.0, "rotation_deg": 45, "seconds": 0.5}))
+        )
+        .unwrap(),
+        Request::Pinch { x: 215.0, y: 466.0, scale: 2.0, rotation_deg: 45.0, duration_ms: 500 }
+    );
+    assert!(to_request("iphone_pinch", &args(json!({"x": 215, "y": 466}))).is_err(), "no-op pinch must fail");
+    assert!(
+        batch_steps(&args(json!({
+            "steps": [
+                {"tool": "read_field", "text": "Map", "field": "center_x", "into": "cx"},
+                {"tool": "read_field", "text": "Map", "field": "center_y", "into": "cy"},
+                {"tool": "iphone_pinch", "x": "{{cx}}", "y": "{{cy}}", "scale": 2.0}
+            ]
+        })))
+        .is_ok(),
+        "templated iphone_pinch must validate cleanly in iphone_batch"
+    );
+    assert!(
+        batch_steps(&args(json!({
+            "one_gesture": true,
+            "steps": [{"tool": "iphone_pinch", "x": 200, "y": 400, "scale": 2.0}]
+        })))
+        .is_err(),
+        "iphone_pinch must be rejected with one_gesture=true"
+    );
+    assert!(
+        batch_steps(&args(json!({
+            "steps": [{"tool": "iphone_pull", "remote_path": "/Downloads/a.bin"}]
+        })))
+        .is_err(),
+        "iphone_pull must not be allowed inside iphone_batch"
+    );
+
+    // 4. `iphone_tap_element(method)`: parsing, `StaticOnly` in batch, `reuse_elements` preservation, and
+    //    fail-closed `"op": "tap_method"` wire envelope over IPC.
+    assert!(to_request("iphone_tap_element", &args(json!({"text": "Alarm", "method": "bogus"}))).is_err());
+    assert!(
+        batch_steps(&args(json!({
+            "steps": [
+                {"tool": "read_field", "text": "X", "into": "m"},
+                {"tool": "iphone_tap_element", "text": "Alarm", "method": "{{m}}"}
+            ]
+        })))
+        .is_err(),
+        "method must be StaticOnly in iphone_batch"
+    );
+    let reused = batch_steps(&args(json!({
+        "reuse_elements": true,
+        "steps": [{"tool": "iphone_tap_element", "text": "Alarm", "method": "ax"}]
+    })))
+    .unwrap();
+    assert_eq!(
+        reused[0],
+        Step::Request {
+            tool: "iphone_tap_element".into(),
+            req: Request::TapElement {
+                text: "Alarm".into(),
+                index: 0,
+                max_age_ms: BATCH_REUSE_MS,
+                scroll: None,
+                selector: protocol::ElementSelector::default(),
+                method: protocol::TapMethod::Ax,
+            }
+        }
+    );
+
+    // Verify real IPC wire encoding for `iphone_tap_element(method: "ax", within: "Row", expect_screen_gen: 7)`.
+    let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = _dir.path().join("pr2-wire.sock");
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+    let server = McpServer::new(socket, false, None);
+    let daemon = async {
+        let mut seen_tap_wire = None;
+        for step in 0..4 {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let reply = match step {
+                0 | 2 => {
+                    assert_eq!(req["op"], "daemon");
+                    Response::text(json!({"device": {"udid": "A"}, "endpoint_id": "usb:1"}).to_string())
+                }
+                1 => {
+                    seen_tap_wire = Some(req);
+                    Response::text_with(
+                        "Tapped Button \"Alarm\" (ax)",
+                        protocol::Outcome { alert_checked: true, screen_gen: Some(8), ..Default::default() },
+                    )
+                }
+                _ => {
+                    assert_eq!(req["op"], protocol::ON_ENDPOINT);
+                    assert_eq!(req["request"]["op"], "pinch");
+                    Response::text_with(
+                        "Pinched (215,466) scale 2x",
+                        protocol::Outcome { alert_checked: true, screen_gen: Some(9), ..Default::default() },
+                    )
+                }
+            };
+            peer.write_all(format!("{}\n", json!(reply)).as_bytes()).await.unwrap();
+        }
+        seen_tap_wire.unwrap()
+    };
+    let client = async {
+        let r1 = server
+            .call_tool_inner(CallToolRequestParams::new("iphone_tap_element").with_arguments(args(json!({
+                "text": "Alarm",
+                "within": "Row",
+                "method": "ax",
+                "expect_screen_gen": 7
+            }))))
+            .await
+            .unwrap();
+        let CallToolResponse::Complete(res1) = r1 else { panic!() };
+        assert_ne!(res1.is_error, Some(true), "{res1:?}");
+
+        let r2 = server
+            .call_tool_inner(CallToolRequestParams::new("iphone_pinch").with_arguments(args(json!({
+                "x": 215,
+                "y": 466,
+                "scale": 2.0
+            }))))
+            .await
+            .unwrap();
+        let CallToolResponse::Complete(res2) = r2 else { panic!() };
+        assert_ne!(res2.is_error, Some(true), "{res2:?}");
+        assert_eq!(res2.structured_content.as_ref().unwrap()["delivery"], "sent");
+    };
+    let (wire_tap, ()) =
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
+    assert_eq!(wire_tap["op"], protocol::TAP_METHOD_GUARDED, "method=ax must use fail-closed tap_method envelope");
+    assert_eq!(wire_tap["screen_gen"], 7);
+    assert_eq!(wire_tap["request"]["op"], "tap_element");
+    assert_eq!(wire_tap["request"]["method"], "ax");
+    assert_eq!(wire_tap["request"]["selector"]["within"], "Row");
+
+    // 5. `Data::AfcTransfer` surfaces cleanly in `structuredContent`.
+    let afc_resp = Response::text_data(
+        "Pulled /Downloads/a.bin",
+        protocol::Outcome::default(),
+        Some(protocol::Data::AfcTransfer(Box::new(protocol::AfcTransferData {
+            direction: protocol::AfcDirection::Pull,
+            remote_path: "/Downloads/a.bin".into(),
+            local_rel_path: "pull/a.bin".into(),
+            host_path: "/tmp/files/pull/a.bin".into(),
+            bytes: 42,
+            sha256: "abc123".into(),
+        }))),
+    );
+    let afc_res = to_result(afc_resp);
+    let sc = afc_res.structured_content.unwrap();
+    assert_eq!(sc["type"], "afc_transfer");
+    assert_eq!(sc["direction"], "pull");
+    assert_eq!(sc["bytes"], 42);
+    assert_eq!(sc["sha256"], "abc123");
 }

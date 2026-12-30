@@ -340,6 +340,7 @@ impl Walk {
                 center: (py_round(visible.x + visible.w / 2.0), py_round(visible.y + visible.h / 2.0)),
                 size: (py_round(scr.w), py_round(scr.h)),
                 visible,
+                ax_object: node.ax_object,
                 span: (n, n),
                 layer: if on_bar {
                     Layer::Bar

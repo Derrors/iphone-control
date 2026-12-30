@@ -437,6 +437,71 @@ impl Daemon {
         Ok(ictl_l10n::trf!("已滑动 {desc}{note}", "Swiped {desc}{note}"))
     }
 
+    /// Two-finger pinch/rotation gesture centered at `(x, y)` in logical points (`2D-1`).
+    ///
+    /// Computes an adaptive safe-radius [`ictl_protocol::PinchPlan`] against the current oriented screen size
+    /// (rejecting centers too close to the screen edge in preflight with `Delivery::NotSent`), then dispatches via
+    /// WDA W3C `/actions` (`finger1` + `finger2`) or Native CoreDevice multi-touch HID (`build_multitouch_report`).
+    /// Consumes a sealed [`ictl_tasks::SensitivePermit`] (`A6-a`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn pinch(
+        &self,
+        g: &mut Inner,
+        x: f64,
+        y: f64,
+        scale: f64,
+        rotation_deg: f64,
+        duration_ms: u64,
+        view: Option<&str>,
+        privacy: PrivacyCtx<'_>,
+        _permit: ictl_tasks::SensitivePermit,
+    ) -> crate::error::Result<String> {
+        ictl_protocol::validate_pinch_params(x, y, scale, rotation_deg, duration_ms)
+            .map_err(|e| Error::preflight(e.to_string()))?;
+        let measured = self.prepare_coordinates(g, view, true, privacy).await.map_err(Error::preflight)?;
+        let (px, py, sc, rot_s) = (fmt_g(x), fmt_g(y), fmt_g(scale), fmt_g(rotation_deg));
+        let desc = if rotation_deg.abs() >= ictl_protocol::PINCH_NOOP_EPS {
+            ictl_l10n::trf!("({px},{py}) 缩放 {sc}x 旋转 {rot_s}°", "({px},{py}) scale {sc}x rotate {rot_s}°")
+        } else {
+            ictl_l10n::trf!("({px},{py}) 缩放 {sc}x", "({px},{py}) scale {sc}x")
+        };
+
+        let base_screen = self.screen(g).await.map_err(Error::preflight)?;
+        let oriented_screen = match measured {
+            Some(rot) => rot.orient(base_screen.portrait()),
+            None => base_screen,
+        };
+        let wda_plan = ictl_protocol::PinchPlan::compute((x, y), oriented_screen, scale, rotation_deg, duration_ms)
+            .map_err(|e| Error::preflight(e.to_string()))?;
+
+        let native = match self.route(g) {
+            Route::Wda { client: w, then } => match w.pinch(&wda_plan).await {
+                Ok(()) => return Ok(ictl_l10n::trf!("已双指操作 {desc}", "Pinched {desc}")),
+                Err(WdaError::Unavailable(_)) if view.is_none() && then.has_hid() => then == After::Native,
+                Err(e) => return Err(Error::wda_input(e)),
+            },
+            Route::Native => true,
+            Route::Hid if view.is_none() => false,
+            Route::Hid | Route::Unavailable => {
+                return Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref())));
+            }
+        };
+
+        // Ensure HID rotation and logical PinchPlan screen orientation agree even when `measured` was None.
+        let hid_rot = match measured {
+            Some(r) => r,
+            None => self.hid_touch_rotation(g).await.map_err(Error::preflight)?,
+        };
+        let hid_screen = hid_rot.orient(base_screen.portrait());
+        let hid_plan = ictl_protocol::PinchPlan::compute((x, y), hid_screen, scale, rotation_deg, duration_ms)
+            .map_err(|e| Error::preflight(e.to_string()))?;
+        self.hid_do_rotated(g, Some(hid_rot), move |h| Box::pin(async move { h.pinch(&hid_plan).await })).await?;
+        if !native {
+            return Ok(ictl_l10n::trf!("已双指操作 {desc}(经 HID)", "Pinched {desc} (via HID)"));
+        }
+        Ok(ictl_l10n::trf!("已双指操作 {desc}", "Pinched {desc}"))
+    }
+
     /// Direct fast upward swipe used exclusively by `banner_guard` (`BannerGuardMode::Dismiss`) to clear a top
     /// notification banner. Bypasses `banner_guard`, `sensitive_gate`, and scroll-inertia settling so it can never
     /// recurse or stall for 2.5 s.

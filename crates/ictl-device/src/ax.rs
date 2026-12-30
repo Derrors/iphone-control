@@ -36,6 +36,7 @@ impl From<ictl_ax::AxError> for DeviceError {
             ictl_ax::AxError::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut => {
                 Self::Timeout(format!("remoteAXService: {io}").into())
             }
+            ictl_ax::AxError::ActionFailed { action, code } => Self::AxActionFailed { action, code },
             other => Self::Idevice(other.to_string()),
         }
     }
@@ -651,6 +652,24 @@ impl Tunnel {
             });
         }
         Ok((!elements.is_empty()).then(|| elements.swap_remove(0)))
+    }
+
+    /// Performs an accessibility press (`AXPTranslatorRequest` type 7 / action 5) on `object`.
+    ///
+    /// A non-zero device error maps to [`DeviceError::AxActionFailed`] and keeps the AX session open and healthy.
+    pub async fn ax_press(&mut self, object: ictl_ax::ObjectRef, wait: Duration) -> Result<()> {
+        self.ax_press_with_connect(object, wait, self.ax_connect_wait()).await
+    }
+
+    /// Like [`Self::ax_press`], bounding opening a fresh AX session to `connect_wait`.
+    pub async fn ax_press_with_connect(
+        &mut self,
+        object: ictl_ax::ObjectRef,
+        wait: Duration,
+        connect_wait: Duration,
+    ) -> Result<()> {
+        let s = self.ax_within(Instant::now() + connect_wait).await?;
+        s.press_within(object, wait).await.map_err(DeviceError::from)
     }
 
     /// What SpringBoard shows over the app of process `app_pid` (alerts, banners, its status bar); empty when

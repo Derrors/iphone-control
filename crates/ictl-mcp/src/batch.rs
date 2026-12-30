@@ -297,6 +297,7 @@ fn arg_slot(tool: &str, key: &str) -> ArgSlot {
         ("iphone_tap", "x" | "y")
         | ("iphone_long_press", "x" | "y" | "seconds")
         | ("iphone_swipe", "from_x" | "from_y" | "to_x" | "to_y" | "seconds" | "hold")
+        | ("iphone_pinch", "x" | "y" | "scale" | "rotation_deg" | "seconds")
         | ("iphone_wait_for", "timeout")
         | ("wait", "seconds")
         | ("assert", "timeout") => ArgSlot::Float,
@@ -307,8 +308,8 @@ fn arg_slot(tool: &str, key: &str) -> ArgSlot {
 
         (
             _,
-            "tool" | "into" | "then_steps" | "else_steps" | "state" | "field" | "match" | "scroll" | "submit"
-            | "replace" | "secret" | "required",
+            "tool" | "into" | "then_steps" | "else_steps" | "state" | "field" | "match" | "scroll" | "method"
+            | "submit" | "replace" | "secret" | "required",
         ) => ArgSlot::StaticOnly,
 
         _ => ArgSlot::Text,
@@ -320,6 +321,9 @@ fn synthetic_numeric_value(tool: &str, key: &str, obj: &Map<String, Value>) -> V
         ("iphone_tap", "count") | ("iphone_tap_element", "max_scrolls") => json!(1),
         (_, "index") => json!(0),
         ("iphone_swipe", "hold") => json!(0.0),
+        ("iphone_pinch", "scale") => json!(2.0),
+        ("iphone_pinch", "rotation_deg") => json!(0.0),
+        ("iphone_pinch", "seconds") => json!(0.35),
         ("assert", "timeout") => {
             let static_nonzero_index = obj.get("index").and_then(number).is_some_and(|v| v > 0.0);
             if static_nonzero_index { json!(0.0) } else { json!(1.0) }
@@ -417,8 +421,8 @@ fn parse_wait_static(obj: &Map<String, Value>) -> Result<std::time::Duration, St
 fn build_request_step(tool: &str, obj: &Map<String, Value>, reuse: bool) -> Result<Request, String> {
     check_args(tool, obj, &["tool"], false)?;
     let req = match to_request(tool, obj)? {
-        Request::TapElement { text, index, scroll, selector, .. } if reuse && !selector.has_scope() => {
-            Request::TapElement { text, index, max_age_ms: BATCH_REUSE_MS, scroll, selector }
+        Request::TapElement { text, index, scroll, selector, method, .. } if reuse && !selector.has_scope() => {
+            Request::TapElement { text, index, max_age_ms: BATCH_REUSE_MS, scroll, selector, method }
         }
         other => other,
     };

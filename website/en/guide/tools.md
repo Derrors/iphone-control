@@ -1,10 +1,10 @@
 ---
-description: "Complete reference for all 19 core iphone-control MCP tools and 6 opt-in developer tools (logs, crash reports, app install/remove, and Web Inspector)."
+description: "Complete reference for all 20 core iphone-control MCP tools and 8 opt-in developer tools (logs, crash reports, app install/remove, Web Inspector, and sandboxed AFC file transfer)."
 ---
 
 # Tools
 
-The MCP server provides 19 tools, 25 with the [developer tools](#developer-tools-opt-in). Coordinates are in **points**, matching the pixels of a full-screen screenshot (430×932 on an iPhone 15 Pro Max), so the agent can tap what it reads off a screenshot. Coordinates follow the screen orientation: after a rotation the same spot has different coordinates, so take a new screenshot. Screen sizes differ per device; an iPad mini 5 is 768×1024 in portrait.
+The MCP server provides 20 tools, 28 with the [developer tools](#developer-tools-opt-in). Coordinates are in **points**, matching the pixels of a full-screen screenshot (430×932 on an iPhone 15 Pro Max), so the agent can tap what it reads off a screenshot. Coordinates follow the screen orientation: after a rotation the same spot has different coordinates, so take a new screenshot. Screen sizes differ per device; an iPad mini 5 is 768×1024 in portrait.
 
 ## Looking at the screen
 
@@ -25,9 +25,10 @@ With [auto-unlock](./auto-unlock) on, `iphone_screenshot`, `iphone_list_elements
 |---|---|
 | `iphone_tap` | Tap coordinates; `count` taps the same point several times (double tap, entries that need quick repeated taps) |
 | `iphone_scroll_collect` | Scroll through a list, collect matching rows and optionally stop when text appears. Swipes in the middle of the screen; on an iPad split view (Settings, Mail) `x` picks the column to scroll, such as the sidebar. On pause or takeover, a connected caller receives the rows collected so far and the stop reason `interrupted`. The phone stays on the final viewport. |
-| `iphone_tap_element` | Tap by text, with optional `kind` (element type), `id` (exact accessibility identifier), `match` (`auto` / `exact` / `contains`; `text` may be `""` when `kind` or `id` is given), and `within` / `within_kind` (scope matches to a row, table, or dialog container, e.g. tap Delete only in Alice's row); if the center is covered by a floating bar or the keyboard it taps a visible part, and if it's fully covered it doesn't tap. With `scroll` (`down` / `up`) it scrolls slowly and looks again when the element isn't on screen, until it is found, the list ends or `max_scrolls` (default 8) is reached |
+| `iphone_tap_element` | Tap by text, with optional `kind` (element type), `id` (exact accessibility identifier), `match` (`auto` / `exact` / `contains`; `text` may be `""` when `kind` or `id` is given), `within` / `within_kind` (scope matches to a row, table, or dialog container, e.g. tap Delete only in Alice's row), and optional `method` (`auto` default / `hid` coordinate tap / `ax` iOS 27+ Native accessibility perform-press action; rejected at preflight on WDA devices while still enforcing sensitive-button confirmation); if the center is covered by a floating bar or the keyboard it taps a visible part, and if it's fully covered it doesn't tap. With `scroll` (`down` / `up`) it scrolls slowly and looks again when the element isn't on screen, until it is found, the list ends or `max_scrolls` (default 8) is reached |
 | `iphone_long_press` | Long press; `seconds` defaults to 1, max 10 |
 | `iphone_swipe` | Swipe; returns once the list has stopped scrolling. `seconds` defaults to 0.3, max 10. `hold` holds still at the start for that many seconds before moving, to drag things that need a long press first (home-screen icons, reorderable rows); about 0.6 works; `seconds + hold` is at most 10 |
+| `iphone_pinch` | Two-finger pinch zoom and/or clockwise rotation centered at `(x, y)`: `scale` (`0.1..=10.0`, default `1.0`, `>1` zooms in, `<1` zooms out), `rotation_deg` (`-360..=360`, default `0`), `seconds` (`0.1..=10.0`, default `0.35`). Computes an adaptive safe radius within screen margins and rejects edge-too-close or no-op parameters at preflight; uses multi-touch CoreDevice HID with two-finger release recovery on iOS 27+ and WDA W3C two-finger actions on iOS 17–26; also usable in `iphone_batch` with `{{var}}` |
 | `iphone_type_text` | Type into the focused field (Chinese supported), read it back and fix dropped characters; `submit` presses Return. Pass `secret: true` for passwords or verification codes: text is typed on the phone as usual, but AI task logs and the viewer show `••••••` instead. `replace: true` replaces the text of a focused, readable field (empty `text` empties it) and verifies the whole value before pressing Return; natively the old text is selected and pasted over, so a failure leaves it there (unless `IPHONE_CONTROL_TYPE_KEYS` already sent keystrokes before a later failure), while through WDA the field is cleared first and after a failure the old text is gone |
 | `iphone_press_button` | `home`, `volume_up`, `volume_down`, `lock` |
 | `iphone_launch_app` / `iphone_terminate_app` | Launch / quit an app by name (e.g. `Settings`) or bundle id. Name lookup checks exact display names first, then 32 built-in Apple system app aliases across English, Simplified Chinese, and Traditional Chinese (e.g. `Settings`/`设置`/`設定`, `Photos`/`相册`, `Messages`/`信息`), then case-insensitive substring match (ignoring hidden system services). If the target app is already in the foreground (except SpringBoard), `iphone_launch_app` checks for blocking alerts and short-circuits without relaunching |
@@ -61,7 +62,7 @@ Details: [Several devices](./multi-device).
 
 ## Developer tools (opt-in)
 
-Set `IPHONE_CONTROL_DEV_TOOLS=1` for the MCP server to get six more tools. They are off by default, so agents that don't need them don't pay for their descriptions.
+Set `IPHONE_CONTROL_DEV_TOOLS=1` for the MCP server to get eight more tools. They are off by default, so agents that don't need them don't pay for their descriptions.
 
 | Tool | What it does |
 |---|---|
@@ -71,6 +72,8 @@ Set `IPHONE_CONTROL_DEV_TOOLS=1` for the MCP server to get six more tools. They 
 | `iphone_uninstall_app` | Remove an app and its data. Takes only a bundle ID or the full display name (case-insensitive); anything else, or a name several apps share, is refused and the candidates are listed. Never the WebDriverAgent runner |
 | `iphone_web_targets` | List inspectable web pages and WebViews (Safari tabs, debug builds of hybrid apps); the app must be in the foreground |
 | `iphone_web_eval` | Run JavaScript in a page and get the result as JSON: faster, cheaper and more accurate than screenshots for web content |
+| `iphone_pull` | Pull a single regular file (≤ 256 MiB, streaming SHA-256, USB & Wi-Fi) from `/var/mobile/Media` over AFC into the host sandbox `<data_dir>/files/` (optional relative `local_path`, defaulting to `pull/<basename>`; rejects `..` and symlinks; pulling from `/DCIM` or `/PhotoData` in an AI task always requires confirmation) |
+| `iphone_push` | Push a single regular file from the host sandbox `<data_dir>/files/` over AFC into an allowlisted device directory (`/Downloads/`, `/PublicStaging/`, `/DCIM/`, `/Books/`, `/Documents/`, `/Recordings/`; ≤ 256 MiB, SHA-256 verified; always requires confirmation inside an AI task) |
 
 None of these tools unlock the phone. Read [Security](./security) before turning them on.
 

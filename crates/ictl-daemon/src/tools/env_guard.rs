@@ -85,15 +85,30 @@ pub(crate) fn req_subject_to_call_guard(req: &Request) -> bool {
 ///
 /// Strictly aligns with `check_sensitive_coords`: `Swipe` checks **only** `from` (iOS binds touch targets on
 /// touch-down, so scrolling upward from the lower screen toward `to_y < 0.30 * sh` never hits a top banner).
+/// For [`Request::Pinch`], prefer [`req_banner_points_with_screen`] so both starting fingers and the full rotated
+/// trajectory are checked against the top 30% banner zone.
 pub(crate) fn req_banner_points(req: &Request) -> Vec<(f64, f64)> {
     match req {
         Request::Tap { x, y, .. }
         | Request::LongPress { x, y, .. }
-        | Request::Touch { phase: TouchPhase::Down, x, y } => vec![(*x, *y)],
+        | Request::Touch { phase: TouchPhase::Down, x, y }
+        | Request::Pinch { x, y, .. } => vec![(*x, *y)],
         Request::Swipe { from, .. } => vec![*from],
         Request::TapSequence { points } => points.clone(),
         _ => Vec::new(),
     }
+}
+
+/// Screen-aware version of [`req_banner_points`]: for [`Request::Pinch`], expands into [`ictl_protocol::PinchPlan::guard_points`]
+/// (center + both starting fingers + every sampled point along the pinch/rotation trajectory).
+pub(crate) fn req_banner_points_with_screen(req: &Request, screen: ScreenSize) -> Vec<(f64, f64)> {
+    if let Request::Pinch { x, y, scale, rotation_deg, duration_ms } = req {
+        return match ictl_protocol::PinchPlan::compute((*x, *y), screen, *scale, *rotation_deg, *duration_ms) {
+            Ok(plan) => plan.guard_points(),
+            Err(_) => vec![(*x, *y)],
+        };
+    }
+    req_banner_points(req)
 }
 
 fn is_excluded_banner_kind(kind: &str) -> bool {
@@ -500,31 +515,35 @@ impl Daemon {
     }
 
     /// Best-effort oriented screen height without triggering unnecessary device RTTs.
-    pub(crate) async fn oriented_screen_height(&self, g: &mut Inner, probe: &LockProbeCache) -> f64 {
+    pub(crate) async fn oriented_screen_size(&self, g: &mut Inner, probe: &LockProbeCache) -> ScreenSize {
         if let Some((t, _, _)) = probe.overlay.as_ref()
             && let Some(s) = t.screen
+            && s.width > 0.0
             && s.height > 0.0
         {
-            return s.height;
+            return s;
         }
         if let Some((_, t)) = g.cache.elements.as_ref()
             && let Some(s) = t.screen
+            && s.width > 0.0
             && s.height > 0.0
         {
-            return s.height;
+            return s;
         }
         if let Some(s) = g.persisted.screen_for(g.conn.device().map(|d| d.udid.as_str()))
+            && s.width > 0.0
             && s.height > 0.0
         {
             let landscape = g.dev.last_rotation().is_some_and(|(_, r)| r.is_landscape());
-            return if landscape { s.width } else { s.height };
+            return if landscape { ScreenSize { width: s.height, height: s.width } } else { s };
         }
-        if let Ok(ScreenSize { height, .. }) = self.screen(g).await
-            && height > 0.0
+        if let Ok(s) = self.screen(g).await
+            && s.width > 0.0
+            && s.height > 0.0
         {
-            return height;
+            return s;
         }
-        844.0
+        ScreenSize { width: 390.0, height: 844.0 }
     }
 
     /// Triggers the `call_guard` enforcement path: pauses an active AI task atomically (`Task::pause_by_system`),
@@ -637,10 +656,10 @@ impl Daemon {
         }
         // Condition B2: Native coordinate actions landing in the top 30% hot zone run one bounded 400 ms overlay probe
         // (and share that exact snapshot with `banner_guard` so both guards pay at most one lightweight walk).
-        let points = req_banner_points(req);
-        if !points.is_empty() && matches!(self.route(g), Route::Native) {
-            let sh = self.oriented_screen_height(g, probe).await;
-            if points.iter().any(|&(_, y)| y < TOP_GUARD_ZONE_RATIO * sh)
+        if !req_banner_points(req).is_empty() && matches!(self.route(g), Route::Native) {
+            let screen = self.oriented_screen_size(g, probe).await;
+            let points = req_banner_points_with_screen(req, screen);
+            if points.iter().any(|&(_, y)| y < TOP_GUARD_ZONE_RATIO * screen.height)
                 && let Some((tree, _, _)) = self.capture_native_overlay(g, probe).await
                 && detect_incoming_call_banner(&tree)
             {
@@ -651,7 +670,7 @@ impl Daemon {
     }
 
     /// Execution-time `banner_guard` check for coordinate actions (`Tap`, `LongPress`, `Swipe` start point only,
-    /// `TapSequence`, `Touch(Down)`), strictly BEFORE `sensitive_gate`.
+    /// `Pinch` full trajectory, `TapSequence`, `Touch(Down)`), strictly BEFORE `sensitive_gate`.
     ///
     /// Returns `Ok(true)` if `BannerGuardMode::Dismiss` successfully swiped a banner away (caller must anchor
     /// `expect_screen_gen` to `g.screen_gen`), `Ok(false)` when no banner interfered.
@@ -667,13 +686,13 @@ impl Daemon {
         if self.cfg.banner_guard == BannerGuardMode::Off || env_guard_exempt(admission, watched, background) {
             return Ok(false);
         }
-        let points = req_banner_points(req);
-        if points.is_empty() {
+        if req_banner_points(req).is_empty() {
             return Ok(false);
         }
-        let sh = self.oriented_screen_height(g, probe).await;
+        let screen = self.oriented_screen_size(g, probe).await;
+        let points = req_banner_points_with_screen(req, screen);
         let top_points: Vec<(f64, f64)> =
-            points.iter().copied().filter(|&(_, y)| y < TOP_GUARD_ZONE_RATIO * sh).collect();
+            points.iter().copied().filter(|&(_, y)| y < TOP_GUARD_ZONE_RATIO * screen.height).collect();
         if top_points.is_empty() {
             // Middle / lower screen taps pay ZERO extra RTT.
             return Ok(false);

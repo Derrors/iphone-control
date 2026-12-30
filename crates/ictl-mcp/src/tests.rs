@@ -959,6 +959,7 @@ fn errors_become_tool_errors_with_text() {
                 traits: Some(1),
                 enabled: Some(true),
             })),
+            absence_unverified: false,
         }),
     ));
     let hit_sc = hit.structured_content.unwrap();
@@ -968,7 +969,7 @@ fn errors_become_tool_errors_with_text() {
     let empty_hit = to_result(Response::text_data(
         "No element found at (10, 20)",
         Default::default(),
-        Some(protocol::Data::Element { element: None }),
+        Some(protocol::Data::Element { element: None, absence_unverified: false }),
     ));
     let empty_sc = empty_hit.structured_content.unwrap();
     assert_eq!(empty_sc["type"], "element");
@@ -2746,10 +2747,18 @@ fn batch_v2_preflight_quotas_depth_templates_and_one_gesture_exclusivity() {
         json!({"tool": "when", "text": "OK", "state": "disappeared", "then_steps": [{"tool": "wait", "seconds": 0}]}),
         json!({"tool": "read_field", "text": "OK", "into": "x", "field": "unknown_field"}),
         json!({"tool": "read_field", "text": "  ", "into": "x"}),
+        json!({"tool": "read_field", "id": "   ", "into": "x"}),
+        json!({"tool": "assert", "id": "   "}),
         json!({"tool": "read_field", "text": "OK", "into": "x", "extra": 1}),
     ] {
         assert!(batch_steps(&args(json!({"steps": [bad_step]}))).is_err(), "must reject {bad_step}");
     }
+    // Whitespace-only `id` trims to `None` so `selector.is_empty()` stays accurate when `text` is present.
+    let trimmed_tap = to_request("iphone_tap_element", &args(json!({"text": "OK", "id": "   "}))).unwrap();
+    assert!(
+        matches!(trimmed_tap, Request::TapElement { ref selector, .. } if selector.id.is_none() && selector.is_empty()),
+        "whitespace-only id must normalize to None: {trimmed_tap:?}"
+    );
     // `kind` or `id` alone with omitted `text` is allowed for assert / when / read_field.
     assert!(
         batch_steps(&args(json!({"steps": [
@@ -2916,6 +2925,7 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
                     Outcome { screen_gen: Some(10), ..Default::default() },
                     Some(Data::Element {
                         element: Some(Box::new(hit("Button", "关闭广告", "", "", (10.0, 20.0, 60.0, 30.0)))),
+                        absence_unverified: false,
                     }),
                 )
             }
@@ -2936,6 +2946,7 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
                             "",
                             (10.0, 80.0, 200.0, 30.0),
                         ))),
+                        absence_unverified: false,
                     }),
                 )
             }
@@ -2945,13 +2956,14 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
                     Outcome { screen_gen: Some(11), ..Default::default() },
                     Some(Data::Element {
                         element: Some(Box::new(hit("Button", "Submit", "submit_btn", "", (145.0, 500.0, 100.0, 40.0)))),
+                        absence_unverified: false,
                     }),
                 )
             }
             Request::QueryElement { text, .. } if text == "MissingBanner" => Response::text_data(
                 "No element",
                 Outcome { screen_gen: Some(11), ..Default::default() },
-                Some(Data::Element { element: None }),
+                Some(Data::Element { element: None, absence_unverified: false }),
             ),
             Request::TypeText { .. } => Response::text_with(
                 "已输入",
@@ -2966,6 +2978,7 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
                 Outcome { screen_gen: Some(13), ..Default::default() },
                 Some(Data::Element {
                     element: Some(Box::new(hit("StaticText", "已提交", "", "", (0.0, 0.0, 100.0, 20.0)))),
+                    absence_unverified: false,
                 }),
             ),
             Request::WaitForDisappearance { text, .. } if text == "加载中" => {
@@ -2987,11 +3000,31 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
     assert_eq!(sc1["batch"]["steps"][5]["status"], "defaulted");
     assert_eq!(sc1["batch"]["vars"], json!({"cx": "195", "cy": "520", "oid": "ORD-{{cx}}", "opt": "N/A"}));
 
-    // Verify wire details: expect_screen_gen on baseline + step 1, expect_app forwarded, reuse_elements max_age_ms,
+    // Verify wire details: `expect_screen_gen` propagates across EVERY step (kills M18/M23), `expect_app` is forwarded
+    // on `when`, `read_field`, `assert(timeout=0)`, and `assert(timeout>0)` (kills M25), `reuse_elements` `max_age_ms`,
     // single-pass interpolation, and numeric coordinate resolution.
-    assert_eq!(seen1[0].meta.expect_screen_gen, Some(10));
-    assert_eq!(seen1[1].meta.expect_screen_gen, Some(10));
+    let sgs: Vec<Option<u64>> = seen1.iter().map(|e| e.meta.expect_screen_gen).collect();
+    assert_eq!(
+        sgs,
+        vec![
+            Some(10), // 0: baseline ForegroundApp
+            Some(10), // 1: when QueryElement
+            Some(10), // 2: TapElement (bumps to 11)
+            Some(11), // 3: read_field order_no
+            Some(11), // 4: read_field submit_btn cx
+            Some(11), // 5: read_field submit_btn cy
+            Some(11), // 6: read_field MissingBanner (defaulted)
+            Some(11), // 7: TypeText (bumps to 12)
+            Some(12), // 8: Tap (bumps to 13)
+            Some(13), // 9: assert(timeout=0) QueryElement
+            Some(13), // 10: assert(timeout=1.5) WaitForDisappearance
+        ],
+        "expect_screen_gen must propagate continuously across every batch step"
+    );
     assert_eq!(seen1[1].meta.expect_app.as_deref(), Some("com.example.shop"));
+    assert_eq!(seen1[3].meta.expect_app.as_deref(), Some("com.example.shop"));
+    assert_eq!(seen1[9].meta.expect_app.as_deref(), Some("com.example.shop"));
+    assert_eq!(seen1[10].meta.expect_app.as_deref(), Some("com.example.shop"));
     assert!(matches!(seen1[2].request, Request::TapElement { max_age_ms: BATCH_REUSE_MS, .. }));
     // Second consecutive QueryElement after order_no reuses warmed cache (`max_age_ms == BATCH_REUSE_MS`).
     assert!(matches!(seen1[3].request, Request::QueryElement { max_age_ms: 0, .. }));
@@ -3001,7 +3034,6 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
         matches!(seen1[8].request, Request::Tap { x, y, count: 1 } if (x - 195.0).abs() < 1e-6 && (y - 520.0).abs() < 1e-6)
     );
     assert!(matches!(seen1[9].request, Request::QueryElement { max_age_ms: 0, .. }));
-    assert_eq!(seen1[9].meta.expect_app.as_deref(), Some("com.example.shop"));
     assert!(matches!(seen1[10].request, Request::WaitForDisappearance { timeout_ms: 1500, .. }));
 
     // --- Case 2: `when` false branch skips `then_steps`, runs `else_steps`, omits empty `vars` ---
@@ -3025,7 +3057,7 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
             Request::QueryElement { .. } => Response::text_data(
                 "No element",
                 Outcome { screen_gen: Some(5), ..Default::default() },
-                Some(Data::Element { element: None }),
+                Some(Data::Element { element: None, absence_unverified: false }),
             ),
             Request::Tap { .. } => Response::text_with(
                 "Tapped",
@@ -3057,7 +3089,7 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
             Response::text_data(
                 "No element",
                 Outcome { screen_gen: Some(7), ..Default::default() },
-                Some(Data::Element { element: None }),
+                Some(Data::Element { element: None, absence_unverified: false }),
             )
         },
     )
@@ -3109,6 +3141,7 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
                             "",
                             (10.0, 20.0, 200.0, 44.0),
                         ))),
+                        absence_unverified: false,
                     }),
                 )
             },
@@ -3142,6 +3175,7 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
                         "",
                         (10.0, 20.0, 200.0, 44.0),
                     ))),
+                    absence_unverified: false,
                 }),
             )
         },
@@ -3163,6 +3197,7 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
                     "",
                     (0.0, 0.0, 100.0, 20.0),
                 ))),
+                absence_unverified: false,
             }),
         )
     })
@@ -3178,7 +3213,7 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
         Response::text_data(
             "No element",
             Outcome { screen_gen: Some(3), ..Default::default() },
-            Some(Data::Element { element: None }),
+            Some(Data::Element { element: None, absence_unverified: false }),
         )
     })
     .await;
@@ -3201,7 +3236,7 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
             Response::text_data(
                 "No element",
                 Outcome { screen_gen: Some(4), ..Default::default() },
-                Some(Data::Element { element: None }),
+                Some(Data::Element { element: None, absence_unverified: false }),
             )
         },
     )
@@ -3232,6 +3267,7 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
                     Outcome { screen_gen: Some(4), ..Default::default() },
                     Some(Data::Element {
                         element: Some(Box::new(hit("StaticText", &bad_val, "", &bad_val, (0.0, 0.0, 10.0, 10.0)))),
+                        absence_unverified: false,
                     }),
                 )
             },
@@ -3265,6 +3301,7 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
                         "",
                         (0.0, 0.0, 100.0, 20.0),
                     ))),
+                    absence_unverified: false,
                 }),
             ),
             Request::OpenUrl { url } => {
@@ -3333,6 +3370,7 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
                 Outcome { screen_gen: Some(8), ..Default::default() },
                 Some(Data::Element {
                     element: Some(Box::new(hit("TextField", "Title", "box1", "Val99", (10.0, 20.5, 100.0, 40.0)))),
+                    absence_unverified: false,
                 }),
             )
         },
@@ -3362,7 +3400,7 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
             Response::text_data(
                 "No element",
                 Outcome { screen_gen: Some(1), ..Default::default() },
-                Some(Data::Element { element: None }),
+                Some(Data::Element { element: None, absence_unverified: false }),
             )
         })
         .await;
@@ -3375,6 +3413,7 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
                 Outcome { screen_gen: Some(1), ..Default::default() },
                 Some(Data::Element {
                     element: Some(Box::new(hit("StaticText", "Spinner", "", "", (0.0, 0.0, 10.0, 10.0)))),
+                    absence_unverified: false,
                 }),
             )
         })
@@ -3416,17 +3455,23 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
             Request::QueryElement { text, .. } if text == "Never" || text == "MissingOverlay" => Response::text_data(
                 "No element",
                 Outcome { screen_gen: Some(10), ..Default::default() },
-                Some(Data::Element { element: None }),
+                Some(Data::Element { element: None, absence_unverified: false }),
             ),
             Request::QueryElement { text, .. } if text == "Target" => Response::text_data(
                 "Target",
                 Outcome { screen_gen: Some(10), ..Default::default() },
-                Some(Data::Element { element: Some(Box::new(hit("StaticText", "Clock", "", "", (0.0, 0.0, 50.0, 20.0)))) }),
+                Some(Data::Element {
+                    element: Some(Box::new(hit("StaticText", "Clock", "", "", (0.0, 0.0, 50.0, 20.0)))),
+                    absence_unverified: false,
+                }),
             ),
             Request::QueryElement { text, .. } if text == "Clock" => Response::text_data(
                 "Clock",
                 Outcome { screen_gen: Some(10), ..Default::default() },
-                Some(Data::Element { element: Some(Box::new(hit("Button", "ClockTab", "", "", (0.0, 0.0, 50.0, 20.0)))) }),
+                Some(Data::Element {
+                    element: Some(Box::new(hit("Button", "ClockTab", "", "", (0.0, 0.0, 50.0, 20.0)))),
+                    absence_unverified: false,
+                }),
             ),
             other => panic!("unexpected in nested test: {other:?}"),
         },
@@ -3456,12 +3501,13 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
                 Outcome { screen_gen: Some(1), ..Default::default() },
                 Some(Data::Element {
                     element: Some(Box::new(hit("StaticText", &"x".repeat(600), "", "", (0.0, 0.0, 10.0, 10.0)))),
+                    absence_unverified: false,
                 }),
             ),
             _ => Response::text_data(
                 "No element",
                 Outcome { screen_gen: Some(1), ..Default::default() },
-                Some(Data::Element { element: None }),
+                Some(Data::Element { element: None, absence_unverified: false }),
             ),
         },
     )
@@ -3490,6 +3536,7 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
                     Outcome { screen_gen: Some(1), ..Default::default() },
                     Some(Data::Element {
                         element: Some(Box::new(hit("StaticText", &v_str, "", &v_str, (0.0, 0.0, 10.0, 10.0)))),
+                        absence_unverified: false,
                     }),
                 )
             },
@@ -3526,4 +3573,256 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
     assert_eq!(sc_al["batch"]["completed_steps"], 1);
     assert_eq!(sc_al["batch"]["skipped_steps"], 1);
     assert_eq!(seen_after_lock.len(), 1, "QueryElement must not be sent after lock under stop_on_app_change");
+
+    // --- Case 7 (Round-1 Must-Fixes #2/#3/#4 + M18/M23/M25): stale_screen on read_field/assert, app_changed on
+    //     read_field, absence_unverified fail-closed on assert(absent)/when(absent), and zero redundant Settle on
+    //     read-only batches with `then: "elements"` ---
+
+    // 7a. `read_field` and `assert` (both timeout=0 and timeout>0) report `stale_screen` cleanly (kills M18/M23).
+    for (label, step_json) in [
+        ("read_field", json!({"tool": "read_field", "text": "Title", "into": "t"})),
+        ("assert_0", json!({"tool": "assert", "text": "Title", "timeout": 0})),
+        ("assert_wait", json!({"tool": "assert", "text": "Title", "timeout": 1.0})),
+    ] {
+        let (res_st, seen_st) =
+            run_batch(json!({"expect_screen_gen": 50, "then": "elements", "steps": [step_json]}), |_| {
+                Response::error("Screen changed").with_stale_screen(51)
+            })
+            .await;
+        assert_eq!(res_st.is_error, Some(true), "{label} stale_screen must error");
+        let sc = res_st.structured_content.unwrap();
+        assert_eq!(sc["stale_screen"], true, "{label}: {sc}");
+        assert_eq!(sc["expected_screen_gen"], 50, "{label}: {sc}");
+        assert_eq!(sc["screen_gen"], 51, "{label}: {sc}");
+        assert_eq!(sc["delivery"], "not_sent", "{label}: {sc}");
+        assert_eq!(sc["batch"]["stopped_reason"], "stale_screen", "{label}: {sc}");
+        assert_eq!(sc["readback"]["screen"], "not_requested", "{label}: stale_screen must skip then readback");
+        assert_eq!(seen_st.len(), 1, "{label}: no settle/list_elements after stale_screen");
+        assert_eq!(seen_st[0].meta.expect_screen_gen, Some(50), "{label}: must forward expect_screen_gen");
+    }
+
+    // 7b. `read_field` hitting foreground app drift stops with `app_changed` (kills M25).
+    let (res_rf_app, seen_rf_app) = run_batch(
+        json!({
+            "stop_on_app_change": true,
+            "steps": [
+                {"tool": "read_field", "text": "Price", "into": "p"},
+                {"tool": "iphone_tap", "x": 10, "y": 20}
+            ]
+        }),
+        |env| match &env.request {
+            Request::ForegroundApp { .. } => Response::text_with(
+                "com.example.shop",
+                Outcome { foreground_app: Some("com.example.shop".into()), screen_gen: Some(5), ..Default::default() },
+            ),
+            Request::QueryElement { .. } => Response::error(
+                "Foreground app changed to com.apple.mobilesafari (was com.example.shop); action not sent",
+            )
+            .with_failure(Delivery::NotSent, FailureStage::Preflight),
+            other => panic!("unexpected in read_field app_changed test: {other:?}"),
+        },
+    )
+    .await;
+    assert_eq!(res_rf_app.is_error, Some(true));
+    let sc_rfa = res_rf_app.structured_content.unwrap();
+    assert_eq!(sc_rfa["batch"]["stopped_reason"], "app_changed");
+    assert_eq!(sc_rfa["delivery"], "not_sent");
+    assert_eq!(seen_rf_app[1].meta.expect_app.as_deref(), Some("com.example.shop"));
+    assert_eq!(seen_rf_app.len(), 2, "subsequent tap must not run after read_field app_changed");
+
+    // 7c. `absence_unverified: true` fails closed for `assert(absent, timeout=0)` and `when(absent)`, while leaving
+    //     `when(present)` unaffected (normal `unmatched`).
+    let (res_unv_assert, _) =
+        run_batch(json!({"steps": [{"tool": "assert", "text": "Ad", "state": "absent", "timeout": 0}]}), |_| {
+            Response::text_data(
+                "No element matching Ad (screen tree incomplete or empty; absence unverified)",
+                Outcome { screen_gen: Some(3), ..Default::default() },
+                Some(Data::Element { element: None, absence_unverified: true }),
+            )
+        })
+        .await;
+    assert_eq!(res_unv_assert.is_error, Some(true));
+    let sc_ua = res_unv_assert.structured_content.unwrap();
+    assert_eq!(sc_ua["delivery"], "not_sent");
+    assert_eq!(sc_ua["stage"], "readback");
+    assert_eq!(sc_ua["batch"]["stopped_reason"], "assertion_failed");
+    assert_eq!(sc_ua["batch"]["steps"][0]["status"], "assertion_failed");
+
+    let (res_unv_when_abs, seen_unv_when_abs) = run_batch(
+        json!({
+            "steps": [
+                {
+                    "tool": "when",
+                    "text": "Ad",
+                    "state": "absent",
+                    "then_steps": [{"tool": "iphone_tap", "x": 10, "y": 20}],
+                    "else_steps": [{"tool": "iphone_tap", "x": 30, "y": 40}]
+                }
+            ]
+        }),
+        |_| {
+            Response::text_data(
+                "No element matching Ad (ambiguous container scope; absence unverified)",
+                Outcome { screen_gen: Some(3), ..Default::default() },
+                Some(Data::Element { element: None, absence_unverified: true }),
+            )
+        },
+    )
+    .await;
+    assert_eq!(res_unv_when_abs.is_error, Some(true));
+    let sc_uwa = res_unv_when_abs.structured_content.unwrap();
+    assert_eq!(sc_uwa["delivery"], "not_sent");
+    assert_eq!(sc_uwa["stage"], "readback");
+    assert_eq!(sc_uwa["batch"]["stopped_reason"], "step_error");
+    assert_eq!(sc_uwa["batch"]["steps"][0]["status"], "error");
+    assert_eq!(sc_uwa["batch"]["completed_steps"], 0);
+    assert_eq!(sc_uwa["batch"]["failed_step"], 1);
+    assert_eq!(sc_uwa["batch"]["skipped_steps"], 2);
+    assert_eq!(seen_unv_when_abs.len(), 1, "neither then_steps nor else_steps may run when absence is unverified");
+
+    let (res_unv_when_pres, seen_unv_when_pres) = run_batch(
+        json!({
+            "steps": [
+                {
+                    "tool": "when",
+                    "text": "Ad",
+                    "state": "present",
+                    "then_steps": [{"tool": "iphone_tap", "x": 10, "y": 20}],
+                    "else_steps": [{"tool": "wait", "seconds": 0}]
+                }
+            ]
+        }),
+        |_| {
+            Response::text_data(
+                "No element matching Ad (screen tree incomplete or empty; absence unverified)",
+                Outcome { screen_gen: Some(3), ..Default::default() },
+                Some(Data::Element { element: None, absence_unverified: true }),
+            )
+        },
+    )
+    .await;
+    assert_ne!(res_unv_when_pres.is_error, Some(true), "when(present) miss on incomplete tree must stay unmatched");
+    let sc_uwp = res_unv_when_pres.structured_content.unwrap();
+    assert_eq!(sc_uwp["batch"]["steps"][0]["status"], "unmatched");
+    assert_eq!(sc_uwp["batch"]["completed_steps"], 2);
+    assert_eq!(sc_uwp["batch"]["skipped_steps"], 1);
+    assert_eq!(seen_unv_when_pres.len(), 1);
+
+    // 7d. Pure read-only batches with `then: "elements"` must NOT send redundant `Request::Settle` (Must-Fix #4).
+    let list_ok = || {
+        Response::text_data(
+            "Button \"OK\"",
+            Outcome { screen_gen: Some(8), ..Default::default() },
+            Some(Data::Elements {
+                elements: vec![],
+                matched_count: Some(0),
+                truncated: Some(false),
+                incomplete: None,
+                incomplete_reason: None,
+            }),
+        )
+    };
+    let (res_ro_when, seen_ro_when) = run_batch(
+        json!({
+            "then": "elements",
+            "steps": [
+                {"tool": "when", "text": "广告", "then_steps": [{"tool": "iphone_tap", "x": 10, "y": 20}]}
+            ]
+        }),
+        move |env| match &env.request {
+            Request::QueryElement { .. } => Response::text_data(
+                "No element",
+                Outcome { screen_gen: Some(8), ..Default::default() },
+                Some(Data::Element { element: None, absence_unverified: false }),
+            ),
+            Request::ListElements { .. } => list_ok(),
+            Request::Settle { .. } => panic!("read-only when(unmatched) batch must NOT call Settle"),
+            other => panic!("unexpected in read-only when test: {other:?}"),
+        },
+    )
+    .await;
+    assert_ne!(res_ro_when.is_error, Some(true), "{res_ro_when:?}");
+    let sc_rw = res_ro_when.structured_content.unwrap();
+    assert_eq!(sc_rw["delivery"], "not_sent");
+    assert_eq!(sc_rw["readback"]["settle"], "not_requested");
+    assert_eq!(sc_rw["readback"]["screen"], "ok");
+    assert_eq!(seen_ro_when.len(), 2);
+
+    let (res_ro_miss, seen_ro_miss) = run_batch(
+        json!({
+            "then": "elements",
+            "steps": [
+                {"tool": "read_field", "text": "Title", "into": "t"},
+                {"tool": "iphone_tap_element", "text": "Missing"}
+            ]
+        }),
+        move |env| match &env.request {
+            Request::QueryElement { .. } => Response::text_data(
+                "Title",
+                Outcome { screen_gen: Some(8), ..Default::default() },
+                Some(Data::Element {
+                    element: Some(Box::new(hit("StaticText", "Hello", "", "", (0.0, 0.0, 80.0, 20.0)))),
+                    absence_unverified: false,
+                }),
+            ),
+            Request::TapElement { .. } => Response::text_with(
+                "No element matching Missing",
+                Outcome { tapped_nothing: true, screen_gen: Some(8), ..Default::default() },
+            ),
+            Request::ListElements { .. } => list_ok(),
+            Request::Settle { .. } => panic!("read_field + tap_missed batch must NOT call Settle"),
+            other => panic!("unexpected in read_field + tap_missed test: {other:?}"),
+        },
+    )
+    .await;
+    assert_eq!(res_ro_miss.is_error, Some(true));
+    let sc_rm = res_ro_miss.structured_content.unwrap();
+    assert_eq!(sc_rm["delivery"], "not_sent");
+    assert_eq!(sc_rm["batch"]["stopped_reason"], "tap_missed");
+    assert_eq!(sc_rm["readback"]["settle"], "not_requested");
+    assert_eq!(sc_rm["readback"]["screen"], "ok");
+    assert_eq!(seen_ro_miss.len(), 3);
+
+    // 7e. `wait` preserves `pending_screen_gen` for the next action, and a real action / non-zero wait runs `Settle`.
+    let (res_wait_sg, seen_wait_sg) = run_batch(
+        json!({
+            "expect_screen_gen": 20,
+            "then": "elements",
+            "steps": [
+                {"tool": "read_field", "text": "Target", "into": "cx", "field": "center_x"},
+                {"tool": "wait", "seconds": 0.01},
+                {"tool": "iphone_tap", "x": "{{cx}}", "y": 100}
+            ]
+        }),
+        move |env| match &env.request {
+            Request::QueryElement { .. } => Response::text_data(
+                "Target",
+                Outcome { screen_gen: Some(20), ..Default::default() },
+                Some(Data::Element {
+                    element: Some(Box::new(hit("Button", "Target", "", "", (50.0, 80.0, 100.0, 40.0)))),
+                    absence_unverified: false,
+                }),
+            ),
+            Request::Tap { .. } => Response::text_with(
+                "Tapped",
+                Outcome { alert_checked: true, screen_gen: Some(21), ..Default::default() },
+            ),
+            Request::Settle { .. } => Response::text("Settled"),
+            Request::ListElements { .. } => list_ok(),
+            other => panic!("unexpected in wait+sg test: {other:?}"),
+        },
+    )
+    .await;
+    assert_ne!(res_wait_sg.is_error, Some(true), "{res_wait_sg:?}");
+    let sc_wsg = res_wait_sg.structured_content.unwrap();
+    assert_eq!(sc_wsg["readback"]["settle"], "ok");
+    assert_eq!(sc_wsg["readback"]["screen"], "ok");
+    assert_eq!(seen_wait_sg[0].meta.expect_screen_gen, Some(20), "read_field must carry expect_screen_gen=20");
+    assert_eq!(
+        seen_wait_sg[1].meta.expect_screen_gen,
+        Some(20),
+        "Tap after read_field + wait must still carry expect_screen_gen=20"
+    );
+    assert!(matches!(seen_wait_sg[2].request, Request::Settle { .. }));
+    assert!(matches!(seen_wait_sg[3].request, Request::ListElements { .. }));
 }

@@ -2963,7 +2963,7 @@ async fn task_say_wakes_change_notified_and_wait_auth_classification() {
 }
 
 #[test]
-fn query_element_task_classification_observes_and_enforces_privacy() {
+fn query_element_task_classification_excludes_observes_and_enforces_privacy() {
     let req = Request::QueryElement {
         text: "Done".into(),
         index: 0,
@@ -2971,7 +2971,7 @@ fn query_element_task_classification_observes_and_enforces_privacy() {
         selector: ictl_protocol::ElementSelector::default(),
     };
     assert!(!req.is_device_action());
-    assert!(observes(&req));
+    assert!(!observes(&req), "QueryElement must not clear must_look_first after human takeover");
     assert!(scope_check(&req).is_none());
     assert!(sensitive_check(&req).is_none());
     assert_eq!(privacy_check(&req), Some(PrivacyCheck::Foreground));

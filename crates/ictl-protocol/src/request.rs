@@ -238,7 +238,7 @@ pub enum Request {
         y: f64,
     },
     /// Instant (zero-poll) element lookup on the current (or `max_age_ms` cached) accessibility tree,
-    /// returning `Data::Element { element: Option<Box<HitElementData>> }` and `Outcome { screen_gen }`.
+    /// returning `Data::Element { element, absence_unverified }` and `Outcome { screen_gen }`.
     QueryElement {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         text: String,

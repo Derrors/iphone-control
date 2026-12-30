@@ -144,14 +144,15 @@ impl Daemon {
             h.value = ictl_ui::redact::redact_otp(&h.value).text;
         }
         let text = format_element_at(x, y, hit.as_ref());
-        Ok((text, crate::protocol::Data::Element { element: hit.map(Box::new) }))
+        Ok((text, crate::protocol::Data::Element { element: hit.map(Box::new), absence_unverified: false }))
     }
 
     /// Instant (zero-poll) element lookup on the current (or `max_age` cached) accessibility tree.
     ///
     /// Warms `g.cache.elements` via [`Self::tree`] so a subsequent `reuse_elements: true` `TapElement` can reuse the
     /// same tree without a second walk. Redacts OTPs under `privacy_active` before matching (anti-oracle) and strips
-    /// `SecureTextField` values unconditionally.
+    /// `SecureTextField` values unconditionally. Sets `absence_unverified: true` whenever `element` is `None` and the
+    /// tree cannot prove absence (`tree.incomplete`, `tree.elements.is_empty()`, or `tree.scope_unsure(sel, false)`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn query_element(
         &self,
@@ -169,9 +170,19 @@ impl Daemon {
         let tree = if privacy_active { raw_tree.redacted_for_output() } else { raw_tree };
         let sel = ui_selector(text, selector);
         let matched = tree.find_matching(sel).get(index).map(|e| query_hit_from_ui(e));
+        let absence_reason = if matched.is_some() {
+            None
+        } else if tree.scope_unsure(sel, false) {
+            Some(AbsenceUnverified::ScopeUnsure)
+        } else if tree.incomplete || tree.elements.is_empty() {
+            Some(AbsenceUnverified::IncompleteOrEmpty)
+        } else {
+            None
+        };
+        let absence_unverified = absence_reason.is_some();
         let desc = describe_selector(text, selector);
-        let summary = format_query_element(&desc, index, matched.as_ref());
-        Ok((summary, crate::protocol::Data::Element { element: matched.map(Box::new) }))
+        let summary = format_query_element(&desc, index, matched.as_ref(), absence_reason);
+        Ok((summary, crate::protocol::Data::Element { element: matched.map(Box::new), absence_unverified }))
     }
 
     /// 上一次读的元素树受了快照上限或原生无障碍截断时，接在结果后面的说明（含换行）；没有限制时为空
@@ -1144,14 +1155,40 @@ pub(super) fn query_hit_from_ui(e: &elements::Element) -> crate::protocol::HitEl
     }
 }
 
+/// Reason a zero-match [`Daemon::query_element`] cannot prove the target is absent on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AbsenceUnverified {
+    IncompleteOrEmpty,
+    ScopeUnsure,
+}
+
 /// Formats a concise one-line summary for [`Daemon::query_element`].
-pub(super) fn format_query_element(desc: &str, index: usize, hit: Option<&crate::protocol::HitElementData>) -> String {
+pub(super) fn format_query_element(
+    desc: &str,
+    index: usize,
+    hit: Option<&crate::protocol::HitElementData>,
+    absence_reason: Option<AbsenceUnverified>,
+) -> String {
     let Some(h) = hit else {
-        return if index > 0 {
+        let base = if index > 0 {
             let ord = index + 1;
             ictl_l10n::trf!("未找到匹配 {desc} 的第 {ord} 个元素", "No element #{ord} matching {desc}")
         } else {
             ictl_l10n::trf!("未找到匹配 {desc} 的元素", "No element matching {desc}")
+        };
+        return match absence_reason {
+            None => base,
+            Some(AbsenceUnverified::ScopeUnsure) => format!(
+                "{base}{}",
+                ictl_l10n::tr!("（作用域不明确，无法确认不存在）", " (ambiguous container scope; absence unverified)")
+            ),
+            Some(AbsenceUnverified::IncompleteOrEmpty) => format!(
+                "{base}{}",
+                ictl_l10n::tr!(
+                    "（界面未读全或为空，无法确认不存在）",
+                    " (screen tree incomplete or empty; absence unverified)"
+                )
+            ),
         };
     };
     let el = &h.element;
@@ -1268,7 +1305,11 @@ mod element_at_tests {
         assert_eq!(hit.value, "Type here");
         assert_eq!((hit.element.x, hit.element.y, hit.element.width, hit.element.height), (0.0, 0.0, 0.0, 0.0));
         // Must survive full JSON round-trip via Data::Element without non-finite errors.
-        let wire = serde_json::to_string(&crate::protocol::Data::Element { element: Some(Box::new(hit)) }).unwrap();
+        let wire = serde_json::to_string(&crate::protocol::Data::Element {
+            element: Some(Box::new(hit)),
+            absence_unverified: false,
+        })
+        .unwrap();
         assert!(serde_json::from_str::<crate::protocol::Data>(&wire).is_ok());
 
         // Subpixel frames round to whole points, and a >200-char label echoed into name/value is not duplicated 3x.

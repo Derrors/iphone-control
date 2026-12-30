@@ -1656,6 +1656,7 @@ impl McpServer {
         let mut branch_skipped: usize = 0;
         let mut vars: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
         let mut tree_clean = false;
+        let mut screen_may_move = false;
 
         let mut stack: Vec<batch::IndexedStep> = batch::index_steps(steps).into_iter().rev().collect();
         let remaining_count =
@@ -1759,7 +1760,7 @@ impl McpServer {
                                     then,
                                     ExpectOpts::default(),
                                     true,
-                                    true,
+                                    screen_may_move,
                                     Some(inp),
                                     latest_screen_gen,
                                     Some(&target),
@@ -1770,6 +1771,9 @@ impl McpServer {
                     tokio::time::sleep(d).await;
                     completed_steps += 1;
                     tree_clean = false;
+                    if !d.is_zero() {
+                        screen_may_move = true;
+                    }
                     step_reports.push(BatchStepReport {
                         step: n,
                         tool: "wait".into(),
@@ -1820,7 +1824,7 @@ impl McpServer {
                                     then,
                                     ExpectOpts::default(),
                                     false,
-                                    completed_steps > 0,
+                                    screen_may_move,
                                     Some(inp),
                                     latest_screen_gen,
                                     Some(&target),
@@ -1867,7 +1871,7 @@ impl McpServer {
                                     then,
                                     ExpectOpts::default(),
                                     false,
-                                    completed_steps > 0,
+                                    screen_may_move,
                                     Some(inp),
                                     latest_screen_gen,
                                     Some(&target),
@@ -1939,16 +1943,23 @@ impl McpServer {
                     }
                     if timeout_ms == 0 {
                         match resp {
-                            Response::Text { text, data: Some(protocol::Data::Element { element }), .. } => {
+                            Response::Text {
+                                text,
+                                data: Some(protocol::Data::Element { element, absence_unverified }),
+                                ..
+                            } => {
                                 tree_clean = true;
                                 if let Some(g) = &mut guard {
                                     g.fresh = false;
                                 }
                                 let passed = match el_state {
                                     batch::ElementState::Present => element.is_some(),
-                                    batch::ElementState::Absent => element.is_none(),
+                                    batch::ElementState::Absent => element.is_none() && !absence_unverified,
                                 };
                                 if passed {
+                                    if step_expect_sg.is_some() {
+                                        pending_screen_gen = step_sg;
+                                    }
                                     completed_steps += 1;
                                     step_reports.push(BatchStepReport {
                                         step: n,
@@ -1999,7 +2010,7 @@ impl McpServer {
                                             then,
                                             ExpectOpts::default(),
                                             false,
-                                            completed_steps > 0,
+                                            screen_may_move,
                                             Some(inp),
                                             latest_screen_gen,
                                             Some(&target),
@@ -2048,7 +2059,7 @@ impl McpServer {
                                 let (finish_then, finish_alert, finish_settle) = if stale {
                                     (ThenOpts { then: Then::None, settle_ms: 0 }, false, false)
                                 } else {
-                                    (then, false, completed_steps > 0)
+                                    (then, false, screen_may_move)
                                 };
                                 return self
                                     .finish(
@@ -2094,7 +2105,7 @@ impl McpServer {
                                         then,
                                         ExpectOpts::default(),
                                         false,
-                                        completed_steps > 0,
+                                        screen_may_move,
                                         Some(inp),
                                         latest_screen_gen,
                                         Some(&target),
@@ -2108,6 +2119,9 @@ impl McpServer {
                                 tree_clean = true;
                                 if let Some(g) = &mut guard {
                                     g.fresh = false;
+                                }
+                                if step_expect_sg.is_some() {
+                                    pending_screen_gen = step_sg;
                                 }
                                 completed_steps += 1;
                                 step_reports.push(BatchStepReport {
@@ -2171,7 +2185,7 @@ impl McpServer {
                                 let (finish_then, finish_alert, finish_settle) = if stale {
                                     (ThenOpts { then: Then::None, settle_ms: 0 }, false, false)
                                 } else {
-                                    (then, false, completed_steps > 0)
+                                    (then, false, screen_may_move)
                                 };
                                 return self
                                     .finish(
@@ -2217,7 +2231,7 @@ impl McpServer {
                                         then,
                                         ExpectOpts::default(),
                                         false,
-                                        completed_steps > 0,
+                                        screen_may_move,
                                         Some(inp),
                                         latest_screen_gen,
                                         Some(&target),
@@ -2267,7 +2281,7 @@ impl McpServer {
                                     then,
                                     ExpectOpts::default(),
                                     false,
-                                    completed_steps > 0,
+                                    screen_may_move,
                                     Some(inp),
                                     latest_screen_gen,
                                     Some(&target),
@@ -2323,10 +2337,60 @@ impl McpServer {
                         latest_screen_gen = Some(sg);
                     }
                     match resp {
-                        Response::Text { text, data: Some(protocol::Data::Element { element }), .. } => {
+                        Response::Text {
+                            text,
+                            data: Some(protocol::Data::Element { element, absence_unverified }),
+                            ..
+                        } => {
                             tree_clean = true;
                             if let Some(g) = &mut guard {
                                 g.fresh = false;
+                            }
+                            if el_state == batch::ElementState::Absent && element.is_none() && absence_unverified {
+                                lines.push(ictl_l10n::trf!(
+                                    "{n}. when(absent) → 无法确认不存在:{text}",
+                                    "{n}. when(absent) → absence unverified: {text}"
+                                ));
+                                if rem_with_branches > 0 {
+                                    lines.push(ictl_l10n::trf!(
+                                        "第 {n} 步出错,后面 {rem_with_branches} 步没有执行",
+                                        "Step {n} failed, the remaining {rem_with_branches} step(s) didn't run"
+                                    ));
+                                }
+                                step_reports.push(BatchStepReport {
+                                    step: n,
+                                    tool: "when".into(),
+                                    status: "error",
+                                    delivery: Delivery::NotSent,
+                                    screen_gen: step_sg,
+                                });
+                                let inp = build_stop_input(
+                                    step_reports,
+                                    vars,
+                                    completed_steps,
+                                    branch_skipped + rem_with_branches,
+                                    n,
+                                    "step_error",
+                                    Some(FailureStage::Readback),
+                                    false,
+                                    None,
+                                    latest_screen_gen,
+                                );
+                                return self
+                                    .finish(
+                                        Err(lines.join("\n")),
+                                        then,
+                                        ExpectOpts::default(),
+                                        false,
+                                        screen_may_move,
+                                        Some(inp),
+                                        latest_screen_gen,
+                                        Some(&target),
+                                    )
+                                    .await;
+                            }
+                            if step_expect_sg.is_some() {
+                                pending_screen_gen = step_sg;
                             }
                             let matched = match el_state {
                                 batch::ElementState::Present => element.is_some(),
@@ -2392,7 +2456,7 @@ impl McpServer {
                             let (finish_then, finish_alert, finish_settle) = if stale {
                                 (ThenOpts { then: Then::None, settle_ms: 0 }, false, false)
                             } else {
-                                (then, false, completed_steps > 0)
+                                (then, false, screen_may_move)
                             };
                             return self
                                 .finish(
@@ -2438,7 +2502,7 @@ impl McpServer {
                                     then,
                                     ExpectOpts::default(),
                                     false,
-                                    completed_steps > 0,
+                                    screen_may_move,
                                     Some(inp),
                                     latest_screen_gen,
                                     Some(&target),
@@ -2487,7 +2551,7 @@ impl McpServer {
                                     then,
                                     ExpectOpts::default(),
                                     false,
-                                    completed_steps > 0,
+                                    screen_may_move,
                                     Some(inp),
                                     latest_screen_gen,
                                     Some(&target),
@@ -2543,7 +2607,7 @@ impl McpServer {
                         latest_screen_gen = Some(sg);
                     }
                     match resp {
-                        Response::Text { text, data: Some(protocol::Data::Element { element }), .. } => {
+                        Response::Text { text, data: Some(protocol::Data::Element { element, .. }), .. } => {
                             tree_clean = true;
                             if let Some(g) = &mut guard {
                                 g.fresh = false;
@@ -2551,6 +2615,9 @@ impl McpServer {
                             match element {
                                 Some(hit) => match batch::extract_field(&hit, rf.field) {
                                     Ok(val) => {
+                                        if step_expect_sg.is_some() {
+                                            pending_screen_gen = step_sg;
+                                        }
                                         vars.insert(rf.into.clone(), val.clone());
                                         completed_steps += 1;
                                         step_reports.push(BatchStepReport {
@@ -2604,7 +2671,7 @@ impl McpServer {
                                                 then,
                                                 ExpectOpts::default(),
                                                 false,
-                                                completed_steps > 0,
+                                                screen_may_move,
                                                 Some(inp),
                                                 latest_screen_gen,
                                                 Some(&target),
@@ -2645,7 +2712,7 @@ impl McpServer {
                                             then,
                                             ExpectOpts::default(),
                                             false,
-                                            completed_steps > 0,
+                                            screen_may_move,
                                             Some(inp),
                                             latest_screen_gen,
                                             Some(&target),
@@ -2693,7 +2760,7 @@ impl McpServer {
                                                         then,
                                                         ExpectOpts::default(),
                                                         false,
-                                                        completed_steps > 0,
+                                                        screen_may_move,
                                                         Some(inp),
                                                         latest_screen_gen,
                                                         Some(&target),
@@ -2737,12 +2804,15 @@ impl McpServer {
                                                 then,
                                                 ExpectOpts::default(),
                                                 false,
-                                                completed_steps > 0,
+                                                screen_may_move,
                                                 Some(inp),
                                                 latest_screen_gen,
                                                 Some(&target),
                                             )
                                             .await;
+                                    }
+                                    if step_expect_sg.is_some() {
+                                        pending_screen_gen = step_sg;
                                     }
                                     vars.insert(rf.into.clone(), val.clone());
                                     completed_steps += 1;
@@ -2798,7 +2868,7 @@ impl McpServer {
                             let (finish_then, finish_alert, finish_settle) = if stale {
                                 (ThenOpts { then: Then::None, settle_ms: 0 }, false, false)
                             } else {
-                                (then, false, completed_steps > 0)
+                                (then, false, screen_may_move)
                             };
                             return self
                                 .finish(
@@ -2847,7 +2917,7 @@ impl McpServer {
                                     then,
                                     ExpectOpts::default(),
                                     false,
-                                    completed_steps > 0,
+                                    screen_may_move,
                                     Some(inp),
                                     latest_screen_gen,
                                     Some(&target),
@@ -2893,7 +2963,7 @@ impl McpServer {
                                     then,
                                     ExpectOpts::default(),
                                     false,
-                                    completed_steps > 0,
+                                    screen_may_move,
                                     Some(inp),
                                     latest_screen_gen,
                                     Some(&target),
@@ -2988,7 +3058,7 @@ impl McpServer {
                                     then,
                                     ExpectOpts::default(),
                                     false,
-                                    completed_steps > 0,
+                                    screen_may_move,
                                     Some(inp),
                                     latest_screen_gen,
                                     Some(&target),
@@ -3039,6 +3109,9 @@ impl McpServer {
                         Response::Text { text, outcome, .. } => {
                             if req.is_device_action() {
                                 tree_clean = false;
+                                if step_delivery != Delivery::NotSent {
+                                    screen_may_move = true;
+                                }
                             } else if matches!(req, Request::WaitFor { .. } | Request::WaitForDisappearance { .. }) {
                                 tree_clean = true;
                             }
@@ -3075,12 +3148,15 @@ impl McpServer {
                                         then,
                                         ExpectOpts::default(),
                                         check,
-                                        true,
+                                        screen_may_move,
                                         Some(inp),
                                         latest_screen_gen,
                                         Some(&target),
                                     )
                                     .await;
+                            }
+                            if step_expect_sg.is_some() {
+                                pending_screen_gen = step_sg;
                             }
                             completed_steps += 1;
                             step_reports.push(BatchStepReport {
@@ -3092,6 +3168,9 @@ impl McpServer {
                             });
                         }
                         Response::Image { caption, .. } => {
+                            if step_expect_sg.is_some() {
+                                pending_screen_gen = step_sg;
+                            }
                             completed_steps += 1;
                             step_reports.push(BatchStepReport {
                                 step: n,
@@ -3148,7 +3227,7 @@ impl McpServer {
                             let (finish_then, finish_alert, finish_settle) = if stale {
                                 (ThenOpts { then: Then::None, settle_ms: 0 }, false, false)
                             } else {
-                                (then, true, true)
+                                (then, true, screen_may_move || step_delivery != Delivery::NotSent)
                             };
                             return self
                                 .finish(
@@ -3189,7 +3268,17 @@ impl McpServer {
                 vars,
             }),
         };
-        self.finish(Ok(lines.join("\n")), then, expect, check, true, Some(inp), latest_screen_gen, Some(&target)).await
+        self.finish(
+            Ok(lines.join("\n")),
+            then,
+            expect,
+            check,
+            screen_may_move,
+            Some(inp),
+            latest_screen_gen,
+            Some(&target),
+        )
+        .await
     }
 }
 

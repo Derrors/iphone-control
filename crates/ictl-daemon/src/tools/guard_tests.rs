@@ -2108,7 +2108,8 @@ async fn query_element_warms_cache_keeps_screen_gen_redacts_secrets_and_enforces
         )
         .await;
     assert_eq!(q_bob.screen_gen(), Some(gen_before), "QueryElement must not bump screen_gen: {q_bob:?}");
-    let Response::Text { data: Some(Data::Element { element: Some(hit_bob) }), .. } = q_bob else {
+    let Response::Text { data: Some(Data::Element { element: Some(hit_bob), absence_unverified: false }), .. } = q_bob
+    else {
         panic!("expected matched Bob Delete button, got {q_bob:?}");
     };
     assert_eq!(hit_bob.name, "del_bob");
@@ -2132,7 +2133,9 @@ async fn query_element_warms_cache_keeps_screen_gen_redacts_secrets_and_enforces
     let elapsed_q = t0.elapsed();
     assert!(elapsed_q < Duration::from_millis(120), "cached QueryElement should skip WDA walk, took {elapsed_q:?}");
     assert_eq!(q_long.screen_gen(), Some(gen_before));
-    let Response::Text { data: Some(Data::Element { element: Some(hit_order) }), .. } = q_long else {
+    let Response::Text { data: Some(Data::Element { element: Some(hit_order), absence_unverified: false }), .. } =
+        q_long
+    else {
         panic!("expected order_id hit, got {q_long:?}");
     };
     assert_eq!(hit_order.value, long_order, "QueryElement must not truncate >200 char value");
@@ -2150,7 +2153,9 @@ async fn query_element_warms_cache_keeps_screen_gen_redacts_secrets_and_enforces
             CallCtx::default(),
         )
         .await;
-    let Response::Text { data: Some(Data::Element { element: Some(hit_idx1) }), .. } = q_idx1 else {
+    let Response::Text { data: Some(Data::Element { element: Some(hit_idx1), absence_unverified: false }), .. } =
+        q_idx1
+    else {
         panic!("expected index 1 Delete, got {q_idx1:?}");
     };
     assert_eq!(hit_idx1.name, "del_bob");
@@ -2167,8 +2172,8 @@ async fn query_element_warms_cache_keeps_screen_gen_redacts_secrets_and_enforces
         )
         .await;
     assert!(
-        matches!(q_miss, Response::Text { data: Some(Data::Element { element: None }), .. }),
-        "out-of-range index must return None: {q_miss:?}"
+        matches!(q_miss, Response::Text { data: Some(Data::Element { element: None, absence_unverified: false }), .. }),
+        "out-of-range index on complete non-empty tree must return verified None: {q_miss:?}"
     );
 
     // 4. SecureTextField hard redaction: value is always empty, and unlabeled SecureTextField never leaks bullets via label.
@@ -2183,7 +2188,11 @@ async fn query_element_warms_cache_keeps_screen_gen_redacts_secrets_and_enforces
             CallCtx::default(),
         )
         .await;
-    let Response::Text { text: pwd_text, data: Some(Data::Element { element: Some(hit_pwd) }), .. } = q_pwd_labeled
+    let Response::Text {
+        text: pwd_text,
+        data: Some(Data::Element { element: Some(hit_pwd), absence_unverified: false }),
+        ..
+    } = q_pwd_labeled
     else {
         panic!("expected labeled SecureTextField, got {q_pwd_labeled:?}");
     };
@@ -2203,7 +2212,11 @@ async fn query_element_warms_cache_keeps_screen_gen_redacts_secrets_and_enforces
             CallCtx::default(),
         )
         .await;
-    let Response::Text { text: pwd2_text, data: Some(Data::Element { element: Some(hit_pwd2) }), .. } = q_pwd_unlabeled
+    let Response::Text {
+        text: pwd2_text,
+        data: Some(Data::Element { element: Some(hit_pwd2), absence_unverified: false }),
+        ..
+    } = q_pwd_unlabeled
     else {
         panic!("expected unlabeled SecureTextField, got {q_pwd_unlabeled:?}");
     };
@@ -2246,9 +2259,11 @@ async fn query_element_warms_cache_keeps_screen_gen_redacts_secrets_and_enforces
     assert!(stale.is_stale_screen(), "stale QueryElement must be rejected: {stale:?}");
     assert_eq!(stale.screen_gen(), Some(gen_before + 1));
 
-    // 7. `QueryElement` clears `must_look_first` after human takeover + handback (`ictl_tasks::observes() == true`).
+    // 7. `QueryElement` must NOT clear `must_look_first` after human takeover + handback (`ictl_tasks::observes() == false`),
+    //    so an uninspected `iphone_batch` cannot bypass `look_first()` with a leading `when`/`read_field` probe; a full
+    //    screen observation (`ListElements`) is still required before the subsequent `Tap` is admitted.
     p.screen.lock().unwrap().source_delay = Duration::ZERO;
-    let (task, token) = p.d.tasks.open("Query Observes", "claude", Some(UDID), vec![], None).unwrap();
+    let (task, token) = p.d.tasks.open("Query Must Not Clear Recheck", "claude", Some(UDID), vec![], None).unwrap();
     task_ctrl(&p.d.tasks, task.id(), "takeover", None, false, None).await;
     task_ctrl(&p.d.tasks, task.id(), "handback", None, false, None).await;
     let blocked_tap = p
@@ -2258,16 +2273,33 @@ async fn query_element_warms_cache_keeps_screen_gen_redacts_secrets_and_enforces
         matches!(blocked_tap, Response::Error { .. }),
         "tap before observing after handback must be blocked: {blocked_tap:?}"
     );
-    let q_obs = p
+    let q_probe = p
         .ask(
             Request::QueryElement { text: "Go".into(), index: 0, max_age_ms: 0, selector: ElementSelector::default() },
             CallCtx { task: Some(token.clone()), ..Default::default() },
         )
         .await;
-    assert!(matches!(q_obs, Response::Text { .. }), "QueryElement must be allowed after handback: {q_obs:?}");
+    assert!(matches!(q_probe, Response::Text { .. }), "QueryElement probe is read-only: {q_probe:?}");
+    let still_blocked_tap = p
+        .ask(Request::Tap { x: 40.0, y: 540.0, count: 1 }, CallCtx { task: Some(token.clone()), ..Default::default() })
+        .await;
+    assert!(
+        matches!(still_blocked_tap, Response::Error { .. }),
+        "QueryElement must NOT clear must_look_first before a subsequent Tap: {still_blocked_tap:?}"
+    );
+    let full_obs = p
+        .ask(
+            Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false },
+            CallCtx { task: Some(token.clone()), ..Default::default() },
+        )
+        .await;
+    assert!(matches!(full_obs, Response::Text { .. }), "ListElements observation should succeed: {full_obs:?}");
     let allowed_tap =
         p.ask(Request::Tap { x: 40.0, y: 540.0, count: 1 }, CallCtx { task: Some(token), ..Default::default() }).await;
-    assert!(matches!(allowed_tap, Response::Text { .. }), "QueryElement must clear must_look_first: {allowed_tap:?}");
+    assert!(
+        matches!(allowed_tap, Response::Text { .. }),
+        "Tap must succeed once ListElements cleared must_look_first: {allowed_tap:?}"
+    );
     task.end(ictl_tasks::End::Completed, "done");
 
     // 8. Privacy guard: OTP anti-oracle + protected foreground hard deny.
@@ -2286,7 +2318,10 @@ async fn query_element_warms_cache_keeps_screen_gen_redacts_secrets_and_enforces
         )
         .await;
     assert!(
-        matches!(q_otp_oracle, Response::Text { data: Some(Data::Element { element: None }), .. }),
+        matches!(
+            q_otp_oracle,
+            Response::Text { data: Some(Data::Element { element: None, absence_unverified: false }), .. }
+        ),
         "OTP must not be queryable under privacy_active (anti-oracle): {q_otp_oracle:?}"
     );
 
@@ -2301,7 +2336,9 @@ async fn query_element_warms_cache_keeps_screen_gen_redacts_secrets_and_enforces
             CallCtx::default(),
         )
         .await;
-    let Response::Text { data: Some(Data::Element { element: Some(hit_otp) }), .. } = q_otp_label else {
+    let Response::Text { data: Some(Data::Element { element: Some(hit_otp), absence_unverified: false }), .. } =
+        q_otp_label
+    else {
         panic!("expected redacted OTP element, got {q_otp_label:?}");
     };
     assert!(!hit_otp.element.label.contains("482910"), "OTP must be redacted in QueryElement label: {hit_otp:?}");
@@ -2325,4 +2362,109 @@ async fn query_element_warms_cache_keeps_screen_gen_redacts_secrets_and_enforces
         Delivery::NotSent
     );
     assert_eq!(q_protected.failure_stage(), Some(FailureStage::Preflight));
+
+    // 9. `absence_unverified`: incomplete tree, empty tree, and `scope_unsure` flat rows all set `absence_unverified: true`
+    //    when `element` is `None`, while positive matches on an incomplete tree keep `absence_unverified: false`.
+    let screen = ScreenSize { width: 430.0, height: 932.0 };
+    let mut incomplete_tree = elements::parse_tree(
+        r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="Big" x="0" y="0" width="430" height="932"><XCUIElementTypeButton type="XCUIElementTypeButton" label="VisibleBtn" x="20" y="100" width="120" height="44"/></XCUIElementTypeApplication>"#,
+        screen,
+    );
+    incomplete_tree.incomplete = true;
+    p.d.inner.lock().await.cache.elements = Some((Instant::now(), incomplete_tree));
+
+    let q_inc_miss = p
+        .ask(
+            Request::QueryElement {
+                text: "CutOffItem".into(),
+                index: 0,
+                max_age_ms: 10_000,
+                selector: ElementSelector::default(),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    let Response::Text { text: inc_msg, data: Some(Data::Element { element: None, absence_unverified: true }), .. } =
+        q_inc_miss
+    else {
+        panic!("incomplete tree miss must set absence_unverified=true: {q_inc_miss:?}");
+    };
+    assert!(
+        inc_msg.contains("未读全") || inc_msg.contains("incomplete"),
+        "summary should note incomplete/empty reason: {inc_msg}"
+    );
+
+    let q_inc_hit = p
+        .ask(
+            Request::QueryElement {
+                text: "VisibleBtn".into(),
+                index: 0,
+                max_age_ms: 10_000,
+                selector: ElementSelector::default(),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    assert!(
+        matches!(
+            q_inc_hit,
+            Response::Text { data: Some(Data::Element { element: Some(_), absence_unverified: false }), .. }
+        ),
+        "positive match on incomplete tree must have absence_unverified=false: {q_inc_hit:?}"
+    );
+
+    // Empty tree sets `absence_unverified: true`.
+    p.screen.lock().unwrap().page =
+        Some(r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="" x="0" y="0" width="430" height="932"/>"#.into());
+    let q_empty = p
+        .ask(
+            Request::QueryElement {
+                text: "Anything".into(),
+                index: 0,
+                max_age_ms: 0,
+                selector: ElementSelector::default(),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    assert!(
+        matches!(q_empty, Response::Text { data: Some(Data::Element { element: None, absence_unverified: true }), .. }),
+        "empty tree miss must set absence_unverified=true: {q_empty:?}"
+    );
+
+    // Ambiguous flat-tree row (`scope_unsure`) sets `absence_unverified: true`.
+    p.screen.lock().unwrap().page = Some(
+        r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="List" x="0" y="0" width="430" height="932">
+            <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Alice" x="16" y="300" width="50" height="30"/>
+            <XCUIElementTypeButton type="XCUIElementTypeButton" label="Following" x="75" y="300" width="70" height="30"/>
+            <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Bob" x="215" y="300" width="50" height="30"/>
+            <XCUIElementTypeButton type="XCUIElementTypeButton" label="Follow" x="275" y="300" width="70" height="30"/>
+        </XCUIElementTypeApplication>"#
+            .into(),
+    );
+    let q_unsure = p
+        .ask(
+            Request::QueryElement {
+                text: "Follow".into(),
+                index: 0,
+                max_age_ms: 0,
+                selector: ElementSelector {
+                    within: Some("Alice".into()),
+                    mode: MatchMode::Exact,
+                    ..Default::default()
+                },
+            },
+            CallCtx::default(),
+        )
+        .await;
+    let Response::Text {
+        text: unsure_msg, data: Some(Data::Element { element: None, absence_unverified: true }), ..
+    } = q_unsure
+    else {
+        panic!("scope_unsure miss must set absence_unverified=true: {q_unsure:?}");
+    };
+    assert!(
+        unsure_msg.contains("作用域不明确") || unsure_msg.contains("ambiguous"),
+        "summary should note scope_unsure reason: {unsure_msg}"
+    );
 }

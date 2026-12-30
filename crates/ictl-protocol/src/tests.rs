@@ -670,6 +670,7 @@ fn all_data_variants_round_trip_and_never_fall_into_unknown() {
                 traits: Some(1),
                 enabled: Some(true),
             })),
+            absence_unverified: false,
         },
         Data::ScrollCollection {
             stop_reason: ScrollStop::Found,
@@ -752,11 +753,22 @@ fn all_data_variants_round_trip_and_never_fall_into_unknown() {
         assert_eq!(&roundtrip, case, "round-trip mismatch for Data type={want_tag}");
     }
     assert_eq!(tags.len(), 10, "update golden test list whenever Data variants change");
-    // Also verify empty hit-test round-trips cleanly.
-    let empty_hit = Data::Element { element: None };
+    // Also verify empty hit-test round-trips cleanly (omitting `absence_unverified` when false)
+    // and `absence_unverified: true` round-trips faithfully.
+    let empty_hit = Data::Element { element: None, absence_unverified: false };
     let val = serde_json::to_value(&empty_hit).unwrap();
     assert_eq!(val["type"], "element");
+    assert!(val.get("absence_unverified").is_none(), "false absence_unverified must be omitted on wire: {val}");
     assert_eq!(serde_json::from_value::<Data>(val).unwrap(), empty_hit);
+
+    let legacy_empty: Data = serde_json::from_str(r#"{"type":"element","element":null}"#).unwrap();
+    assert_eq!(legacy_empty, empty_hit);
+
+    let unverified = Data::Element { element: None, absence_unverified: true };
+    let uval = serde_json::to_value(&unverified).unwrap();
+    assert_eq!(uval["type"], "element");
+    assert_eq!(uval["absence_unverified"], true);
+    assert_eq!(serde_json::from_value::<Data>(uval).unwrap(), unverified);
 }
 
 #[test]

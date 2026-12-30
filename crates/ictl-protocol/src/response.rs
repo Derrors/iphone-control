@@ -204,6 +204,9 @@ pub enum Data {
     /// tree ([`Request::QueryElement`]), or `None` when nothing matched.
     Element {
         element: Option<Box<HitElementData>>,
+        /// True when `element` is `None` on a read that cannot prove absence (incomplete tree, empty tree, or
+        /// ambiguous flat-tree row scope). Omitted on the wire when `false`.
+        absence_unverified: bool,
     },
     ScrollCollection {
         stop_reason: ScrollStop,
@@ -249,6 +252,8 @@ enum KnownData {
     Element {
         #[serde(default)]
         element: Option<Box<HitElementData>>,
+        #[serde(default)]
+        absence_unverified: bool,
     },
     ScrollCollection {
         stop_reason: ScrollStop,
@@ -287,6 +292,8 @@ enum KnownDataRef<'a> {
     },
     Element {
         element: &'a Option<Box<HitElementData>>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        absence_unverified: bool,
     },
     ScrollCollection {
         stop_reason: &'a ScrollStop,
@@ -314,7 +321,9 @@ impl Serialize for Data {
                 KnownDataRef::Elements { elements, matched_count, truncated, incomplete, incomplete_reason }
                     .serialize(serializer)
             }
-            Self::Element { element } => KnownDataRef::Element { element }.serialize(serializer),
+            Self::Element { element, absence_unverified } => {
+                KnownDataRef::Element { element, absence_unverified: *absence_unverified }.serialize(serializer)
+            }
             Self::ScrollCollection { stop_reason, scrolls, rows, matched } => {
                 KnownDataRef::ScrollCollection { stop_reason, scrolls, rows, matched }.serialize(serializer)
             }
@@ -344,7 +353,7 @@ impl<'de> Deserialize<'de> for Data {
                     KnownData::Elements { elements, matched_count, truncated, incomplete, incomplete_reason } => {
                         Self::Elements { elements, matched_count, truncated, incomplete, incomplete_reason }
                     }
-                    KnownData::Element { element } => Self::Element { element },
+                    KnownData::Element { element, absence_unverified } => Self::Element { element, absence_unverified },
                     KnownData::ScrollCollection { stop_reason, scrolls, rows, matched } => {
                         Self::ScrollCollection { stop_reason, scrolls, rows, matched }
                     }

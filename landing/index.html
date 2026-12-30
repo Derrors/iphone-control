@@ -46,7 +46,7 @@
   "downloadUrl": "https://github.com/Derrors/iphone-control/releases/latest",
   "codeRepository": "https://github.com/Derrors/iphone-control",
   "license": "https://github.com/Derrors/iphone-control/blob/main/LICENSE",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "applicationCategory": "DeveloperApplication",
   "operatingSystem": ["Linux", "macOS", "Windows 11"],
   "inLanguage": "zh-CN",
@@ -910,10 +910,10 @@ html.js .reveal.in{opacity:1;animation:pop-in .72s cubic-bezier(.18,1.35,.32,1) 
         <span class="gloss" aria-hidden="true"></span>
       </div>
       <div class="stamps" aria-hidden="false">
-        <span class="stamp s-v"><span class="big">v0.6.1</span><span class="small">LATEST</span></span>
+        <span class="stamp s-v"><span class="big">v0.6.2</span><span class="small">LATEST</span></span>
         <span class="stamp s-mit"><span class="big">MIT</span><span class="small">LICENSE</span></span>
         <span class="stamp s-ios"><span class="big">iOS 27+</span><span class="small">原生控制</span></span>
-        <span class="stamp s-tools"><span class="big">18</span><span class="small">MCP 工具</span></span>
+        <span class="stamp s-tools"><span class="big">22</span><span class="small">MCP 工具</span></span>
       </div>
     </div>
   </div>
@@ -949,7 +949,7 @@ html.js .reveal.in{opacity:1;animation:pop-in .72s cubic-bezier(.18,1.35,.32,1) 
 <section class="trust" aria-label="版本与平台信息">
   <div class="wrap">
     <div class="trust-grid">
-      <div class="trust-badge reveal"><span class="trust-label">VERSION</span><span class="trust-value">v0.6.1 最新版</span></div>
+      <div class="trust-badge reveal"><span class="trust-label">VERSION</span><span class="trust-value">v0.6.2 最新版</span></div>
       <div class="trust-badge reveal" style="--d:.05s"><span class="trust-label">LICENSE</span><span class="trust-value">MIT 开源许可</span></div>
       <div class="trust-badge reveal" style="--d:.1s"><span class="trust-label">PLATFORM</span><span class="trust-value">Linux · macOS · Win 11</span></div>
       <div class="trust-badge reveal" style="--d:.15s"><span class="trust-label">DEVICE</span><span class="trust-value">iPhone · iPad</span></div>
@@ -989,8 +989,8 @@ html.js .reveal.in{opacity:1;animation:pop-in .72s cubic-bezier(.18,1.35,.32,1) 
       <article class="spec-card c-cream reveal" style="--d:.18s">
         <span class="spec-num">04</span>
         <h3 class="spec-title">为 agent 设计</h3>
-        <p class="spec-body">18 个 MCP 工具：可按文字点元素，输入文字会读回核对；每个操作可顺带返回稳定后的屏幕。<code style="font-family:var(--font-mono);font-size:.92em;">iphone_batch</code> 一次最多 20 步，<code style="font-family:var(--font-mono);font-size:.92em;">iphone_scroll_collect</code> 滚动采集列表。</p>
-        <div class="spec-tags"><span class="spec-tag">18 TOOLS</span><span class="spec-tag">BATCH ≤ 20</span></div>
+        <p class="spec-body">22 个 MCP 工具：可按文字点元素，输入文字会读回核对；每个操作可顺带返回稳定后的屏幕。<code style="font-family:var(--font-mono);font-size:.92em;">iphone_batch</code> 一次最多 20 步，<code style="font-family:var(--font-mono);font-size:.92em;">iphone_scroll_collect</code> 滚动采集列表。</p>
+        <div class="spec-tags"><span class="spec-tag">22 TOOLS</span><span class="spec-tag">BATCH ≤ 20</span></div>
       </article>
       <article class="spec-card c-yellow reveal">
         <span class="spec-num">05</span>
@@ -1179,7 +1179,7 @@ html.js .reveal.in{opacity:1;animation:pop-in .72s cubic-bezier(.18,1.35,.32,1) 
   <div class="wrap">
     <div class="sec-head reveal">
       <span class="sec-tag"><span class="dot"></span>TOOL PLATES · 工具铭牌</span>
-      <h2 class="sec-title" id="tools-title">18 个 <span class="hl">iphone_*</span> 工具，逐块上螺丝</h2>
+      <h2 class="sec-title" id="tools-title">22 个 <span class="hl">iphone_*</span> 工具，逐块上螺丝</h2>
       <p class="sec-sub">看屏、操作、App、流程、设备，五组工具覆盖 agent 操作真机的完整闭环。</p>
     </div>
 
@@ -1193,13 +1193,15 @@ html.js .reveal.in{opacity:1;animation:pop-in .72s cubic-bezier(.18,1.35,.32,1) 
       </div>
     </div>
     <div class="tool-group reveal">
-      <div class="group-head"><span class="group-name">操作</span><span class="group-count">6 TOOLS</span></div>
+      <div class="group-head"><span class="group-name">操作</span><span class="group-count">8 TOOLS</span></div>
       <div class="tool-grid">
         <span class="tool">iphone_tap</span>
         <span class="tool">iphone_tap_element</span>
         <span class="tool">iphone_swipe</span>
         <span class="tool">iphone_long_press</span>
+        <span class="tool">iphone_pinch</span>
         <span class="tool">iphone_type_text</span>
+        <span class="tool">iphone_fill_secret</span>
         <span class="tool">iphone_press_button</span>
       </div>
     </div>
@@ -1213,10 +1215,12 @@ html.js .reveal.in{opacity:1;animation:pop-in .72s cubic-bezier(.18,1.35,.32,1) 
       </div>
     </div>
     <div class="tool-group reveal">
-      <div class="group-head"><span class="group-name">流程</span><span class="group-count">2 TOOLS</span></div>
+      <div class="group-head"><span class="group-name">流程</span><span class="group-count">4 TOOLS</span></div>
       <div class="tool-grid">
         <span class="tool">iphone_batch</span>
         <span class="tool">iphone_scroll_collect</span>
+        <span class="tool">iphone_wait_auth</span>
+        <span class="tool">iphone_annotate</span>
       </div>
     </div>
     <div class="tool-group reveal">
@@ -1229,7 +1233,7 @@ html.js .reveal.in{opacity:1;animation:pop-in .72s cubic-bezier(.18,1.35,.32,1) 
 
     <div class="tool-note reveal">
       <p>操作类工具支持 <span class="code-inline">then: "elements" | "screenshot"</span>，等界面稳定后直接返回屏幕；截图像素即点击坐标。</p>
-      <p>设置 <span class="code-inline">IPHONE_CONTROL_DEV_TOOLS=1</span> 可额外获得 6 个开发者工具：日志、崩溃报告、装 / 卸 App、Web Inspector 等。</p>
+      <p>设置 <span class="code-inline">IPHONE_CONTROL_DEV_TOOLS=1</span> 可额外获得 8 个开发者工具：日志、崩溃报告、装 / 卸 App、AFC 文件收发、Web Inspector 等。</p>
     </div>
 
     <div class="commands-block reveal">
@@ -1428,7 +1432,7 @@ iphone-control viewer   <span class="cm"># 浏览器控制台 http://127.0.0.1:8
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
         </a>
       </div>
-      <p class="cta-meta">v0.6.1 · MIT LICENSE · LINUX / MACOS / WINDOWS 11 · iOS 17+</p>
+      <p class="cta-meta">v0.6.2 · MIT LICENSE · LINUX / MACOS / WINDOWS 11 · iOS 17+</p>
     </div>
     <div class="cta-visual reveal" style="--d:.12s">
       <div class="cta-crab">
@@ -1465,7 +1469,7 @@ iphone-control viewer   <span class="cm"># 浏览器控制台 http://127.0.0.1:8
         </a>
         <p>给你的 AI agent 一部真 iPhone。一个支持 Linux、macOS 与 Windows 11（实验性）的 Rust 二进制，经 USB 或 Wi-Fi 控制真实的 iPhone 与 iPad。</p>
         <div class="footer-badges" style="margin-top:18px;">
-          <span class="fbadge">v0.6.1</span>
+          <span class="fbadge">v0.6.2</span>
           <span class="fbadge">MIT</span>
           <span class="fbadge">MCP</span>
           <span class="fbadge">RUST</span>

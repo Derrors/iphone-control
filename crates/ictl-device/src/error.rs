@@ -46,7 +46,7 @@ pub enum DeviceError {
 
     #[error("{}", ictl_l10n::tr!("手机上的「信任此电脑」弹窗还在等待确认", "The “Trust This Computer” prompt on the phone is still waiting for an answer"))]
     PairingPending,
-    #[error("{}", ictl_l10n::tr!("用户在手机上拒绝了配对", "Pairing was declined on the phone"))]
+    #[error("{}", pairing_denied_message())]
     PairingDenied,
     #[error("{}", ictl_l10n::tr!("开发者模式未开启", "Developer Mode is off"))]
     DeveloperModeOff,
@@ -164,6 +164,20 @@ impl From<IdeviceError> for DeviceError {
     }
 }
 
+fn pairing_denied_message() -> &'static str {
+    if cfg!(target_os = "macos") {
+        ictl_l10n::tr!(
+            "手机拒绝了配对（UserDeniedPairing）。如果手机没有弹出「信任此电脑」，请拔插数据线、确认手机已解锁且未开启 iPhone 镜像，或在 Finder 中先点「信任」后再重试",
+            "The phone refused pairing (UserDeniedPairing). If no “Trust This Computer” prompt appeared, replug the USB cable, make sure the phone is unlocked and iPhone Mirroring isn't holding it, or trust it in Finder first and retry"
+        )
+    } else {
+        ictl_l10n::tr!(
+            "手机拒绝了配对（UserDeniedPairing）。如果手机没有弹出「信任此电脑」，请拔插数据线、确认手机已解锁后再重试",
+            "The phone refused pairing (UserDeniedPairing). If no “Trust This Computer” prompt appeared, replug the USB cable, make sure the phone is unlocked, and retry"
+        )
+    }
+}
+
 pub type Result<T> = std::result::Result<T, DeviceError>;
 
 #[cfg(test)]
@@ -268,6 +282,21 @@ mod tests {
                 !from_io.is_tunnel_closed(),
                 "untyped {kind:?}({msg:?}) via DeviceError::Io must not classify as TunnelClosed"
             );
+        }
+    }
+
+    #[test]
+    fn pairing_denied_includes_error_token_and_recovery_hints() {
+        let zh = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || DeviceError::PairingDenied.to_string());
+        let en = ictl_l10n::with_lang(ictl_l10n::Lang::En, || DeviceError::PairingDenied.to_string());
+        assert!(zh.contains("UserDeniedPairing"), "{zh}");
+        assert!(en.contains("UserDeniedPairing"), "{en}");
+        if cfg!(target_os = "macos") {
+            assert!(zh.contains("Finder") && zh.contains("iPhone 镜像"), "{zh}");
+            assert!(en.contains("Finder") && en.contains("iPhone Mirroring"), "{en}");
+        } else {
+            assert!(!zh.contains("Finder") && !zh.contains("iPhone 镜像"), "{zh}");
+            assert!(!en.contains("Finder") && !en.contains("iPhone Mirroring"), "{en}");
         }
     }
 }

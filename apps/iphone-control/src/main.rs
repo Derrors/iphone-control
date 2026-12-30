@@ -149,6 +149,15 @@ enum Command {
         #[arg(long)]
         reconfigure: bool,
     },
+    #[command(about = ictl_l10n::tr!("非交互式发起 USB 配对（已配对则直接成功；配合 --wait 等待手机确认「信任」）", "Trigger USB pairing non-interactively (succeeds immediately if already paired; pass --wait to wait for “Trust” on the phone)"))]
+    Pair {
+        #[arg(long, value_name = "DEVICE", help = ictl_l10n::tr!("目标设备的 UDID 或设备名；不给时按 IPHONE_UDID、守护进程当前设备、唯一 USB 设备的顺序选择", "Target device UDID or name; defaults to IPHONE_UDID, the daemon's current device, or the sole USB device"))]
+        device: Option<String>,
+        #[arg(long, help = ictl_l10n::tr!("等待用户在手机上点「信任」（默认 300 秒）", "Wait until “Trust” is confirmed on the phone (default: 300 s)"))]
+        wait: bool,
+        #[arg(long, value_name = "SECS", requires = "wait", help = ictl_l10n::tr!("配合 --wait 的超时时间（秒，默认 300）", "Timeout in seconds when using --wait (default: 300)"))]
+        timeout: Option<u64>,
+    },
     #[command(about = ictl_l10n::tr!("后台服务（macOS 是 launchd，Linux 是 systemd 用户服务，Windows 是任务计划程序）：install / uninstall / start / stop / restart / status", "The background service (launchd on macOS, a systemd user service on Linux, Task Scheduler on Windows): install / uninstall / start / stop / restart / status"))]
     Service {
         #[command(subcommand)]
@@ -657,6 +666,7 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
             guide::offer_wifi(&cli, udid).await
         }
         Command::Setup { reconfigure } => guide::setup(&cli, reconfigure).await,
+        Command::Pair { device, wait, timeout } => setup::pair_cmd(&cli, device.as_deref(), wait, timeout).await,
         #[cfg(windows)]
         Command::Service { action: ServiceAction::Run { what } } => service::run_task(named.as_deref(), &what),
         Command::Service { action } => {
@@ -1034,6 +1044,7 @@ mod tests {
             &["update", "apply"],
             &["service", "restart"],
             &["setup"],
+            &["pair"],
             &["diagnose"],
             &[],
         ] {
@@ -1100,6 +1111,28 @@ mod tests {
             matches!(parse(&["wifi","off","offline-id"]), crate::Request::Wifi { on: false, udid: Some(id) } if id == "offline-id")
         );
         assert!(Cli::try_parse_from(["iphone-control", "wifi", "off", "one", "two"]).is_err());
+    }
+
+    #[test]
+    fn pair_cli_parses_device_wait_and_timeout_flags() {
+        use super::{Cli, Command, takes_startup_maintenance_lock};
+        use clap::Parser;
+
+        let parse = |args: &[&str]| {
+            let cli = Cli::try_parse_from(std::iter::once("iphone-control").chain(args.iter().copied())).unwrap();
+            assert!(takes_startup_maintenance_lock(cli.command.as_ref()));
+            match cli.command {
+                Some(Command::Pair { device, wait, timeout }) => (device, wait, timeout),
+                _ => panic!("expected pair"),
+            }
+        };
+        assert_eq!(parse(&["pair"]), (None, false, None));
+        assert_eq!(parse(&["pair", "--wait"]), (None, true, None));
+        assert_eq!(
+            parse(&["pair", "--device", "00008130-TEST", "--wait", "--timeout", "60"]),
+            (Some("00008130-TEST".into()), true, Some(60))
+        );
+        assert!(Cli::try_parse_from(["iphone-control", "pair", "--timeout", "60"]).is_err());
     }
 
     #[cfg(feature = "debug-cmds")]

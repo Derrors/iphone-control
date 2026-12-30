@@ -29,6 +29,159 @@ where
     }
 }
 
+const DEFAULT_PAIR_TIMEOUT: Duration = Duration::from_secs(300);
+const PAIR_POLL_EVERY: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairOutcome {
+    AlreadyPaired,
+    Paired,
+    Pending,
+}
+
+/// Checks `PairStatus` before calling `Pair` so trusting the phone externally (e.g. in Finder)
+/// finishes without generating a new keypair and popping a second Trust prompt.
+async fn attempt_pair_with<F, Fut>(step: &mut F) -> anyhow::Result<PairOutcome>
+where
+    F: FnMut(SetupStepKind) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<String>>,
+{
+    match step(SetupStepKind::PairStatus).await?.as_str() {
+        "paired" => return Ok(PairOutcome::AlreadyPaired),
+        "unpaired" => {}
+        other => bail!(
+            "{}",
+            ictl_l10n::trf!(
+                "查询配对状态返回了意外的结果：{other}",
+                "Checking pairing status returned an unexpected result: {other}"
+            )
+        ),
+    }
+    match step(SetupStepKind::Pair).await?.as_str() {
+        "paired" => Ok(PairOutcome::Paired),
+        "pending" => Ok(PairOutcome::Pending),
+        other => bail!(
+            "{}",
+            ictl_l10n::trf!("配对返回了意外的状态：{other}", "Pairing returned an unexpected status: {other}")
+        ),
+    }
+}
+
+/// Recognizes pairing-denial errors from both this version and older daemons (which emit the
+/// earlier wording without the `UserDeniedPairing` token).
+fn is_pairing_denied_message(msg: &str) -> bool {
+    msg.contains("UserDeniedPairing")
+        || msg.contains("用户在手机上拒绝了配对")
+        || msg.contains("Pairing was declined on the phone")
+}
+
+/// Recognizes errors that retrying `Pair` cannot fix during a non-interactive wait.
+fn is_non_retryable_pair_error(msg: &str) -> bool {
+    is_pairing_denied_message(msg)
+        || msg.contains("此操作需要 USB 连接")
+        || msg.contains("This operation requires a USB connection")
+}
+
+/// Polls pairing until paired, timed out, or (when `fail_fast` is true) a non-retryable error
+/// such as `UserDeniedPairing` or `UsbRequired` is returned. Suppresses consecutive duplicate error
+/// lines so persistent failures don't spam stderr.
+async fn wait_for_pair_with<F, Fut, E>(
+    timeout: Duration,
+    every: Duration,
+    fail_fast: bool,
+    mut check_first: bool,
+    mut step: F,
+    mut on_error: E,
+) -> anyhow::Result<bool>
+where
+    F: FnMut(SetupStepKind) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<String>>,
+    E: FnMut(&anyhow::Error),
+{
+    let deadline = tokio::time::Instant::now().checked_add(timeout).ok_or_else(|| {
+        anyhow::anyhow!("{}", ictl_l10n::tr!("配对等待超时时间过大", "The pairing wait timeout is too large"))
+    })?;
+    let mut last_error: Option<String> = None;
+    loop {
+        if check_first {
+            match attempt_pair_with(&mut step).await {
+                Ok(PairOutcome::AlreadyPaired | PairOutcome::Paired) => return Ok(true),
+                Ok(PairOutcome::Pending) => last_error = None,
+                Err(e) if fail_fast && is_non_retryable_pair_error(&e.to_string()) => return Err(e),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if last_error.as_deref() != Some(msg.as_str()) {
+                        on_error(&e);
+                        last_error = Some(msg);
+                    }
+                }
+            }
+        }
+        check_first = true;
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(every.min(deadline - now)).await;
+    }
+}
+
+/// Non-interactive `iphone-control pair [--device DEVICE] [--wait [--timeout SECS]]`.
+pub(crate) async fn pair_cmd(
+    cli: &Cli,
+    device: Option<&str>,
+    wait: bool,
+    timeout_secs: Option<u64>,
+) -> anyhow::Result<()> {
+    let timeout = timeout_secs.map(Duration::from_secs).unwrap_or(DEFAULT_PAIR_TIMEOUT);
+    if wait && tokio::time::Instant::now().checked_add(timeout).is_none() {
+        bail!("{}", ictl_l10n::tr!("配对等待超时时间过大", "The pairing wait timeout is too large"));
+    }
+    let socket = &cli.socket;
+    let target = target_device(socket, &cli.data_dir, device).await?;
+    println!("{}", ictl_l10n::trf!("  手机 {}", "  Phone {}", ictl_daemon::core::device_label(&target)));
+
+    let mut step = |kind| setup_step(socket, &cli.data_dir, &target.udid, kind);
+    match attempt_pair_with(&mut step).await? {
+        PairOutcome::AlreadyPaired => {
+            println!("{}", ictl_l10n::tr!("  已配对", "  Already paired"));
+            return Ok(());
+        }
+        PairOutcome::Paired => {
+            println!("{}", ictl_l10n::tr!("  配对成功", "  Paired"));
+            return Ok(());
+        }
+        PairOutcome::Pending => {}
+    }
+
+    if !wait {
+        bail!(
+            "{}",
+            ictl_l10n::tr!(
+                "等待手机确认配对：在手机上点「信任」并输入锁屏密码，或运行 iphone-control pair --wait 继续等待",
+                "Waiting for pairing confirmation: tap “Trust” and enter the passcode on the phone, or run iphone-control pair --wait to keep waiting"
+            )
+        );
+    }
+    if timeout.is_zero() {
+        bail!("{}", ictl_l10n::tr!("0 秒内没完成配对", "Pairing not completed within 0 seconds"));
+    }
+
+    println!(
+        "{}",
+        ictl_l10n::tr!(
+            "  手机上会弹出「要信任此电脑吗？」：点「信任」，再输入锁屏密码。",
+            "  The phone shows “Trust This Computer?”: tap “Trust” and enter the passcode."
+        )
+    );
+    let ok = wait_for_pair_with(timeout, PAIR_POLL_EVERY, true, false, step, |e| eprintln!("  {e}")).await?;
+    if !ok {
+        bail!("{}", ictl_l10n::trf!("{} 秒内没完成配对", "Pairing not completed within {} seconds", timeout.as_secs()));
+    }
+    println!("{}", ictl_l10n::tr!("  配对成功", "  Paired"));
+    Ok(())
+}
+
 /// The phone's part of the guide: connect, pair, Developer Mode, Apple ID, sign and install WDA, wait for WDA.
 /// Needs the daemon running ([`crate::guide`] starts it first)
 pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<String> {
@@ -56,30 +209,30 @@ pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<String> {
     println!("{}", ictl_l10n::trf!("  手机 {}", "  Phone {}", ictl_daemon::core::device_label(&target)));
 
     println!("{}", ictl_l10n::tr!("[2/6] 配对", "[2/6] Pairing"));
-    if setup_step(socket, &cli.data_dir, &device.udid, SetupStepKind::PairStatus).await? == "paired" {
-        println!("{}", ictl_l10n::tr!("  已配对", "  Already paired"));
-    } else {
-        println!(
-            "{}",
-            ictl_l10n::tr!(
-                "  手机上会弹出「要信任此电脑吗?」:点「信任」,再输入锁屏密码。",
-                "  The phone shows “Trust This Computer?”: tap “Trust” and enter the passcode."
-            )
-        );
-        let ok = wait_until(Duration::from_secs(300), Duration::from_secs(5), || async {
-            match setup_step(socket, &cli.data_dir, &device.udid, SetupStepKind::Pair).await {
-                Ok(done) => done == "paired",
-                Err(e) => {
-                    eprintln!("  {e}");
-                    false
-                }
+    let mut pair_step = |kind| setup_step(socket, &cli.data_dir, &device.udid, kind);
+    match attempt_pair_with(&mut pair_step).await {
+        Ok(PairOutcome::AlreadyPaired) => println!("{}", ictl_l10n::tr!("  已配对", "  Already paired")),
+        Ok(PairOutcome::Paired) => println!("{}", ictl_l10n::tr!("  配对成功", "  Paired")),
+        first => {
+            if let Err(e) = &first {
+                eprintln!("  {e}");
             }
-        })
-        .await;
-        if !ok {
-            bail!("{}", ictl_l10n::tr!("5 分钟内没完成配对", "Pairing not completed within 5 minutes"));
+            println!(
+                "{}",
+                ictl_l10n::tr!(
+                    "  手机上会弹出「要信任此电脑吗？」：点「信任」，再输入锁屏密码。",
+                    "  The phone shows “Trust This Computer?”: tap “Trust” and enter the passcode."
+                )
+            );
+            let ok = wait_for_pair_with(DEFAULT_PAIR_TIMEOUT, PAIR_POLL_EVERY, false, false, pair_step, |e| {
+                eprintln!("  {e}")
+            })
+            .await?;
+            if !ok {
+                bail!("{}", ictl_l10n::tr!("5 分钟内没完成配对", "Pairing not completed within 5 minutes"));
+            }
+            println!("{}", ictl_l10n::tr!("  配对成功", "  Paired"));
         }
-        println!("{}", ictl_l10n::tr!("  配对成功", "  Paired"));
     }
 
     println!("{}", ictl_l10n::tr!("[3/6] 开发者模式", "[3/6] Developer Mode"));
@@ -313,5 +466,206 @@ mod tests {
         assert!(snapshot_ready_for(&snapshot_with(DeviceState::Ready, None), target));
         assert!(!snapshot_ready_for(&snapshot_with(DeviceState::Ready, Some("00008130-00000000000000BB")), target));
         assert!(!snapshot_ready_for(&snapshot_with(DeviceState::Absent, Some(target)), target));
+    }
+
+    #[tokio::test]
+    async fn attempt_pair_checks_status_before_requesting_pair() {
+        let mut calls = Vec::new();
+        let mut step = |kind: SetupStepKind| {
+            calls.push(kind);
+            let res = match kind {
+                SetupStepKind::PairStatus => Ok("paired".to_owned()),
+                SetupStepKind::Pair => panic!("must not call Pair when already paired"),
+                _ => unreachable!(),
+            };
+            std::future::ready(res)
+        };
+        assert_eq!(attempt_pair_with(&mut step).await.unwrap(), PairOutcome::AlreadyPaired);
+        assert_eq!(calls, vec![SetupStepKind::PairStatus]);
+
+        let mut calls = Vec::new();
+        let mut step = |kind: SetupStepKind| {
+            calls.push(kind);
+            let res = match kind {
+                SetupStepKind::PairStatus => Ok("unpaired".to_owned()),
+                SetupStepKind::Pair => Ok("pending".to_owned()),
+                _ => unreachable!(),
+            };
+            std::future::ready(res)
+        };
+        assert_eq!(attempt_pair_with(&mut step).await.unwrap(), PairOutcome::Pending);
+        assert_eq!(calls, vec![SetupStepKind::PairStatus, SetupStepKind::Pair]);
+
+        let mut step = |kind: SetupStepKind| {
+            let res = match kind {
+                SetupStepKind::PairStatus => Ok("unpaired".to_owned()),
+                SetupStepKind::Pair => Ok("weird".to_owned()),
+                _ => unreachable!(),
+            };
+            std::future::ready(res)
+        };
+        assert!(attempt_pair_with(&mut step).await.is_err());
+
+        let mut step = |kind: SetupStepKind| {
+            let res = match kind {
+                SetupStepKind::PairStatus => Ok("unexpected-status".to_owned()),
+                SetupStepKind::Pair => panic!("must not call Pair on unexpected PairStatus"),
+                _ => unreachable!(),
+            };
+            std::future::ready(res)
+        };
+        assert!(attempt_pair_with(&mut step).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn wait_for_pair_handles_denial_external_trust_and_timeout_bounds() {
+        let zh_denied =
+            ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || ictl_device::DeviceError::PairingDenied.to_string());
+        let en_denied =
+            ictl_l10n::with_lang(ictl_l10n::Lang::En, || ictl_device::DeviceError::PairingDenied.to_string());
+        let zh_usb = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || ictl_device::DeviceError::UsbRequired.to_string());
+        let en_usb = ictl_l10n::with_lang(ictl_l10n::Lang::En, || ictl_device::DeviceError::UsbRequired.to_string());
+
+        // Non-interactive mode fails fast on real DeviceError strings (both langs) and legacy wording.
+        for msg in [
+            zh_denied.as_str(),
+            en_denied.as_str(),
+            zh_usb.as_str(),
+            en_usb.as_str(),
+            "用户在手机上拒绝了配对",
+            "Pairing was declined on the phone",
+        ] {
+            let mut calls = 0usize;
+            let mut errors = 0usize;
+            let res = wait_for_pair_with(
+                Duration::from_secs(5),
+                Duration::from_millis(1),
+                true,
+                true,
+                |kind| {
+                    calls += 1;
+                    let out = match kind {
+                        SetupStepKind::PairStatus => Ok("unpaired".to_owned()),
+                        SetupStepKind::Pair => Err(anyhow::anyhow!("{msg}")),
+                        _ => unreachable!(),
+                    };
+                    std::future::ready(out)
+                },
+                |_| errors += 1,
+            )
+            .await;
+            assert!(res.is_err(), "{msg}");
+            assert_eq!(calls, 2, "{msg}: should stop after first non-retryable Pair error");
+            assert_eq!(errors, 0);
+        }
+
+        // Interactive mode (fail_fast=false) deduplicates repeated errors and succeeds once Finder trusts.
+        let mut status_checks = 0usize;
+        let mut pair_calls = 0usize;
+        let mut errors = 0usize;
+        let ok = wait_for_pair_with(
+            Duration::from_secs(1),
+            Duration::from_millis(1),
+            false,
+            true,
+            |kind| {
+                let out = match kind {
+                    SetupStepKind::PairStatus => {
+                        status_checks += 1;
+                        Ok(if status_checks >= 3 { "paired" } else { "unpaired" }.to_owned())
+                    }
+                    SetupStepKind::Pair => {
+                        pair_calls += 1;
+                        Err(anyhow::anyhow!("UserDeniedPairing"))
+                    }
+                    _ => unreachable!(),
+                };
+                std::future::ready(out)
+            },
+            |_| errors += 1,
+        )
+        .await
+        .unwrap();
+        assert!(ok);
+        assert_eq!(pair_calls, 2, "external trust should avoid a third Pair call");
+        assert_eq!(errors, 1, "consecutive identical errors should be suppressed");
+
+        // `fail_fast=true` still waits across `Pending` and succeeds when paired.
+        let mut attempt = 0usize;
+        let ok = wait_for_pair_with(
+            Duration::from_secs(1),
+            Duration::from_millis(1),
+            true,
+            true,
+            |kind| {
+                let out = match kind {
+                    SetupStepKind::PairStatus => Ok("unpaired".to_owned()),
+                    SetupStepKind::Pair => {
+                        attempt += 1;
+                        Ok(if attempt >= 2 { "paired" } else { "pending" }.to_owned())
+                    }
+                    _ => unreachable!(),
+                };
+                std::future::ready(out)
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(ok);
+        assert_eq!(attempt, 2);
+
+        // `check_first=false` with zero timeout returns false without calling step.
+        let mut calls = 0usize;
+        let ok = wait_for_pair_with(
+            Duration::ZERO,
+            Duration::from_millis(10),
+            true,
+            false,
+            |_| {
+                calls += 1;
+                std::future::ready(Ok("pending".to_owned()))
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(!ok);
+        assert_eq!(calls, 0);
+
+        // `check_first=true` with zero timeout runs one attempt and returns false when pending.
+        let mut calls = 0usize;
+        let ok = wait_for_pair_with(
+            Duration::ZERO,
+            Duration::from_millis(10),
+            true,
+            true,
+            |kind| {
+                calls += 1;
+                let out = match kind {
+                    SetupStepKind::PairStatus => Ok("unpaired".to_owned()),
+                    SetupStepKind::Pair => Ok("pending".to_owned()),
+                    _ => unreachable!(),
+                };
+                std::future::ready(out)
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(!ok);
+        assert_eq!(calls, 2);
+
+        // Huge timeouts fail cleanly instead of panicking on Instant overflow.
+        let res = wait_for_pair_with(
+            Duration::MAX,
+            Duration::from_secs(1),
+            true,
+            true,
+            |_| std::future::ready(Ok("pending".to_owned())),
+            |_| {},
+        )
+        .await;
+        assert!(res.is_err());
     }
 }

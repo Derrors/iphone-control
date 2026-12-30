@@ -36,6 +36,11 @@ pub async fn serve(
     parts.headers.remove(http::header::TRANSFER_ENCODING);
     // as every answer of the viewer's
     parts.headers.insert(http::header::REFERRER_POLICY, http::HeaderValue::from_static("no-referrer"));
+    // Advertise that this viewer honors `x-ictl-mode` (`2E`), so `mcp --url --mode <non-drive>` can fail closed on old viewers.
+    parts.headers.insert(
+        http::header::HeaderName::from_static(ictl_mcp::MODE_GUARD_HEADER),
+        http::HeaderValue::from_static("1"),
+    );
     if session_guard {
         parts.headers.insert(
             http::header::HeaderName::from_static(ictl_mcp::SESSION_GUARD_HEADER),

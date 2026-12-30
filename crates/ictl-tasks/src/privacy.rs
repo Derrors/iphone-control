@@ -414,6 +414,8 @@ pub fn privacy_check(req: &Request) -> Option<PrivacyCheck> {
         // `WaitAuth` must be allowed to start while a protected app, `CoreAuthUI`, or password field is on screen;
         // internal polling in `Lane::WaitAuth` still enforces `privacy_active` isolation on unapproved protected apps.
         | Request::WaitAuth { .. }
+        | Request::Annotate(_)
+        | Request::AnnotationEvents
         | Request::TaskOpen { .. }
         | Request::TaskEvents { .. }
         | Request::TaskList

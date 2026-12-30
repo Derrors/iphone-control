@@ -125,6 +125,7 @@ impl Daemon {
                     Request::ElementAt { .. }
                         | Request::QueryElement { .. }
                         | Request::AfcPull { .. }
+                        | Request::Annotate(_)
                         | Request::Resign { .. }
                 ))
             && ctx.expect_endpoint.is_none()
@@ -150,6 +151,38 @@ impl Daemon {
             }
             Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
         };
+        // Progressive safety control mode (`2E`): monotonic lattice `stricter(task_mode, request_mode)` so an agent's
+        // envelope can never escalate a stricter task mode back to `Drive`. Enforced strictly BEFORE `complete_gate`
+        // so `Guide`/`ReadOnly` never trigger interactive confirmation prompts and `DryRun` enters its zero-side-effect
+        // rehearsal lane.
+        let effective_mode = crate::mode::effective_mode(pending.actor_mode(), ctx.control_mode);
+        if let Some(r) = crate::mode::mode_preflight_refusal(effective_mode, &req) {
+            return r;
+        }
+        if effective_mode == crate::protocol::ControlMode::DryRun && crate::mode::is_mode_mutating(&req) {
+            let dry_permit = pending.into_dry_run();
+            if let Some(t) = dry_permit.actor() {
+                timing.attach_task(t.clone());
+            }
+            let queued_at = if waited { Instant::now() } else { queued_at };
+            let auto = match dry_permit.actor() {
+                Some(t) if ctx.task_step.is_none() && req.is_device_action() => {
+                    let step = self.tasks.auto_step(t, &req);
+                    ctx.task_step = Some(step);
+                    timing.attach_step(t.clone(), step);
+                    Some((t.clone(), step))
+                }
+                _ => None,
+            };
+            let resp =
+                Box::pin(self.handle_dry_run(req, queued_at, received_gen, ctx, dry_permit, &mut timing.delta)).await;
+            timing.flush();
+            if let Some((t, step)) = auto {
+                let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+                self.tasks.auto_step_done(&t, step, &resp, elapsed_ms);
+            }
+            return resp;
+        }
         // Task action confirmation witness (`A6-a`): `PendingAdmission` must pass through `GateStep` inside
         // `ictl-tasks` (app scope, unconditional destructive `UninstallApp`, or `PendingPageEvalGate` for AI-task
         // `WebEval`) before entering any lane (docs/task-control.md §5.5).
@@ -247,7 +280,7 @@ impl Daemon {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn lock_admitted_timed<'a, T>(
+    pub(crate) async fn lock_admitted_timed<'a, T>(
         &self,
         lock: &'a Mutex<T>,
         req: &Request,
@@ -1164,9 +1197,12 @@ impl Daemon {
             Lane::Web => unreachable!("handled above"),
             Lane::Task => {
                 return Response::error(ictl_l10n::tr!(
-                    "task_open、task_events、wda_forward 是流式请求，要用 open_task / task_events / wda-bridge 打开",
-                    "task_open, task_events and wda_forward are streaming requests: open them with open_task / task_events / wda-bridge"
+                    "task_open、task_events、annotation_events、wda_forward 是流式请求，要用对应的流式接口打开",
+                    "task_open, task_events, annotation_events and wda_forward are streaming requests"
                 ));
+            }
+            Lane::Annotate => {
+                return self.handle_annotate(&req, queued_at, received_gen, &mut ctx, admission, timing).await;
             }
             Lane::Setup => {
                 let Request::SetupStep { udid, step } = &req else { unreachable!("lane") };
@@ -2400,6 +2436,8 @@ impl Daemon {
             | Request::UninstallApp { .. }
             | Request::AfcPull { .. }
             | Request::AfcPush { .. }
+            | Request::Annotate(_)
+            | Request::AnnotationEvents
             | Request::WebTargets
             | Request::WebEval { .. }
             | Request::TaskOpen { .. }
@@ -2441,6 +2479,8 @@ pub(super) enum Lane {
     Apart,
     /// human-in-the-loop authentication wait (`Request::WaitAuth`): off-lock polling with short probes
     WaitAuth,
+    /// realtime viewer screen annotations (`Request::Annotate`): brief state check + `< 5 ms` broadcast, zero phone I/O
+    Annotate,
     /// the device lock
     Device,
     /// tasks: the streams are served by the connection (`lib::serve_conn`), the rest before any lane
@@ -2463,7 +2503,9 @@ pub(super) fn lane(req: &Request) -> Lane {
         | Request::AfcPull { .. }
         | Request::AfcPush { .. } => Lane::Apart,
         Request::WaitAuth { .. } => Lane::WaitAuth,
-        Request::TaskOpen { .. }
+        Request::Annotate(_) => Lane::Annotate,
+        Request::AnnotationEvents
+        | Request::TaskOpen { .. }
         | Request::TaskEvents { .. }
         | Request::TaskList
         | Request::TaskControl { .. }
@@ -2518,7 +2560,7 @@ pub(super) fn lane(req: &Request) -> Lane {
 
 /// These requests reach the endpoint check under Inner before they execute.
 pub(crate) fn checks_endpoint(req: &Request) -> bool {
-    matches!(lane(req), Lane::Device | Lane::WaitAuth)
+    matches!(lane(req), Lane::Device | Lane::WaitAuth | Lane::Annotate)
         && !matches!(
             req,
             Request::UnlockReset | Request::UnlockResetDevice { .. } | Request::ScreenStream | Request::MjpegStream
@@ -2561,12 +2603,13 @@ fn attaches_screen_gen(req: &Request) -> bool {
                 | Request::WaitAuth { .. }
                 | Request::AlertCheck
                 | Request::ForegroundApp { .. }
+                | Request::Annotate(_)
         )
 }
 
 impl Daemon {
     /// A queued input belongs to the attachment generation on which it arrived.
-    pub(super) fn check_attachment(
+    pub(crate) fn check_attachment(
         &self,
         req: &Request,
         g: &Inner,

@@ -179,7 +179,7 @@ pub(crate) fn ui_selector<'a>(text: &'a str, sel: &'a crate::protocol::ElementSe
 }
 
 /// Human-readable description of a selector target; matches plain `text` verbatim when no extra filters are set
-pub(super) fn describe_selector(text: &str, sel: &crate::protocol::ElementSelector) -> String {
+pub(crate) fn describe_selector(text: &str, sel: &crate::protocol::ElementSelector) -> String {
     if sel.is_empty() {
         return text.to_owned();
     }

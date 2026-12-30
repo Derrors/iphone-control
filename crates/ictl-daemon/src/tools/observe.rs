@@ -9,7 +9,7 @@ impl Daemon {
     }
 
     /// Like [`Self::tree`], also returning whether the tree came from cache (`true`) or a fresh screen read (`false`).
-    pub(super) async fn tree_with_source(
+    pub(crate) async fn tree_with_source(
         &self,
         g: &mut Inner,
         max_age: Duration,

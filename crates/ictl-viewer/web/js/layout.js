@@ -55,6 +55,7 @@ document.addEventListener('click', ev => {
   switch (a) {
     case 'send': sendPrompt(); break;
     case 'pause': case 'resume': case 'takeover': case 'handback': control(a); break;
+    case 'set-mode': if (b.dataset.mode && typeof setTaskMode === 'function') setTaskMode(b.dataset.mode); break;
     case 'approve': answerConfirm(true); break;
     case 'reject': answerConfirm(false); break;
     case 'stop':

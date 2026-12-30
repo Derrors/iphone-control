@@ -9,6 +9,7 @@
 mod admission;
 mod adopt;
 pub(crate) mod afc;
+pub(crate) mod annotate;
 mod bg;
 mod claim;
 pub mod config;
@@ -24,6 +25,7 @@ mod hidmark;
 pub mod lease;
 pub mod machine;
 mod mjpeg;
+pub(crate) mod mode;
 pub mod notify;
 mod registry;
 mod screen;
@@ -472,6 +474,12 @@ async fn serve_conn_with_timeouts(
                     ictl_l10n::scope(lang, task_stream(&daemon, reader, w, req, peer, shutdown)).await;
                     return;
                 }
+                // realtime screen annotations stream (`2E`): decoupled from maintenance lease like screen/task streams
+                (Ok((protocol::Request::AnnotationEvents, _, _, lang)), Ok(lease)) => {
+                    drop(lease);
+                    ictl_l10n::scope(lang, annotation_stream(&daemon, reader, w, shutdown)).await;
+                    return;
+                }
                 (Ok((req, false, ctx, lang)), Ok(_lease)) => {
                     let handling = daemon.handle(req, queued_at, ctx);
                     ictl_l10n::scope(lang, handling).await
@@ -542,6 +550,7 @@ fn parse_request(line: &[u8]) -> serde_json::Result<(protocol::Request, bool, co
             expect_view: env.meta.expect_view,
             expect_app: env.meta.expect_app,
             expect_screen_gen: env.meta.expect_screen_gen,
+            control_mode: env.meta.control_mode,
             task: env.meta.task,
             task_step: env.meta.task_step,
             peer: None,
@@ -642,18 +651,19 @@ async fn task_stream_with_timeout(
             "An update is being prepared, so no new task is opened now; try again after it"
         )
         .into()),
-        protocol::Request::TaskOpen { title, owner, apps } => {
+        protocol::Request::TaskOpen { title, owner, apps, mode } => {
             let latch = held.as_ref().expect("TaskOpen holds select_latch");
             match daemon.resolve_scope(latch, &apps).await {
                 Err(m) => Err(m),
                 Ok(apps) => daemon
                     .tasks
-                    .open(&title, &owner, daemon.controlled_udid().as_deref(), apps, peer)
+                    .open_with_mode(&title, &owner, daemon.controlled_udid().as_deref(), apps, peer, mode)
                     .map(|(t, token)| {
                         daemon.log.log(&ictl_l10n::log_trf!(
-                            "开始任务 {}（{owner}）：{title}",
-                            "Task {} started ({owner}): {title}",
-                            t.id()
+                            "开始任务 {}（{owner}，模式 {}）：{title}",
+                            "Task {} started ({owner}, mode {}): {title}",
+                            t.id(),
+                            mode
                         ));
                         let opened = protocol::TaskOpened { id: t.id().to_owned(), token };
                         (t, Some(opened))
@@ -769,6 +779,64 @@ async fn task_stream_with_timeout(
             "The opener of task {} went away; the task was interrupted",
             task.id()
         ));
+    }
+}
+
+/// Serves [`protocol::Request::AnnotationEvents`]: sends a single `Response::Text("streaming")` line, replays any
+/// unexpired active annotations in the hub snapshot, and then forwards live [`protocol::AnnotationEvent`] lines in
+/// `< 5 ms` until the client disconnects or the daemon shuts down.
+async fn annotation_stream(
+    daemon: &Arc<Daemon>,
+    mut reader: BufReader<ictl_protocol::ipc::OwnedReadHalf>,
+    mut w: ictl_protocol::ipc::OwnedWriteHalf,
+    shutdown: CancellationToken,
+) {
+    let write_timeout = TASK_STREAM_WRITE_TIMEOUT;
+    let (snapshot, mut rx) = daemon.annotations.subscribe();
+    if !matches!(
+        send_task_line(&mut w, &protocol::Response::text("streaming"), write_timeout, &shutdown).await,
+        StreamSend::Sent
+    ) {
+        return;
+    }
+    let mut last_id = 0u64;
+    for ev in &snapshot {
+        last_id = last_id.max(ev.id);
+        if !matches!(send_task_line(&mut w, ev, write_timeout, &shutdown).await, StreamSend::Sent) {
+            return;
+        }
+    }
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            r = rx.recv() => match r {
+                Ok(ev) => {
+                    if ev.id <= last_id {
+                        continue;
+                    }
+                    last_id = ev.id;
+                    if !matches!(send_task_line(&mut w, &ev, write_timeout, &shutdown).await, StreamSend::Sent) {
+                        return;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let (again, next_rx) = daemon.annotations.subscribe();
+                    for ev in &again {
+                        if ev.id <= last_id {
+                            continue;
+                        }
+                        last_id = ev.id;
+                        if !matches!(send_task_line(&mut w, ev, write_timeout, &shutdown).await, StreamSend::Sent) {
+                            return;
+                        }
+                    }
+                    rx = next_rx;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            },
+            () = wait_closed(&mut reader) => return,
+        }
     }
 }
 
@@ -1241,6 +1309,7 @@ mod tests {
                 title: "演示".into(),
                 owner: "device-test".into(),
                 apps: vec!["com.apple.Preferences".into()],
+                mode: protocol::ControlMode::Drive,
             }
         );
         assert!(!*cancel && ctx.task.is_none() && *lang == Lang::Zh);
@@ -1424,8 +1493,12 @@ mod tests {
 
                 let d2 = d.clone();
                 let stream_task = tokio::task::spawn_local(async move {
-                    let req =
-                        protocol::Request::TaskOpen { title: "blocked".into(), owner: "test".into(), apps: vec![] };
+                    let req = protocol::Request::TaskOpen {
+                        title: "blocked".into(),
+                        owner: "test".into(),
+                        apps: vec![],
+                        mode: protocol::ControlMode::Drive,
+                    };
                     task_stream_with_timeout(&d2, BufReader::new(r), w, req, None, shutdown, Duration::from_secs(10))
                         .await;
                 });
@@ -1516,8 +1589,12 @@ mod tests {
 
                 let d2 = d.clone();
                 let stream_task = tokio::task::spawn_local(async move {
-                    let req =
-                        protocol::Request::TaskOpen { title: "stalled".into(), owner: "test".into(), apps: vec![] };
+                    let req = protocol::Request::TaskOpen {
+                        title: "stalled".into(),
+                        owner: "test".into(),
+                        apps: vec![],
+                        mode: protocol::ControlMode::Drive,
+                    };
                     task_stream_with_timeout(&d2, BufReader::new(r), w, req, None, shutdown, Duration::from_millis(60))
                         .await;
                 });

@@ -1,10 +1,10 @@
 ---
-description: "iphone-control 全部 20 个核心 MCP 工具与 8 个可选开发者工具（日志、崩溃、安装 App、Web Inspector、受控 AFC 文件收发）参数与用法说明。"
+description: "iphone-control 全部 21 个核心 MCP 工具与 8 个可选开发者工具（日志、崩溃、安装 App、Web Inspector、受控 AFC 文件收发）参数与用法说明。"
 ---
 
 # 工具一览
 
-MCP 服务提供 20 个工具，开启[开发者工具](#开发者工具-显式开启)后 28 个。坐标单位是**点**，和整屏截图的像素一一对应（iPhone 15 Pro Max 是 430×932），agent 从截图上读到的位置可以直接点。坐标随屏幕方向变化：转屏后同一个位置的坐标不同，要重新截图。不同设备屏幕尺寸不同，iPad mini 5 竖放是 768×1024。
+MCP 服务提供 21 个工具，开启[开发者工具](#开发者工具-显式开启)后 29 个。坐标单位是**点**，和整屏截图的像素一一对应（iPhone 15 Pro Max 是 430×932），agent 从截图上读到的位置可以直接点。坐标随屏幕方向变化：转屏后同一个位置的坐标不同，要重新截图。不同设备屏幕尺寸不同，iPad mini 5 竖放是 768×1024。
 
 ## 看屏幕
 
@@ -16,6 +16,7 @@ MCP 服务提供 20 个工具，开启[开发者工具](#开发者工具-显式�
 | `iphone_wait_for` | 默认等文字出现，支持 `kind`（元素类型）、`id`（精确 accessibility identifier）、`match`（`auto` / `exact` / `contains`）以及 `within` / `within_kind`（限定在包含指定文字或类型的行/弹窗/容器内）；传入 `kind` 或 `id` 时 `text` 可为空字符串。`state: "disappeared"` 等当前界面不再匹配。输入框里正在编辑的字不计入匹配。`timeout` 默认 5 秒，最多 30 秒 |
 | `iphone_wait_auth` | 暂停自动化并推送脱敏 `auth-required` 通知，等待人在手机上完成 Face ID / Touch ID / 密码 / 验证码 / 登录等人工认证（`reason` 必填 ≤ 200 字，`timeout` 默认 120 秒、范围 10～600 秒，可选 `expect_text` 命中即返回）；不长持设备锁、无人看画面时先释放空闲原生 HID 会话以便弹出软键盘与 Face ID，等待期间容忍 `Takeover`/`Paused`、对 `stop`/`say` 零延迟唤醒，完成后返回最新 `screen_gen` |
 | `iphone_list_apps` | 已安装的 App；只读，没有 `then` |
+| `iphone_annotate` | 仅在控制台实时画面上叠加点坐标非阻断标注（`box` / `point` / `arrow` / `clear`，默认样式 `guide` 琥珀色虚线，支持 `label` 脱敏标签与 `ttl_ms` 500～30000 ms，默认 4000 ms，最多保留 8 条），不触碰手机也不增加 `screen_gen`；在 `drive` / `dry_run` / `guide` 模式下可用，`read_only` 模式下拒绝；也可在 `iphone_batch` 中配合 `{{var}}` 使用 |
 
 开启[自动解锁](./auto-unlock)时，手机锁着的话，`iphone_screenshot`、`iphone_list_elements`、`iphone_wait_for` 也会先解锁。这些工具标为「只读」，指的是不改界面内容。`iphone_status`、`iphone_wait_auth`、`iphone_list_apps` 不会解锁。
 
@@ -40,8 +41,10 @@ MCP 服务提供 20 个工具，开启[开发者工具](#开发者工具-显式�
 | `delivery` 状态 | 含义 | Agent 建议动作 |
 |---|---|---|
 | `sent` | 输入已成功发送给设备 | 继续下一步或看 `readback` 确认界面变化 |
-| `not_sent` | 发送前即失败（如设备锁屏、超时未排队、参数拒绝） | 动作确定未执行，可安全重试或换策略 |
+| `not_sent` | 发送前即失败（如设备锁屏、超时未排队、参数拒绝），或处于 `dry_run` 预演模式（同时带 `dry_run: true`） | 动作确定未执行，可安全重试、切回 `drive` 或换策略 |
 | `unknown` | 请求已发出但中途断连/超时 | **切勿盲目重试**，先截图或读元素确认是否已生效 |
+
+在 `dry_run` 模式下，所有写设备动作只做预检并在控制台叠加蓝色虚线预览，不会发送给手机、不增加 `screen_gen`、不跑等待稳定/弹窗复检；结构化输出返回 `dry_run: true`、`delivery: "not_sent"`（带 `expect_*` 时附 `expectation.skipped: "dry_run"`），`iphone_batch` 按 `status: "dry_run"` 记账并继续预演后续步骤。在 `guide` 模式下，所有写设备动作预检拒绝而观察与 `iphone_annotate` 放行；在 `read_only` 模式下连 `iphone_annotate` 一并拒绝。
 
 ### 限定行或弹窗
 

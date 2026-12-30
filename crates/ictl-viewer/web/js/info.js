@@ -30,7 +30,7 @@ function applyInfo(v) {
     S.rtt = null; S.elements = []; S.elState = 'idle';
     if (typeof SA !== 'undefined') { SA.seq = (SA.seq || 0) + 1; SA.busy = false; }
     if (S.sysAlert) { S.sysAlert = null; if (typeof renderSysAlert === 'function') renderSysAlert(); }
-    highlight(null); marks.replaceChildren(); hoverDot = null;
+    highlight(null); if (typeof clearAnnotations === 'function') clearAnnotations(); marks.replaceChildren(); hoverDot = null;
     if (changed || routeChanged) {
       S.daemon = null; S.dstatus = null; S.apps = []; S.appsState = 'idle'; appNames.map = null; appNames.loading = false;
       T.warm = 0; V.noDevice = false; V.devRetries = 0; clearTimeout(V.devTimer); V.devTimer = 0;
@@ -322,8 +322,13 @@ function startStateEvents() {
     if (stateEvents !== es) return;
     const v = parse(e); if (Array.isArray(v) && wantsTasks()) adoptTask(v);
   });
+  es.addEventListener('annotate', e => {
+    if (stateEvents !== es) return;
+    const v = parse(e); if (v && typeof drawAnnotation === 'function') drawAnnotation(v);
+  });
   es.addEventListener('offline', e => {
     if (stateEvents !== es) return;
+    if (typeof clearAnnotations === 'function') clearAnnotations();
     const v = parse(e); if (v) applyDaemonOffline(v);
   });
 }

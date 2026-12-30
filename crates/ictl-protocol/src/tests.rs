@@ -473,7 +473,24 @@ fn all_request_variant_samples() -> Vec<Request> {
         Request::WebEval { target: "1".into(), expression: "document.title".into(), timeout_ms: 5000 },
         Request::AfcPull { remote_path: "/Downloads/a.txt".into(), local_rel_path: Some("pull/a.txt".into()) },
         Request::AfcPush { local_rel_path: "push/a.txt".into(), remote_path: "/Downloads/a.txt".into() },
-        Request::TaskOpen { title: "demo".into(), owner: "claude".into(), apps: vec!["com.apple.Preferences".into()] },
+        Request::Annotate(AnnotationSpec {
+            kind: AnnotationKind::Box,
+            x: Some(10.0),
+            y: Some(20.0),
+            width: Some(80.0),
+            height: Some(40.0),
+            x2: None,
+            y2: None,
+            label: Some("Tap here".into()),
+            ttl_ms: Some(3000),
+        }),
+        Request::AnnotationEvents,
+        Request::TaskOpen {
+            title: "demo".into(),
+            owner: "claude".into(),
+            apps: vec!["com.apple.Preferences".into()],
+            mode: ControlMode::Drive,
+        },
         Request::TaskEvents { id: "t1".into() },
         Request::TaskList,
         Request::TaskControl {
@@ -550,6 +567,8 @@ fn all_request_variants_keep_stable_wire_op_names() {
             Request::WebEval { .. } => "web_eval",
             Request::AfcPull { .. } => "afc_pull",
             Request::AfcPush { .. } => "afc_push",
+            Request::Annotate(_) => "annotate",
+            Request::AnnotationEvents => "annotation_events",
             Request::TaskOpen { .. } => "task_open",
             Request::TaskEvents { .. } => "task_events",
             Request::TaskList => "task_list",
@@ -576,7 +595,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
         let roundtrip: Request = serde_json::from_str(&wire).unwrap();
         assert_eq!(&roundtrip, req, "round-trip mismatch for op={want_op}");
     }
-    assert_eq!(ops.len(), 60, "update golden test list whenever Request variants change");
+    assert_eq!(ops.len(), 62, "update golden test list whenever Request variants change");
 }
 
 #[test]
@@ -1362,6 +1381,7 @@ fn legacy_main_parse_request(
             expect_view: view,
             expect_app: app,
             expect_screen_gen: None,
+            control_mode: None,
             lang,
             task,
             task_step,
@@ -1480,6 +1500,7 @@ fn all_request_variants_round_trip_through_envelope_with_all_meta_fields() {
         expect_view: Some("v:430x932:0".into()),
         expect_app: Some("com.apple.Preferences".into()),
         expect_screen_gen: None,
+        control_mode: None,
         lang: Some(Lang::En),
         task: Some("tok-all".into()),
         task_step: Some(99),
@@ -1489,7 +1510,7 @@ fn all_request_variants_round_trip_through_envelope_with_all_meta_fields() {
     };
 
     let cases = all_request_variant_samples();
-    assert_eq!(cases.len(), 60);
+    assert_eq!(cases.len(), 62);
 
     for req in cases {
         let env = RequestEnvelope::new(req.clone(), full_meta.clone());

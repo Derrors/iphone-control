@@ -66,8 +66,20 @@ const S = {
   link: null, links: [], handoff: null, connectionIssue: '',
   agents: [], agent: null          // 本机可用的 AI（claude / codex）和选中的那个
 };
+const TASK_MODES = {
+  drive: { label: tr('自主控制'), tone: 'accent' },
+  dry_run: { label: tr('预演模式'), tone: 'dryrun' },
+  guide: { label: tr('引导标注'), tone: 'warn' },
+  read_only: { label: tr('只读观察'), tone: 'muted' }
+};
+function taskMode(m) { return TASK_MODES[m] || TASK_MODES.drive; }
 const activeTask = () => S.tasks.find(t => ACTIVE.includes(t.status)) || null;
-const guarded = () => { const t = activeTask(); return !!t && t.status !== 'takeover'; };
+const guarded = () => {
+  const t = activeTask();
+  if (!t || t.status === 'takeover') return false;
+  if (t.status === 'running' && t.mode && t.mode !== 'drive') return false;
+  return true;
+};
 
 let statusTimer = 0;
 function show(text, kind) {

@@ -16,6 +16,14 @@ pub struct Principal(pub String);
 /// from older pre-guard viewers after an HTTP 404 session rebuild.
 pub const SESSION_GUARD_HEADER: &str = "x-iphone-control-session-guard";
 
+/// Response header advertised on HTTP `/mcp` replies confirming the viewer honors [`protocol::CONTROL_MODE_HEADER`]
+/// (`2E`), allowing `iphone-control mcp --url --mode <non-drive>` to fail closed against pre-2E viewers.
+pub const MODE_GUARD_HEADER: &str = "x-iphone-control-mode-guard";
+
+tokio::task_local! {
+    static CALL_CONTROL_MODE: protocol::ControlMode;
+}
+
 /// Maximum per-principal device entries retained in memory and persisted to disk.
 const MAX_PRINCIPAL_DEVICES: usize = 256;
 
@@ -190,6 +198,8 @@ pub struct McpServer {
     principal_devices: Option<Arc<PrincipalDevices>>,
     /// Authenticated principal captured for this HTTP session (non-task calls only).
     principal: Arc<Mutex<Option<String>>>,
+    /// Progressive safety control mode configured for this MCP server (`--mode` / `IPHONE_CONTROL_MODE`).
+    control_mode: protocol::ControlMode,
     /// Test-only override for `IPHONE_CONTROL_DEV_TOOLS` so tests can exercise dev tools without racing on process env.
     #[cfg(test)]
     dev_tools_override: Option<bool>,
@@ -197,6 +207,15 @@ pub struct McpServer {
 
 impl McpServer {
     pub fn new(socket: PathBuf, task: bool, lease: Option<Lease>) -> Self {
+        Self::new_with_mode(socket, task, lease, protocol::ControlMode::Drive)
+    }
+
+    pub fn new_with_mode(
+        socket: PathBuf,
+        task: bool,
+        lease: Option<Lease>,
+        control_mode: protocol::ControlMode,
+    ) -> Self {
         Self {
             socket,
             task,
@@ -204,9 +223,21 @@ impl McpServer {
             session_device: Arc::new(Mutex::new(DeviceBinding::default())),
             principal_devices: None,
             principal: Arc::new(Mutex::new(None)),
+            control_mode,
             #[cfg(test)]
             dev_tools_override: None,
         }
+    }
+
+    pub fn with_control_mode(mut self, mode: protocol::ControlMode) -> Self {
+        self.control_mode = self.control_mode.stricter(mode);
+        self
+    }
+
+    fn effective_control_mode(&self) -> Option<protocol::ControlMode> {
+        let req_mode = CALL_CONTROL_MODE.try_with(|m| *m).unwrap_or(protocol::ControlMode::Drive);
+        let eff = self.control_mode.stricter(req_mode);
+        (!eff.is_drive()).then_some(eff)
     }
 
     #[cfg(test)]
@@ -231,6 +262,7 @@ impl McpServer {
             session_device: Arc::new(Mutex::new(DeviceBinding::default())),
             principal_devices: Some(principal_devices),
             principal: Arc::new(Mutex::new(None)),
+            control_mode: protocol::ControlMode::Drive,
             #[cfg(test)]
             dev_tools_override: None,
         }
@@ -263,6 +295,32 @@ pub(crate) fn request_token(context: &RequestContext<RoleServer>) -> Option<Stri
     let parts = context.extensions.get::<http::request::Parts>()?;
     let t = parts.headers.get(protocol::TASK_TOKEN_HEADER)?.to_str().ok()?.trim();
     (!t.is_empty()).then(|| t.to_owned())
+}
+
+/// Optional [`protocol::ControlMode`] carried on an HTTP `/mcp` request via [`protocol::CONTROL_MODE_HEADER`].
+/// Returns `Some(Err(...))` when the header is present with an invalid value (fail-closed).
+pub(crate) fn request_control_mode(
+    context: &RequestContext<RoleServer>,
+) -> Option<Result<protocol::ControlMode, String>> {
+    let parts = context.extensions.get::<http::request::Parts>()?;
+    let raw = parts.headers.get(protocol::CONTROL_MODE_HEADER)?;
+    let Ok(s) = raw.to_str() else {
+        return Some(Err(ictl_l10n::tr!(
+            "无效的控制模式请求头（x-ictl-mode）",
+            "Invalid control mode header (x-ictl-mode)"
+        )
+        .into()));
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(protocol::ControlMode::parse(trimmed).ok_or_else(|| {
+        ictl_l10n::trf!(
+            "无效的控制模式 \"{trimmed}\"（仅支持 drive / dry_run / guide / read_only）",
+            "Invalid control mode \"{trimmed}\" (expected one of drive, dry_run, guide, read_only)"
+        )
+    }))
 }
 
 /// Opaque authenticated principal injected by the HTTP host into `Parts::extensions`; `None` over stdio or tasks.
@@ -728,15 +786,25 @@ impl ServerHandler for McpServer {
             Some(take) => hold(take).await,
             None => None,
         };
+        let req_mode = match request_control_mode(&context) {
+            Some(Ok(m)) => m,
+            Some(Err(msg)) => {
+                return Ok(input_error(msg, &request.name, Delivery::NotSent, Some(FailureStage::Preflight)).into());
+            }
+            None => protocol::ControlMode::Drive,
+        };
+        let eff_mode = self.control_mode.stricter(req_mode);
         let token = request_token(&context);
         if !self.task && token.is_none() {
             if let Err(msg) = self.verify_or_seed_principal(&context) {
                 return Ok(input_error(msg, &request.name, Delivery::NotSent, Some(FailureStage::Preflight)).into());
             }
-            return self.call_tool_cancellable(request, &context).await;
+            return CALL_CONTROL_MODE.scope(eff_mode, self.call_tool_cancellable(request, &context)).await;
         }
         // every request of this call goes out with the HTTP request's token (over stdio: the process's)
-        protocol::as_task(token, None, self.call_tool_in_task(request, context)).await
+        CALL_CONTROL_MODE
+            .scope(eff_mode, protocol::as_task(token, None, self.call_tool_in_task(request, context)))
+            .await
     }
 }
 
@@ -883,7 +951,7 @@ impl McpServer {
         // Pin the whole action, including an implicit alert check or a requested screen.
         // A task's token binds it to a phone, which can still change attachments mid-call.
         let takes_then = ARG_NAMES.get(request.name.as_ref()).is_some_and(|args| args.iter().any(|a| a == "then"));
-        let pin_endpoint = takes_then || matches!(req, Request::ScrollCollect(_));
+        let pin_endpoint = takes_then || matches!(req, Request::ScrollCollect(_) | Request::Annotate(_));
         let pin_device = matches!(
             req,
             Request::InstallApp { .. }
@@ -909,7 +977,8 @@ impl McpServer {
         };
         let target = target.as_ref();
         let mut resp = self.call_on_guarded(&req, target, None, expect_screen_gen).await;
-        if matches!(req, Request::SelectDevice { .. }) && !matches!(resp, Response::Error { .. }) {
+        if matches!(req, Request::SelectDevice { .. }) && !matches!(resp, Response::Error { .. }) && !resp.is_dry_run()
+        {
             self.clear_session_device();
         } else if observes_controlled_device(&req) && !matches!(resp, Response::Error { .. }) {
             let cur = match resp.device() {
@@ -923,6 +992,7 @@ impl McpServer {
             }
         }
         let resp_screen_gen = resp.screen_gen();
+        let is_dry_run = resp.is_dry_run();
         let input = if resp.is_stale_screen() {
             Some(InputResult::stale(resp_screen_gen, expect_screen_gen))
         } else if req.reports_delivery() {
@@ -932,19 +1002,27 @@ impl McpServer {
                 field: resp.field_readback(&req),
                 paste_prompt_unconfirmed: resp.paste_prompt_unconfirmed(),
                 stale_screen: false,
+                dry_run: is_dry_run,
                 expected_screen_gen: None,
                 screen_gen: resp_screen_gen,
                 expectation: None,
                 batch: None,
             })
-        } else if !expect.is_empty() && req.is_device_action() {
-            let delivery = if matches!(resp, Response::Text { .. }) { Delivery::Sent } else { resp.delivery(&req) };
+        } else if is_dry_run || (!expect.is_empty() && req.is_device_action()) {
+            let delivery = if is_dry_run {
+                Delivery::NotSent
+            } else if matches!(resp, Response::Text { .. }) {
+                Delivery::Sent
+            } else {
+                resp.delivery(&req)
+            };
             Some(InputResult {
                 delivery,
                 stage: resp.failure_stage(),
                 field: None,
                 paste_prompt_unconfirmed: false,
                 stale_screen: false,
+                dry_run: is_dry_run,
                 expected_screen_gen: None,
                 screen_gen: resp_screen_gen,
                 expectation: None,
@@ -985,15 +1063,44 @@ impl McpServer {
                     .await
                 }
             }
-            (Response::Text { text, outcome, .. }, input) if req.is_device_action() => {
+            (Response::Text { text, outcome, .. }, mut input) if req.is_device_action() => {
                 let missed = tap_missed(outcome.as_deref());
-                if missed && !expect.is_empty() {
+                let dry_run = outcome.as_deref().is_some_and(|o| o.dry_run);
+                if dry_run {
+                    if !expect.is_empty() {
+                        let inp = input.get_or_insert(InputResult {
+                            delivery: Delivery::NotSent,
+                            stage: None,
+                            field: None,
+                            paste_prompt_unconfirmed: false,
+                            stale_screen: false,
+                            dry_run: true,
+                            expected_screen_gen: None,
+                            screen_gen: resp_screen_gen,
+                            expectation: None,
+                            batch: None,
+                        });
+                        inp.dry_run = true;
+                        inp.delivery = Delivery::NotSent;
+                        inp.expectation = Some(ExpectationReport {
+                            passed: false,
+                            expect_text: expect.expect_text,
+                            expect_disappeared: expect.expect_disappeared,
+                            reason: None,
+                            skipped: Some("dry_run"),
+                        });
+                    }
+                    // Dry-run never moved the screen: skip post-action Settle, AlertCheck, and expect polling.
+                    self.finish(Ok(text), then, ExpectOpts::default(), false, false, input, resp_screen_gen, target)
+                        .await
+                } else if missed && !expect.is_empty() {
                     let mut inp = input.unwrap_or(InputResult {
                         delivery: Delivery::NotSent,
                         stage: Some(FailureStage::Preflight),
                         field: None,
                         paste_prompt_unconfirmed: false,
                         stale_screen: false,
+                        dry_run: false,
                         expected_screen_gen: None,
                         screen_gen: resp_screen_gen,
                         expectation: None,
@@ -1053,7 +1160,7 @@ impl McpServer {
         // can take several minutes on its own
         // in a task the daemon holds calls while the user has paused or taken over, as long as that takes
         let wait = (!protocol::in_task()).then(|| req.client_timeout(Duration::from_secs(150)));
-        protocol::exchange_on_endpoint_guarded(
+        protocol::exchange_on_endpoint_mode_guarded(
             &self.socket,
             req,
             wait,
@@ -1061,6 +1168,7 @@ impl McpServer {
             None,
             expect_app,
             expect_screen_gen,
+            self.effective_control_mode(),
             None,
             target.and_then(|t| t.endpoint.as_deref()),
         )
@@ -1319,6 +1427,9 @@ impl McpServer {
             }
             if input.stale_screen {
                 data["stale_screen"] = json!(true);
+            }
+            if input.dry_run {
+                data["dry_run"] = json!(true);
             }
             if let Some(expected_sg) = input.expected_screen_gen {
                 data["expected_screen_gen"] = json!(expected_sg);
@@ -1648,6 +1759,7 @@ impl McpServer {
                     field: None,
                     paste_prompt_unconfirmed: false,
                     stale_screen: false,
+                    dry_run: false,
                     expected_screen_gen: None,
                     screen_gen: latest_screen_gen,
                     expectation: None,
@@ -1684,6 +1796,7 @@ impl McpServer {
         let mut vars: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
         let mut tree_clean = false;
         let mut screen_may_move = false;
+        let mut any_dry_run = false;
 
         let mut stack: Vec<batch::IndexedStep> = batch::index_steps(steps).into_iter().rev().collect();
         let remaining_count =
@@ -1702,12 +1815,15 @@ impl McpServer {
                                 latest_screen_gen: Option<u64>|
          -> InputResult {
             debug_assert_eq!(completed_steps + 1 + skipped_steps, total);
+            let delivery = aggregate_batch_delivery(&step_reports);
+            let dry_run = delivery == Delivery::NotSent && step_reports.iter().any(|s| s.status == "dry_run");
             InputResult {
-                delivery: aggregate_batch_delivery(&step_reports),
+                delivery,
                 stage,
                 field: None,
                 paste_prompt_unconfirmed: false,
                 stale_screen,
+                dry_run,
                 expected_screen_gen,
                 screen_gen: latest_screen_gen,
                 expectation: None,
@@ -3134,6 +3250,24 @@ impl McpServer {
                                 .await;
                         }
                         Response::Text { text, outcome, .. } => {
+                            let is_dry = outcome.as_deref().is_some_and(|o| o.dry_run);
+                            if is_dry {
+                                any_dry_run = true;
+                                check = false;
+                                lines.push(format!("{n}. {tool} → {text}"));
+                                if step_expect_sg.is_some() {
+                                    pending_screen_gen = step_sg;
+                                }
+                                completed_steps += 1;
+                                step_reports.push(BatchStepReport {
+                                    step: n,
+                                    tool,
+                                    status: "dry_run",
+                                    delivery: Delivery::NotSent,
+                                    screen_gen: step_sg,
+                                });
+                                continue;
+                            }
                             if req.is_device_action() {
                                 tree_clean = false;
                                 if step_delivery != Delivery::NotSent {
@@ -3275,15 +3409,31 @@ impl McpServer {
         }
         debug_assert_eq!(completed_steps + branch_skipped, total);
         let delivery = aggregate_batch_delivery(&step_reports);
+        let batch_dry_run = any_dry_run && delivery == Delivery::NotSent;
+        let (final_expect, dry_expectation) = if batch_dry_run && !expect.is_empty() {
+            (
+                ExpectOpts::default(),
+                Some(ExpectationReport {
+                    passed: false,
+                    expect_text: expect.expect_text,
+                    expect_disappeared: expect.expect_disappeared,
+                    reason: None,
+                    skipped: Some("dry_run"),
+                }),
+            )
+        } else {
+            (expect, None)
+        };
         let inp = InputResult {
             delivery,
             stage: None,
             field: None,
             paste_prompt_unconfirmed: false,
             stale_screen: false,
+            dry_run: batch_dry_run,
             expected_screen_gen: None,
             screen_gen: latest_screen_gen,
-            expectation: None,
+            expectation: dry_expectation,
             batch: Some(BatchSummary {
                 total_steps: total,
                 completed_steps,
@@ -3298,9 +3448,9 @@ impl McpServer {
         self.finish(
             Ok(lines.join("\n")),
             then,
-            expect,
-            check,
-            screen_may_move,
+            final_expect,
+            if batch_dry_run { false } else { check },
+            if batch_dry_run { false } else { screen_may_move },
             Some(inp),
             latest_screen_gen,
             Some(&target),
@@ -3321,10 +3471,17 @@ fn is_app_changed_error(expect_app: Option<&str>, failure: Option<protocol::Acti
 /// report [`Delivery::Sent`] on `Response::Text`, and conservatively report [`Delivery::Unknown`] on `Response::Error`
 /// lacking a `failure` witness.
 fn batch_step_delivery(req: &Request, resp: &Response) -> Delivery {
-    if matches!(req, Request::QueryElement { .. } | Request::WaitFor { .. } | Request::WaitForDisappearance { .. }) {
+    if matches!(
+        req,
+        Request::QueryElement { .. }
+            | Request::WaitFor { .. }
+            | Request::WaitForDisappearance { .. }
+            | Request::Annotate(_)
+    ) {
         return Delivery::NotSent;
     }
     match resp {
+        Response::Text { outcome, .. } if outcome.as_deref().is_some_and(|o| o.dry_run) => Delivery::NotSent,
         Response::Text { outcome, .. } => match req {
             Request::TapElement { .. } if outcome.as_deref().is_some_and(|o| o.tapped_nothing) => Delivery::NotSent,
             Request::TypeText { text, submit: false } if text.is_empty() => Delivery::NotSent,
@@ -3363,6 +3520,16 @@ fn aggregate_batch_delivery(steps: &[BatchStepReport]) -> Delivery {
 /// `task_token`: the task to work for, given by the caller; without it the environment's
 /// ([`crate::task::join_from_env`])
 pub async fn serve_stdio(socket: PathBuf, lease: Option<Lease>, task_token: Option<String>) -> anyhow::Result<()> {
+    serve_stdio_with_mode(socket, lease, task_token, protocol::ControlMode::Drive).await
+}
+
+/// Like [`serve_stdio`], configuring the server's progressive safety [`protocol::ControlMode`].
+pub async fn serve_stdio_with_mode(
+    socket: PathBuf,
+    lease: Option<Lease>,
+    task_token: Option<String>,
+    control_mode: protocol::ControlMode,
+) -> anyhow::Result<()> {
     let task = match task_token {
         Some(t) => {
             protocol::join_task(t.trim());
@@ -3370,7 +3537,7 @@ pub async fn serve_stdio(socket: PathBuf, lease: Option<Lease>, task_token: Opti
         }
         None => task::join_from_env(),
     };
-    let running = McpServer::new(socket, task, lease).serve(rmcp::transport::stdio()).await?;
+    let running = McpServer::new_with_mode(socket, task, lease, control_mode).serve(rmcp::transport::stdio()).await?;
     running.waiting().await?;
     Ok(())
 }

@@ -1067,6 +1067,7 @@ mod tests {
                             ended: Some(1_700_000_010_000),
                             steps: 4,
                             apps: vec!["com.example.privateapp".into()],
+                            mode: ictl_protocol::ControlMode::Drive,
                         }])
                         .unwrap(),
                     ),
@@ -1139,6 +1140,7 @@ mod tests {
                 ended: Some(1_700_000_000_500 + i * 1000),
                 steps: i,
                 apps: vec!["com.example.secret".into()],
+                mode: ictl_protocol::ControlMode::Drive,
             })
             .collect();
 

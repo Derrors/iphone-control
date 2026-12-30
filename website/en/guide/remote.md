@@ -123,13 +123,14 @@ The command gets the task's token, `IPHONE_CONTROL_URL` and `IPHONE_CONTROL_MCP_
 
 | Endpoint | What |
 |---|---|
-| `POST /api/agent/tasks/open`, `{title, owner?, apps?}` | Opens a task. Answers with an event stream: `opened` with `{id, token}` first, then the task's events. **The open connection is the lease**: when it closes, the task is abandoned; a comment every 15 s keeps proxies from closing it |
+| `POST /api/agent/tasks/open`, `{title, owner?, apps?, mode?}` | Opens a task (`mode` optional: `drive` default / `dry_run` / `guide` / `read_only`). Answers with an event stream: `opened` with `{id, token}` first, then the task's events. **The open connection is the lease**: when it closes, the task is abandoned; a comment every 15 s keeps proxies from closing it |
 | `GET /api/agent/tasks` | Recent tasks |
 | `GET /api/agent/tasks/<id>/events` | A task's events (replayed, then followed) |
 | `POST /api/agent/tasks/<id>/pause` (`resume`, `takeover`, `handback`, `stop`) | Controls the task |
+| `POST /api/agent/tasks/<id>/mode`, `{"mode": "dry_run"}` | Switches a running task's control mode live (`drive` / `dry_run` / `guide` / `read_only`); human-only. In non-`drive` modes a person can interact with the phone directly from the viewer, and switching back to `drive` forces the agent to re-observe the screen |
 | `POST /api/agent/tasks/<id>/confirm`, `{"approve": true}` | Answers a confirmation |
 | `POST /api/agent/tasks/<id>/say`, `{"text": "use the second account"}` | Tells a running task something; the AI sees it at its next tool call |
-| `/mcp` with the header `Iphone-Control-Task-Token` | For the agent: its task's token alone, no login |
+| `/mcp` with the header `Iphone-Control-Task-Token` (optional `X-Ictl-Mode`) | For the agent: its task's token alone, no login; `X-Ictl-Mode` may only tighten the effective mode and never escalate a stricter task back to `drive` |
 | `POST /api/agent/tasks/finish`, `{ok, summary}`, the same header | For the agent: ends the task with a summary |
 
 ## Through a reverse proxy or tunnel

@@ -23,8 +23,10 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::remote::{self, Remote};
 
-/// `iphone-control mcp --url <viewer>` on stdin and stdout
-pub async fn run(url: &str, ca: Option<&Path>) -> anyhow::Result<()> {
+/// `iphone-control mcp --url <viewer>` on stdin and stdout, forwarding an explicit progressive safety
+/// [`protocol::ControlMode`] via [`protocol::CONTROL_MODE_HEADER`] and failing closed if the remote viewer does not
+/// advertise [`ictl_mcp::MODE_GUARD_HEADER`].
+pub async fn run_with_mode(url: &str, ca: Option<&Path>, control_mode: protocol::ControlMode) -> anyhow::Result<()> {
     let task = std::env::var(protocol::TASK_TOKEN_ENV).ok().filter(|t| !t.trim().is_empty());
     // working for a task: only its token, never the login (which could control the task)
     let login = match task {
@@ -32,7 +34,16 @@ pub async fn run(url: &str, ca: Option<&Path>) -> anyhow::Result<()> {
         None => Some(Remote::login_from_env()?),
     };
     let remote = Remote::new(url, ca, login)?;
-    bridge(remote, task, tokio::io::BufReader::new(tokio::io::stdin()), tokio::io::stdout()).await
+    bridge_with_limits(
+        remote,
+        task,
+        control_mode,
+        tokio::io::BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        MCP_MAX_EVENT,
+        MCP_MAX_INPUT_LINE,
+    )
+    .await
 }
 
 /// What `initialize` set up, for the messages after it
@@ -48,6 +59,9 @@ struct Session {
     /// Whether the remote `/mcp` server advertised server-side per-principal device-switch memory
     /// ([`ictl_mcp::SESSION_GUARD_HEADER`]).
     server_session_guard: bool,
+    /// Whether the remote `/mcp` server advertised progressive control-mode header support
+    /// ([`ictl_mcp::MODE_GUARD_HEADER`]).
+    server_mode_guard: bool,
     /// Shared anti-misoperation session-device binding guard used when talking to older remote viewers without
     /// server-side per-principal device memory.
     device_binding: ictl_mcp::DeviceBinding,
@@ -118,12 +132,14 @@ async fn read_stdin_line_bounded<R: AsyncBufRead + Unpin>(
 }
 
 /// One MCP client's messages from `input` to the viewer, and its answers to `output`, until `input` ends
+#[cfg(test)]
 pub async fn bridge<R, W>(remote: Remote, task: Option<String>, input: R, output: W) -> anyhow::Result<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    bridge_with_limits(remote, task, input, output, MCP_MAX_EVENT, MCP_MAX_INPUT_LINE).await
+    bridge_with_limits(remote, task, protocol::ControlMode::Drive, input, output, MCP_MAX_EVENT, MCP_MAX_INPUT_LINE)
+        .await
 }
 
 #[cfg(test)]
@@ -138,12 +154,13 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    bridge_with_limits(remote, task, input, output, max_event, MCP_MAX_INPUT_LINE).await
+    bridge_with_limits(remote, task, protocol::ControlMode::Drive, input, output, max_event, MCP_MAX_INPUT_LINE).await
 }
 
 async fn bridge_with_limits<R, W>(
     remote: Remote,
     task: Option<String>,
+    control_mode: protocol::ControlMode,
     mut input: R,
     output: W,
     max_event: usize,
@@ -167,6 +184,7 @@ where
     let link = Arc::new(Link {
         remote,
         task,
+        control_mode,
         session: Mutex::default(),
         reinit_lock: tokio::sync::Mutex::new(()),
         tx,
@@ -239,6 +257,7 @@ struct SendOutcome {
     sid: Option<String>,
     version: Option<String>,
     server_session_guard: bool,
+    server_mode_guard: bool,
 }
 
 enum SendSession<'a> {
@@ -253,6 +272,7 @@ enum SendSession<'a> {
 struct Link {
     remote: Remote,
     task: Option<String>,
+    control_mode: protocol::ControlMode,
     session: Mutex<Session>,
     /// Serializes transparent session re-handshakes so concurrent 404s only trigger one `initialize`.
     reinit_lock: tokio::sync::Mutex<()>,
@@ -274,6 +294,9 @@ impl Link {
         if let Some(t) = &self.task {
             r = r.header(protocol::TASK_TOKEN_HEADER, t);
         }
+        if !self.control_mode.is_drive() {
+            r = r.header(protocol::CONTROL_MODE_HEADER, self.control_mode.as_str());
+        }
         if let Some(id) = sid {
             r = r.header("mcp-session-id", id);
         }
@@ -283,33 +306,57 @@ impl Link {
         r
     }
 
+    fn mode_guard_check(&self, method: &str) -> Result<(), ForwardError> {
+        if method == "tools/call" && !self.control_mode.is_drive() && !self.session().server_mode_guard {
+            return Err(rebuilt_session_guard_error(ictl_l10n::trf!(
+                "远端控制台不支持 --mode {}（版本过旧），已拒绝执行工具以防降级为 drive；请先升级远端 iphone-control",
+                "Remote viewer does not support --mode {} (too old); refused tool call to avoid degrading to drive — upgrade the remote iphone-control first",
+                self.control_mode
+            )));
+        }
+        Ok(())
+    }
+
     /// Sends one message; a request that fails gets a JSON-RPC error, so the client doesn't wait for ever
     async fn forward(&self, msg: Value) {
         let id = msg.get("method").and(msg.get("id")).cloned().filter(|i| !i.is_null());
-        let tool_name = (msg["method"] == "tools/call").then(|| msg["params"]["name"].as_str()).flatten();
+        let method = msg["method"].as_str().unwrap_or("");
+        let tool_name = (method == "tools/call").then(|| msg["params"]["name"].as_str()).flatten();
         let in_task = self.task.is_some();
 
-        // If a prior 404 rebuild happened against an older remote viewer without server-side principal memory,
-        // keep refusing device-pinned tool calls until the agent observes the screen or selects a device.
-        let guard_check = self.session().device_binding.check_tool_call(in_task, tool_name);
-        let mut res = match guard_check {
-            Err(message) => Err(rebuilt_session_guard_error(message)),
-            Ok(()) => self.send_with(&msg, id.as_ref(), true, SendSession::Shared).await,
+        // Fail closed if non-Drive `--mode` is requested against a pre-2E remote viewer that did not advertise
+        // `x-iphone-control-mode-guard: 1` during `initialize`.
+        let mut res = match self.mode_guard_check(method) {
+            Err(err) => Err(err),
+            Ok(()) => {
+                // If a prior 404 rebuild happened against an older remote viewer without server-side principal memory,
+                // keep refusing device-pinned tool calls until the agent observes the screen or selects a device.
+                let guard_check = self.session().device_binding.check_tool_call(in_task, tool_name);
+                match guard_check {
+                    Err(message) => Err(rebuilt_session_guard_error(message)),
+                    Ok(()) => self.send_with(&msg, id.as_ref(), true, SendSession::Shared).await,
+                }
+            }
         };
 
         // Transparently re-establish an expired remote session (HTTP 404, guaranteed Delivery::NotSent) once.
         // Never retry on 401/403 (invalid credentials) or Delivery::Unknown (side effects may have occurred).
         if let Err(ref e) = res
             && e.delivery == protocol::Delivery::NotSent
-            && msg["method"] != "initialize"
-            && msg["method"] != "notifications/initialized"
+            && method != "initialize"
+            && method != "notifications/initialized"
             && let Some(expired_sid) = e.expired_sid.as_deref()
             && self.reinitialize(expired_sid).await.is_ok()
         {
-            let guard_check = self.session().device_binding.check_tool_call(in_task, tool_name);
-            res = match guard_check {
-                Err(message) => Err(rebuilt_session_guard_error(message)),
-                Ok(()) => self.send_with(&msg, id.as_ref(), true, SendSession::Shared).await,
+            res = match self.mode_guard_check(method) {
+                Err(err) => Err(err),
+                Ok(()) => {
+                    let guard_check = self.session().device_binding.check_tool_call(in_task, tool_name);
+                    match guard_check {
+                        Err(message) => Err(rebuilt_session_guard_error(message)),
+                        Ok(()) => self.send_with(&msg, id.as_ref(), true, SendSession::Shared).await,
+                    }
+                }
             };
         }
         if let Err(e) = res {
@@ -389,6 +436,7 @@ impl Link {
         }
         let server_guarded = outcome.server_session_guard;
         s.server_session_guard = server_guarded;
+        s.server_mode_guard = outcome.server_mode_guard;
         // Against an older viewer without server-side per-principal device memory, require re-observation before
         // sending device-pinned actions if this bridge had already interacted with a device.
         s.device_binding.on_session_rebuilt(self.task.is_some(), server_guarded);
@@ -432,6 +480,11 @@ impl Link {
             .get(ictl_mcp::SESSION_GUARD_HEADER)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.trim() == "1");
+        let server_mode_guard = resp
+            .headers()
+            .get(ictl_mcp::MODE_GUARD_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() == "1");
         if update_shared {
             let mut s = self.session();
             if let Some(sid) = &resp_sid {
@@ -440,9 +493,17 @@ impl Link {
             if msg["method"] == "initialize" || server_session_guard {
                 s.server_session_guard = server_session_guard;
             }
+            if msg["method"] == "initialize" || server_mode_guard {
+                s.server_mode_guard = server_mode_guard;
+            }
         }
         if resp.status() == reqwest::StatusCode::ACCEPTED {
-            return missing_reply(id).map(|()| SendOutcome { sid: resp_sid, version: None, server_session_guard });
+            return missing_reply(id).map(|()| SendOutcome {
+                sid: resp_sid,
+                version: None,
+                server_session_guard,
+                server_mode_guard,
+            });
         }
         if !resp.status().is_success() {
             let status = resp.status();
@@ -496,7 +557,12 @@ impl Link {
                         if let Ok(v) = serde_json::from_str::<Value>(&data)
                             && pass(v)
                         {
-                            return Ok(SendOutcome { sid: resp_sid, version: resp_version, server_session_guard });
+                            return Ok(SendOutcome {
+                                sid: resp_sid,
+                                version: resp_version,
+                                server_session_guard,
+                                server_mode_guard,
+                            });
                         }
                     }
                     Ok(None) => break,
@@ -507,6 +573,7 @@ impl Link {
                 sid: resp_sid,
                 version: resp_version,
                 server_session_guard,
+                server_mode_guard,
             });
         }
         let text = resp.text().await.map_err(|e| e.to_string())?;
@@ -515,6 +582,7 @@ impl Link {
                 sid: resp_sid,
                 version: resp_version,
                 server_session_guard,
+                server_mode_guard,
             });
         }
         let reply = serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())?;
@@ -528,9 +596,14 @@ impl Link {
             message => answered = pass(message),
         }
         if answered {
-            Ok(SendOutcome { sid: resp_sid, version: resp_version, server_session_guard })
+            Ok(SendOutcome { sid: resp_sid, version: resp_version, server_session_guard, server_mode_guard })
         } else {
-            missing_reply(id).map(|()| SendOutcome { sid: resp_sid, version: resp_version, server_session_guard })
+            missing_reply(id).map(|()| SendOutcome {
+                sid: resp_sid,
+                version: resp_version,
+                server_session_guard,
+                server_mode_guard,
+            })
         }
     }
 
@@ -600,6 +673,7 @@ mod tests {
             let link = Link {
                 remote: Remote::new(&url, None, None).unwrap(),
                 task: None,
+                control_mode: protocol::ControlMode::Drive,
                 session: Mutex::default(),
                 reinit_lock: tokio::sync::Mutex::new(()),
                 tx,
@@ -628,6 +702,7 @@ mod tests {
         let link = Link {
             remote: Remote::new(&url, None, None).unwrap(),
             task: None,
+            control_mode: protocol::ControlMode::Drive,
             session: Mutex::default(),
             reinit_lock: tokio::sync::Mutex::new(()),
             tx,
@@ -1901,5 +1976,134 @@ mod tests {
                 "tool {name} cannot both require session device and observe device"
             );
         }
+    }
+
+    /// `2E`: `mcp --url --mode <non-drive>` forwards `X-Ictl-Mode` to 2E viewers advertising
+    /// `x-iphone-control-mode-guard: 1`, and fails closed (`delivery=not_sent`, `stage=preflight`) against pre-2E
+    /// viewers without that header so tool calls never silently degrade to `drive`.
+    #[tokio::test]
+    async fn non_drive_mode_forwards_header_and_fails_closed_on_legacy_viewer() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::BufReader;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let advertise_guard = Arc::new(AtomicBool::new(false));
+        let advertise_srv = advertise_guard.clone();
+        let calls_reached = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls_reached.clone();
+        let last_mode_hdr: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let last_mode_srv = last_mode_hdr.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let advertise = advertise_srv.clone();
+                let calls = calls_srv.clone();
+                let last_mode = last_mode_srv.clone();
+                tokio::spawn(async move {
+                    let (headers, body) = read_http_post(&mut socket).await;
+                    if headers.starts_with("DELETE ") {
+                        write_http_response(&mut socket, "200 OK", "", "").await;
+                        return;
+                    }
+                    let method = body["method"].as_str().unwrap_or("");
+                    let guard_hdr = if advertise.load(Ordering::SeqCst) {
+                        format!("{}: 1\r\n", ictl_mcp::MODE_GUARD_HEADER)
+                    } else {
+                        String::new()
+                    };
+                    if method == "initialize" {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": body["id"],
+                            "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}
+                        })
+                        .to_string();
+                        let extra = format!("Content-Type: application/json\r\nmcp-session-id: s1\r\n{guard_hdr}");
+                        write_http_response(&mut socket, "200 OK", &extra, &reply).await;
+                    } else if method == "notifications/initialized" {
+                        write_http_response(&mut socket, "202 Accepted", &guard_hdr, "").await;
+                    } else {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        *last_mode.lock().unwrap() = header_value(&headers, protocol::CONTROL_MODE_HEADER);
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": body["id"],
+                            "result": {"content": [{"type": "text", "text": "rehearsed"}]}
+                        })
+                        .to_string();
+                        let extra = format!("Content-Type: application/json\r\n{guard_hdr}");
+                        write_http_response(&mut socket, "200 OK", &extra, &reply).await;
+                    }
+                });
+            }
+        });
+
+        // 1. Legacy server (no `x-iphone-control-mode-guard: 1`): `tools/call` under `DryRun` fails closed before HTTP send.
+        let remote1 = Remote::new(&url, None, None).unwrap();
+        let (mut to_b1, from_c1) = tokio::io::duplex(1 << 16);
+        let (to_c1, from_b1) = tokio::io::duplex(1 << 16);
+        let t1 = tokio::spawn(bridge_with_limits(
+            remote1,
+            None,
+            protocol::ControlMode::DryRun,
+            BufReader::new(from_c1),
+            to_c1,
+            MCP_MAX_EVENT,
+            MCP_MAX_INPUT_LINE,
+        ));
+        let mut ans1 = BufReader::new(from_b1).lines();
+        to_b1
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n")
+            .await
+            .unwrap();
+        let _ = ans1.next_line().await.unwrap().unwrap();
+        to_b1.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n").await.unwrap();
+        to_b1
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"iphone_tap\",\"arguments\":{\"x\":1,\"y\":2}}}\n")
+            .await
+            .unwrap();
+        let r1: Value = serde_json::from_str(&ans1.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r1["id"], 2);
+        assert_eq!(r1["error"]["data"]["delivery"], "not_sent");
+        assert_eq!(r1["error"]["data"]["stage"], "preflight");
+        assert_eq!(calls_reached.load(Ordering::SeqCst), 0, "legacy viewer must never receive non-drive tool call");
+        drop(to_b1);
+        t1.await.unwrap().unwrap();
+
+        // 2. 2E viewer advertising `x-iphone-control-mode-guard: 1`: forwards `X-Ictl-Mode: dry_run` and succeeds.
+        advertise_guard.store(true, Ordering::SeqCst);
+        let remote2 = Remote::new(&url, None, None).unwrap();
+        let (mut to_b2, from_c2) = tokio::io::duplex(1 << 16);
+        let (to_c2, from_b2) = tokio::io::duplex(1 << 16);
+        let t2 = tokio::spawn(bridge_with_limits(
+            remote2,
+            None,
+            protocol::ControlMode::DryRun,
+            BufReader::new(from_c2),
+            to_c2,
+            MCP_MAX_EVENT,
+            MCP_MAX_INPUT_LINE,
+        ));
+        let mut ans2 = BufReader::new(from_b2).lines();
+        to_b2
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n")
+            .await
+            .unwrap();
+        let _ = ans2.next_line().await.unwrap().unwrap();
+        to_b2.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n").await.unwrap();
+        to_b2
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"iphone_tap\",\"arguments\":{\"x\":1,\"y\":2}}}\n")
+            .await
+            .unwrap();
+        let r2: Value = serde_json::from_str(&ans2.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r2["result"]["content"][0]["text"], "rehearsed");
+        assert_eq!(calls_reached.load(Ordering::SeqCst), 1);
+        assert_eq!(last_mode_hdr.lock().unwrap().as_deref(), Some("dry_run"));
+        drop(to_b2);
+        t2.await.unwrap().unwrap();
+
+        server.abort();
     }
 }

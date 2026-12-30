@@ -134,6 +134,8 @@ pub fn scope_check(req: &Request) -> Option<Check> {
         | Request::AppLogs { .. }
         | Request::CrashReports { .. }
         | Request::WebTargets
+        | Request::Annotate(_)
+        | Request::AnnotationEvents
         | Request::TaskOpen { .. }
         | Request::TaskEvents { .. }
         | Request::TaskList
@@ -578,6 +580,8 @@ pub fn sensitive_check(req: &Request) -> Option<SensitiveCheck> {
         | Request::CrashReports { .. }
         | Request::WebTargets
         | Request::WebEval { .. }
+        | Request::Annotate(_)
+        | Request::AnnotationEvents
         | Request::TaskOpen { .. }
         | Request::TaskEvents { .. }
         | Request::TaskList
@@ -646,6 +650,22 @@ impl PendingAdmission {
         &self.kind
     }
 
+    /// Control mode of the active task executing this request, or `ControlMode::Drive` for non-task / supervisor calls.
+    pub fn actor_mode(&self) -> ictl_protocol::ControlMode {
+        match &self.kind {
+            AdmissionKind::Actor(t) => t.mode(),
+            AdmissionKind::Free | AdmissionKind::Supervisor => ictl_protocol::ControlMode::Drive,
+        }
+    }
+
+    /// Consumes this pending admission into a zero-side-effect [`DryRunPermit`] for `dry_run` rehearsals.
+    ///
+    /// A [`DryRunPermit`] cannot be converted into a [`TaskPermit`], [`PageEvalPermit`], or [`SensitivePermit`],
+    /// structurally preventing `dry_run` paths from entering mutating execution lanes.
+    pub fn into_dry_run(self) -> DryRunPermit {
+        DryRunPermit { kind: self.kind }
+    }
+
     /// Consumes this pending token and returns either an immediately verified [`TaskPermit`] (for non-task, exempt, or
     /// unscoped non-unconditional requests), an immediate hard refusal (`GateStep::Refused`, e.g. blocked/obfuscated
     /// URL schemes), or the mandatory confirmation obligation that must complete before a [`TaskPermit`] or
@@ -687,6 +707,66 @@ impl PendingAdmission {
             })),
             Check::Launch(app) => GateStep::Confirm(ScopeGate::Launch(LaunchGate { task, app })),
             Check::Foreground => GateStep::Confirm(ScopeGate::Foreground(ForegroundGate { task })),
+        }
+    }
+}
+
+/// Zero-side-effect admission witness for `dry_run` rehearsals (`2E`).
+///
+/// Permits queue re-checking (`queue_check`) and read-only privacy inspection (`privacy_gate`) while making it
+/// structurally impossible to obtain a [`TaskPermit`], [`PageEvalPermit`], or [`SensitivePermit`] for mutating lanes.
+pub struct DryRunPermit {
+    kind: AdmissionKind,
+}
+
+impl DryRunPermit {
+    /// The active task rehearsing this request, or `None` for non-task / supervisor callers.
+    pub fn actor(&self) -> Option<&Arc<Task>> {
+        match &self.kind {
+            AdmissionKind::Actor(t) => Some(t),
+            AdmissionKind::Free | AdmissionKind::Supervisor => None,
+        }
+    }
+
+    /// Whether no task restricts this request (`Free`).
+    pub fn is_free(&self) -> bool {
+        matches!(self.kind, AdmissionKind::Free)
+    }
+
+    /// Whether this request belongs to the active AI task (`Actor`).
+    pub fn is_actor(&self) -> bool {
+        matches!(self.kind, AdmissionKind::Actor(_))
+    }
+
+    /// Whether a human supervisor is acting (`Supervisor`).
+    pub fn is_supervisor(&self) -> bool {
+        matches!(self.kind, AdmissionKind::Supervisor)
+    }
+
+    /// Borrows a [`TaskQueueCheck`] for [`crate::Tasks::still`] / `lock_admitted_timed`.
+    pub fn queue_check(&self) -> TaskQueueCheck<'_> {
+        TaskQueueCheck::new(&self.kind)
+    }
+
+    /// Evaluates [`crate::PrivacyPolicy`] for read-only rehearsal inspection (never mutating `protected_approved`).
+    pub fn privacy_gate<'a>(
+        &'a self,
+        req: &Request,
+        policy: &'a PrivacyPolicy,
+        exempt_caller: bool,
+    ) -> crate::PrivacyGate<'a> {
+        if !policy.enabled {
+            return crate::PrivacyGate::Exempt(crate::PrivacyPermit::mint());
+        }
+        let task = match &self.kind {
+            AdmissionKind::Supervisor => return crate::PrivacyGate::Exempt(crate::PrivacyPermit::mint()),
+            AdmissionKind::Free if exempt_caller => return crate::PrivacyGate::Exempt(crate::PrivacyPermit::mint()),
+            AdmissionKind::Free => None,
+            AdmissionKind::Actor(task) => Some(task.as_ref()),
+        };
+        match crate::privacy_check(req) {
+            None => crate::PrivacyGate::Exempt(crate::PrivacyPermit::mint()),
+            Some(check) => crate::PrivacyGate::Check { check, pending: crate::PendingPrivacy::new(policy, task, None) },
         }
     }
 }

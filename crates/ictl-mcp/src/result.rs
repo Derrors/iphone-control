@@ -70,6 +70,8 @@ pub fn wants_alert_check(req: &Request) -> bool {
         | Request::AppLogs { .. }
         | Request::CrashReports { .. }
         | Request::WebTargets
+        | Request::Annotate(_)
+        | Request::AnnotationEvents
         // tasks: not tools, nothing on the screen
         | Request::TaskOpen { .. }
         | Request::TaskEvents { .. }
@@ -133,10 +135,16 @@ pub fn to_result(r: Response) -> CallToolResult {
     match r {
         Response::Text { text, outcome, data, .. } => {
             let screen_gen = outcome.as_deref().and_then(|o| o.screen_gen);
+            let dry_run = outcome.as_deref().is_some_and(|o| o.dry_run);
             let mut result = with_element_data(CallToolResult::success(vec![ContentBlock::text(text)]), data);
             if let Some(sg) = screen_gen {
                 let sc = result.structured_content.get_or_insert_with(|| json!({}));
                 sc["screen_gen"] = json!(sg);
+            }
+            if dry_run {
+                let sc = result.structured_content.get_or_insert_with(|| json!({}));
+                sc["dry_run"] = json!(true);
+                sc["delivery"] = json!(Delivery::NotSent);
             }
             result
         }
@@ -347,6 +355,7 @@ pub(crate) struct InputResult {
     pub(crate) field: Option<&'static str>,
     pub(crate) paste_prompt_unconfirmed: bool,
     pub(crate) stale_screen: bool,
+    pub(crate) dry_run: bool,
     pub(crate) expected_screen_gen: Option<u64>,
     pub(crate) screen_gen: Option<u64>,
     pub(crate) expectation: Option<ExpectationReport>,
@@ -361,6 +370,7 @@ impl InputResult {
             field: None,
             paste_prompt_unconfirmed: false,
             stale_screen: true,
+            dry_run: false,
             expected_screen_gen,
             screen_gen: current_screen_gen,
             expectation: None,

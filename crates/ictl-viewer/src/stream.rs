@@ -279,7 +279,20 @@ pub(super) async fn open_task(ctx: &Ctx, head: &Head, b: &Value, by: &str) -> Re
         }
         _ => return json_reply(400, &json!({"ok": false, "message": "apps must be a list of strings"})),
     };
-    let (opened, mut lease) = match protocol::open_task(&ctx.socket, title, owner, &apps).await {
+    let mode = match &b["mode"] {
+        Value::Null => protocol::ControlMode::Drive,
+        Value::String(s) => match protocol::ControlMode::parse(s) {
+            Some(m) => m,
+            None => {
+                return json_reply(
+                    400,
+                    &json!({"ok": false, "message": ictl_l10n::tr!("无效的控制模式：只支持 drive / dry_run / guide / read_only", "Invalid control mode: expected drive, dry_run, guide, or read_only")}),
+                );
+            }
+        },
+        _ => return json_reply(400, &json!({"ok": false, "message": "mode must be a string"})),
+    };
+    let (opened, mut lease) = match protocol::open_task_with_mode(&ctx.socket, title, owner, &apps, mode).await {
         Ok(o) => o,
         Err(m) => return json_reply(409, &json!({"ok": false, "message": m})),
     };

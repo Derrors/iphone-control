@@ -71,6 +71,87 @@ function highlight(el) {
   hlRect = svgEl('rect', { x: el.x, y: el.y, width: el.width, height: el.height, rx: 6, class: 'mk-hl' });
   marks.append(hlRect);
 }
+/* 实时屏幕标注叠加层（2E：dry_run 蓝色虚线预演 / guide 琥珀色脉冲引导），严格 pointer-events: none 且只用 textContent 防 XSS */
+const activeAnnotations = new Map();
+function clearAnnotations() {
+  for (const entry of activeAnnotations.values()) {
+    clearTimeout(entry.fadeTimer);
+    clearTimeout(entry.rmTimer);
+    entry.el.remove();
+  }
+  activeAnnotations.clear();
+}
+function drawAnnotation(ev) {
+  if (!ev || typeof ev !== 'object') return;
+  if (ev.udid && S.udid && ev.udid.toUpperCase() !== S.udid.toUpperCase()) return;
+  if (ev.kind === 'clear') { clearAnnotations(); return; }
+  const d = dims();
+  if (!d) return;
+  syncMarksBox();
+  const styleCls = ev.style === 'dry_run' ? 'mk-dryrun' : 'mk-guide';
+  const g = svgEl('g', { class: `mk mk-ann ${styleCls}`, 'data-ann-id': String(ev.id ?? '') });
+  const num = v => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const x = num(ev.x), y = num(ev.y), w = num(ev.width), h = num(ev.height), x2 = num(ev.x2), y2 = num(ev.y2);
+  let lx = x ?? 16, ly = y ?? 48;
+  if (ev.kind === 'box' && x != null && y != null && w != null && h != null) {
+    g.append(svgEl('rect', { x, y, width: Math.max(w, 4), height: Math.max(h, 4), rx: 8, class: 'mk-ann-box' }));
+    if (ev.style === 'dry_run') {
+      const cx = x + w / 2, cy = y + h / 2;
+      g.append(
+        svgEl('line', { x1: cx - 8, y1: cy, x2: cx + 8, y2: cy, class: 'mk-ann-cross' }),
+        svgEl('line', { x1: cx, y1: cy - 8, x2: cx, y2: cy + 8, class: 'mk-ann-cross' })
+      );
+    }
+    lx = x; ly = y > 28 ? y - 8 : y + h + 18;
+  } else if (ev.kind === 'point' && x != null && y != null) {
+    g.append(
+      svgEl('circle', { cx: x, cy: y, r: 22, class: 'mk-ann-pulse' }),
+      svgEl('circle', { cx: x, cy: y, r: 7, class: 'mk-ann-dot' })
+    );
+    if (ev.style === 'dry_run') {
+      g.append(
+        svgEl('line', { x1: x - 12, y1: y, x2: x + 12, y2: y, class: 'mk-ann-cross' }),
+        svgEl('line', { x1: x, y1: y - 12, x2: x, y2: y + 12, class: 'mk-ann-cross' })
+      );
+    }
+    lx = Math.min(Math.max(12, x + 18), Math.max(12, d.W - 140));
+    ly = y > 32 ? y - 16 : y + 32;
+  } else if (ev.kind === 'arrow' && x != null && y != null && x2 != null && y2 != null) {
+    g.append(svgEl('line', { x1: x, y1: y, x2, y2, class: 'mk-ann-arrow' }));
+    g.append(svgEl('circle', { cx: x, cy: y, r: 6, class: 'mk-ann-dot' }));
+    const ang = Math.atan2(y2 - y, x2 - x), head = 14;
+    const ax1 = x2 - head * Math.cos(ang - Math.PI / 6), ay1 = y2 - head * Math.sin(ang - Math.PI / 6);
+    const ax2 = x2 - head * Math.cos(ang + Math.PI / 6), ay2 = y2 - head * Math.sin(ang + Math.PI / 6);
+    g.append(svgEl('polygon', { points: `${x2},${y2} ${ax1.toFixed(1)},${ay1.toFixed(1)} ${ax2.toFixed(1)},${ay2.toFixed(1)}`, class: 'mk-ann-head' }));
+    lx = Math.min(Math.max(12, (x + x2) / 2), Math.max(12, d.W - 140));
+    ly = Math.max(24, Math.min(y, y2) - 10);
+  } else {
+    return;
+  }
+  const rawLabel = typeof ev.label === 'string' ? ev.label.trim() : '';
+  const badgeText = ev.style === 'dry_run' ? (rawLabel || tr('[预演]')) : rawLabel;
+  if (badgeText) {
+    const safeX = Math.min(Math.max(10, lx), Math.max(10, d.W - 160));
+    const safeY = Math.min(Math.max(20, ly), Math.max(20, d.H - 12));
+    const txt = svgEl('text', { x: safeX, y: safeY, class: 'mk-ann-label' });
+    txt.textContent = badgeText;
+    g.append(txt);
+  }
+  const key = ev.id != null ? String(ev.id) : `a-${Date.now()}-${Math.random()}`;
+  const prev = activeAnnotations.get(key);
+  if (prev) { clearTimeout(prev.fadeTimer); clearTimeout(prev.rmTimer); prev.el.remove(); }
+  while (activeAnnotations.size >= 8) {
+    const firstKey = activeAnnotations.keys().next().value;
+    const old = activeAnnotations.get(firstKey);
+    if (old) { clearTimeout(old.fadeTimer); clearTimeout(old.rmTimer); old.el.remove(); }
+    activeAnnotations.delete(firstKey);
+  }
+  marks.append(g);
+  const ttl = Math.min(30000, Math.max(500, Number(ev.ttl_ms) || 4000));
+  const fadeTimer = setTimeout(() => g.classList.add('out'), Math.max(200, ttl - 250));
+  const rmTimer = setTimeout(() => { g.remove(); activeAnnotations.delete(key); }, ttl);
+  activeAnnotations.set(key, { el: g, fadeTimer, rmTimer });
+}
 
 /* ================================================================
  * 请求

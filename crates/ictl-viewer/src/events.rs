@@ -6,6 +6,7 @@
 //! are cleared and an explicit `offline` event (with the last successful sample timestamp) is broadcast to existing and
 //! newly connected subscribers; once the daemon recovers, a fresh full snapshot is emitted.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -100,6 +101,8 @@ pub(super) struct StateCache {
     /// Incremented on every device identity change, offline transition, or cache reset so late status replies from a
     /// previous device are never cached or broadcast.
     status_epoch: u64,
+    /// Bounded snapshot of unexpired active screen annotations (`2E`) replayed to newly joined `/api/events` pages.
+    annotations: VecDeque<(Instant, protocol::AnnotationEvent)>,
 }
 
 impl StateCache {
@@ -137,6 +140,10 @@ impl StateCache {
     /// Clears any cached status from the previous device/state and advances the status epoch so late replies from an
     /// aborted or previously in-flight probe cannot overwrite the new device's status.
     fn reset_status(&mut self, udid: &str) -> u64 {
+        let device_changed = self.status_udid.as_deref().is_some_and(|prev| !prev.eq_ignore_ascii_case(udid));
+        if device_changed {
+            self.annotations.clear();
+        }
         self.status = None;
         self.status_udid = Some(udid.to_owned());
         self.status_epoch = self.status_epoch.wrapping_add(1);
@@ -214,6 +221,7 @@ impl StateCache {
         self.daemon = None;
         self.status = None;
         self.tasks = None;
+        self.annotations.clear();
         self.last_ok_at = None;
         self.status_udid = None;
         self.status_epoch = self.status_epoch.wrapping_add(1);
@@ -234,6 +242,29 @@ impl StateCache {
         }
         self.offline = Some((zh.clone(), en.clone()));
         Some(StateEvent::localized("offline", zh, en))
+    }
+
+    /// Updates active annotation snapshot and returns the immediate `"annotate"` SSE event.
+    fn update_annotation(&mut self, ev: protocol::AnnotationEvent, now: Instant) -> Option<StateEvent> {
+        if self.offline.is_some() {
+            return None;
+        }
+        self.annotations.retain(|(exp, _)| *exp > now);
+        if ev.kind == protocol::AnnotationKind::Clear {
+            if ev.udid.is_empty() {
+                self.annotations.clear();
+            } else {
+                self.annotations.retain(|(_, e)| !e.udid.eq_ignore_ascii_case(&ev.udid));
+            }
+        } else {
+            if self.annotations.len() >= 8 {
+                self.annotations.pop_front();
+            }
+            let expires_at = now + Duration::from_millis(ev.ttl_ms);
+            self.annotations.push_back((expires_at, ev.clone()));
+        }
+        let data = serde_json::to_string(&ev).ok()?;
+        Some(StateEvent::plain("annotate", data))
     }
 
     /// If cached online snapshots have aged past `stale_after` without a fresh successful sample, clears them and
@@ -259,7 +290,7 @@ impl StateCache {
         if let Some((zh, en)) = &self.offline {
             return vec![StateEvent::localized("offline", zh.clone(), en.clone())];
         }
-        let mut out = Vec::with_capacity(4);
+        let mut out = Vec::with_capacity(4 + self.annotations.len());
         if let Some(data) = &self.info {
             out.push(StateEvent::plain("info", data.clone()));
         }
@@ -272,6 +303,18 @@ impl StateCache {
         if let Some(data) = &self.tasks {
             out.push(StateEvent::plain("tasks", data.clone()));
         }
+        let now = Instant::now();
+        for (exp, ev) in &self.annotations {
+            if let Some(rem) = exp.checked_duration_since(now)
+                && rem >= Duration::from_millis(50)
+            {
+                let mut replayed = ev.clone();
+                replayed.ttl_ms = rem.as_millis() as u64;
+                if let Ok(data) = serde_json::to_string(&replayed) {
+                    out.push(StateEvent::plain("annotate", data));
+                }
+            }
+        }
         out
     }
 
@@ -280,6 +323,7 @@ impl StateCache {
         self.daemon = None;
         self.status = None;
         self.tasks = None;
+        self.annotations.clear();
         self.offline = None;
         self.last_ok_at = None;
         self.status_udid = None;
@@ -453,6 +497,15 @@ impl StateHub {
         }
     }
 
+    /// Publishes a realtime daemon screen annotation immediately (`< 5 ms`, independent of the 2 s poll cadence).
+    pub(super) fn publish_annotation(&self, ev: protocol::AnnotationEvent) {
+        if let Some(state_ev) =
+            self.cache.lock().unwrap_or_else(|p| p.into_inner()).update_annotation(ev, Instant::now())
+        {
+            let _ = self.tx.send(state_ev);
+        }
+    }
+
     fn publish_offline_err(&self, err: &std::io::Error, timeout: Duration) {
         let (zh, en) = if err.kind() == std::io::ErrorKind::TimedOut {
             both_langs(|| protocol::no_answer_text(timeout))
@@ -474,18 +527,20 @@ impl StateHub {
     }
 }
 
-/// Tracks optional non-blocking auxiliary probe tasks (`signed_in`, `tasks`, `status`) so they never block the core
-/// daemon health cadence and are always aborted on offline transitions or sampler shutdown.
+/// Tracks optional non-blocking auxiliary probe tasks (`signed_in`, `tasks`, `status`, `annotations`) so they never
+/// block the core daemon health cadence and are always aborted on offline transitions or sampler shutdown (0 pages =>
+/// 0 background tasks).
 #[derive(Default)]
 struct AuxProbes {
     signed_in: Option<JoinHandle<()>>,
     tasks: Option<JoinHandle<()>>,
     status: Option<JoinHandle<()>>,
+    annotations: Option<JoinHandle<()>>,
 }
 
 impl AuxProbes {
     fn abort_all(&mut self) {
-        for slot in [&mut self.signed_in, &mut self.tasks, &mut self.status] {
+        for slot in [&mut self.signed_in, &mut self.tasks, &mut self.status, &mut self.annotations] {
             if let Some(h) = slot.take() {
                 h.abort();
             }
@@ -584,6 +639,29 @@ async fn run_sampler(weak: Weak<Ctx>) {
                             && epoch_bg.load(Ordering::SeqCst) == cur_epoch
                         {
                             ctx_bg.events.publish_aux("tasks", &json!(tasks));
+                        }
+                    }));
+                }
+
+                // Subscribe to realtime screen annotations (`2E`, `< 5 ms` fanout, independent of the 2 s poll interval).
+                // Automatically aborted by `aux.abort_all()` when offline or when 0 SSE subscribers remain.
+                if aux.annotations.as_ref().is_none_or(JoinHandle::is_finished) {
+                    let ctx_bg = ctx.clone();
+                    let epoch_bg = online_epoch.clone();
+                    aux.annotations = Some(tokio::spawn(async move {
+                        match protocol::annotation_events(&ctx_bg.socket).await {
+                            Ok(mut stream) => {
+                                while let Some(ev) = stream.next().await {
+                                    if epoch_bg.load(Ordering::SeqCst) != cur_epoch {
+                                        break;
+                                    }
+                                    ctx_bg.events.publish_annotation(ev);
+                                }
+                            }
+                            Err(_) => {
+                                // Older daemon without `annotation_events`, or transient error: back off briefly.
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                            }
                         }
                     }));
                 }
@@ -764,5 +842,51 @@ mod tests {
             personalize_event(&status, ictl_l10n::Lang::En, Some(("alice", "view"))),
             status.sse_frame_for(ictl_l10n::Lang::En)
         );
+    }
+
+    #[test]
+    fn state_cache_replays_annotations_and_clears_on_device_change_clear_or_offline() {
+        let mut c = StateCache::default();
+        let t0 = Instant::now();
+        c.update_info_at(&json!({"udid": "U1", "state": "Ready"}), 1000, t0);
+        c.reset_status("U1");
+
+        let ev = protocol::AnnotationEvent {
+            id: 1,
+            udid: "U1".into(),
+            style: protocol::AnnotationStyle::Guide,
+            kind: protocol::AnnotationKind::Box,
+            x: Some(10.0),
+            y: Some(20.0),
+            width: Some(80.0),
+            height: Some(40.0),
+            x2: None,
+            y2: None,
+            label: Some("Tap here".into()),
+            ttl_ms: 4000,
+            ts_ms: 1000,
+        };
+        let sse = c.update_annotation(ev.clone(), t0).expect("must emit annotate event");
+        assert_eq!(sse.event, "annotate");
+        assert!(c.snapshot().iter().any(|e| e.event == "annotate"));
+
+        // Switching device clears cached annotations.
+        c.reset_status("U2");
+        assert!(!c.snapshot().iter().any(|e| e.event == "annotate"));
+
+        // Clear event clears annotations too.
+        c.update_annotation(protocol::AnnotationEvent { id: 2, udid: "U2".into(), ..ev.clone() }, t0);
+        assert!(c.snapshot().iter().any(|e| e.event == "annotate"));
+        c.update_annotation(
+            protocol::AnnotationEvent {
+                id: 3,
+                udid: "U2".into(),
+                kind: protocol::AnnotationKind::Clear,
+                ttl_ms: 0,
+                ..ev
+            },
+            t0,
+        );
+        assert!(!c.snapshot().iter().any(|e| e.event == "annotate"));
     }
 }

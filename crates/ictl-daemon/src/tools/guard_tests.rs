@@ -3188,3 +3188,140 @@ async fn afc_lane_apart_pull_push_sandbox_allowlist_and_task_confirmations() {
     );
     task3.end(ictl_tasks::End::Completed, "done");
 }
+
+#[tokio::test]
+async fn control_modes_dry_run_guide_read_only_banner_no_dismiss_and_monotonic_lattice() {
+    use crate::protocol::{
+        AnnotationKind, AnnotationSpec, AnnotationStyle, ControlMode, Delivery, ElementSelector, FailureStage,
+        TapMethod,
+    };
+
+    let p = phone_with_cfg("control-modes-2e", |cfg| {
+        cfg.banner_guard = crate::config::BannerGuardMode::Dismiss;
+        cfg.guard_sensitive = true;
+    })
+    .await;
+    // Prime WDA's one-time `/appium/settings` read setup, then clear `acted` so any subsequent WDA POST is a mutation.
+    let _ = p
+        .ask(
+            Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false },
+            CallCtx::default(),
+        )
+        .await;
+    p.acted();
+    let (_, mut ann_rx) = p.d.annotations.subscribe();
+    let gen0 = p.d.inner.lock().await.screen_gen;
+
+    // 1. Standalone DryRun: TapElement reads real tree, emits blue dashed preview box, ZERO WDA actions, ZERO
+    //    `screen_gen` bump, and preserves `g.cache.elements`.
+    let tap_el = Request::TapElement {
+        text: "Go".into(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: None,
+        selector: ElementSelector::default(),
+        method: TapMethod::Auto,
+    };
+    let r_dry_el =
+        p.ask(tap_el.clone(), CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() }).await;
+    assert!(matches!(r_dry_el, Response::Text { .. }), "dry_run TapElement must succeed: {r_dry_el:?}");
+    assert!(r_dry_el.is_dry_run());
+    assert_eq!(r_dry_el.delivery(&tap_el), Delivery::NotSent);
+    assert_eq!(p.d.inner.lock().await.screen_gen, gen0, "dry_run must NEVER bump screen_gen");
+    assert_eq!(p.acted(), Vec::<String>::new(), "dry_run must send ZERO WDA mutations");
+    assert!(p.d.inner.lock().await.cache.elements.is_some(), "dry_run must preserve element cache");
+    let ev = ann_rx.try_recv().expect("dry_run must publish blue dashed preview annotation");
+    assert_eq!(ev.style, AnnotationStyle::DryRun);
+    assert_eq!(ev.kind, AnnotationKind::Box);
+
+    // 2. DryRun with `BannerGuardMode::Dismiss` MUST NOT swipe the phone when a top notification banner covers the tap!
+    const BANNER_PAGE: &str = r#"<XCUIElementTypeApplication name="Settings" x="0" y="0" width="390" height="844">
+      <XCUIElementTypeOther name="NotificationShortLookView" label="通知 · 刚刚 新消息" x="10" y="20" width="370" height="84" visible="true" enabled="true"/>
+      <XCUIElementTypeButton label="TopBtn" x="140" y="40" width="110" height="44" visible="true" enabled="true"/>
+    </XCUIElementTypeApplication>"#;
+    p.screen.lock().unwrap().page = Some(BANNER_PAGE.into());
+    {
+        p.d.inner.lock().await.cache.elements = None;
+    }
+    let top_tap = Request::Tap { x: 180.0, y: 50.0, count: 1 };
+    let r_banner =
+        p.ask(top_tap.clone(), CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() }).await;
+    assert!(matches!(r_banner, Response::Error { .. }), "dry_run must block on top banner: {r_banner:?}");
+    assert_eq!(r_banner.delivery(&top_tap), Delivery::NotSent);
+    assert!(p.screen.lock().unwrap().acted.is_empty(), "BannerGuardMode::Dismiss MUST NOT swipe the phone in dry_run!");
+    assert_eq!(p.d.inner.lock().await.screen_gen, gen0, "dry_run banner block must not bump screen_gen");
+
+    // 3. DryRun still enforces `1B` blocked URL schemes fail-closed.
+    let blocked_url = Request::OpenUrl { url: "javascript:alert(1)".into() };
+    let r_url =
+        p.ask(blocked_url.clone(), CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() }).await;
+    assert!(matches!(r_url, Response::Error { .. }), "dry_run must still block javascript: URL: {r_url:?}");
+    assert_eq!(r_url.delivery(&blocked_url), Delivery::NotSent);
+
+    // 4. Guide mode task:
+    //    - Agent mutations refused (even if agent tries to send `control_mode: Some(Drive)` -> monotonic lattice!)
+    //    - `Request::Annotate` allowed and broadcasts redacted label in < 5 ms
+    //    - Human tap (no task token) passes through directly onto the device while task stays Running!
+    p.screen.lock().unwrap().page = None;
+    let (task, token) =
+        p.d.tasks.open_with_mode("Guide Task", "claude", Some(UDID), vec![], None, ControlMode::Guide).unwrap();
+    let tap_req = Request::Tap { x: 200.0, y: 400.0, count: 1 };
+    let r_escalate = p
+        .ask(
+            tap_req.clone(),
+            CallCtx { task: Some(token.clone()), control_mode: Some(ControlMode::Drive), ..Default::default() },
+        )
+        .await;
+    assert!(matches!(r_escalate, Response::Error { .. }), "agent must not escalate Guide task to Drive");
+    assert_eq!(r_escalate.delivery(&tap_req), Delivery::NotSent);
+    assert_eq!(r_escalate.failure_stage(), Some(FailureStage::Preflight));
+    assert!(p.screen.lock().unwrap().acted.is_empty());
+
+    let ann_req = Request::Annotate(AnnotationSpec {
+        kind: AnnotationKind::Point,
+        x: Some(195.0),
+        y: Some(420.0),
+        width: None,
+        height: None,
+        x2: None,
+        y2: None,
+        label: Some("请点这里（验证码 482910）".into()),
+        ttl_ms: Some(3000),
+    });
+    let r_ann = p.ask(ann_req.clone(), CallCtx { task: Some(token.clone()), ..Default::default() }).await;
+    assert!(matches!(r_ann, Response::Text { .. }), "Guide task must allow Annotate: {r_ann:?}");
+    let ev_guide = ann_rx.try_recv().expect("Annotate must broadcast immediately");
+    assert_eq!(ev_guide.style, AnnotationStyle::Guide);
+    assert!(!ev_guide.label.as_deref().unwrap_or_default().contains("482910"), "OTP must be redacted");
+
+    // Human click-through executes directly on phone while Guide task is running!
+    p.acted();
+    let r_human = p.ask(tap_req.clone(), CallCtx::default()).await;
+    assert!(matches!(r_human, Response::Text { .. }), "human tap must succeed in running Guide task: {r_human:?}");
+    assert!(p.acted().iter().any(|a| a == "actions"), "human tap must send WDA /actions");
+
+    // 5. ReadOnly mode refuses BOTH device mutations AND `Request::Annotate`, while allowing observations.
+    task.control_mode_as_user(ControlMode::ReadOnly).unwrap();
+    let r_ro_ann = p.ask(ann_req, CallCtx { task: Some(token.clone()), ..Default::default() }).await;
+    assert!(matches!(r_ro_ann, Response::Error { .. }), "ReadOnly must refuse Annotate: {r_ro_ann:?}");
+    assert_eq!(r_ro_ann.failure_stage(), Some(FailureStage::Preflight));
+    let r_ro_status = p.ask(Request::Status, CallCtx { task: Some(token.clone()), ..Default::default() }).await;
+    assert!(matches!(r_ro_status, Response::Text { .. }), "ReadOnly must allow Status: {r_ro_status:?}");
+
+    // 6. ReadOnly -> Drive transition forces `must_look_first` until agent observes the screen.
+    task.observed();
+    task.control_mode_as_user(ControlMode::Drive).unwrap();
+    let r_must_look = p.ask(tap_req.clone(), CallCtx { task: Some(token.clone()), ..Default::default() }).await;
+    assert!(matches!(r_must_look, Response::Error { .. }), "ReadOnly->Drive must require re-observation first");
+    let r_obs = p
+        .ask(
+            Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false },
+            CallCtx { task: Some(token.clone()), ..Default::default() },
+        )
+        .await;
+    assert!(matches!(r_obs, Response::Text { .. }));
+    let r_drive = p.ask(tap_req, CallCtx { task: Some(token), ..Default::default() }).await;
+    assert!(matches!(r_drive, Response::Text { .. }), "after observing, Drive tap succeeds: {r_drive:?}");
+
+    task.end(ictl_tasks::End::Completed, "done");
+}

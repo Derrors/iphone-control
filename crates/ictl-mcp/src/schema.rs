@@ -40,8 +40,8 @@ pub const BATCH_MAX_VARS: usize = 16;
 pub const BATCH_MAX_VAR_CHARS: usize = 1024;
 /// reuse_elements 时按名字点击或只读查询复用多旧的元素树（毫秒）
 pub const BATCH_REUSE_MS: u64 = 10_000;
-/// 批量里能用的工具：改变界面的操作、等待、结构化流控与字段提取；看界面用 then
-pub const BATCH_TOOLS: [&str; 15] = [
+/// 批量里能用的工具：改变界面的操作、屏幕标注、等待、结构化流控与字段提取；看界面用 then
+pub const BATCH_TOOLS: [&str; 16] = [
     "iphone_tap",
     "iphone_tap_element",
     "iphone_long_press",
@@ -53,6 +53,7 @@ pub const BATCH_TOOLS: [&str; 15] = [
     "iphone_terminate_app",
     "iphone_open_url",
     "iphone_wait_for",
+    "iphone_annotate",
     "wait",
     "assert",
     "when",
@@ -307,7 +308,7 @@ pub(crate) fn dev_tools() -> Vec<Tool> {
     ]
 }
 
-/// 20 个工具的定义（toolkit 的 13 个 + iphone_pinch、iphone_wait_for、iphone_wait_auth、iphone_batch、iphone_list_devices、iphone_select_device、iphone_scroll_collect）。
+/// 21 个工具的定义（toolkit 的 13 个 + iphone_pinch、iphone_annotate、iphone_wait_for、iphone_wait_auth、iphone_batch、iphone_list_devices、iphone_select_device、iphone_scroll_collect）。
 /// 描述可以改写，但工具名、参数、默认返回不改（docs/decisions.md D10）
 pub(crate) fn standard_tools() -> Vec<Tool> {
     let t = |name: &'static str, desc: String, s: Map<String, Value>, a: ToolAnnotations| {
@@ -637,6 +638,31 @@ iOS 27+ 原生控制经剪贴板粘贴,守护进程自动点「允许粘贴」�
                 &["reason"],
             ),
             looking(ictl_l10n::tr!("等待人工认证", "Wait for authentication")),
+        ),
+        t(
+            "iphone_annotate",
+            ictl_l10n::tr!(
+                "在 Web 控制台的实时画面上绘制临时视觉标注（方框 box、目标点 point、指示箭头 arrow，或 clear 清除所有标注），不向手机发送任何触屏或按键事件。\n\n\
+何时用：处于 guide（引导标注）模式、或需要向人工展示下一步点击/滑动位置时，高亮框出目标并附上简短中文/英文说明；用户可直接点击画面亲自操作手机。\n\n\
+行为：仅覆盖在控制台画面上（pointer-events: none 不挡人工点击），ttl_ms 后自动淡出（默认 4000 ms，范围 500～30000 ms），label 最多 120 字且入账/广播前自动脱敏验证码等敏感文本。read_only 模式下被拒绝。",
+                "Draw a temporary visual annotation overlay on the web viewer's live screen (box, point, arrow, or clear) without sending any touch or input to the phone.\n\nWhen to use: in guide mode or whenever you want to visually highlight where a human should tap or swipe next while they control the phone directly.\n\nBehavior: click-through overlay (pointer-events: none) that auto-fades after ttl_ms (default 4000 ms, range 500..=30000 ms); label up to 120 chars and redacted before broadcast/logging. Refused in read_only mode."
+            )
+            .into(),
+            schema(
+                json!({
+                    "kind": {"type": "string", "enum": ["box", "point", "arrow", "clear"], "description": ictl_l10n::tr!("标注类型：box（矩形框，需 x/y/width/height）、point（目标点，需 x/y）、arrow（箭头，需 x/y/x2/y2）、clear（清除当前设备所有标注）", "Annotation kind: box (requires x/y/width/height), point (requires x/y), arrow (requires x/y/x2/y2), or clear")},
+                    "x": num(ictl_l10n::tr!("起点或左上角横坐标（点 pt）", "X coordinate (top-left for box, start for arrow, center for point) in points")),
+                    "y": num(ictl_l10n::tr!("起点或左上角纵坐标（点 pt）", "Y coordinate (top-left for box, start for arrow, center for point) in points")),
+                    "width": num(ictl_l10n::tr!("矩形框宽度（点 pt，非负；kind=box 时必填）", "Box width in points (non-negative; required for kind=box)")),
+                    "height": num(ictl_l10n::tr!("矩形框高度（点 pt，非负；kind=box 时必填）", "Box height in points (non-negative; required for kind=box)")),
+                    "x2": num(ictl_l10n::tr!("箭头终点横坐标（点 pt；kind=arrow 时必填）", "Arrow end X coordinate in points (required for kind=arrow)")),
+                    "y2": num(ictl_l10n::tr!("箭头终点纵坐标（点 pt；kind=arrow 时必填）", "Arrow end Y coordinate in points (required for kind=arrow)")),
+                    "label": {"type": "string", "description": ictl_l10n::tr!("可选提示文字（最多 120 字；广播前自动脱敏验证码等敏感文本）", "Optional short callout text (max 120 chars; redacted before broadcast/logging)")},
+                    "ttl_ms": {"type": "integer", "default": 4000, "minimum": 500, "maximum": 30000, "description": ictl_l10n::tr!("显示时长（毫秒，默认 4000，范围 500～30000）", "Display duration in milliseconds (default 4000, clamped to 500..=30000)")}
+                }),
+                &["kind"],
+            ),
+            looking(ictl_l10n::tr!("屏幕标注", "Annotate screen")),
         ),
         t(
             "iphone_list_devices",

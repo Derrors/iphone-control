@@ -545,17 +545,18 @@ fn alert_check_after_actions_but_not_buttons_or_reads() {
 #[test]
 fn toolkit_tools_plus_wait_for_batch_and_devices() {
     let names: Vec<_> = tools().iter().map(|t| t.name.to_string()).collect();
-    assert_eq!(names.len(), 20);
+    assert_eq!(names.len(), 21);
     // the developer tools only with IPHONE_CONTROL_DEV_TOOLS
-    let dev: Vec<_> = tools_with(true).iter().skip(20).map(|t| t.name.to_string()).collect();
+    let dev: Vec<_> = tools_with(true).iter().skip(21).map(|t| t.name.to_string()).collect();
     assert_eq!(dev, DEV_TOOLS);
-    assert_eq!(tools_with(false).len(), 20);
+    assert_eq!(tools_with(false).len(), 21);
     for n in [
         "iphone_status",
         "iphone_screenshot",
         "iphone_scroll_collect",
         "iphone_tap_element",
         "iphone_pinch",
+        "iphone_annotate",
         "iphone_open_url",
         "iphone_wait_auth",
         "iphone_list_devices",
@@ -584,6 +585,7 @@ fn annotations_and_param_docs() {
                     Some("number") => json!(1),
                     Some("array") => json!([{"tool": "wait", "seconds": 0}]),
                     _ if k == "button" => json!("home"),
+                    _ if k == "kind" => json!("clear"),
                     _ => json!("x"),
                 };
                 m.insert(k.to_owned(), v);
@@ -1492,6 +1494,7 @@ fn requires_session_device_matches_every_pinned_tool() {
                 name,
                 "iphone_batch"
                     | "iphone_scroll_collect"
+                    | "iphone_annotate"
                     | "iphone_install_app"
                     | "iphone_uninstall_app"
                     | "iphone_pull"
@@ -3840,11 +3843,11 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
 async fn pr2_pinch_ax_method_and_afc_tools_schemas_batch_and_wire_envelopes() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    // 1. Standard tools = 20 (including iphone_pinch); DEV_TOOLS = 8 (+iphone_pull, +iphone_push); total = 28.
+    // 1. Standard tools = 21 (including iphone_pinch & iphone_annotate); DEV_TOOLS = 8 (+iphone_pull, +iphone_push); total = 29.
     let std_tools = tools_with(false);
     let all_tools = tools_with(true);
-    assert_eq!(std_tools.len(), 20);
-    assert_eq!(all_tools.len(), 28);
+    assert_eq!(std_tools.len(), 21);
+    assert_eq!(all_tools.len(), 29);
     assert!(std_tools.iter().any(|t| t.name == "iphone_pinch"));
     assert!(!std_tools.iter().any(|t| t.name == "iphone_pull" || t.name == "iphone_push"));
     assert!(all_tools.iter().any(|t| t.name == "iphone_pull"));
@@ -4137,4 +4140,181 @@ async fn pr2_pinch_ax_method_and_afc_tools_schemas_batch_and_wire_envelopes() {
     assert_eq!(wire_tap["request"]["op"], "tap_element");
     assert_eq!(wire_tap["request"]["method"], "ax");
     assert_eq!(wire_tap["request"]["selector"]["within"], "Row");
+}
+
+#[tokio::test]
+async fn control_mode_dry_run_single_step_batch_and_iphone_annotate_wire_behavior() {
+    use protocol::{AnnotationKind, AnnotationSpec, ControlMode, Delivery, Outcome, RequestEnvelope};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    // 1. Pure parsing of `iphone_annotate` and batch placeholder validation.
+    let ann = to_request(
+        "iphone_annotate",
+        &args(json!({"kind": "box", "x": 10, "y": 20, "width": 80, "height": 40, "label": "点这里", "ttl_ms": 3000})),
+    )
+    .unwrap();
+    assert_eq!(
+        ann,
+        Request::Annotate(AnnotationSpec {
+            kind: AnnotationKind::Box,
+            x: Some(10.0),
+            y: Some(20.0),
+            width: Some(80.0),
+            height: Some(40.0),
+            x2: None,
+            y2: None,
+            label: Some("点这里".into()),
+            ttl_ms: Some(3000),
+        })
+    );
+    assert!(to_request("iphone_annotate", &args(json!({"kind": "box", "x": 10, "y": 20}))).is_err());
+    assert!(to_request("iphone_annotate", &args(json!({"kind": "clear"}))).is_ok());
+
+    // Batch `iphone_annotate` supports `{{var}}` coordinates and forbids `{{var}}` in `kind`.
+    assert!(
+        batch_steps(&args(json!({
+            "steps": [
+                {"tool": "read_field", "text": "Btn", "field": "center_x", "into": "cx"},
+                {"tool": "read_field", "text": "Btn", "field": "center_y", "into": "cy"},
+                {"tool": "iphone_annotate", "kind": "point", "x": "{{cx}}", "y": "{{cy}}", "label": "Target"}
+            ]
+        })))
+        .is_ok()
+    );
+    assert!(
+        batch_steps(&args(json!({
+            "steps": [
+                {"tool": "read_field", "text": "Btn", "into": "k"},
+                {"tool": "iphone_annotate", "kind": "{{k}}"}
+            ]
+        })))
+        .is_err()
+    );
+
+    // 2. End-to-end MCP server in `DryRun` mode over a mock daemon socket:
+    //    - Single-step `iphone_tap` with `expect_text` + `then: "elements"`:
+    //      * Wire envelope uses highest-priority `op = "mode_guarded"`, `mode = "dry_run"`
+    //      * Skips `Settle`, `AlertCheck`, and `WaitFor(expect_text)` (reports `expectation.skipped == "dry_run"`)
+    //      * Reports `dry_run: true` and `delivery: "not_sent"`
+    //    - `iphone_batch` in `DryRun` mode:
+    //      * Each dry-run action reports `status: "dry_run"`, `delivery: "not_sent"`, increments `completed_steps`,
+    //        and continues to the next step without triggering `Settle` or `AlertCheck`.
+    let dir = ictl_fs::short_temp_dir("mcp2e");
+    let sock = dir.join("ctl.sock");
+    let listener = protocol::ipc::Listener::bind(&sock).unwrap();
+
+    let daemon = async move {
+        let mut received: Vec<Value> = Vec::new();
+        for _ in 0..6 {
+            let Ok((stream, _)) = listener.accept().await else { break };
+            let (r, mut w) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(r).read_line(&mut line).await.unwrap();
+            let raw: Value = serde_json::from_str(&line).unwrap();
+            let env: RequestEnvelope = serde_json::from_str(&line).unwrap();
+            let resp = match &env.request {
+                Request::Daemon => {
+                    let snap = serde_json::json!({
+                        "device": {"udid": "UDID-2E", "name": "iPhone 2E"},
+                        "endpoint_id": "ep-2e"
+                    });
+                    Response::text(snap.to_string())
+                }
+                Request::Tap { x, y, .. } => {
+                    received.push(raw);
+                    Response::text_with(
+                        format!("[DRY-RUN] tap ({x:.0}, {y:.0})"),
+                        Outcome {
+                            dry_run: true,
+                            delivery: Some(Delivery::NotSent),
+                            screen_gen: Some(5),
+                            ..Default::default()
+                        },
+                    )
+                }
+                Request::TypeText { text, .. } => {
+                    received.push(raw);
+                    Response::text_with(
+                        format!("[DRY-RUN] type \"{text}\""),
+                        Outcome {
+                            dry_run: true,
+                            delivery: Some(Delivery::NotSent),
+                            screen_gen: Some(5),
+                            ..Default::default()
+                        },
+                    )
+                }
+                Request::ListElements { .. } => {
+                    received.push(raw);
+                    Response::text_data(
+                        "elements",
+                        Outcome { screen_gen: Some(5), ..Default::default() },
+                        Some(protocol::Data::Elements {
+                            elements: vec![],
+                            matched_count: Some(0),
+                            truncated: Some(false),
+                            incomplete: Some(false),
+                            incomplete_reason: None,
+                        }),
+                    )
+                }
+                other => {
+                    panic!("unexpected daemon request in dry_run (must skip Settle/AlertCheck/WaitFor): {other:?}")
+                }
+            };
+            let mut out = serde_json::to_string(&resp).unwrap();
+            out.push('\n');
+            w.write_all(out.as_bytes()).await.unwrap();
+        }
+        received
+    };
+
+    let srv = McpServer::new_with_mode(sock.clone(), false, None, ControlMode::DryRun);
+    let client = async move {
+        // Single-step dry_run with `expect_text` + `then: "elements"`
+        let r1 = srv
+            .call_tool_inner(CallToolRequestParams::new("iphone_tap").with_arguments(args(json!({
+                "x": 100, "y": 200, "expect_text": "Success", "then": "elements"
+            }))))
+            .await
+            .unwrap();
+        let CallToolResponse::Complete(res1) = r1 else { panic!() };
+        assert_ne!(res1.is_error, Some(true), "dry_run single step must succeed: {res1:?}");
+        let sc1 = res1.structured_content.as_ref().unwrap();
+        assert_eq!(sc1["dry_run"], true);
+        assert_eq!(sc1["delivery"], "not_sent");
+        assert_eq!(sc1["expectation"]["skipped"], "dry_run");
+        assert_eq!(sc1["readback"]["settle"], "not_requested");
+
+        // Batch dry_run with 2 actions + `expect_text`
+        let r2 = srv
+            .call_tool_inner(CallToolRequestParams::new("iphone_batch").with_arguments(args(json!({
+                "steps": [
+                    {"tool": "iphone_tap", "x": 50, "y": 60},
+                    {"tool": "iphone_type_text", "text": "hello"}
+                ],
+                "expect_text": "Sent"
+            }))))
+            .await
+            .unwrap();
+        let CallToolResponse::Complete(res2) = r2 else { panic!() };
+        assert_ne!(res2.is_error, Some(true), "dry_run batch must succeed: {res2:?}");
+        let sc2 = res2.structured_content.as_ref().unwrap();
+        assert_eq!(sc2["dry_run"], true);
+        assert_eq!(sc2["delivery"], "not_sent");
+        assert_eq!(sc2["expectation"]["skipped"], "dry_run");
+        assert_eq!(sc2["batch"]["completed_steps"], 2);
+        assert_eq!(sc2["batch"]["steps"][0]["status"], "dry_run");
+        assert_eq!(sc2["batch"]["steps"][1]["status"], "dry_run");
+    };
+
+    let (received, ()) =
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
+    // 1 Tap + 1 ListElements (from then=elements) + 2 batch steps (Tap + TypeText) = 4 non-Daemon calls.
+    assert_eq!(received.len(), 4, "received: {received:?}");
+    assert_eq!(received[0]["op"], protocol::MODE_GUARDED);
+    assert_eq!(received[0]["mode"], "dry_run");
+    assert_eq!(received[0]["request"]["op"], "tap");
+    assert_eq!(received[2]["op"], protocol::MODE_GUARDED);
+    assert_eq!(received[3]["op"], protocol::MODE_GUARDED);
 }

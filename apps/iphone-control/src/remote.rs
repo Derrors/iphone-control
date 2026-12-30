@@ -174,9 +174,19 @@ impl Remote {
         Ok(())
     }
 
-    /// Opens a task: its id and token, and its events, whose response is the lease
-    pub async fn open(&self, title: &str, owner: &str, apps: &[String]) -> anyhow::Result<(TaskOpened, Events)> {
-        let body = json!({"title": title, "owner": owner, "apps": apps});
+    /// Opens a task with an explicit progressive safety [`ictl_protocol::ControlMode`]: returns its id, token, and
+    /// event stream, whose HTTP response acts as the lease.
+    pub async fn open_with_mode(
+        &self,
+        title: &str,
+        owner: &str,
+        apps: &[String],
+        mode: ictl_protocol::ControlMode,
+    ) -> anyhow::Result<(TaskOpened, Events)> {
+        let mut body = json!({"title": title, "owner": owner, "apps": apps});
+        if !mode.is_drive() {
+            body["mode"] = json!(mode.as_str());
+        }
         let resp = self.post("/api/agent/tasks/open", &body).send().await.with_context(|| self.base.clone())?;
         if !resp.status().is_success() {
             bail!("{}", failure(resp).await);

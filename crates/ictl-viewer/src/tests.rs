@@ -4075,6 +4075,7 @@ async fn task_export_enforces_auth_active_conflict_redaction_csp_language_and_no
                             ended: Some(2500),
                             steps: 1,
                             apps: vec![],
+                            mode: protocol::ControlMode::Drive,
                         },
                         protocol::TaskInfo {
                             id: "running00001".into(),
@@ -4086,6 +4087,7 @@ async fn task_export_enforces_auth_active_conflict_redaction_csp_language_and_no
                             ended: None,
                             steps: 1,
                             apps: vec![],
+                            mode: protocol::ControlMode::Drive,
                         },
                     ];
                     let r = Response::text(serde_json::to_string(&list).unwrap());

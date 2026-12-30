@@ -812,6 +812,9 @@ pub struct Daemon {
     /// Test-only hook for [`Daemon::native_ax_press`] (`2D-2`).
     #[cfg(test)]
     pub(crate) test_ax_press: std::sync::Mutex<Option<TestAxPressHook>>,
+    /// Test-only counter of [`Daemon::capture_thumb`] invocations (verifies shutdown short-circuits skip PNG capture).
+    #[cfg(test)]
+    pub(crate) test_capture_thumb_calls: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
@@ -1357,6 +1360,8 @@ impl Daemon {
             test_afc: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_ax_press: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_capture_thumb_calls: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -1678,6 +1683,29 @@ impl Daemon {
     /// WDA 可用就返回客户端（本进程 runner 存活）。模块外统一走 [`Self::route`]
     fn wda<'a>(&self, g: &'a mut Inner) -> Option<&'a mut WdaClient<DeviceTransport>> {
         if g.session.runner.as_ref().is_some_and(|r| r.alive()) { g.session.wda.as_mut() } else { None }
+    }
+
+    /// True once shutdown has begun: `serve()` cancels `bg` right after SIGTERM/SIGINT, before the 3 s
+    /// `SHUTDOWN_CONN_DRAIN` window, and [`Daemon::shutdown`] cancels it again (idempotent). Post-action waits that
+    /// only observe the screen end as soon as this is true, so the in-flight request returns at once and the HID
+    /// screen media stream (which iOS blacks camera frames behind) drops ~20 ms after the signal instead of after
+    /// the request's settle/expect waits: measured 555-1064 ms (median 758 ms, once 2790 ms) on iPhone 15 Pro Max,
+    /// iOS 27.2.1, native control, versus ~20 ms when the daemon was idle.
+    pub(crate) fn shutting_down(&self) -> bool {
+        self.bg.token().is_cancelled()
+    }
+
+    /// Sleeps up to `dur`, returning immediately once daemon shutdown begins (`self.bg.token().cancelled()`).
+    pub(crate) async fn sleep_until_shutdown(&self, dur: Duration) {
+        if dur.is_zero() || self.shutting_down() {
+            return;
+        }
+        let shutdown = self.bg.token();
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {}
+            () = tokio::time::sleep(dur) => {}
+        }
     }
 
     /// Fallback route when WDA is absent or turns out unreachable ([`After`])

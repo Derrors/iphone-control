@@ -848,104 +848,9 @@ impl Daemon {
         g: &mut Inner,
         max: Duration,
         seed: Option<ictl_device::ax::AxScreen>,
+        may_continue: &mut dyn FnMut() -> bool,
     ) -> crate::error::Result<(String, bool, Tree)> {
-        let t0 = Instant::now();
-        let pre_now = Instant::now();
-        let sparse_hint = match &seed {
-            Some(s) => is_known_sparse(g.cache.sparse_pid, s.app_pid, s.springboard_front, pre_now),
-            None => g
-                .cache
-                .sparse_pid
-                .is_some_and(|(at, _)| pre_now.saturating_duration_since(at) < crate::core::PidCache::<()>::FOR),
-        };
-        if let Some(left) = react_wait(g.cache.acted_at, seed.is_some(), sparse_hint, pre_now) {
-            tokio::time::sleep(left).await;
-        }
-        let mut snap = match seed {
-            Some(s) => s,
-            None => self.ax_snapshot(g, self.ax_wait(), false).await?,
-        };
-        let mut prev = self.snapshot_tree(g, &snap).await?;
-        let now = Instant::now();
-        if prev.elements.len() < VISUAL_SETTLE_BELOW {
-            // Fast path for a game/map already confirmed sparse: we already read `snap` (or reused `native_scrolled`'s
-            // single read) so app-owned alerts (`UIAlertController`) stay visible and any jump to a rich UIKit screen
-            // immediately falls through to the normal loop. Skip the re-check and jump straight to visual settle.
-            if is_known_sparse(g.cache.sparse_pid, snap.app_pid, snap.springboard_front, now) {
-                g.cache.sparse_pid = Some((now, snap.app_pid));
-                tracing::debug!(
-                    "native settle: frontmost pid {} known sparse ({} elements), jumping to visual settle",
-                    snap.app_pid,
-                    prev.elements.len()
-                );
-                return Ok((String::new(), false, self.with_overlays_or(g, snap, prev).await?));
-            }
-            // If we shortened `REACT` based on a prior sparse hint, finish waiting out `REACT` before re-checking.
-            if let Some(left) = g.cache.acted_at.and_then(|t| REACT.checked_sub(t.elapsed())) {
-                tokio::time::sleep(left).await;
-            }
-            // between two pages (a slide in or back) the tree can be nearly empty for a moment: once more. Few
-            // elements twice, and the same: a screen whose changes the tree doesn't show (a game, a map), the caller
-            // looks at the picture. Otherwise the tree goes on telling (Settings → General has 12 or 13 elements,
-            // fewer while it slides in)
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            let again = self.ax_snapshot(g, self.ax_wait(), false).await?;
-            let cur = self.snapshot_tree(g, &again).await?;
-            let sparse = cur.elements.len() < VISUAL_SETTLE_BELOW && cur.close_to(&prev, STILL_TOLERANCE);
-            (snap, prev) = (again, cur);
-            g.cache.sparse_pid = next_sparse_pid(
-                g.cache.sparse_pid,
-                snap.app_pid,
-                snap.springboard_front,
-                Some(prev.elements.len()),
-                sparse,
-                Instant::now(),
-            );
-            if sparse {
-                return Ok((String::new(), false, self.with_overlays_or(g, snap, prev).await?));
-            }
-        } else {
-            g.cache.sparse_pid = next_sparse_pid(
-                g.cache.sparse_pid,
-                snap.app_pid,
-                snap.springboard_front,
-                Some(prev.elements.len()),
-                false,
-                now,
-            );
-            // If a sparse-hint tap switched into a rich UIKit app, finish waiting out `REACT` before the confirming read.
-            if sparse_hint && let Some(left) = g.cache.acted_at.and_then(|t| REACT.checked_sub(t.elapsed())) {
-                tokio::time::sleep(left).await;
-            }
-        }
-        loop {
-            if t0.elapsed() >= max {
-                let msg = if prev.loading {
-                    ictl_l10n::trf!(
-                        "{:.1} 秒内页面一直在加载(有加载圈),按最后的状态返回;要等结果出来用 iphone_wait_for",
-                        "The page kept loading for {:.1} s (spinner shown), returning the last state; to wait for the result use iphone_wait_for",
-                        max.as_secs_f64()
-                    )
-                } else {
-                    ictl_l10n::trf!(
-                        "{:.1} 秒内界面一直在变(可能有动画),按最后的状态返回",
-                        "The screen kept changing for {:.1} s (perhaps an animation), returning the last state",
-                        max.as_secs_f64()
-                    )
-                };
-                return Ok((msg, false, self.with_overlays_or(g, snap, prev).await?));
-            }
-            snap = self.ax_snapshot(g, self.ax_wait(), false).await?;
-            let cur = self.snapshot_tree(g, &snap).await?;
-            let same = cur.close_to(&prev, STILL_TOLERANCE);
-            prev = cur;
-            if same && !prev.loading {
-                let tree = self.with_overlays_or(g, snap, prev).await?;
-                let msg =
-                    ictl_l10n::trf!("界面已稳定({:.1} 秒)", "Screen settled ({:.1} s)", t0.elapsed().as_secs_f64());
-                return Ok((msg, true, tree));
-            }
-        }
+        run_native_settle(&mut DaemonNativeSettleOps { daemon: self, g }, max, seed, may_continue).await
     }
 
     pub(in crate::tools) async fn snapshot_tree(
@@ -1199,7 +1104,10 @@ impl Daemon {
             if !may_continue() {
                 return Err(super::observe::wait_interrupted(&desc, t0.elapsed()));
             }
-            tokio::time::sleep(Duration::from_millis(300).min(timeout.saturating_sub(t0.elapsed()))).await;
+            self.sleep_until_shutdown(Duration::from_millis(300).min(timeout.saturating_sub(t0.elapsed()))).await;
+            if !may_continue() {
+                return Err(super::observe::wait_interrupted(&desc, t0.elapsed()));
+            }
         }
     }
 
@@ -1291,6 +1199,210 @@ pub(super) async fn run_with_overlays_or<Ops: OverlaysOrOps>(
         return Ok(prev);
     }
     ops.render_tree(&s).await
+}
+
+/// Injectable operations for [`run_native_settle`] so unit tests deterministically verify shutdown wakeup across
+/// `react_wait`, sparse `REACT` top-up, the 150 ms sparse confirmation pause, and the rich `sparse_hint` top-up.
+pub(super) trait NativeSettleOps {
+    fn ax_snapshot(&mut self) -> impl std::future::Future<Output = crate::error::Result<ictl_device::ax::AxScreen>>;
+    fn snapshot_tree(
+        &mut self,
+        snap: &ictl_device::ax::AxScreen,
+    ) -> impl std::future::Future<Output = crate::error::Result<Tree>>;
+    fn with_overlays_or(
+        &mut self,
+        snap: ictl_device::ax::AxScreen,
+        prev: Tree,
+    ) -> impl std::future::Future<Output = crate::error::Result<Tree>>;
+    fn sleep(&mut self, dur: Duration) -> impl std::future::Future<Output = ()>;
+    fn shutting_down(&self) -> bool;
+    fn acted_at(&self) -> Option<Instant>;
+    fn sparse_pid(&self) -> Option<(Instant, i64)>;
+    fn set_sparse_pid(&mut self, val: Option<(Instant, i64)>);
+    fn now(&self) -> Instant;
+}
+
+struct DaemonNativeSettleOps<'a> {
+    daemon: &'a Daemon,
+    g: &'a mut Inner,
+}
+
+impl NativeSettleOps for DaemonNativeSettleOps<'_> {
+    async fn ax_snapshot(&mut self) -> crate::error::Result<ictl_device::ax::AxScreen> {
+        self.daemon.ax_snapshot(self.g, self.daemon.ax_wait(), false).await
+    }
+
+    async fn snapshot_tree(&mut self, snap: &ictl_device::ax::AxScreen) -> crate::error::Result<Tree> {
+        self.daemon.snapshot_tree(self.g, snap).await
+    }
+
+    async fn with_overlays_or(&mut self, snap: ictl_device::ax::AxScreen, prev: Tree) -> crate::error::Result<Tree> {
+        self.daemon.with_overlays_or(self.g, snap, prev).await
+    }
+
+    async fn sleep(&mut self, dur: Duration) {
+        self.daemon.sleep_until_shutdown(dur).await;
+    }
+
+    fn shutting_down(&self) -> bool {
+        self.daemon.shutting_down()
+    }
+
+    fn acted_at(&self) -> Option<Instant> {
+        self.g.cache.acted_at
+    }
+
+    fn sparse_pid(&self) -> Option<(Instant, i64)> {
+        self.g.cache.sparse_pid
+    }
+
+    fn set_sparse_pid(&mut self, val: Option<(Instant, i64)>) {
+        self.g.cache.sparse_pid = val;
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+async fn finish_cut_short_tree<Ops: NativeSettleOps>(
+    ops: &mut Ops,
+    snap: ictl_device::ax::AxScreen,
+    prev: Tree,
+) -> crate::error::Result<(String, bool, Tree)> {
+    // When shutting down, skip the extra SpringBoard overlay AX RPC and return `prev` directly.
+    let tree = if ops.shutting_down() { prev } else { ops.with_overlays_or(snap, prev).await? };
+    Ok((super::observe::settle_cut_short(), false, tree))
+}
+
+pub(super) async fn run_native_settle<Ops: NativeSettleOps>(
+    ops: &mut Ops,
+    max: Duration,
+    seed: Option<ictl_device::ax::AxScreen>,
+    may_continue: &mut dyn FnMut() -> bool,
+) -> crate::error::Result<(String, bool, Tree)> {
+    let t0 = ops.now();
+    let pre_now = ops.now();
+    let sparse_hint = match &seed {
+        Some(s) => is_known_sparse(ops.sparse_pid(), s.app_pid, s.springboard_front, pre_now),
+        None => ops
+            .sparse_pid()
+            .is_some_and(|(at, _)| pre_now.saturating_duration_since(at) < crate::core::PidCache::<()>::FOR),
+    };
+    if let Some(left) = react_wait(ops.acted_at(), seed.is_some(), sparse_hint, pre_now) {
+        ops.sleep(left).await;
+    }
+    // asked to stop (daemon stopping, task paused, caller gone) before any read: nothing to observe, return now
+    // with no tree read (the caller keeps its previous cache)
+    if !may_continue() {
+        return Ok((super::observe::settle_cut_short(), false, Tree::default()));
+    }
+    let mut snap = match seed {
+        Some(s) => s,
+        None => ops.ax_snapshot().await?,
+    };
+    let mut prev = ops.snapshot_tree(&snap).await?;
+    if !may_continue() {
+        return finish_cut_short_tree(ops, snap, prev).await;
+    }
+    let now = ops.now();
+    if prev.elements.len() < VISUAL_SETTLE_BELOW {
+        // Fast path for a game/map already confirmed sparse: we already read `snap` (or reused `native_scrolled`'s
+        // single read) so app-owned alerts (`UIAlertController`) stay visible and any jump to a rich UIKit screen
+        // immediately falls through to the normal loop. Skip the re-check and jump straight to visual settle.
+        if is_known_sparse(ops.sparse_pid(), snap.app_pid, snap.springboard_front, now) {
+            ops.set_sparse_pid(Some((now, snap.app_pid)));
+            tracing::debug!(
+                "native settle: frontmost pid {} known sparse ({} elements), jumping to visual settle",
+                snap.app_pid,
+                prev.elements.len()
+            );
+            return Ok((String::new(), false, ops.with_overlays_or(snap, prev).await?));
+        }
+        // If we shortened `REACT` based on a prior sparse hint, finish waiting out `REACT` before re-checking.
+        if let Some(left) = ops.acted_at().and_then(|t| REACT.checked_sub(ops.now().saturating_duration_since(t))) {
+            ops.sleep(left).await;
+            if !may_continue() {
+                return finish_cut_short_tree(ops, snap, prev).await;
+            }
+        }
+        // between two pages (a slide in or back) the tree can be nearly empty for a moment: once more. Few
+        // elements twice, and the same: a screen whose changes the tree doesn't show (a game, a map), the caller
+        // looks at the picture. Otherwise the tree goes on telling (Settings → General has 12 or 13 elements,
+        // fewer while it slides in)
+        ops.sleep(Duration::from_millis(150)).await;
+        if !may_continue() {
+            return finish_cut_short_tree(ops, snap, prev).await;
+        }
+        let again = ops.ax_snapshot().await?;
+        let cur = ops.snapshot_tree(&again).await?;
+        let sparse = cur.elements.len() < VISUAL_SETTLE_BELOW && cur.close_to(&prev, STILL_TOLERANCE);
+        (snap, prev) = (again, cur);
+        ops.set_sparse_pid(next_sparse_pid(
+            ops.sparse_pid(),
+            snap.app_pid,
+            snap.springboard_front,
+            Some(prev.elements.len()),
+            sparse,
+            ops.now(),
+        ));
+        if !may_continue() {
+            return finish_cut_short_tree(ops, snap, prev).await;
+        }
+        if sparse {
+            return Ok((String::new(), false, ops.with_overlays_or(snap, prev).await?));
+        }
+    } else {
+        ops.set_sparse_pid(next_sparse_pid(
+            ops.sparse_pid(),
+            snap.app_pid,
+            snap.springboard_front,
+            Some(prev.elements.len()),
+            false,
+            now,
+        ));
+        // If a sparse-hint tap switched into a rich UIKit app, finish waiting out `REACT` before the confirming read.
+        if sparse_hint
+            && let Some(left) = ops.acted_at().and_then(|t| REACT.checked_sub(ops.now().saturating_duration_since(t)))
+        {
+            ops.sleep(left).await;
+        }
+    }
+    loop {
+        // stop between reads once asked to: a tree read is ~0.2 s, far less than the settle budget
+        if !may_continue() {
+            return finish_cut_short_tree(ops, snap, prev).await;
+        }
+        if ops.now().saturating_duration_since(t0) >= max {
+            let msg = if prev.loading {
+                ictl_l10n::trf!(
+                    "{:.1} 秒内页面一直在加载(有加载圈),按最后的状态返回;要等结果出来用 iphone_wait_for",
+                    "The page kept loading for {:.1} s (spinner shown), returning the last state; to wait for the result use iphone_wait_for",
+                    max.as_secs_f64()
+                )
+            } else {
+                ictl_l10n::trf!(
+                    "{:.1} 秒内界面一直在变(可能有动画),按最后的状态返回",
+                    "The screen kept changing for {:.1} s (perhaps an animation), returning the last state",
+                    max.as_secs_f64()
+                )
+            };
+            return Ok((msg, false, ops.with_overlays_or(snap, prev).await?));
+        }
+        snap = ops.ax_snapshot().await?;
+        let cur = ops.snapshot_tree(&snap).await?;
+        let same = cur.close_to(&prev, STILL_TOLERANCE);
+        prev = cur;
+        if same && !prev.loading {
+            let tree = ops.with_overlays_or(snap, prev).await?;
+            let msg = ictl_l10n::trf!(
+                "界面已稳定({:.1} 秒)",
+                "Screen settled ({:.1} s)",
+                ops.now().saturating_duration_since(t0).as_secs_f64()
+            );
+            return Ok((msg, true, tree));
+        }
+    }
 }
 
 /// How long [`Daemon::native_settle`] should sleep before its first AX read.

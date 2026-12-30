@@ -27,6 +27,9 @@ use ictl_imaging as imaging;
 pub(super) const FEED_STILL_WINDOW: Duration = Duration::from_millis(250);
 /// Minimum spacing between thumbnails retained in [`FeedTracker`]'s sliding window (~8 entries max).
 const TRACKER_SAMPLE_STEP: Duration = Duration::from_millis(30);
+/// Slice of a frame wait after which `settle_from_feed` re-checks whether to stop (daemon stopping), so a silent
+/// feed does not hold the settle for its whole budget.
+const SHUTDOWN_SLICE: Duration = Duration::from_millis(50);
 /// Minimum separation between two HEVC thumbnails checked by [`motion_from_feed`].
 const MOTION_SAMPLE_GAP: Duration = Duration::from_millis(150);
 /// Maximum time to wait for the first decoded thumbnail from `ffmpeg` before falling back to PNG polling.
@@ -374,12 +377,20 @@ pub(super) async fn settle_from_feed(
     feed: ScreenFeed,
     t0: Instant,
     max: Duration,
+    may_continue: &mut dyn FnMut() -> bool,
 ) -> Option<(String, Vec<u8>)> {
     acquire_decoder(slot, feed)?;
-    run_settle_on_slot(slot, t0, max).await
+    run_settle_on_slot(slot, t0, max, may_continue).await
 }
 
-async fn run_settle_on_slot(slot: &mut Option<FeedDecoder>, t0: Instant, max: Duration) -> Option<(String, Vec<u8>)> {
+/// `may_continue`: asked before each frame wait; when it says no the settle ends at once with the last thumbnail
+/// decoded so far (`settle_cut_short` message), so a stopping daemon does not wait out `max`.
+async fn run_settle_on_slot(
+    slot: &mut Option<FeedDecoder>,
+    t0: Instant,
+    max: Duration,
+    may_continue: &mut dyn FnMut() -> bool,
+) -> Option<(String, Vec<u8>)> {
     let decoder = slot.as_mut()?;
     let (epoch, mut last_seq, mut last_lag, _guard) = decoder.begin_use();
     let deadline = t0 + max;
@@ -392,8 +403,28 @@ async fn run_settle_on_slot(slot: &mut Option<FeedDecoder>, t0: Instant, max: Du
     let mut broken = false;
 
     let outcome = loop {
+        if !may_continue() {
+            break last_thumb.take().map(|thumb| (crate::tools::observe::settle_cut_short(), thumb));
+        }
         let wait_until = if decoded > 0 { deadline } else { first_deadline };
-        match decoder.next_frame(epoch, &mut last_seq, wait_until).await {
+        // sleep in short slices and re-check `may_continue` between them, so a stop does not wait for the next frame
+        // (a static VFR screen can go silent for the whole budget)
+        let frame = loop {
+            let slice_end = wait_until.min(Instant::now() + SHUTDOWN_SLICE);
+            let r = decoder.next_frame(epoch, &mut last_seq, slice_end).await;
+            match r {
+                NextFrame::Timeout if Instant::now() < wait_until => {
+                    if !may_continue() {
+                        break None;
+                    }
+                }
+                other => break Some(other),
+            }
+        };
+        let Some(frame) = frame else {
+            break last_thumb.take().map(|thumb| (crate::tools::observe::settle_cut_short(), thumb));
+        };
+        match frame {
             NextFrame::Frame(frame) => {
                 decoded += 1;
                 if frame.lag_epoch != last_lag {
@@ -681,6 +712,36 @@ mod tests {
         out
     }
 
+    /// #510: once asked to stop (daemon stopping) the HEVC feed settle ends within ~100 ms with the last frame
+    /// decoded so far, instead of waiting out its `max` on a feed that has gone silent.
+    #[tokio::test]
+    async fn settle_on_slot_returns_within_100ms_once_may_continue_says_stop() {
+        let (mut slot, tx, _ctrl) = test_decoder();
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let frame_a = vec![120u8; THUMB_BYTES];
+        let stop = Arc::new(AtomicBool::new(false));
+        let go_stop = Arc::clone(&stop);
+        let asked = Instant::now();
+        let mut go = || !go_stop.load(Ordering::SeqCst);
+        let fut = run_settle_on_slot(&mut slot, t0, Duration::from_secs(3), &mut go);
+        tokio::pin!(fut);
+        // let it start (it records `start_seq` then), send one frame (epoch 1 is the first `begin_use`), then the feed
+        // goes silent and shutdown arrives
+        assert!(poll_once(&mut fut).await.is_pending());
+        tx.send(Some(DecodedFrame { seq: 1, epoch: 1, lag_epoch: 0, at: t0, thumb: frame_a.clone() })).unwrap();
+        tokio::select! {
+            _ = &mut fut => panic!("must not settle before the stop"),
+            () = tokio::time::sleep(ms(60)) => {}
+        }
+        stop.store(true, Ordering::SeqCst);
+        let out =
+            tokio::time::timeout(ms(100), &mut fut).await.expect("must stop within 100 ms").expect("frame decoded");
+        assert!(asked.elapsed() < ms(500), "far below the 3 s max: {:?}", asked.elapsed());
+        assert!(out.1 == frame_a, "returns the last thumbnail decoded");
+        assert!(out.0.contains("not settled") || out.0.contains("还没稳定"), "{}", out.0);
+    }
+
     #[tokio::test]
     async fn settle_on_slot_filters_stale_epochs_resets_on_lag_and_reuses_warm_slot_when_still() {
         let (mut slot, tx, ctrl) = test_decoder();
@@ -691,7 +752,11 @@ mod tests {
         // Epoch 1: stale epoch 0 ignored, lag_epoch bump resets tracker so it waits another full window,
         // and once settled the warm slot is kept and `ctrl.active` is deactivated.
         {
-            let fut = ictl_l10n::scope(ictl_l10n::Lang::En, run_settle_on_slot(&mut slot, t0, Duration::from_secs(3)));
+            let mut yes = || true;
+            let fut = ictl_l10n::scope(
+                ictl_l10n::Lang::En,
+                run_settle_on_slot(&mut slot, t0, Duration::from_secs(3), &mut yes),
+            );
             tokio::pin!(fut);
             assert!(poll_once(&mut fut).await.is_pending());
             assert!(ctrl.active.load(Ordering::Acquire), "decoder must be active while settling");
@@ -723,7 +788,8 @@ mod tests {
         // Epoch 2 reuses the same warm decoder, ignores leftover epoch 1 frames, and deactivates on cancellation.
         ctrl.lag_epoch.store(1, Ordering::Release);
         {
-            let fut = run_settle_on_slot(&mut slot, t0, Duration::from_secs(3));
+            let mut yes = || true;
+            let fut = run_settle_on_slot(&mut slot, t0, Duration::from_secs(3), &mut yes);
             tokio::pin!(fut);
             assert!(poll_once(&mut fut).await.is_pending());
             assert_eq!(ctrl.epoch.load(Ordering::Acquire), 2);
@@ -749,7 +815,11 @@ mod tests {
         // and clears the warning when the second 250 ms window is completely still.
         let t0 = Instant::now();
         {
-            let fut = ictl_l10n::scope(ictl_l10n::Lang::En, run_settle_on_slot(&mut slot, t0, Duration::from_secs(3)));
+            let mut yes = || true;
+            let fut = ictl_l10n::scope(
+                ictl_l10n::Lang::En,
+                run_settle_on_slot(&mut slot, t0, Duration::from_secs(3), &mut yes),
+            );
             tokio::pin!(fut);
             assert!(poll_once(&mut fut).await.is_pending());
 
@@ -776,7 +846,11 @@ mod tests {
         // Case 2: persistent spinner still changes during the recheck window -> flagged and does not loop again.
         let t1 = Instant::now();
         {
-            let fut = ictl_l10n::scope(ictl_l10n::Lang::En, run_settle_on_slot(&mut slot, t1, Duration::from_secs(3)));
+            let mut yes = || true;
+            let fut = ictl_l10n::scope(
+                ictl_l10n::Lang::En,
+                run_settle_on_slot(&mut slot, t1, Duration::from_secs(3), &mut yes),
+            );
             tokio::pin!(fut);
             assert!(poll_once(&mut fut).await.is_pending());
 
@@ -802,7 +876,8 @@ mod tests {
         // 1) Decoder channel ended -> returns None and clears the broken slot.
         let (mut slot, tx, ctrl) = test_decoder();
         {
-            let fut = run_settle_on_slot(&mut slot, Instant::now(), Duration::from_secs(3));
+            let mut yes = || true;
+            let fut = run_settle_on_slot(&mut slot, Instant::now(), Duration::from_secs(3), &mut yes);
             tokio::pin!(fut);
             assert!(poll_once(&mut fut).await.is_pending());
             drop(tx);
@@ -813,7 +888,7 @@ mod tests {
 
         // 2) Timeout with zero decoded frames -> returns None and evicts broken slot.
         let (mut slot, _tx, ctrl) = test_decoder();
-        let out = run_settle_on_slot(&mut slot, Instant::now(), Duration::from_millis(35)).await;
+        let out = run_settle_on_slot(&mut slot, Instant::now(), Duration::from_millis(35), &mut || true).await;
         assert!(out.is_none(), "zero-frame timeout must fall back to PNG polling");
         assert!(slot.is_none(), "zero-frame timeout must evict decoder slot");
         assert!(!ctrl.active.load(Ordering::Acquire));
@@ -824,7 +899,8 @@ mod tests {
         let t0 = Instant::now();
         let max = Duration::from_millis(40);
         let (msg, thumb) = {
-            let fut = ictl_l10n::scope(ictl_l10n::Lang::En, run_settle_on_slot(&mut slot, t0, max));
+            let mut yes = || true;
+            let fut = ictl_l10n::scope(ictl_l10n::Lang::En, run_settle_on_slot(&mut slot, t0, max, &mut yes));
             tokio::pin!(fut);
             assert!(poll_once(&mut fut).await.is_pending());
             tx.send(Some(DecodedFrame { seq: 1, epoch: 1, lag_epoch: 0, at: t0, thumb: frame.clone() })).unwrap();

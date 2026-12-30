@@ -1604,6 +1604,7 @@ impl Daemon {
                                 }
                             }
                             !gone_fired
+                                && !self.shutting_down()
                                 && pass.same_lease()
                                 && matches!(
                                     self.tasks.still(admission.queue_check(), &req),
@@ -1657,6 +1658,7 @@ impl Daemon {
                                 }
                             }
                             !gone_fired
+                                && !self.shutting_down()
                                 && pass.same_lease()
                                 && matches!(
                                     self.tasks.still(admission.queue_check(), &req),
@@ -1993,6 +1995,11 @@ impl Daemon {
             let mut caller_cancelled = false;
             let mut may_continue = |req: &Request| {
                 if caller_cancelled {
+                    return false;
+                }
+                // shutdown (SIGTERM/SIGINT): waiting tools stop observing the screen and return what they have, so
+                // the request lets go of the device lock and the HID media stream can be dropped promptly
+                if self.shutting_down() {
                     return false;
                 }
                 if ctx.gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok()) {
@@ -2426,7 +2433,11 @@ impl Daemon {
                 }
                 Err(e) => Err(e),
             },
-            Request::Settle { max_ms } => self.settle(g, Duration::from_millis(max_ms), privacy_active).await,
+            // the settle is only an observation after the action: `may_continue` lets it end at once when the daemon
+            // is stopping, the task is paused or the caller went away
+            Request::Settle { max_ms } => {
+                self.settle(g, Duration::from_millis(max_ms), privacy_active, &mut || may_continue(&req)).await
+            }
             Request::AlertCheck => self.alert_check(g, privacy_active).await.map(|(text, alert)| {
                 data = Some(crate::protocol::Data::Alert { text: alert });
                 text

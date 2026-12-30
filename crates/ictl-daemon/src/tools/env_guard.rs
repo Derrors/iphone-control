@@ -465,6 +465,14 @@ fn banner_dismiss_still_covered_text() -> String {
     .to_owned()
 }
 
+fn wait_auth_shutdown_refusal() -> Response {
+    Response::error(ictl_l10n::tr!(
+        "守护进程正在停止，停止等待人工认证",
+        "Daemon is stopping; stopped waiting for manual authentication"
+    ))
+    .with_failure(Delivery::NotSent, FailureStage::Preflight)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AuthFingerprint {
     foreground: String,
@@ -1139,6 +1147,9 @@ impl Daemon {
         privacy_exempt_caller: bool,
         timing: &mut ictl_tasks::StepTimingDelta,
     ) -> Response {
+        if self.shutting_down() {
+            return wait_auth_shutdown_refusal();
+        }
         let privacy_active = self.cfg.privacy_policy.enabled
             && (admission.is_actor() || (admission.is_free() && !privacy_exempt_caller));
         let approved_task = admission.actor().map(std::sync::Arc::as_ref);
@@ -1153,6 +1164,9 @@ impl Daemon {
                 Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
             };
             timing.lock_wait = timing.lock_wait.saturating_add(t_lock.elapsed());
+            if self.shutting_down() {
+                return wait_auth_shutdown_refusal();
+            }
             self.maybe_block_identity(&mut g).await;
             if let Err(r) = self.preflight_wait_auth_lock(&g, req, queued_at, received_gen, ctx, true) {
                 return r;
@@ -1234,6 +1248,9 @@ impl Daemon {
         let mut consecutive_clear: u8 = 0;
 
         loop {
+            if self.shutting_down() {
+                return wait_auth_shutdown_refusal();
+            }
             // Prepare task change waiter BEFORE checking `wait_state()` so no stop/say/handback notification is lost.
             let task_notified = approved_task.map(|t| t.change_notified());
             tokio::pin!(task_notified);
@@ -1275,8 +1292,15 @@ impl Daemon {
 
             let step_sleep = poll_interval.min(deadline.saturating_duration_since(now));
             let t_sleep = Instant::now();
+            let shutdown = self.bg.token();
             let woke_early = tokio::select! {
                 biased;
+                () = shutdown.cancelled() => {
+                    let dt = t_sleep.elapsed();
+                    timing.admit = timing.admit.saturating_add(dt);
+                    timing.human_wait = timing.human_wait.saturating_add(dt);
+                    return wait_auth_shutdown_refusal();
+                }
                 () = wait_gone_opt(&mut ctx.gone) => {
                     let dt = t_sleep.elapsed();
                     timing.admit = timing.admit.saturating_add(dt);
@@ -1294,6 +1318,9 @@ impl Daemon {
             timing.admit = timing.admit.saturating_add(dt);
             timing.human_wait = timing.human_wait.saturating_add(dt);
 
+            if self.shutting_down() {
+                return wait_auth_shutdown_refusal();
+            }
             if woke_early {
                 // Immediately re-evaluate task state (`Ended` / `Said` / `Running` / `Held`) with zero sleep delay.
                 continue;
@@ -1328,6 +1355,9 @@ impl Daemon {
                 Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
             };
             timing.lock_wait = timing.lock_wait.saturating_add(t_lock.elapsed());
+            if self.shutting_down() {
+                return wait_auth_shutdown_refusal();
+            }
             self.maybe_block_identity(&mut g).await;
             if let Err(r) = self.preflight_wait_auth_lock(&g, req, queued_at, received_gen, ctx, false) {
                 return r;

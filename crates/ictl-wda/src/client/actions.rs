@@ -70,6 +70,13 @@ impl<T: Transport> WdaClient<T> {
         self.quick_gesture(&swipe_steps(from, to, ms), IdleSettings::NO_COOL_OFF).await
     }
 
+    /// Two-finger pinch/rotation gesture via W3C `/actions` (`finger1` + `finger2`, tick-aligned), using
+    /// [`IdleSettings::NO_COOL_OFF`].
+    pub async fn pinch(&mut self, plan: &ictl_ui::PinchPlan) -> Result<()> {
+        let body = pinch_body_for_plan(plan);
+        self.quick_actions(body, IdleSettings::NO_COOL_OFF).await
+    }
+
     /// The MJPEG stream (the live viewer) at up to `MJPEG_FPS` frames a second instead of WDA's 10, at full size
     /// (`MJPEG_SCALE`, why not smaller) and never turned upright, set with each new session: the picture follows a
     /// drag closely. In landscape the frames stay portrait with the content sideways (on an iPhone; an iPad's are

@@ -11,6 +11,7 @@
 //!
 //! 不负责：WDA（见 `ictl-wda`）、状态机（见 `ictl-daemon`）。
 
+pub mod afc;
 pub mod apps;
 pub mod ax;
 pub mod ddi;

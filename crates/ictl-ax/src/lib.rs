@@ -38,6 +38,8 @@ pub enum AxError {
     Protocol(String),
     #[error("remoteAXService: no answer to {0} in time")]
     Timeout(TimeoutDetail),
+    #[error("remoteAXService: action {action} failed (error {code})")]
+    ActionFailed { action: i64, code: i64 },
     #[error("remoteAXService: connection closed")]
     Closed,
 }

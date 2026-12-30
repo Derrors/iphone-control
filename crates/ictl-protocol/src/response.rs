@@ -225,6 +225,8 @@ pub enum Data {
     Doctor(Box<DoctorReport>),
     /// Structured unified log page with monotonic cursor metadata ([`Request::AppLogs`]); boxed to keep [`Response`] small.
     AppLogs(Box<AppLogsData>),
+    /// Structured AFC file transfer summary ([`Request::AfcPull`] / [`Request::AfcPush`]); boxed to keep [`Response`] small.
+    AfcTransfer(Box<AfcTransferData>),
     /// Nothing was read: a [`BACKGROUND`] request gave way to an action
     Busy,
     /// A future `Data` variant whose `"type"` tag is not known to this client; preserves the raw JSON object.
@@ -269,6 +271,7 @@ enum KnownData {
     },
     Doctor(Box<DoctorReport>),
     AppLogs(Box<AppLogsData>),
+    AfcTransfer(Box<AfcTransferData>),
     Busy,
 }
 
@@ -309,6 +312,7 @@ enum KnownDataRef<'a> {
     },
     Doctor(&'a DoctorReport),
     AppLogs(&'a AppLogsData),
+    AfcTransfer(&'a AfcTransferData),
     Busy,
 }
 
@@ -331,6 +335,7 @@ impl Serialize for Data {
             Self::Alert { text } => KnownDataRef::Alert { text }.serialize(serializer),
             Self::Doctor(report) => KnownDataRef::Doctor(report).serialize(serializer),
             Self::AppLogs(logs) => KnownDataRef::AppLogs(logs).serialize(serializer),
+            Self::AfcTransfer(xfer) => KnownDataRef::AfcTransfer(xfer).serialize(serializer),
             Self::Busy => KnownDataRef::Busy.serialize(serializer),
             Self::Unknown(raw) => raw.serialize(serializer),
         }
@@ -345,7 +350,7 @@ impl<'de> Deserialize<'de> for Data {
         };
         match tag {
             "status" | "devices" | "elements" | "element" | "scroll_collection" | "apps" | "alert" | "doctor"
-            | "app_logs" | "busy" => {
+            | "app_logs" | "afc_transfer" | "busy" => {
                 let known = KnownData::deserialize(raw).map_err(serde::de::Error::custom)?;
                 Ok(match known {
                     KnownData::Status(s) => Self::Status(s),
@@ -361,6 +366,7 @@ impl<'de> Deserialize<'de> for Data {
                     KnownData::Alert { text } => Self::Alert { text },
                     KnownData::Doctor(report) => Self::Doctor(report),
                     KnownData::AppLogs(logs) => Self::AppLogs(logs),
+                    KnownData::AfcTransfer(xfer) => Self::AfcTransfer(xfer),
                     KnownData::Busy => Self::Busy,
                 })
             }
@@ -459,6 +465,25 @@ pub struct ScrollRow {
 pub struct AppData {
     pub name: String,
     pub bundle_id: String,
+}
+
+/// Direction of an AFC file transfer ([`Data::AfcTransfer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AfcDirection {
+    Pull,
+    Push,
+}
+
+/// Structured result metadata for [`Request::AfcPull`] and [`Request::AfcPush`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AfcTransferData {
+    pub direction: AfcDirection,
+    pub remote_path: String,
+    pub local_rel_path: String,
+    pub host_path: String,
+    pub bytes: u64,
+    pub sha256: String,
 }
 
 /// Severity of one diagnostic check inside [`DoctorReport`].

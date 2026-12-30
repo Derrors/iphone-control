@@ -22,6 +22,7 @@ use status::{notify_test, status};
 use viewer_cmd::{ViewerAt, viewer_token};
 
 mod account;
+mod afc;
 mod bridge;
 mod client;
 mod completions;
@@ -177,6 +178,20 @@ enum Command {
     InstallApp {
         #[arg(value_name = "PATH", help = ictl_l10n::tr!("已签名的 .ipa 文件或 .app 目录路径（相对路径按当前目录解析）", "Path to an already-signed .ipa file or .app bundle (relative paths resolve against the current directory)"))]
         path: PathBuf,
+    },
+    #[command(about = ictl_l10n::tr!("经 AFC 从当前控制设备的 Media 目录拉取文件到本机（单文件 ≤ 256 MiB，校验 SHA-256，支持 USB 与 Wi-Fi）", "Pull a file from the controlled device's Media directory over AFC (up to 256 MiB, SHA-256 verified, USB and Wi-Fi)"))]
+    Pull {
+        #[arg(value_name = "REMOTE_PATH", help = ictl_l10n::tr!("设备 /var/mobile/Media 下的 POSIX 路径（如 /Downloads/test.json 或 /DCIM/100APPLE/IMG_0001.JPG）", "POSIX path under /var/mobile/Media on the device (e.g. /Downloads/test.json or /DCIM/100APPLE/IMG_0001.JPG)"))]
+        remote_path: String,
+        #[arg(value_name = "LOCAL_DEST", help = ictl_l10n::tr!("可选：本机保存路径或目标目录；省略时保存到当前目录同名文件", "Optional: local destination file or directory; defaults to ./<remote_basename>"))]
+        local_dest: Option<PathBuf>,
+    },
+    #[command(about = ictl_l10n::tr!("经 AFC 将本机普通文件推送到当前控制设备的白名单 Media 目录（/Downloads/、/PublicStaging/、/DCIM/、/Books/、/Documents/、/Recordings/）", "Push a local regular file to an allowlisted Media directory on the controlled device over AFC (/Downloads/, /PublicStaging/, /DCIM/, /Books/, /Documents/, /Recordings/)"))]
+    Push {
+        #[arg(value_name = "LOCAL_SRC", help = ictl_l10n::tr!("本机源文件路径（普通文件，≤ 256 MiB，拒绝符号链接）", "Local source file path (regular file, <= 256 MiB, symlinks refused)"))]
+        local_src: PathBuf,
+        #[arg(value_name = "REMOTE_PATH", help = ictl_l10n::tr!("设备白名单目录下的目标文件路径（如 /Downloads/test.json）", "Target file path under an allowlisted device directory (e.g. /Downloads/test.json)"))]
+        remote_path: String,
     },
     #[command(about = ictl_l10n::tr!("显式把 WDA 桥接到 127.0.0.1 供外部工具使用（默认不监听任何端口）", "Explicitly expose WDA on 127.0.0.1 for other tools (by default no port is opened)"))]
     WdaBridge {
@@ -656,6 +671,12 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         Command::InstallApp { path } => {
             let path = resolve_install_app_path(&path)?;
             print_text(&cli.socket, Request::InstallApp { path }).await
+        }
+        Command::Pull { remote_path, local_dest } => {
+            afc::pull(&cli.socket, &cli.data_dir, &remote_path, local_dest.as_deref()).await
+        }
+        Command::Push { local_src, remote_path } => {
+            afc::push(&cli.socket, &cli.data_dir, &local_src, &remote_path).await
         }
         Command::WdaBridge { port } => wda_bridge(&cli.socket, &cli.data_dir, port).await,
         Command::Record { out, duration } => record::run(&cli.socket, out, duration).await,

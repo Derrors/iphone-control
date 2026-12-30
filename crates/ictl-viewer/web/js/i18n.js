@@ -53,7 +53,8 @@ Object.assign(EN, {
   '输入法组字请使用下方文字输入框': 'Use the text box below for IME composition'
 });
 Object.assign(EN, {
-  '超时 {s} 秒未回复将自动拒绝（接管期间暂停计时）': 'Auto-denied if unanswered after {s} s (paused during takeover)'
+  '超时 {s} 秒未回复将自动拒绝（接管期间暂停计时）': 'Auto-denied if unanswered after {s} s (paused during takeover)',
+  '双指缩放或旋转屏幕': 'Pinch or rotate the screen'
 });
 function tr(zh) { return LANG === 'en' ? (EN[zh] ?? zh) : zh; }
 /* 静态标记里的文字和提示（aria-label、title、placeholder、alt）开始时译一次 */

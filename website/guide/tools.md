@@ -1,10 +1,10 @@
 ---
-description: "iphone-control 全部 19 个核心 MCP 工具与 6 个可选开发者工具（日志、崩溃、安装 App、Web Inspector）参数与用法说明。"
+description: "iphone-control 全部 20 个核心 MCP 工具与 8 个可选开发者工具（日志、崩溃、安装 App、Web Inspector、受控 AFC 文件收发）参数与用法说明。"
 ---
 
 # 工具一览
 
-MCP 服务提供 19 个工具，开启[开发者工具](#开发者工具-显式开启)后 25 个。坐标单位是**点**，和整屏截图的像素一一对应（iPhone 15 Pro Max 是 430×932），agent 从截图上读到的位置可以直接点。坐标随屏幕方向变化：转屏后同一个位置的坐标不同，要重新截图。不同设备屏幕尺寸不同，iPad mini 5 竖放是 768×1024。
+MCP 服务提供 20 个工具，开启[开发者工具](#开发者工具-显式开启)后 28 个。坐标单位是**点**，和整屏截图的像素一一对应（iPhone 15 Pro Max 是 430×932），agent 从截图上读到的位置可以直接点。坐标随屏幕方向变化：转屏后同一个位置的坐标不同，要重新截图。不同设备屏幕尺寸不同，iPad mini 5 竖放是 768×1024。
 
 ## 看屏幕
 
@@ -25,9 +25,10 @@ MCP 服务提供 19 个工具，开启[开发者工具](#开发者工具-显式�
 |---|---|
 | `iphone_tap` | 按坐标点击；`count` 在同一点连点（双击、要短时间内连点几下的入口） |
 | `iphone_scroll_collect` | 逐屏滚动收集列表行，支持按文字过滤和看到目标就停止。默认在屏幕正中滑动；iPad 分栏界面（设置、邮件）用 `x` 指定滚动哪一栏，比如左栏。操作被暂停或接管时，仍连接的客户端会收到已读到的行和停止原因 `interrupted`。手机停留在最后一屏。 |
-| `iphone_tap_element` | 按文字点击，支持 `kind`（元素类型）、`id`（精确 accessibility identifier）、`match`（`auto` / `exact` / `contains`；传入 `kind` 或 `id` 时 `text` 可为空字符串）以及 `within` / `within_kind`（把匹配限定在某一行、表格或弹窗容器内，例如只点 Alice 那一行的 Delete）；中心被悬浮栏、键盘挡住时改点露出来的部分，整个被挡住就不点。带 `scroll`（`down` / `up`）时，屏幕上没有就慢慢边滑边找，找到就点，滑到底或滑满 `max_scrolls`（默认 8）次为止 |
+| `iphone_tap_element` | 按文字点击，支持 `kind`（元素类型）、`id`（精确 accessibility identifier）、`match`（`auto` / `exact` / `contains`；传入 `kind` 或 `id` 时 `text` 可为空字符串）、`within` / `within_kind`（把匹配限定在某一行、表格或弹窗容器内，例如只点 Alice 那一行的 Delete），以及可选 `method`（`auto` 默认 / `hid` 坐标点击 / `ax` iOS 27+ 原生无障碍 Press 动作；WDA 设备显式传 `ax` 预检拒绝，且同样穿过敏感按钮人工确认）；中心被悬浮栏、键盘挡住时改点露出来的部分，整个被挡住就不点。带 `scroll`（`down` / `up`）时，屏幕上没有就慢慢边滑边找，找到就点，滑到底或滑满 `max_scrolls`（默认 8）次为止 |
 | `iphone_long_press` | 长按；`seconds` 默认 1，最多 10 |
 | `iphone_swipe` | 滑动；列表停稳后才返回。`seconds` 默认 0.3，最多 10。`hold` 先在起点按住几秒再移动，用来拖动要先长按才拿得起来的东西（主屏幕图标、可排序的列表项），0.6 左右即可；`seconds + hold` 总计不超过 10 秒 |
+| `iphone_pinch` | 以 `(x, y)` 为中心执行双指缩放/旋转：`scale`（`0.1..=10.0`，默认 `1.0`，`>1` 放大、`<1` 缩小）、`rotation_deg`（`-360..=360` 顺时针角度，默认 `0`）、`seconds`（`0.1..=10.0`，默认 `0.35`）。自动按屏幕边界计算安全旋转半径，过贴边或空手势在预检拒绝；iOS 27+ 走多点触控 HID（含双指释放恢复），iOS 17–26 走 WDA W3C 双指手势；也可在 `iphone_batch` 中配合 `{{var}}` 使用 |
 | `iphone_type_text` | 在当前输入框输入文字（支持中文），输完读回核对，丢字会补上；`submit` 时按回车。输入密码、验证码等敏感内容时传 `secret: true`：手机端照常输入，但在 AI 任务日志和控制台里只显示 `••••••`。`replace: true` 替换当前普通输入框的全文（`text` 为空时清空），核对全文后才会按回车；原生控制下先选中原文再粘贴覆盖，失败时原文还在（开启 `IPHONE_CONTROL_TYPE_KEYS` 后若按键已发出才失败，原文可能已被改写）；经 WDA 时先清空输入框，清空后失败原文就没了 |
 | `iphone_press_button` | `home`、`volume_up`、`volume_down`、`lock` |
 | `iphone_launch_app` / `iphone_terminate_app` | 启动 / 结束 App，可以用名字（如「设置」）或 Bundle ID。按名字查找时先精确匹配显示名，再匹配内置的 32 个常见系统 App 英/简/繁别名（如 `Settings`/`设置`/`設定`、`Photos`/`相册`、`Messages`/`信息`），最后不区分大小写子串匹配（自动忽略隐藏系统服务）。启动时若目标 App 已在前台（SpringBoard 除外），核查无阻塞弹窗后直接返回，不触发冗余重启 |
@@ -61,7 +62,7 @@ MCP 服务提供 19 个工具，开启[开发者工具](#开发者工具-显式�
 
 ## 开发者工具（显式开启）
 
-给 MCP 服务设 `IPHONE_CONTROL_DEV_TOOLS=1` 后多出六个工具。默认关闭，用不到的 agent 不必多读这些工具说明。
+给 MCP 服务设 `IPHONE_CONTROL_DEV_TOOLS=1` 后多出八个工具。默认关闭，用不到的 agent 不必多读这些工具说明。
 
 | 工具 | 作用 |
 |---|---|
@@ -71,6 +72,8 @@ MCP 服务提供 19 个工具，开启[开发者工具](#开发者工具-显式�
 | `iphone_uninstall_app` | 卸载 App 及其数据。只接受 Bundle ID 或完整的显示名（不分大小写），对不上或同名的有多个时不卸载，并列出候选；不会卸载 WebDriverAgent |
 | `iphone_web_targets` | 列出可检查的网页和 WebView（Safari 标签页、混合 App 的调试构建）；页面所在的 App 要在前台 |
 | `iphone_web_eval` | 在页面里执行 JavaScript，以 JSON 返回结果：读网页内容比截图快、省 token、也更准 |
+| `iphone_pull` | 经 AFC 从手机 `/var/mobile/Media` 拉取单个普通文件（≤ 256 MiB，流式校验 SHA-256，支持 USB 与 Wi-Fi）到本机沙箱 `<data_dir>/files/`（可选相对路径 `local_path`，默认 `pull/<文件名>`；禁止 `..` 与符号链接；AI 任务内拉取 `/DCIM` 或 `/PhotoData` 一律需人工确认） |
+| `iphone_push` | 经 AFC 将 `<data_dir>/files/` 沙箱内的单个普通文件推送到手机白名单目录（`/Downloads/`、`/PublicStaging/`、`/DCIM/`、`/Books/`、`/Documents/`、`/Recordings/`；≤ 256 MiB，校验 SHA-256；AI 任务内一律需人工确认） |
 
 这些工具都不会自动解锁手机。开启前先看[安全与隐私](./security)。
 

@@ -187,6 +187,10 @@ pub const ON_ENDPOINT: &str = "on_endpoint";
 /// A `screen_gen`-guarded request uses a distinct operation so older daemons reject it rather than silently ignoring
 /// `expect_screen_gen`.
 pub const SCREEN_GUARDED: &str = "screen_guarded";
+/// An explicit non-default `TapElement.method` (`hid` / `ax`) uses a distinct operation so older daemons reject it
+/// at parse time instead of ignoring `"method"` and issuing a plain coordinate tap (even when combined with `within`
+/// or `expect_screen_gen`).
+pub const TAP_METHOD_GUARDED: &str = "tap_method";
 
 /// Request key carrying a task's token (docs/task-control.md): the request is part of that task. While a task is
 /// active the daemon only lets requests with its token act on the phone (and holds them while the task is paused or

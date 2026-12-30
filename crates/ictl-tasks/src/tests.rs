@@ -1952,6 +1952,7 @@ async fn witness_gate_state_machine_enforces_task_page_eval_and_sensitive_permit
         max_age_ms: 0,
         scroll: None,
         selector: Default::default(),
+        method: Default::default(),
     };
     let status = Request::Status;
 
@@ -2975,4 +2976,69 @@ fn query_element_task_classification_excludes_observes_and_enforces_privacy() {
     assert!(scope_check(&req).is_none());
     assert!(sensitive_check(&req).is_none());
     assert_eq!(privacy_check(&req), Some(PrivacyCheck::Foreground));
+}
+
+#[tokio::test]
+async fn pinch_and_afc_task_classifications_and_scope_gates() {
+    let pinch = Request::Pinch { x: 215.0, y: 466.0, scale: 2.0, rotation_deg: 30.0, duration_ms: 350 };
+    assert!(pinch.is_device_action());
+    assert!(!observes(&pinch));
+    assert_eq!(scope_check(&pinch), Some(Check::Foreground));
+    assert_eq!(sensitive_check(&pinch), Some(SensitiveCheck::Coordinates));
+    assert_eq!(privacy_check(&pinch), Some(PrivacyCheck::Foreground));
+    assert_eq!(task::request_gesture(&pinch), Some(serde_json::json!({"kind": "pinch", "x": 215.0, "y": 466.0})));
+    assert_eq!(
+        task::gesture("iphone_pinch", &serde_json::json!({"x": 215.0, "y": 466.0, "scale": 2.0}), ""),
+        Some(serde_json::json!({"kind": "pinch", "x": 215.0, "y": 466.0}))
+    );
+
+    let push = Request::AfcPush { local_rel_path: "a.bin".into(), remote_path: "/Downloads/a.bin".into() };
+    assert!(push.is_device_action());
+    assert!(!observes(&push));
+    assert!(matches!(scope_check(&push), Some(Check::Always { .. })));
+    assert!(sensitive_check(&push).is_none());
+    assert!(privacy_check(&push).is_none());
+
+    for sensitive_pull in [
+        "/DCIM/100APPLE/IMG_0001.JPG",
+        "dcim/100APPLE/IMG_0001.JPG",
+        "/PhotoData/Photos.sqlite",
+        "/Downloads/../DCIM/1.jpg",
+    ] {
+        let req = Request::AfcPull { remote_path: sensitive_pull.into(), local_rel_path: None };
+        assert!(!req.is_device_action());
+        assert!(!observes(&req));
+        assert!(
+            matches!(scope_check(&req), Some(Check::Always { .. })),
+            "sensitive pull {sensitive_pull} must require Always confirmation"
+        );
+        assert!(sensitive_check(&req).is_none());
+        assert!(privacy_check(&req).is_none());
+    }
+
+    let normal_pull = Request::AfcPull { remote_path: "/Downloads/report.json".into(), local_rel_path: None };
+    assert!(matches!(scope_check(&normal_pull), Some(Check::AlwaysWhenScoped { .. })));
+
+    // Verify runtime admission state machine for unscoped vs scoped tasks:
+    let ts = Arc::new(tasks());
+    let unscoped = open(&ts);
+    // Unscoped task: normal pull is directly admitted; /DCIM pull and any push MUST require Always confirmation!
+    let _p = admit_permit(admit(&ts, &normal_pull, Some(&unscoped.token)).await.unwrap().0);
+    let (p_dcim, _) = admit(
+        &ts,
+        &Request::AfcPull { remote_path: "/DCIM/100APPLE/IMG_0001.JPG".into(), local_rel_path: None },
+        Some(&unscoped.token),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(p_dcim.next_gate(), GateStep::Confirm(ScopeGate::Always(_))));
+    let (p_push, _) = admit(&ts, &push, Some(&unscoped.token)).await.unwrap();
+    assert!(matches!(p_push.next_gate(), GateStep::Confirm(ScopeGate::Always(_))));
+    unscoped.end(End::Completed, "done");
+
+    // Scoped task: even non-DCIM pull requires confirmation (`AlwaysWhenScoped`).
+    let scoped = ts.open("限定", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap().0;
+    let (p_scoped_pull, _) = admit(&ts, &normal_pull, Some(&scoped.token)).await.unwrap();
+    assert!(matches!(p_scoped_pull.next_gate(), GateStep::Confirm(ScopeGate::AlwaysWhenScoped(_))));
+    scoped.end(End::Completed, "done");
 }

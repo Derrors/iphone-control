@@ -26,7 +26,7 @@ pub mod redact;
 #[cfg(test)]
 mod tests;
 
-pub use ictl_types::ScreenSize;
+pub use ictl_types::{PINCH_HOLD_START_MS, PinchPlan, ScreenSize};
 pub use lock::{
     CoverSheet, cover_sheet, delete_key, keypad, parse_passcode_value, passcode_field, use_passcode_button,
 };
@@ -60,6 +60,8 @@ pub struct Node {
     pub value: String,
     /// 元素树坐标：小组件里的相对小组件，iPad 横屏时 SpringBoard 的是竖屏坐标
     pub frame: Rect,
+    /// Native `remoteAXService` object reference `(pid, object_id, is_app)` when built from iOS 27+ AX; `None` for WDA.
+    pub ax_object: Option<(i64, u64, bool)>,
     pub children: Vec<Node>,
 }
 
@@ -115,6 +117,9 @@ pub struct Element {
     pub size: (i64, i64),
     /// 在屏幕内的部分（屏幕坐标）
     pub visible: Rect,
+    /// Native `remoteAXService` object reference `(pid, object_id, is_app)` when parsed from an iOS 27+ AX tree;
+    /// `None` for WDA `/source` trees.
+    pub ax_object: Option<(i64, u64, bool)>,
     /// 在整棵树里的先后序号：(自己, 最后一个后代)。后出现的画在上层
     span: (usize, usize),
     parent: usize,

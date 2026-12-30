@@ -996,6 +996,7 @@ pub(super) fn gesture(tool: &str, args: &Value, result: &str) -> Option<Value> {
         "iphone_swipe" => {
             Some(json!({"kind": "swipe", "x": f("from_x")?, "y": f("from_y")?, "x2": f("to_x")?, "y2": f("to_y")?}))
         }
+        "iphone_pinch" => Some(json!({"kind": "pinch", "x": f("x")?, "y": f("y")?})),
         "iphone_tap_element" if !result.is_empty() => {
             let first = result.lines().next()?;
             let at = &first[first.find(" @(")? + 3..];
@@ -1015,6 +1016,7 @@ pub(super) fn request_gesture(req: &Request) -> Option<Value> {
         Request::Swipe { from, to, .. } => {
             Some(json!({"kind": "swipe", "x": from.0, "y": from.1, "x2": to.0, "y2": to.1}))
         }
+        Request::Pinch { x, y, .. } => Some(json!({"kind": "pinch", "x": x, "y": y})),
         _ => None,
     }
 }

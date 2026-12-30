@@ -147,6 +147,48 @@ pub fn actions_body(steps: &[PointerStep]) -> Value {
     json!({"actions": [{"type": "pointer", "id": "finger1", "parameters": {"pointerType": "touch"}, "actions": actions}]})
 }
 
+/// Builds a two-finger W3C `/actions` JSON payload (`"finger1"` and `"finger2"`, tick-aligned) for a pinch/rotation
+/// gesture: `pointerMove(0ms)` -> `pointerDown` -> `pause(50ms)` -> `N` synchronized arc/radial `pointerMove` segments
+/// -> `pointerUp`.
+pub fn pinch_body(center: (f64, f64), r0: f64, r1: f64, rotation_deg: f64, ms: u64) -> Value {
+    let steps = (ms / 20).clamp(8, 60) as usize;
+    let plan = ictl_ui::PinchPlan { center, r0, r1, rotation_deg, duration_ms: ms, steps };
+    pinch_body_for_plan(&plan)
+}
+
+/// Builds a two-finger W3C `/actions` JSON payload from a pre-validated [`ictl_ui::PinchPlan`].
+pub fn pinch_body_for_plan(plan: &ictl_ui::PinchPlan) -> Value {
+    let samples = plan.sample_pairs();
+    let n = plan.steps.max(1);
+    let base_seg_ms = plan.duration_ms / n as u64;
+    let rem_ms = plan.duration_ms % n as u64;
+
+    let mut f1 = Vec::with_capacity(n + 4);
+    let mut f2 = Vec::with_capacity(n + 4);
+    let (start0, start1) = samples[0];
+    f1.push(json!({"type": "pointerMove", "duration": 0, "x": start0.0, "y": start0.1}));
+    f2.push(json!({"type": "pointerMove", "duration": 0, "x": start1.0, "y": start1.1}));
+    f1.push(json!({"type": "pointerDown", "button": 0}));
+    f2.push(json!({"type": "pointerDown", "button": 0}));
+    f1.push(json!({"type": "pause", "duration": ictl_ui::PINCH_HOLD_START_MS}));
+    f2.push(json!({"type": "pause", "duration": ictl_ui::PINCH_HOLD_START_MS}));
+
+    for (idx, &(p0, p1)) in samples.iter().skip(1).enumerate() {
+        let seg_ms = base_seg_ms + u64::from((idx as u64) < rem_ms);
+        f1.push(json!({"type": "pointerMove", "duration": seg_ms, "x": p0.0, "y": p0.1}));
+        f2.push(json!({"type": "pointerMove", "duration": seg_ms, "x": p1.0, "y": p1.1}));
+    }
+    f1.push(json!({"type": "pointerUp", "button": 0}));
+    f2.push(json!({"type": "pointerUp", "button": 0}));
+
+    json!({
+        "actions": [
+            {"type": "pointer", "id": "finger1", "parameters": {"pointerType": "touch"}, "actions": f1},
+            {"type": "pointer", "id": "finger2", "parameters": {"pointerType": "touch"}, "actions": f2}
+        ]
+    })
+}
+
 /// appium settings 中与等待有关的两项。锁屏解锁、点击期间要临时调小。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IdleSettings {

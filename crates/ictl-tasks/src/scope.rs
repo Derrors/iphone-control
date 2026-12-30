@@ -69,6 +69,7 @@ pub fn scope_check(req: &Request) -> Option<Check> {
         | Request::TapElement { .. }
         | Request::LongPress { .. }
         | Request::Swipe { .. }
+        | Request::Pinch { .. }
         | Request::TypeText { .. }
         | Request::ReplaceText { .. }
         // refused before this, in `Tasks::admit`: here only in case that ever changes
@@ -83,6 +84,24 @@ pub fn scope_check(req: &Request) -> Option<Check> {
             action: ictl_l10n::tr!("卸载 App（连同它的数据）", "Uninstall an app (with its data)").into(),
             detail: app.clone(),
         }),
+        Request::AfcPush { remote_path, .. } => Some(Check::Always {
+            action: ictl_l10n::tr!("向设备写入文件（AFC）", "Push file to device (AFC)").into(),
+            detail: remote_path.clone(),
+        }),
+        Request::AfcPull { remote_path, .. } => {
+            if ictl_protocol::is_sensitive_afc_pull_path(remote_path) {
+                Some(Check::Always {
+                    action: ictl_l10n::tr!("从设备相册拉取文件（AFC）", "Pull photo/album file from device (AFC)")
+                        .into(),
+                    detail: remote_path.clone(),
+                })
+            } else {
+                Some(Check::AlwaysWhenScoped {
+                    action: ictl_l10n::tr!("从设备拉取文件（AFC）", "Pull file from device (AFC)").into(),
+                    detail: remote_path.clone(),
+                })
+            }
+        }
         Request::Touch { phase: TouchPhase::Prepare | TouchPhase::Up, .. }
         | Request::PressButton { .. }
         | Request::TerminateApp { .. }
@@ -514,6 +533,7 @@ pub fn sensitive_check(req: &Request) -> Option<SensitiveCheck> {
         | Request::LongPress { .. }
         | Request::Touch { phase: TouchPhase::Down, .. }
         | Request::Swipe { .. }
+        | Request::Pinch { .. }
         | Request::TapSequence { .. } => Some(SensitiveCheck::Coordinates),
         Request::TapElement { .. } => Some(SensitiveCheck::NamedElement),
         Request::TypeText { .. } | Request::ReplaceText { .. } => Some(SensitiveCheck::TextInput),
@@ -525,6 +545,8 @@ pub fn sensitive_check(req: &Request) -> Option<SensitiveCheck> {
         | Request::OpenUrl { .. }
         | Request::InstallApp { .. }
         | Request::UninstallApp { .. }
+        | Request::AfcPull { .. }
+        | Request::AfcPush { .. }
         | Request::ScrollCollect(_)
         | Request::SelectDevice { .. }
         | Request::Status

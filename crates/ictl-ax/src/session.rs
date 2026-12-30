@@ -102,7 +102,15 @@ pub mod request {
     pub const ATTRIBUTES: i64 = 5;
     /// The element at a point of the screen (parameters `point` and `displayId`)
     pub const HIT_TEST: i64 = 6;
+    /// Perform an accessibility action (`AXPTranslatorRequest.actionType`, e.g. [`super::action::PRESS`]).
+    pub const ACTION: i64 = 7;
     pub const TREE_DUMP: i64 = 11;
+}
+
+/// Action types for [`request::ACTION`] (`AXPTranslatorRequest.actionType`).
+pub mod action {
+    /// Press / activate the target accessibility element (`kAXPressAction` in `AXPTranslator`).
+    pub const PRESS: i64 = 5;
 }
 
 /// An `AXPTranslatorResponse`
@@ -208,6 +216,8 @@ pub enum TimeoutOp {
     Attributes,
     /// `ATTRIBUTE` (request type 2).
     Attribute,
+    /// `ACTION` (request type 7, e.g. `action::PRESS = 5`).
+    Action,
     /// `TREE_DUMP` (request type 11).
     TreeDump,
     /// Any other numeric `AXPTranslatorRequest` type.
@@ -221,6 +231,7 @@ impl TimeoutOp {
             request::ATTRIBUTE => Self::Attribute,
             request::FRONTMOST_APP => Self::FrontmostApp,
             request::ATTRIBUTES => Self::Attributes,
+            request::ACTION => Self::Action,
             request::TREE_DUMP => Self::TreeDump,
             other => Self::Request(other),
         }
@@ -235,6 +246,7 @@ impl std::fmt::Display for TimeoutOp {
             Self::AppObject => f.write_str("app_object"),
             Self::Attributes => f.write_str("attributes"),
             Self::Attribute => f.write_str("attribute"),
+            Self::Action => f.write_str("action"),
             Self::TreeDump => f.write_str("tree_dump"),
             Self::Request(n) => write!(f, "request({n})"),
         }
@@ -832,6 +844,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         object: Option<ObjectRef>,
         params: &[(&str, Param)],
         budget: Duration,
+        accept: F,
+    ) -> Result<Response>
+    where
+        F: FnMut(&Response) -> bool,
+    {
+        self.request_with_action_matching_within(request_type, 0, object, params, budget, accept).await
+    }
+
+    async fn request_with_action_matching_within<F>(
+        &self,
+        request_type: i64,
+        action_type: i64,
+        object: Option<ObjectRef>,
+        params: &[(&str, Param)],
+        budget: Duration,
         mut accept: F,
     ) -> Result<Response>
     where
@@ -865,7 +892,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         let r = async {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let mut msg = Vec::new();
-            let used_template = if let (Some(o), [("attributes", Param::Ints(attrs))]) = (object, params) {
+            let used_template = if action_type == 0
+                && let (Some(o), [("attributes", Param::Ints(attrs))]) = (object, params)
+            {
                 archive::emit_attr_request_data(request_type, 0, o, attrs, CLIENT_TYPE, |len, write| {
                     dtx::push_host_data_invocation_with(&mut msg, id, len, write);
                 })
@@ -873,7 +902,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                 false
             };
             if !used_template {
-                let body = archive::encode_data(&archive::encode_request(request_type, 0, object, params, CLIENT_TYPE));
+                let body = archive::encode_data(&archive::encode_request_with_action(
+                    request_type,
+                    0,
+                    action_type,
+                    object,
+                    params,
+                    CLIENT_TYPE,
+                ));
                 dtx::push_host_data_invocation(&mut msg, id, &body);
             }
             let per_write = tokio::time::Instant::now() + WRITE_TIMEOUT;
@@ -925,9 +961,46 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         };
         let r = r?;
         if r.error != 0 {
+            if request_type == request::ACTION {
+                return Err(AxError::ActionFailed { action: action_type, code: r.error });
+            }
             return Err(AxError::Protocol(format!("request type {request_type} failed: error {}", r.error)));
         }
         Ok(r)
+    }
+
+    /// Performs an accessibility action (`request::ACTION = 7`, `actionType = action`) on `object` within
+    /// `budget.min(self.request_timeout())`.
+    ///
+    /// A non-zero `AXPTranslatorResponse.error` (or explicit `Bool(false)` result) returns
+    /// [`AxError::ActionFailed`] without closing or tainting the session so subsequent calls continue seamlessly.
+    pub async fn perform_action(&self, object: ObjectRef, action: i64, budget: Duration) -> Result<()> {
+        let r = self
+            .request_with_action_matching_within(
+                request::ACTION,
+                action,
+                Some(object),
+                &[],
+                budget.min(self.request_timeout),
+                |_| true,
+            )
+            .await?;
+        if matches!(r.result, Obj::Bool(false)) {
+            return Err(AxError::ActionFailed { action, code: -1 });
+        }
+        Ok(())
+    }
+
+    /// Performs the accessibility press action (`request::ACTION = 7`, `action::PRESS = 5`) on `object` within
+    /// `budget.min(self.request_timeout())`.
+    pub async fn press_within(&self, object: ObjectRef, budget: Duration) -> Result<()> {
+        self.perform_action(object, action::PRESS, budget).await
+    }
+
+    /// Performs the accessibility press action (`request::ACTION = 7`, `action::PRESS = 5`) on `object` using this
+    /// session's default [`Self::request_timeout`].
+    pub async fn press(&self, object: ObjectRef) -> Result<()> {
+        self.press_within(object, self.request_timeout).await
     }
 
     /// The frontmost application's element, bounded to `budget.min(self.request_timeout())`.
@@ -4133,5 +4206,127 @@ mod tests {
         assert_eq!(els.len(), 1);
         assert_eq!(cutoff, Some(WalkCutoff::Timeout));
         assert!(slow_fb.is_closed(), "timed-out nav fallback must abandon session");
+    }
+
+    #[tokio::test]
+    async fn perform_action_press_succeeds_and_non_zero_error_keeps_session_alive() {
+        let target_ok = ObjectRef { pid: 99, id: 1001, is_app: false };
+        let target_fail = ObjectRef { pid: 99, id: 1002, is_app: false };
+        let target_false = ObjectRef { pid: 99, id: 1003, is_app: false };
+        let seen = Arc::new(Mutex::new(Vec::<(i64, i64, Option<ObjectRef>)>::new()));
+        let seen_srv = seen.clone();
+
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 200u32;
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        let Some(Obj::Data(raw)) = f.first_arg() else { continue };
+                        let req = archive::decode(&raw).unwrap();
+                        let req_type = req.field("requestType").and_then(Obj::as_int).unwrap_or(0) as i64;
+                        let action_type = req.field("actionType").and_then(Obj::as_int).unwrap_or(0) as i64;
+                        let obj = req.field("translation").and_then(tree::object_ref);
+                        seen_srv.lock().unwrap().push((req_type, action_type, obj));
+                        if req_type == request::ACTION {
+                            let (err_code, result_bool) = match obj.map(|o| o.id) {
+                                Some(1001) => (0i64, Some(true)),
+                                Some(1002) => (-25206i64, None),
+                                Some(1003) => (0i64, Some(false)),
+                                _ => (-1i64, None),
+                            };
+                            let mut wr = plist::Dictionary::new();
+                            let mut objects = vec![Value::String("$null".into())];
+                            let res_uid = match result_bool {
+                                Some(b) => {
+                                    let idx = objects.len() as u64;
+                                    objects.push(Value::Boolean(b));
+                                    plist::Uid::new(idx)
+                                }
+                                None => plist::Uid::new(0),
+                            };
+                            let obj_uid = if let Some(o) = obj {
+                                let id_idx = objects.len() as u64;
+                                objects.push(Value::Integer(o.id.into()));
+                                let cls_idx = objects.len() as u64;
+                                let mut cls = plist::Dictionary::new();
+                                cls.insert("$classname".into(), Value::String("AXPTranslationObject".into()));
+                                objects.push(Value::Dictionary(cls));
+                                let tr_idx = objects.len() as u64;
+                                let mut tr = plist::Dictionary::new();
+                                tr.insert("$class".into(), Value::Uid(plist::Uid::new(cls_idx)));
+                                tr.insert("pid".into(), Value::Integer(o.pid.into()));
+                                tr.insert("objectID".into(), Value::Uid(plist::Uid::new(id_idx)));
+                                tr.insert("isApplicationElement".into(), Value::Boolean(o.is_app));
+                                objects.push(Value::Dictionary(tr));
+                                plist::Uid::new(tr_idx)
+                            } else {
+                                plist::Uid::new(0)
+                            };
+                            let resp_cls_idx = objects.len() as u64;
+                            let mut rcls = plist::Dictionary::new();
+                            rcls.insert("$classname".into(), Value::String("AXPTranslatorResponse".into()));
+                            objects.push(Value::Dictionary(rcls));
+                            let root_idx = objects.len() as u64;
+                            let mut resp = plist::Dictionary::new();
+                            resp.insert("$class".into(), Value::Uid(plist::Uid::new(resp_cls_idx)));
+                            resp.insert("associatedRequestType".into(), Value::Integer(request::ACTION.into()));
+                            resp.insert("notification".into(), Value::Integer(0.into()));
+                            resp.insert("error".into(), Value::Integer(err_code.into()));
+                            resp.insert("associatedTranslationObject".into(), Value::Uid(obj_uid));
+                            resp.insert("resultData".into(), Value::Uid(res_uid));
+                            objects.push(Value::Dictionary(resp));
+                            let mut top = plist::Dictionary::new();
+                            top.insert("root".into(), Value::Uid(plist::Uid::new(root_idx)));
+                            wr.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+                            wr.insert("$objects".into(), Value::Array(objects));
+                            wr.insert("$top".into(), Value::Dictionary(top));
+                            let mut payload = Vec::new();
+                            Value::Dictionary(wr).to_writer_binary(&mut payload).unwrap();
+                            let body = archive::encode_data(&payload);
+                            next_id += 1;
+                            let msg = dtx::invocation(next_id, "processDataFromRemoteDevice:", vec![body], false);
+                            let _ = send(&mut w, &msg).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let session = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(TimeoutOp::from_request_type(request::ACTION), TimeoutOp::Action);
+        assert_eq!(TimeoutOp::Action.to_string(), "action");
+
+        // 1. Successful press returns Ok(()) and encodes requestType=7, actionType=5.
+        session.press(target_ok).await.unwrap();
+        assert!(!session.is_closed());
+
+        // 2. Non-zero device error returns ActionFailed { action: 5, code: -25206 } without closing session.
+        let err = session.press(target_fail).await.unwrap_err();
+        assert!(matches!(err, AxError::ActionFailed { action: action::PRESS, code: -25206 }), "{err:?}");
+        assert!(!session.is_closed(), "ActionFailed must not close or abandon the AX session");
+
+        // 3. Explicit Bool(false) result returns ActionFailed without closing session.
+        let err_false = session.press(target_false).await.unwrap_err();
+        assert!(matches!(err_false, AxError::ActionFailed { action: action::PRESS, code: -1 }), "{err_false:?}");
+        assert!(!session.is_closed());
+
+        // 4. Subsequent press on the same session still succeeds cleanly.
+        session.press(target_ok).await.unwrap();
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                (request::ACTION, action::PRESS, Some(target_ok)),
+                (request::ACTION, action::PRESS, Some(target_fail)),
+                (request::ACTION, action::PRESS, Some(target_false)),
+                (request::ACTION, action::PRESS, Some(target_ok)),
+            ]
+        );
     }
 }

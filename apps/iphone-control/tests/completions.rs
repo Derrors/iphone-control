@@ -51,6 +51,8 @@ fn check_shell_candidates(shell: &str, script: &Path) {
         ("iphone-control completions ", "bash", true),
         ("iphone-control rec", "record", true),
         ("iphone-control record --", "--duration", true),
+        ("iphone-control pu", "pull", true),
+        ("iphone-control pu", "push", true),
         ("iphone-control task run --", "--record", true),
         ("iphone-control --data-dir policy completions ", "zsh", true),
         ("iphone-control --data-dir status completions b", "bash", true),

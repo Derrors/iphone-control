@@ -555,10 +555,11 @@ pub(crate) struct SessionState {
     /// Of [`Self::hid_orphans`], the phones this daemon left so: a session it couldn't stop (the connection was gone
     /// at a handoff, an unplug or `wifi off`), not an earlier daemon's exit. Said differently when cleared
     pub hid_lost_here: HashSet<String>,
-    /// A finger left down by a HID session lost with its connection (its release never arrived), by phone, in HID
-    /// coordinates: its gesture is finished when the next session opens ([`ictl_device::HidSession::finish_at`]).
+    /// One or more fingers left down by a HID session lost with its connection (their release never arrived), by
+    /// phone, in HID coordinates `(identity, x, y)`: their gesture is finished when the next session opens
+    /// ([`ictl_device::HidSession::finish_contacts`]).
     /// Cross-session ledger: survives [`HidState::reset`] and [`Daemon::forget_device`].
-    pub lost_contact: Option<(String, (u16, u16))>,
+    pub lost_contact: Option<LostContacts>,
     /// 原生控制：无障碍会话最近一次使用的时间；空闲超过 [`crate::supervise::AX_IDLE`] 就关掉
     pub ax_used: Option<Instant>,
     /// Control pages watching the screen media stream (`screen.rs`): while there are any, the HID session (which owns
@@ -568,6 +569,9 @@ pub(crate) struct SessionState {
     /// session's video is capped at [`ictl_device::LOW_BANDWIDTH_BITRATE`]
     pub low_bandwidth_viewers: usize,
 }
+
+/// Device UDID and confirmed HID contacts `(identity, x, y)` left down when a HID session dropped unexpectedly.
+pub(crate) type LostContacts = (String, Vec<(u8, u16, u16)>);
 
 /// Short-lived screen, observation, unlock-TTL, and sparse-app caches invalidated together on session teardown,
 /// wireless sleep, or app uninstall ([`Self::reset`]).
@@ -791,11 +795,23 @@ pub struct Daemon {
     /// unit tests exercise real post-scroll settling, overlay attachment, and foreground-PID verification.
     #[cfg(test)]
     pub(crate) test_search_scroll: std::sync::Mutex<std::collections::VecDeque<TestScrollStep>>,
+    /// Serializes off-lock `Lane::Apart` AFC file transfers (`AfcPull` / `AfcPush`) without blocking `self.inner`.
+    pub(crate) afc_lock: tokio::sync::Mutex<()>,
     /// Test-only crash-report backend (`list` + `read`) so unit tests exercise `Lane::Apart` + `Daemon::crash_reports`
     /// privacy filtering, `.ips` header `bundleID` checks, and OTP redaction without a real USB device.
     #[cfg(test)]
     pub(crate) test_crash_reports: std::sync::Mutex<Option<TestCrashBackend>>,
+    /// Test-only AFC transport backend so unit tests exercise `Lane::Apart`, host sandbox containment, SHA-256, and
+    /// `scope_check` without a physical USB/Wi-Fi device.
+    #[cfg(test)]
+    pub(crate) test_afc: std::sync::Mutex<Option<crate::afc::TestAfcBackend>>,
+    /// Test-only hook for [`Daemon::native_ax_press`] (`2D-2`).
+    #[cfg(test)]
+    pub(crate) test_ax_press: std::sync::Mutex<Option<TestAxPressHook>>,
 }
+
+#[cfg(test)]
+pub(crate) type TestAxPressHook = Arc<dyn Fn(ictl_ax::ObjectRef) -> ictl_device::Result<()> + Send + Sync>;
 
 #[cfg(test)]
 pub(crate) type TestScrollStep = crate::error::Result<(ictl_ui::Tree, Option<ictl_device::ax::AxScreen>)>;
@@ -961,7 +977,7 @@ impl Daemon {
 /// 灵动岛常驻图标、不会自动锁屏，本进程退出、拔插数据线都清不掉（iOS 27 真机）
 pub(crate) async fn close_hid(g: &mut Inner) -> bool {
     g.session.hid.clear_active();
-    let contact = g.session.tunnel.as_ref().and_then(Tunnel::hid_contact);
+    let contacts = g.session.tunnel.as_ref().map(Tunnel::hid_contacts).unwrap_or_default();
     let was_open = g.session.tunnel.as_ref().is_some_and(Tunnel::hid_open);
     let confirmed = match g.session.tunnel.as_mut() {
         Some(t) => t.close_hid().await,
@@ -970,7 +986,7 @@ pub(crate) async fn close_hid(g: &mut Inner) -> bool {
     if was_open {
         g.session.hid.closed_at = Some(Instant::now());
     }
-    hid_closed(g, confirmed, contact);
+    hid_closed(g, confirmed, contacts);
     confirmed
 }
 
@@ -988,8 +1004,8 @@ pub(crate) fn hid_reopen_in(since: Option<Duration>) -> Option<Duration> {
 }
 
 /// Release the marker only on an acknowledged stop. Otherwise the next session must recover it, and finish the gesture
-/// of a finger `contact` left down
-pub(crate) fn hid_closed(g: &mut Inner, confirmed: bool, contact: Option<(u16, u16)>) {
+/// of any fingers `contacts` left down
+pub(crate) fn hid_closed(g: &mut Inner, confirmed: bool, contacts: Vec<(u8, u16, u16)>) {
     if let Some(p) = g.session.hid.marker.take() {
         if let Some(udid) = p.file_name().and_then(|n| n.to_str()) {
             let key = udid.to_ascii_uppercase();
@@ -997,8 +1013,8 @@ pub(crate) fn hid_closed(g: &mut Inner, confirmed: bool, contact: Option<(u16, u
                 tracing::warn!("HID stop for {key} was not confirmed; keeping the recovery marker");
                 g.session.hid_orphans.entry(key.clone()).or_default();
                 g.session.hid_lost_here.insert(key.clone());
-                if let Some(c) = contact {
-                    g.session.lost_contact = Some((key, c));
+                if !contacts.is_empty() {
+                    g.session.lost_contact = Some((key, contacts));
                 }
                 return;
             }
@@ -1009,13 +1025,15 @@ pub(crate) fn hid_closed(g: &mut Inner, confirmed: bool, contact: Option<(u16, u
     }
 }
 
-/// The finger a lost session left down on `udid` ([`SessionState::lost_contact`]), taken
-pub(crate) fn take_lost_contact(g: &mut Inner, udid: &str) -> Option<(u16, u16)> {
-    let (u, _) = g.session.lost_contact.as_ref()?;
+/// The fingers a lost session left down on `udid` ([`SessionState::lost_contact`]), taken
+pub(crate) fn take_lost_contacts(g: &mut Inner, udid: &str) -> Vec<(u8, u16, u16)> {
+    let Some((u, _)) = g.session.lost_contact.as_ref() else {
+        return Vec::new();
+    };
     if !u.eq_ignore_ascii_case(udid) {
-        return None;
+        return Vec::new();
     }
-    g.session.lost_contact.take().map(|(_, c)| c)
+    g.session.lost_contact.take().map(|(_, c)| c).unwrap_or_default()
 }
 
 /// Closes only the CoreDevice tunnel (stopping HID media first) without touching WDA session state or waking
@@ -1023,12 +1041,12 @@ pub(crate) fn take_lost_contact(g: &mut Inner, udid: &str) -> Option<(u16, u16)>
 pub(crate) async fn close_tunnel_only(g: &mut Inner) {
     g.session.hid.reset();
     g.cache.unlocked_at = None;
-    let contact = g.session.tunnel.as_ref().and_then(Tunnel::hid_contact);
+    let contacts = g.session.tunnel.as_ref().map(Tunnel::hid_contacts).unwrap_or_default();
     let confirmed = match g.session.tunnel.take() {
         Some(t) => Box::pin(t.close()).await,
         None => false,
     };
-    hid_closed(g, confirmed, contact);
+    hid_closed(g, confirmed, contacts);
     g.bump_screen_gen();
 }
 
@@ -1327,8 +1345,13 @@ impl Daemon {
             test_wait_auth_hid_closes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             test_search_scroll: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            afc_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             test_crash_reports: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_afc: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_ax_press: std::sync::Mutex::new(None),
         })
     }
 

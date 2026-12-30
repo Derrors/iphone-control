@@ -1212,6 +1212,7 @@ fn page_actions_map_to_daemon_requests() {
             max_age_ms: 0,
             scroll: None,
             selector: protocol::ElementSelector::default(),
+            method: Default::default(),
         })
     );
     assert_eq!(
@@ -1228,6 +1229,7 @@ fn page_actions_map_to_daemon_requests() {
                 within: Some("Alice".into()),
                 within_kind: Some("Cell".into()),
             },
+            method: Default::default(),
         })
     );
     assert_eq!(action("tap_element", &json!({"within": "Alice"})), None);

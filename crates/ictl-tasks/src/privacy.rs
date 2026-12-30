@@ -381,6 +381,7 @@ pub fn privacy_check(req: &Request) -> Option<PrivacyCheck> {
         | Request::TapSequence { .. }
         | Request::LongPress { .. }
         | Request::Swipe { .. }
+        | Request::Pinch { .. }
         | Request::Touch { phase: TouchPhase::Down | TouchPhase::Move, .. }
         | Request::TypeText { .. }
         | Request::ReplaceText { .. }
@@ -392,6 +393,8 @@ pub fn privacy_check(req: &Request) -> Option<PrivacyCheck> {
         | Request::PressButton { .. }
         | Request::TerminateApp { .. }
         | Request::InstallApp { .. }
+        | Request::AfcPull { .. }
+        | Request::AfcPush { .. }
         | Request::SelectDevice { .. }
         | Request::Status
         | Request::ScreenStream

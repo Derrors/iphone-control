@@ -588,6 +588,13 @@ test('stepHtml renders step duration and bilingual 6-stage timings tooltip', () 
   const legacyOut = zhStepHtml({ n: 2, id: 2, tool: 'iphone_screenshot', status: 'ok', thought: 'Look', ms: 240 });
   assert.ok(legacyOut.includes('<span class="step-ms">240ms</span>'), legacyOut);
   assert.ok(!legacyOut.includes('title="准入'), legacyOut);
+
+  // `iphone_pinch` renders bilingual step descriptions when thought is absent.
+  const zhPinch = zhStepHtml({ n: 3, id: 3, tool: 'iphone_pinch', args: { x: 200, y: 400, scale: 2 }, status: 'ok' });
+  assert.ok(zhPinch.includes('双指缩放或旋转屏幕'), zhPinch);
+  const enPinchHtml = mk('en', { '双指缩放或旋转屏幕': 'Pinch or rotate the screen' });
+  const enPinch = enPinchHtml({ n: 3, id: 3, tool: 'iphone_pinch', args: { x: 200, y: 400, scale: 2 }, status: 'ok' });
+  assert.ok(enPinch.includes('Pinch or rotate the screen'), enPinch);
 });
 
 test('turnHtml shows export button only on finished live tasks (including read-only) and exportTask downloads or reports errors', async () => {

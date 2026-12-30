@@ -815,6 +815,7 @@ mod tests {
             name: name.into(),
             value: String::new(),
             frame: Rect { x: rect.0, y: rect.1, w: rect.2, h: rect.3 },
+            ax_object: None,
             children,
         }
     }
@@ -1348,6 +1349,7 @@ mod tests {
                             max_age_ms: 0,
                             scroll: None,
                             selector: Default::default(),
+                            method: Default::default(),
                         },
                         std::time::Instant::now(),
                         crate::core::CallCtx::default(),
@@ -1682,6 +1684,7 @@ mod tests {
                         max_age: Duration::ZERO,
                         scroll: None,
                         selector: &empty_sel,
+                        method: crate::protocol::TapMethod::Auto,
                         sensitive_guard: crate::tools::TapSensitive::Exempt(ictl_tasks::SensitivePermit::test_permit()),
                         privacy: pctx,
                         env_guard_active: false,

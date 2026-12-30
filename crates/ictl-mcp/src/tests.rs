@@ -177,6 +177,7 @@ async fn input_delivery_is_independent_of_field_and_screen_readback() {
                     truncated: Some(true),
                     incomplete: None,
                     incomplete_reason: None,
+                    sparse_tree: None,
                 }),
             )),
         ),
@@ -2127,6 +2128,7 @@ async fn post_action_expect_assertions_cover_pass_fail_combo_and_tapped_nothing(
             truncated: Some(false),
             incomplete: None,
             incomplete_reason: None,
+            sparse_tree: None,
         }),
     );
     let missed_reply = Response::text_with(
@@ -2342,6 +2344,7 @@ async fn iphone_batch_unified_delivery_unknown_hard_stop_and_edge_cases() {
                         truncated: Some(false),
                         incomplete: None,
                         incomplete_reason: None,
+                        sparse_tree: None,
                     }),
                 ),
             ),
@@ -3731,6 +3734,7 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
                 truncated: Some(false),
                 incomplete: None,
                 incomplete_reason: None,
+                sparse_tree: None,
             }),
         )
     };
@@ -4301,6 +4305,7 @@ async fn control_mode_dry_run_single_step_batch_and_iphone_annotate_wire_behavio
                             truncated: Some(false),
                             incomplete: Some(false),
                             incomplete_reason: None,
+                            sparse_tree: None,
                         }),
                     )
                 }
@@ -4404,4 +4409,190 @@ async fn control_mode_dry_run_single_step_batch_and_iphone_annotate_wire_behavio
     assert_eq!(received[4]["request"]["op"], "annotate");
     assert_eq!(received[5]["op"], protocol::MODE_GUARDED);
     assert_eq!(received[6]["op"], protocol::MODE_GUARDED);
+}
+
+#[tokio::test]
+async fn sparse_tree_propagates_through_list_elements_and_action_then_elements() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    // 1. Output schema exposes optional `sparse_tree` (boolean) without adding it to `required`.
+    let els_schema = elements_output_schema();
+    assert_eq!(els_schema["properties"]["sparse_tree"]["type"], "boolean");
+    assert_eq!(els_schema["required"], json!(["elements"]));
+
+    // 2. Direct `to_result` exposes `sparse_tree: true` only when true, omitting it for `None` and `Some(false)`.
+    for val in [None, Some(false)] {
+        let r = to_result(Response::text_data(
+            "Button \"OK\"",
+            protocol::Outcome { screen_gen: Some(4), ..Default::default() },
+            Some(protocol::Data::Elements {
+                elements: vec![],
+                matched_count: Some(0),
+                truncated: Some(false),
+                incomplete: None,
+                incomplete_reason: None,
+                sparse_tree: val,
+            }),
+        ));
+        let sc = r.structured_content.expect("structured_content");
+        assert!(sc.get("sparse_tree").is_none(), "val={val:?} must omit sparse_tree: {sc}");
+        assert_eq!(sc["screen_gen"], 4);
+    }
+
+    // 3. Full socket round-trip: `iphone_list_elements`, `iphone_tap(then="elements")`, and
+    //    `iphone_batch(then="elements")` all surface `structuredContent.sparse_tree: true` when sparse
+    //    and omit `sparse_tree` when non-sparse.
+    let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let sock = dir.path().join("sparse-tree-mcp.sock");
+    let listener = ictl_protocol::ipc::Listener::bind(&sock).unwrap();
+
+    let snap = Response::text(json!({"device": {"udid": "U-SPARSE"}, "endpoint_id": "usb:1"}).to_string());
+    let sparse_list = Response::text_data(
+        "No elements with text found\nNote: this screen exposes very few accessibility elements; use iphone_screenshot (optionally with grid=true)",
+        protocol::Outcome { screen_gen: Some(11), ..Default::default() },
+        Some(protocol::Data::Elements {
+            elements: vec![],
+            matched_count: Some(0),
+            truncated: Some(false),
+            incomplete: None,
+            incomplete_reason: None,
+            sparse_tree: Some(true),
+        }),
+    );
+    let rich_list = Response::text_data(
+        "Button \"Settings\"",
+        protocol::Outcome { screen_gen: Some(12), ..Default::default() },
+        Some(protocol::Data::Elements {
+            elements: vec![protocol::ElementData {
+                kind: "Button".into(),
+                label: "Settings".into(),
+                x: 20.0,
+                y: 80.0,
+                width: 120.0,
+                height: 44.0,
+            }],
+            matched_count: Some(1),
+            truncated: Some(false),
+            incomplete: None,
+            incomplete_reason: None,
+            sparse_tree: None,
+        }),
+    );
+
+    let daemon = async {
+        // Call 1: iphone_list_elements (sparse) -> list_elements
+        // Call 2: iphone_list_elements (rich) -> list_elements
+        // Call 3: iphone_tap(then="elements") (sparse) -> tap, settle, list_elements (preceded by daemon snapshot if unbound)
+        // Call 4: iphone_batch(then="elements") (sparse) -> tap, settle, list_elements
+        let mut replies = std::collections::VecDeque::from([
+            ("list_elements", sparse_list.clone()),
+            ("list_elements", rich_list.clone()),
+            ("tap", Response::text_with("Tapped", protocol::Outcome { screen_gen: Some(13), ..Default::default() })),
+            ("settle", Response::text("Picture still (0.3 s)")),
+            ("list_elements", sparse_list.clone()),
+            ("tap", Response::text_with("Tapped", protocol::Outcome { screen_gen: Some(14), ..Default::default() })),
+            ("settle", Response::text("Screen settled (0.2 s)")),
+            ("list_elements", rich_list),
+            ("tap", Response::text_with("Tapped", protocol::Outcome { screen_gen: Some(15), ..Default::default() })),
+            ("settle", Response::text("Picture still (0.3 s)")),
+            ("list_elements", sparse_list),
+        ]);
+        while !replies.is_empty() {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let raw: Value = serde_json::from_str(&line).unwrap();
+            let op = if raw["op"] == protocol::ON_ENDPOINT {
+                raw["request"]["op"].as_str().unwrap()
+            } else {
+                raw["op"].as_str().unwrap()
+            };
+            let resp = if op == "daemon" {
+                snap.clone()
+            } else {
+                let (expected_op, resp) = replies.pop_front().unwrap();
+                assert_eq!(op, expected_op, "raw={raw}");
+                resp
+            };
+            let mut out = serde_json::to_string(&resp).unwrap();
+            out.push('\n');
+            peer.write_all(out.as_bytes()).await.unwrap();
+        }
+    };
+
+    let srv = McpServer::new(sock, false, None);
+    let client = async {
+        let CallToolResponse::Complete(r1) = srv
+            .call_tool_inner(CallToolRequestParams::new("iphone_list_elements").with_arguments(args(json!({}))))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_ne!(r1.is_error, Some(true));
+        let sc1 = r1.structured_content.expect("list_elements sparse structured_content");
+        assert_eq!(sc1["type"], "elements");
+        assert_eq!(sc1["sparse_tree"], true);
+        assert_eq!(sc1["screen_gen"], 11);
+
+        let CallToolResponse::Complete(r2) = srv
+            .call_tool_inner(CallToolRequestParams::new("iphone_list_elements").with_arguments(args(json!({}))))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_ne!(r2.is_error, Some(true));
+        let sc2 = r2.structured_content.expect("list_elements rich structured_content");
+        assert!(sc2.get("sparse_tree").is_none(), "rich tree must omit sparse_tree: {sc2}");
+
+        let CallToolResponse::Complete(r3) = srv
+            .call_tool_inner(
+                CallToolRequestParams::new("iphone_tap")
+                    .with_arguments(args(json!({"x": 100, "y": 200, "then": "elements"}))),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_ne!(r3.is_error, Some(true));
+        let sc3 = r3.structured_content.expect("tap then=elements structured_content");
+        assert_eq!(sc3["sparse_tree"], true);
+        assert_eq!(sc3["delivery"], "sent");
+        assert_eq!(sc3["readback"]["screen"], "ok");
+
+        let CallToolResponse::Complete(r3_rich) = srv
+            .call_tool_inner(
+                CallToolRequestParams::new("iphone_tap")
+                    .with_arguments(args(json!({"x": 100, "y": 200, "then": "elements"}))),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_ne!(r3_rich.is_error, Some(true));
+        let sc3_rich = r3_rich.structured_content.expect("tap then=elements rich structured_content");
+        assert!(sc3_rich.get("sparse_tree").is_none(), "rich then=elements must omit sparse_tree: {sc3_rich}");
+        assert_eq!(sc3_rich["delivery"], "sent");
+
+        let CallToolResponse::Complete(r4) = srv
+            .call_tool_inner(CallToolRequestParams::new("iphone_batch").with_arguments(args(json!({
+                "steps": [{"tool": "iphone_tap", "x": 120, "y": 240}],
+                "then": "elements"
+            }))))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_ne!(r4.is_error, Some(true));
+        let sc4 = r4.structured_content.expect("batch then=elements structured_content");
+        assert_eq!(sc4["sparse_tree"], true);
+        assert_eq!(sc4["delivery"], "sent");
+        assert_eq!(sc4["batch"]["completed_steps"], 1);
+    };
+
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
 }

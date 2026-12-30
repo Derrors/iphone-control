@@ -165,16 +165,19 @@ fn data_travels_with_the_text() {
         truncated: Some(false),
         incomplete: None,
         incomplete_reason: None,
+        sparse_tree: None,
     })
     .unwrap();
     assert_eq!(v["elements"][0]["type"], "Button", "the page reads `type`");
     assert!(v.get("incomplete").is_none(), "complete trees omit incomplete metadata");
+    assert!(v.get("sparse_tree").is_none(), "non-sparse trees omit sparse_tree metadata");
     let inc = serde_json::to_value(Data::Elements {
         elements: vec![el],
         matched_count: Some(1),
         truncated: Some(false),
         incomplete: Some(true),
         incomplete_reason: Some("element_limit".into()),
+        sparse_tree: None,
     })
     .unwrap();
     assert_eq!(inc["incomplete"], true);
@@ -683,6 +686,7 @@ fn all_data_variants_round_trip_and_never_fall_into_unknown() {
             truncated: Some(false),
             incomplete: Some(false),
             incomplete_reason: None,
+            sparse_tree: Some(true),
         },
         Data::Element {
             element: Some(Box::new(HitElementData {
@@ -1067,6 +1071,7 @@ fn legacy_wire_fixtures_deserialize_compatibly() {
             truncated: None,
             incomplete: None,
             incomplete_reason: None,
+            sparse_tree: None,
         }
     );
     let legacy_snap: DaemonSnapshot = serde_json::from_str(r#"{"state":{"state":"ready"}}"#).unwrap();
@@ -1856,4 +1861,61 @@ fn pinch_tap_method_envelope_and_afc_wire_contracts() {
             .check_required_text()
             .is_err()
     );
+}
+
+#[test]
+fn sparse_tree_wire_compat_and_zero_size_growth() {
+    // 1. Memory layout zero-growth assertions: `sparse_tree: Option<bool>` packs into the existing
+    //    `Option<bool>` alignment slot alongside `truncated` and `incomplete`, adding 0 bytes to `Data` and `Response`.
+    assert!(std::mem::size_of::<Data>() <= 72, "Data grew to {}", std::mem::size_of::<Data>());
+    assert!(std::mem::size_of::<Response>() < 128, "Response grew to {}", std::mem::size_of::<Response>());
+    assert!(
+        std::mem::size_of::<Response>() <= 120,
+        "Response exceeded baseline 120 bytes: {}",
+        std::mem::size_of::<Response>()
+    );
+
+    // 2. `sparse_tree: None` and `Some(false)` MUST both omit `"sparse_tree"` from the wire JSON.
+    for val in [None, Some(false)] {
+        let wire = serde_json::to_value(Data::Elements {
+            elements: Vec::new(),
+            matched_count: Some(0),
+            truncated: Some(false),
+            incomplete: None,
+            incomplete_reason: None,
+            sparse_tree: val,
+        })
+        .unwrap();
+        assert!(wire.get("sparse_tree").is_none(), "sparse_tree={val:?} must be omitted on wire: {wire}");
+    }
+
+    // 3. `sparse_tree: Some(true)` serializes `"sparse_tree": true` and round-trips losslessly.
+    let sparse = Data::Elements {
+        elements: Vec::new(),
+        matched_count: Some(0),
+        truncated: Some(false),
+        incomplete: None,
+        incomplete_reason: None,
+        sparse_tree: Some(true),
+    };
+    let wire = serde_json::to_value(&sparse).unwrap();
+    assert_eq!(wire["sparse_tree"], true);
+    assert_eq!(serde_json::from_value::<Data>(wire).unwrap(), sparse);
+
+    // 4. Deserializing legacy JSON (absent) or explicit `"sparse_tree": false` normalizes to `None`.
+    for raw in [r#"{"type":"elements","elements":[]}"#, r#"{"type":"elements","elements":[],"sparse_tree":false}"#] {
+        let parsed: Data = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            parsed,
+            Data::Elements {
+                elements: Vec::new(),
+                matched_count: None,
+                truncated: None,
+                incomplete: None,
+                incomplete_reason: None,
+                sparse_tree: None,
+            },
+            "raw={raw}"
+        );
+    }
 }

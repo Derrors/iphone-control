@@ -1458,8 +1458,29 @@ fn a_system_alert_with_its_own_buttons() {
         truncated: None,
         incomplete: None,
         incomplete_reason: None,
+        sparse_tree: None,
     }))
     .elements;
+    let sparse_json = serde_json::to_value(element_list(Some(protocol::Data::Elements {
+        elements: Vec::new(),
+        matched_count: Some(0),
+        truncated: Some(false),
+        incomplete: None,
+        incomplete_reason: None,
+        sparse_tree: Some(true),
+    })))
+    .unwrap();
+    assert_eq!(sparse_json["sparse_tree"], true);
+    let non_sparse_json = serde_json::to_value(element_list(Some(protocol::Data::Elements {
+        elements: Vec::new(),
+        matched_count: Some(0),
+        truncated: Some(false),
+        incomplete: None,
+        incomplete_reason: None,
+        sparse_tree: Some(false),
+    })))
+    .unwrap();
+    assert!(non_sparse_json.get("sparse_tree").is_none());
     assert_eq!(
         els[0],
         json!({"type": "Button", "label": "今天", "x": 33.0, "y": 861.0, "width": 56.0, "height": 38.0})
@@ -2853,6 +2874,7 @@ async fn http_apps_and_alert_routes_never_mix_two_devices_across_switch() {
                                 truncated: None,
                                 incomplete: None,
                                 incomplete_reason: None,
+                                sparse_tree: None,
                             }),
                             device: dev_b(),
                         }
@@ -2883,6 +2905,7 @@ async fn http_apps_and_alert_routes_never_mix_two_devices_across_switch() {
                                 truncated: None,
                                 incomplete: None,
                                 incomplete_reason: None,
+                                sparse_tree: None,
                             }),
                             device: dev_a(),
                         }
@@ -3144,6 +3167,7 @@ async fn http_alert_preserves_text_on_same_device_tree_error_and_busy_while_reje
                                 truncated: None,
                                 incomplete: None,
                                 incomplete_reason: None,
+                                sparse_tree: None,
                             }),
                             device: dev_b(),
                         },
@@ -3327,6 +3351,7 @@ async fn side_effect_get_elements_requires_custom_header_over_plain_lan_cookie()
                     truncated: None,
                     incomplete: None,
                     incomplete_reason: None,
+                    sparse_tree: None,
                 }),
                 device: None,
             };
@@ -4014,6 +4039,7 @@ async fn apps_and_elements_send_watched_flag_for_privacy_exemption() {
             truncated: Some(false),
             incomplete: None,
             incomplete_reason: None,
+            sparse_tree: None,
         }),
     );
     let (res_els, req_els) = tokio::time::timeout(Duration::from_secs(3), async {

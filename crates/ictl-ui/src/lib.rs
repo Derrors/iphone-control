@@ -17,6 +17,7 @@
 //! 分在几个文件里：`geometry`（矩形、方向、坐标换算）、`node`（读写 XML）、`parse`（从节点算出 [`Tree`]）、`query`（在树里找、点哪里）、`lock`（锁屏的
 //! 键盘、密码栏、封面）。类型都在这里，各文件里是它们的实现
 
+mod coverage;
 mod geometry;
 mod lock;
 mod node;
@@ -26,6 +27,7 @@ pub mod redact;
 #[cfg(test)]
 mod tests;
 
+pub use coverage::TreeCoverage;
 pub use ictl_types::{PINCH_HOLD_START_MS, PinchPlan, ScreenSize};
 pub use lock::{
     CoverSheet, cover_sheet, delete_key, keypad, parse_passcode_value, passcode_field, use_passcode_button,

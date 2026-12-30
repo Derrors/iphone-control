@@ -14,6 +14,7 @@
 
 ### 改进
 
+- 新增纯计算稀疏无障碍树自动检测（`3B-1`，零新增第三方依赖，`Data`/`Response` 体积 0 字节增长）：`ictl-ui` 基于完整未过滤元素树执行精确二维矩形面积并集扫描线与细粒度交互控件计数（`Tree::coverage` / `Tree::is_sparse`，自动剔除占屏 > 40% 的单块巨幅地图/画布节点以免漏判，同时硬排除 `incomplete` 未读全树、转圈加载中（`loading` / `ActivityIndicator`）页面、锁屏/密码键盘、极简原生登录页/主屏图标页以及可见弹窗/表单/软键盘）；`iphone_list_elements` 与动作/批量的 `then: "elements"` 在稀疏界面返回 `structuredContent.sparse_tree: true`（非稀疏时省略）并附带双语提示，引导改用 `iphone_screenshot(grid=true)` 按坐标操作。
 - 新增渐进式安全控制模式（`drive` / `dry_run` / `guide` / `read_only`）与控制台实时屏幕标注（`2E`，零新增第三方依赖，`size_of::<Response>() < 128` 零增长）：
   - **单调不可提权控制模式格（`Drive < DryRun < Guide < ReadOnly`）与失败关闭线缆/HTTP 封装**：支持 `iphone-control mcp --mode`、`iphone-control task run --mode` 与 `IPHONE_CONTROL_MODE`，以及仅限人工调用的动态切模式（`iphone-control task mode <mode> [id]` 与 Web 控制台任务条切换；由非 `drive` 切回 `drive` 自动置 `recheck = true` 要求先重读屏幕；非 `drive` 运行期间允许人类在控制台/CLI 直接点按，但继续锁定 `SelectDevice` 切设备）。非 `drive` 请求与 `TaskOpen` 最高优先级经 `op: "mode_guarded"` 编码（旧守护进程解析期硬拒）；`mcp --url --mode` 透传 `X-Ictl-Mode`，遇到未声明 `x-iphone-control-mode-guard: 1` 的旧控制台预检硬拒，绝不静默降级为 `drive`。
   - **零副作用 `DryRun` 预演（`DryRunPermit`）**：通过专用 `Daemon::handle_dry_run` 结构化隔离，绝不进入任何写设备执行路径、不递增 `screen_gen`、不清空 `g.cache.elements`，仍严格执行危险 URL 拦截、`1A` 隐私隔离（且不写 `protected_approved`）、来电保护与仅阻断版顶部横幅守卫（即使配置 `BannerGuardMode::Dismiss` 也绝不滑动）；同时向控制台推送蓝色虚线预览叠加层并返回 `[DRY-RUN]` 与 `Outcome { dry_run: true }`（`delivery: "not_sent"`），MCP 自动跳过 `Settle`/`AlertCheck`、`expect_*` 标为 `expectation.skipped: "dry_run"`、`iphone_batch` 记为 `status: "dry_run"` 并继续预演后续步骤。

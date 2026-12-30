@@ -205,6 +205,9 @@ pub enum Data {
         incomplete: Option<bool>,
         /// Machine-readable reason when `incomplete` is true (e.g. `element_limit`, `timeout`).
         incomplete_reason: Option<String>,
+        /// True when the complete, unfiltered accessibility tree has almost no granular UI controls
+        /// (typical of games, maps, WebGL/Canvas views, or custom-drawn surfaces). Omitted when false/unknown.
+        sparse_tree: Option<bool>,
     },
     /// Single element hit-tested at a screen point ([`Request::ElementAt`]) or matched on the current accessibility
     /// tree ([`Request::QueryElement`]), or `None` when nothing matched.
@@ -256,6 +259,8 @@ enum KnownData {
         incomplete: Option<bool>,
         #[serde(default)]
         incomplete_reason: Option<String>,
+        #[serde(default)]
+        sparse_tree: Option<bool>,
     },
     Element {
         #[serde(default)]
@@ -298,6 +303,8 @@ enum KnownDataRef<'a> {
         incomplete: &'a Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         incomplete_reason: &'a Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sparse_tree: Option<bool>,
     },
     Element {
         element: &'a Option<Box<HitElementData>>,
@@ -327,9 +334,16 @@ impl Serialize for Data {
         match self {
             Self::Status(s) => KnownDataRef::Status(s).serialize(serializer),
             Self::Devices { devices } => KnownDataRef::Devices { devices }.serialize(serializer),
-            Self::Elements { elements, matched_count, truncated, incomplete, incomplete_reason } => {
-                KnownDataRef::Elements { elements, matched_count, truncated, incomplete, incomplete_reason }
-                    .serialize(serializer)
+            Self::Elements { elements, matched_count, truncated, incomplete, incomplete_reason, sparse_tree } => {
+                KnownDataRef::Elements {
+                    elements,
+                    matched_count,
+                    truncated,
+                    incomplete,
+                    incomplete_reason,
+                    sparse_tree: sparse_tree.filter(|&v| v),
+                }
+                .serialize(serializer)
             }
             Self::Element { element, absence_unverified } => {
                 KnownDataRef::Element { element, absence_unverified: *absence_unverified }.serialize(serializer)
@@ -361,9 +375,21 @@ impl<'de> Deserialize<'de> for Data {
                 Ok(match known {
                     KnownData::Status(s) => Self::Status(s),
                     KnownData::Devices { devices } => Self::Devices { devices },
-                    KnownData::Elements { elements, matched_count, truncated, incomplete, incomplete_reason } => {
-                        Self::Elements { elements, matched_count, truncated, incomplete, incomplete_reason }
-                    }
+                    KnownData::Elements {
+                        elements,
+                        matched_count,
+                        truncated,
+                        incomplete,
+                        incomplete_reason,
+                        sparse_tree,
+                    } => Self::Elements {
+                        elements,
+                        matched_count,
+                        truncated,
+                        incomplete,
+                        incomplete_reason,
+                        sparse_tree: sparse_tree.filter(|&v| v),
+                    },
                     KnownData::Element { element, absence_unverified } => Self::Element { element, absence_unverified },
                     KnownData::ScrollCollection { stop_reason, scrolls, rows, matched } => {
                         Self::ScrollCollection { stop_reason, scrolls, rows, matched }

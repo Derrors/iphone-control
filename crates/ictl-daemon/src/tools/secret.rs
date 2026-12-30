@@ -79,6 +79,14 @@ pub(crate) fn allow_secret_handles_refusal() -> Response {
     allow_secret_handles_error().response()
 }
 
+/// Fail-closed refusal when privacy guard is active and the foreground app cannot be identified.
+pub(crate) fn unknown_foreground_for_secret_error() -> Error {
+    Error::preflight(ictl_l10n::tr!(
+        "无法识别当前前台 App，出于隐私与防钓鱼安全限制已拒绝填入密钥；请先查看屏幕或确认前台 App 后重试",
+        "Cannot identify the foreground app; refusing to fill secret for privacy and anti-phishing safety — inspect the screen and retry"
+    ))
+}
+
 /// Live verified `SecureTextField` focus probe result shared by [`Daemon::fill_secret`] and `dry_run`.
 pub(crate) struct FocusedSecureField {
     /// Stable field identifier included in the TOCTOU confirmation fingerprint.
@@ -275,6 +283,8 @@ impl Daemon {
 
     /// Force-scrubs any pending secret clipboard restore and drops `g.dev.pending_paste` unconditionally.
     pub(crate) async fn scrub_secret_pasteboard(&self, g: &mut Inner) {
+        #[cfg(test)]
+        self.test_secret_scrub_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let pending = g.dev.pending_paste.take().map(|(_, p)| p);
         let Some(device) = g.conn.device().cloned() else { return };
         let r = match self.ensure_tunnel(g, &device).await {
@@ -399,6 +409,12 @@ impl Daemon {
 
         let field = Box::pin(self.probe_live_secure_field(g, false)).await?;
         let fg = Box::pin(self.front_app_for_privacy(g)).await;
+
+        // Fail closed when privacy guard is active and foreground app identity is unknown (cannot prove the frontmost
+        // app is unprotected and cannot anchor anti-phishing human confirmation to a concrete app identity).
+        if privacy.active && self.cfg.privacy_policy.enabled && fg.trim().is_empty() {
+            return Err(unknown_foreground_for_secret_error());
+        }
 
         // Post-unlock direct-into-password guard (never bypassed by `skip_keyboard_check`).
         if g.dev.unlocked.is_some()
@@ -654,8 +670,39 @@ mod tests {
         assert_eq!(fid_web, "10:82");
 
         // 7. No keyboard and same-pid field -> rejected.
-        let (s_nokb, t_nokb) = make_screen(vec![app_root, ax_el(10, 83, 50, "Password", "", true, true, true)]);
+        let (s_nokb, t_nokb) = make_screen(vec![app_root.clone(), ax_el(10, 83, 50, "Password", "", true, true, true)]);
         assert!(select_native_secure_field(&s_nokb, &t_nokb).is_err());
+
+        // 8. Ambiguous multi-focus (kills M15):
+        //    8a) Two focused inputs with NO `IS_EDITING` (e.g. two SecureTextFields) -> refused.
+        let (s_multi_focus, t_multi_focus) = make_screen(vec![
+            app_root.clone(),
+            ax_el(10, 84, 50, "Password", "", true, false, true),
+            ax_el(10, 85, 50, "Confirm Password", "", true, false, true),
+            keyboard_el(10, 99),
+        ]);
+        let err_mf = select_native_secure_field(&s_multi_focus, &t_multi_focus).unwrap_err();
+        let mf_msg = err_mf.to_string();
+        assert!(
+            mf_msg.contains("Multiple focused") || mf_msg.contains("多个处于焦点"),
+            "expected multi-focus ambiguity error, got: {mf_msg}"
+        );
+        assert_eq!(err_mf.response().failure_stage(), Some(FailureStage::Preflight));
+
+        //    8b) Two inputs BOTH actively `IS_EDITING` -> refused.
+        let (s_multi_edit, t_multi_edit) = make_screen(vec![
+            app_root,
+            ax_el(10, 86, 50, "Password", "", true, true, true),
+            ax_el(10, 87, 50, "Confirm Password", "", true, true, true),
+            keyboard_el(10, 99),
+        ]);
+        let err_me = select_native_secure_field(&s_multi_edit, &t_multi_edit).unwrap_err();
+        let me_msg = err_me.to_string();
+        assert!(
+            me_msg.contains("Multiple focused") || me_msg.contains("多个处于焦点"),
+            "expected multi-editing ambiguity error, got: {me_msg}"
+        );
+        assert_eq!(err_me.response().failure_stage(), Some(FailureStage::Preflight));
     }
 
     #[tokio::test]
@@ -667,6 +714,9 @@ mod tests {
             prompt_once: bool,
             fail_send_with_secret: Option<String>,
             overlays_incomplete: bool,
+            shutdown_after_sleeps: Option<usize>,
+            sleeps: usize,
+            prompt_checks: usize,
         }
 
         impl native::NativePasteOps for MockOps {
@@ -683,6 +733,7 @@ mod tests {
                 &mut self,
                 _before: &AxScreen,
             ) -> std::result::Result<native::PastePromptCheck, native::AxRetryErr> {
+                self.prompt_checks += 1;
                 let allow = self.prompt_once.then_some((200.0, 400.0));
                 Ok(native::PastePromptCheck { allow, checked: true, overlays_complete: !self.overlays_incomplete })
             }
@@ -706,7 +757,11 @@ mod tests {
                 self.now
             }
             async fn sleep(&mut self, dur: Duration) {
+                self.sleeps += 1;
                 self.now += dur;
+            }
+            fn shutting_down(&self) -> bool {
+                self.shutdown_after_sleeps.is_some_and(|n| self.sleeps >= n)
             }
         }
 
@@ -721,6 +776,9 @@ mod tests {
             prompt_once: true,
             fail_send_with_secret: None,
             overlays_incomplete: false,
+            shutdown_after_sleeps: None,
+            sleeps: 0,
+            prompt_checks: 0,
         };
         native::run_native_fill_secret_paste(secret, &before, &mut ops).await.unwrap();
         assert_eq!(ops.taps, vec![(200.0, 400.0)]);
@@ -734,6 +792,9 @@ mod tests {
             prompt_once: false,
             fail_send_with_secret: None,
             overlays_incomplete: true,
+            shutdown_after_sleeps: None,
+            sleeps: 0,
+            prompt_checks: 0,
         };
         let err = native::run_native_fill_secret_paste(secret, &before, &mut ops_unreadable).await.unwrap_err();
         assert_eq!(err.response().failure_stage(), Some(FailureStage::Readback));
@@ -747,9 +808,35 @@ mod tests {
             prompt_once: false,
             fail_send_with_secret: Some(format!("paste failed while writing {secret}")),
             overlays_incomplete: false,
+            shutdown_after_sleeps: None,
+            sleeps: 0,
+            prompt_checks: 0,
         };
         let err = native::run_native_fill_secret_paste(secret, &before, &mut ops_err).await.unwrap_err();
         assert!(!err.to_string().contains(secret), "secret leaked in native error: {err}");
         assert!(err.to_string().contains("[REDACTED]"), "{err}");
+
+        // 4. Shutdown mid-wait (SIGTERM) aborts polling immediately (well before PASTE_WAIT) and still scrubs clipboard.
+        let started = Instant::now();
+        let mut ops_shutdown = MockOps {
+            now: started,
+            scrubs: 0,
+            taps: Vec::new(),
+            prompt_once: false,
+            fail_send_with_secret: None,
+            overlays_incomplete: false,
+            shutdown_after_sleeps: Some(1),
+            sleeps: 0,
+            prompt_checks: 0,
+        };
+        let err = native::run_native_fill_secret_paste(secret, &before, &mut ops_shutdown).await.unwrap_err();
+        assert_eq!(err.response().failure_stage(), Some(FailureStage::Readback));
+        assert_eq!(ops_shutdown.scrubs, 2, "must scrub clipboard immediately on shutdown abort");
+        assert_eq!(ops_shutdown.prompt_checks, 1, "must stop polling immediately once shutting_down becomes true");
+        assert!(
+            ops_shutdown.now.saturating_duration_since(started) < Duration::from_secs(1),
+            "must abort well before 5 s PASTE_WAIT: {:?}",
+            ops_shutdown.now.saturating_duration_since(started)
+        );
     }
 }

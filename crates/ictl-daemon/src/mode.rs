@@ -572,50 +572,7 @@ impl Daemon {
                 Err(r) => Err(r),
             },
             Request::FillSecret { handle, submit } => {
-                if !self.cfg.allow_secret_handles {
-                    Err(crate::tools::secret::allow_secret_handles_refusal())
-                } else {
-                    match crate::protocol::validate_secret_handle(handle)
-                        .map_err(crate::error::Error::preflight)
-                        .and_then(|var| self.lookup_secret(handle, var).map(drop))
-                    {
-                        Err(e) => Err(e.response()),
-                        Ok(()) => match self.check_unlocked_readonly(g, ControlMode::DryRun).await {
-                            Err(e) => Err(e.response().with_failure(Delivery::NotSent, FailureStage::Preflight)),
-                            Ok(()) => {
-                                let t_obs = Instant::now();
-                                let probed = Box::pin(self.probe_live_secure_field(g, true)).await;
-                                timing.observe = timing.observe.saturating_add(t_obs.elapsed());
-                                match probed {
-                                    Err(e) => Err(e.response()),
-                                    Ok(field) => {
-                                        let ret = if *submit { " + Return" } else { "" };
-                                        let summary = ictl_l10n::trf!(
-                                            "[DRY-RUN] iphone_fill_secret({handle}){ret}",
-                                            "[DRY-RUN] iphone_fill_secret({handle}){ret}"
-                                        );
-                                        let label = format_dry_label(summary.clone());
-                                        let spec = match field.rect {
-                                            Some(r) => AnnotationSpec {
-                                                kind: AnnotationKind::Box,
-                                                x: Some(r.x),
-                                                y: Some(r.y),
-                                                width: Some(r.w),
-                                                height: Some(r.h),
-                                                x2: None,
-                                                y2: None,
-                                                label: Some(label),
-                                                ttl_ms: None,
-                                            },
-                                            None => top_badge_spec(screen, label),
-                                        };
-                                        Ok((summary, spec, false))
-                                    }
-                                }
-                            }
-                        },
-                    }
-                }
+                self.dry_run_fill_secret(g, handle, *submit, screen, privacy_active, &mut probe, timing).await
             }
             other => {
                 let summary = dry_run_badge_summary(other, self.cfg.privacy_policy.enabled);
@@ -948,6 +905,67 @@ impl Daemon {
             ttl_ms: None,
         };
         Ok((label, spec, false))
+    }
+
+    /// Zero-side-effect `DryRun` rehearsal for `Request::FillSecret` (`1C`).
+    ///
+    /// Enforces `allow_secret_handles`, handle syntax, secret presence/non-emptiness (without retaining the value),
+    /// read-only lock-screen rejection, fail-closed unknown-foreground rejection under privacy guard, and live
+    /// `SecureTextField` verification before publishing a handle-only blue dashed box annotation.
+    #[allow(clippy::too_many_arguments)]
+    async fn dry_run_fill_secret(
+        &self,
+        g: &mut Inner,
+        handle: &str,
+        submit: bool,
+        screen: ScreenSize,
+        privacy_active: bool,
+        probe: &mut crate::tools::env_guard::LockProbeCache,
+        timing: &mut ictl_tasks::StepTimingDelta,
+    ) -> Result<(String, AnnotationSpec, bool), Response> {
+        if !self.cfg.allow_secret_handles {
+            return Err(crate::tools::secret::allow_secret_handles_refusal());
+        }
+        let var = crate::protocol::validate_secret_handle(handle)
+            .map_err(|e| crate::error::Error::preflight(e).response())?;
+        self.lookup_secret(handle, var).map(drop).map_err(crate::error::Error::response)?;
+        self.check_unlocked_readonly(g, ControlMode::DryRun)
+            .await
+            .map_err(|e| e.response().with_failure(Delivery::NotSent, FailureStage::Preflight))?;
+        if privacy_active && self.cfg.privacy_policy.enabled {
+            let fg = match self.live_foreground_cached(g, probe).await {
+                Some(fg) => fg,
+                None => Box::pin(self.front_app_for_privacy(g)).await,
+            };
+            if fg.trim().is_empty() {
+                return Err(crate::tools::secret::unknown_foreground_for_secret_error().response());
+            }
+        }
+        let t_obs = Instant::now();
+        let field = Box::pin(self.probe_live_secure_field(g, true)).await;
+        timing.observe = timing.observe.saturating_add(t_obs.elapsed());
+        let field = field.map_err(crate::error::Error::response)?;
+        let ret = if submit { " + Return" } else { "" };
+        let summary = ictl_l10n::trf!(
+            "[DRY-RUN] iphone_fill_secret({handle}){ret}",
+            "[DRY-RUN] iphone_fill_secret({handle}){ret}"
+        );
+        let label = format_dry_label(summary.clone());
+        let spec = match field.rect {
+            Some(r) => AnnotationSpec {
+                kind: AnnotationKind::Box,
+                x: Some(r.x),
+                y: Some(r.y),
+                width: Some(r.w),
+                height: Some(r.h),
+                x2: None,
+                y2: None,
+                label: Some(label),
+                ttl_ms: None,
+            },
+            None => top_badge_spec(screen, label),
+        };
+        Ok((summary, spec, false))
     }
 }
 

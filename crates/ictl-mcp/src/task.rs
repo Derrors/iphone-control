@@ -44,20 +44,28 @@ pub enum Before {
 /// What text typed with `secret` shows as on the page and in the task's log
 pub const HIDDEN: &str = "••••••";
 
-/// The `iphone_type_text` calls in a tool call: the call itself, or any step (including nested `when` branches) of an
-/// `iphone_batch`
-fn collect_batch_typing<'a>(steps: &'a [Value], depth: usize, out: &mut Vec<&'a Map<String, Value>>) {
+/// The `iphone_type_text` and `iphone_fill_secret` calls in a tool call (including nested `when` branches of an
+/// `iphone_batch`), used to collect sensitive strings that must never appear in task results.
+fn collect_batch_secrets(steps: &[Value], depth: usize, out: &mut Vec<String>) {
     if depth > 16 {
         return;
     }
     for s in steps {
         let Some(obj) = s.as_object() else { continue };
         match obj.get("tool").and_then(Value::as_str) {
-            Some("iphone_type_text") => out.push(obj),
+            Some("iphone_type_text") => {
+                if is_secret(obj)
+                    && let Some(text) = obj.get("text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    out.push(text.to_owned());
+                }
+            }
+            Some("iphone_fill_secret" | "fill_secret") => protocol::collect_fill_secret_leaks(obj, out),
             Some("when") => {
                 for branch in ["then_steps", "else_steps"] {
                     if let Some(arr) = obj.get(branch).and_then(Value::as_array) {
-                        collect_batch_typing(arr, depth + 1, out);
+                        collect_batch_secrets(arr, depth + 1, out);
                     }
                 }
             }
@@ -66,34 +74,33 @@ fn collect_batch_typing<'a>(steps: &'a [Value], depth: usize, out: &mut Vec<&'a 
     }
 }
 
-fn typing<'a>(tool: &str, args: &'a Map<String, Value>) -> Vec<&'a Map<String, Value>> {
-    match tool {
-        "iphone_type_text" => vec![args],
-        "iphone_batch" => {
-            let mut out = Vec::new();
-            if let Some(steps) = args.get("steps").and_then(Value::as_array) {
-                collect_batch_typing(steps, 1, &mut out);
-            }
-            out
-        }
-        _ => Vec::new(),
-    }
-}
-
 fn is_secret(typed: &Map<String, Value>) -> bool {
     typed.get("secret").and_then(Value::as_bool) == Some(true)
 }
 
-/// The text typed with `secret` (a password, a verification code) in this call, to keep it out of the result shown
-/// on the page as well
+/// Sensitive values in this call that must stay out of the result shown on the page and in task logs:
+/// - `iphone_type_text` text typed with `secret: true`
+/// - invalid `iphone_fill_secret` `handle` values and any unknown extra argument strings (e.g. hallucinated `password`)
 pub fn secrets(tool: &str, args: &Map<String, Value>) -> Vec<String> {
-    typing(tool, args)
-        .into_iter()
-        .filter(|t| is_secret(t))
-        .filter_map(|t| t.get("text").and_then(Value::as_str))
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
+    let mut out = Vec::new();
+    match tool {
+        "iphone_type_text" => {
+            if is_secret(args)
+                && let Some(text) = args.get("text").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                out.push(text.to_owned());
+            }
+        }
+        "iphone_fill_secret" | "fill_secret" => protocol::collect_fill_secret_leaks(args, &mut out),
+        "iphone_batch" => {
+            if let Some(steps) = args.get("steps").and_then(Value::as_array) {
+                collect_batch_secrets(steps, 1, &mut out);
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 fn hide_secret_text(t: &mut Map<String, Value>) {
@@ -117,6 +124,7 @@ fn redact_batch_steps(steps: &mut [Value], depth: usize) {
         let Some(s) = step.as_object_mut() else { continue };
         match s.get("tool").and_then(Value::as_str) {
             Some("iphone_type_text") => hide_secret_text(s),
+            Some("iphone_fill_secret" | "fill_secret") => protocol::scrub_fill_secret_args(s, HIDDEN),
             Some("iphone_annotate") => redact_annotate_label(s),
             Some("when") => {
                 for branch in ["then_steps", "else_steps"] {
@@ -130,12 +138,14 @@ fn redact_batch_steps(steps: &mut [Value], depth: usize) {
     }
 }
 
-/// `args` as the task's log and the page keep them: text typed with `secret` replaced by [`HIDDEN`], and
+/// `args` as the task's log and the page keep them: text typed with `secret` replaced by [`HIDDEN`],
+/// invalid/unknown `iphone_fill_secret` arguments scrubbed before preflight validation, and
 /// `iphone_annotate` `label` scrubbed via `redact_diagnostics`. The tool itself still gets all of it
 pub fn redact(tool: &str, args: &Map<String, Value>) -> Map<String, Value> {
     let mut args = args.clone();
     match tool {
         "iphone_type_text" => hide_secret_text(&mut args),
+        "iphone_fill_secret" | "fill_secret" => protocol::scrub_fill_secret_args(&mut args, HIDDEN),
         "iphone_annotate" => redact_annotate_label(&mut args),
         "iphone_batch" => {
             if let Some(steps) = args.get_mut("steps").and_then(Value::as_array_mut) {
@@ -391,5 +401,64 @@ mod tests {
         assert!(matches!(before(socket, "iphone_tap", &Map::new()).await, Before::Refuse(_)));
         let args = json!({"action": "发送消息"}).as_object().cloned().unwrap();
         assert!(confirm(socket, &args).await.is_err());
+    }
+
+    #[test]
+    fn fill_secret_invalid_handle_and_unknown_keys_are_redacted_and_collected() {
+        let obj = |v: Value| v.as_object().cloned().unwrap();
+        let valid_handle = format!("{}{}DEMO", protocol::SECRET_HANDLE_SCHEME, protocol::env::SECRET_ENV_PREFIX);
+
+        // 1. Valid handle + allowlisted keys kept; unknown `password` scrubbed and collected.
+        let with_extra = obj(json!({"handle": valid_handle, "submit": true, "password": "HallucinatedPass!99"}));
+        let redacted_extra = redact("iphone_fill_secret", &with_extra);
+        assert_eq!(Value::Object(redacted_extra), json!({"handle": valid_handle, "submit": true, "password": HIDDEN}));
+        let extra_secrets = secrets("iphone_fill_secret", &with_extra);
+        assert_eq!(extra_secrets, vec!["HallucinatedPass!99"]);
+
+        // 2. Raw password passed as `handle` (bare or `env://...`) is replaced with `[INVALID_SECRET_HANDLE]`
+        //    and collected so `summarize` also scrubs any echoed value.
+        let raw_call = obj(json!({"handle": "MyRawPassword123!", "value": "AnotherRaw456!"}));
+        let redacted_raw = redact("iphone_fill_secret", &raw_call);
+        assert_eq!(
+            Value::Object(redacted_raw),
+            json!({"handle": protocol::INVALID_SECRET_HANDLE_PLACEHOLDER, "value": HIDDEN})
+        );
+        let raw_secrets = secrets("iphone_fill_secret", &raw_call);
+        assert!(raw_secrets.contains(&"MyRawPassword123!".to_owned()), "{raw_secrets:?}");
+        assert!(raw_secrets.contains(&"AnotherRaw456!".to_owned()), "{raw_secrets:?}");
+        let res = json!({"content": [{"type": "text", "text": "bad handle MyRawPassword123! and AnotherRaw456!"}]});
+        let summary = summarize(&res, &raw_secrets);
+        assert!(!summary.contains("MyRawPassword123!"), "{summary}");
+        assert!(!summary.contains("AnotherRaw456!"), "{summary}");
+
+        // 3. Nested inside `iphone_batch` `when` (`then_steps` & `else_steps`).
+        let nested = obj(json!({
+            "steps": [
+                {
+                    "tool": "when",
+                    "text": "Login",
+                    "then_steps": [
+                        {"tool": "iphone_fill_secret", "handle": "env://NestedRawPw1!", "password": "NestedExtra1!"}
+                    ],
+                    "else_steps": [
+                        {"tool": "when", "text": "Retry", "then_steps": [
+                            {"tool": "iphone_fill_secret", "handle": valid_handle, "secret": "NestedExtra2!"}
+                        ]}
+                    ]
+                }
+            ]
+        }));
+        let redacted_nested = Value::Object(redact("iphone_batch", &nested));
+        let rendered = serde_json::to_string(&redacted_nested).unwrap();
+        for forbidden in ["NestedRawPw1!", "NestedExtra1!", "NestedExtra2!"] {
+            assert!(!rendered.contains(forbidden), "batch redact leaked {forbidden}: {rendered}");
+        }
+        assert!(rendered.contains(protocol::INVALID_SECRET_HANDLE_PLACEHOLDER), "{rendered}");
+        assert!(rendered.contains(&valid_handle), "{rendered}");
+
+        let nested_secrets = secrets("iphone_batch", &nested);
+        for expected in ["env://NestedRawPw1!", "NestedRawPw1!", "NestedExtra1!", "NestedExtra2!"] {
+            assert!(nested_secrets.contains(&expected.to_owned()), "missing {expected} in {nested_secrets:?}");
+        }
     }
 }

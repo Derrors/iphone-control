@@ -1316,6 +1316,11 @@ pub(in crate::tools) trait NativePasteOps {
     fn tap_prompt(&mut self, x: f64, y: f64) -> impl std::future::Future<Output = crate::error::Result<()>>;
     fn now(&self) -> Instant;
     fn sleep(&mut self, dur: Duration) -> impl std::future::Future<Output = ()>;
+    /// Whether the daemon is shutting down; when `true`, paste wait loops abort immediately so `restore_pasteboard`
+    /// runs before the shutdown connection drain expires.
+    fn shutting_down(&self) -> bool {
+        false
+    }
 }
 
 pub(super) trait NativeTypeOps: NativePasteOps {
@@ -1504,7 +1509,16 @@ pub(in crate::tools) async fn run_native_paste<Ops: NativePasteOps>(
         let mut seen: Option<Instant> = None;
         // axauditd was restarted meanwhile: the elements have new references, the field is the focused one
         let mut renewed = false;
+        let shutdown_err = || {
+            Error::readback(ictl_l10n::tr!(
+                "守护进程正在退出，已中止粘贴等待并清理剪贴板；请先查看屏幕再决定下一步",
+                "Daemon is shutting down; aborted paste wait and scrubbed the pasteboard — inspect the screen before continuing"
+            ))
+        };
         let typed = loop {
+            if ops.shutting_down() {
+                return Err(shutdown_err());
+            }
             let late = ops.now() >= deadline;
             // Check SpringBoard via lightweight `paste_prompt` on every iteration (even after `answered`):
             // an app pasting into a web page waits for the prompt and hangs full AX reads, and if a prompt
@@ -1513,6 +1527,9 @@ pub(in crate::tools) async fn run_native_paste<Ops: NativePasteOps>(
             let prompt_check = match ops.paste_prompt(before).await {
                 Ok(p) => p,
                 Err(err) => {
+                    if ops.shutting_down() {
+                        return Err(shutdown_err());
+                    }
                     if !ops.unstick_ax(&mut renewed, &err).await && late {
                         return Err(Error::readback(err.into_read_error()));
                     }
@@ -1520,6 +1537,9 @@ pub(in crate::tools) async fn run_native_paste<Ops: NativePasteOps>(
                     continue;
                 }
             };
+            if ops.shutting_down() {
+                return Err(shutdown_err());
+            }
             let mut prompt = prompt_check.allow;
             let mut overlays_ok = prompt_check.overlays_complete;
             if prompt.is_none()
@@ -1543,6 +1563,9 @@ pub(in crate::tools) async fn run_native_paste<Ops: NativePasteOps>(
                     // `unstick_ax_while_pasting` restarts `axauditd` only for `AxUnanswered`/`AxEmpty`;
                     // protocol errors, disconnect, and tunnel timeouts keep polling until `deadline`.
                     Err(err) => {
+                        if ops.shutting_down() {
+                            return Err(shutdown_err());
+                        }
                         let restarted = ops.unstick_ax(&mut renewed, &err).await;
                         let read_err = err.into_read_error();
                         tracing::debug!("reading the field after pasting: {read_err}");
@@ -1553,6 +1576,9 @@ pub(in crate::tools) async fn run_native_paste<Ops: NativePasteOps>(
                         continue;
                     }
                 }
+            }
+            if ops.shutting_down() {
+                return Err(shutdown_err());
             }
             if prompt.is_some() && !late {
                 let first_seen = *seen.get_or_insert_with(|| ops.now());
@@ -1567,6 +1593,9 @@ pub(in crate::tools) async fn run_native_paste<Ops: NativePasteOps>(
                 }
             }
             if let Some((x, y)) = prompt {
+                if ops.shutting_down() {
+                    return Err(shutdown_err());
+                }
                 tracing::debug!(
                     "paste prompt answered {:.2} s after pasting",
                     ops.now().saturating_duration_since(pasted).as_secs_f64()
@@ -1578,6 +1607,9 @@ pub(in crate::tools) async fn run_native_paste<Ops: NativePasteOps>(
                 let latest = pasted + PASTE_WAIT + PASTE_AFTER_ANSWER;
                 deadline = deadline.max((now + PASTE_AFTER_ANSWER).min(latest));
                 ops.sleep(Duration::from_millis(300)).await;
+                if ops.shutting_down() {
+                    return Err(shutdown_err());
+                }
                 if ops.now() >= deadline {
                     break Pasted::Missing;
                 }
@@ -1679,7 +1711,11 @@ impl NativePasteOps for DaemonNativeSecretPasteOps<'_> {
     }
 
     async fn sleep(&mut self, dur: Duration) {
-        tokio::time::sleep(dur).await;
+        self.daemon.sleep_until_shutdown(dur).await;
+    }
+
+    fn shutting_down(&self) -> bool {
+        self.daemon.shutting_down()
     }
 }
 

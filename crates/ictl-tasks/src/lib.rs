@@ -1136,6 +1136,11 @@ impl Tasks {
         {
             obj.insert("text".into(), serde_json::Value::String("••••••".into()));
         }
+        if matches!(req, Request::FillSecret { .. })
+            && let Some(obj) = args.as_object_mut()
+        {
+            ictl_protocol::scrub_fill_secret_args(obj, "••••••");
+        }
         let gesture = st.mode.is_drive().then(|| request_gesture(req)).flatten();
         task.begin_step(&mut st, &op.unwrap_or_default(), &args, gesture, "running", None)
     }

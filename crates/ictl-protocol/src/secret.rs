@@ -15,6 +15,93 @@ pub const SECRET_HANDLE_SCHEME: &str = "env://";
 /// including the `ICTL_SECRET_` prefix.
 pub const SECRET_ENV_MAX_NAME_LEN: usize = 128;
 
+/// Replacement stored in task logs / SSE events whenever an `iphone_fill_secret` call passes an invalid `handle`
+/// (prevents hallucinated raw passwords from ever landing on disk or in live task streams).
+pub const INVALID_SECRET_HANDLE_PLACEHOLDER: &str = "[INVALID_SECRET_HANDLE]";
+
+/// Strict allowlist of non-secret argument keys permitted to remain readable in task logs for `iphone_fill_secret`
+/// (`1C`). Every key outside this allowlist (e.g. hallucinated `"password"`, `"secret"`, `"text"`, `"value"`) has its
+/// value replaced with `hidden` before persistence or broadcast.
+pub const FILL_SECRET_ALLOWED_ARG_KEYS: &[&str] = &[
+    "tool",
+    "handle",
+    "submit",
+    "then",
+    "then_filter",
+    "then_region",
+    "then_settle",
+    "settle_timeout",
+    "expect_text",
+    "expect_disappeared",
+    "expect_timeout",
+    "expect_screen_gen",
+];
+
+/// Sanitizes an `iphone_fill_secret` / `fill_secret` JSON argument object in place before logging or SSE broadcast:
+/// - Keeps `"handle"` ONLY when it is a string passing [`validate_secret_handle`]; otherwise replaces it with
+///   [`INVALID_SECRET_HANDLE_PLACEHOLDER`].
+/// - Replaces the value of every key outside [`FILL_SECRET_ALLOWED_ARG_KEYS`] with `hidden`.
+pub fn scrub_fill_secret_args(obj: &mut serde_json::Map<String, serde_json::Value>, hidden: &str) {
+    if let Some(val) = obj.get_mut("handle") {
+        let valid = val.as_str().is_some_and(|h| validate_secret_handle(h).is_ok());
+        if !valid {
+            *val = serde_json::Value::String(INVALID_SECRET_HANDLE_PLACEHOLDER.to_owned());
+        }
+    }
+    for (k, v) in obj.iter_mut() {
+        if !FILL_SECRET_ALLOWED_ARG_KEYS.contains(&k.as_str()) {
+            *v = serde_json::Value::String(hidden.to_owned());
+        }
+    }
+}
+
+fn collect_nonempty_json_strings(v: &serde_json::Value, depth: usize, out: &mut Vec<String>) {
+    if depth > 16 {
+        return;
+    }
+    match v {
+        serde_json::Value::String(s) if !s.is_empty() => out.push(s.clone()),
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_nonempty_json_strings(item, depth + 1, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values() {
+                collect_nonempty_json_strings(val, depth + 1, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collects any potentially leaked raw secret strings from an `iphone_fill_secret` argument map (invalid non-empty
+/// `"handle"` values plus string values stored under unknown keys outside [`FILL_SECRET_ALLOWED_ARG_KEYS`]) so
+/// `TaskStepDone` summaries also scrub them out.
+pub fn collect_fill_secret_leaks(obj: &serde_json::Map<String, serde_json::Value>, out: &mut Vec<String>) {
+    if let Some(val) = obj.get("handle") {
+        match val {
+            serde_json::Value::String(h) => {
+                if !h.is_empty() && validate_secret_handle(h).is_err() {
+                    out.push(h.clone());
+                    if let Some((_, rest)) = h.split_once("://")
+                        && !rest.is_empty()
+                        && !rest.starts_with(SECRET_ENV_PREFIX)
+                    {
+                        out.push(rest.to_owned());
+                    }
+                }
+            }
+            other => collect_nonempty_json_strings(other, 1, out),
+        }
+    }
+    for (k, v) in obj {
+        if !FILL_SECRET_ALLOWED_ARG_KEYS.contains(&k.as_str()) {
+            collect_nonempty_json_strings(v, 1, out);
+        }
+    }
+}
+
 /// Why a secret handle string was rejected by [`validate_secret_handle`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecretHandleError {
@@ -184,5 +271,59 @@ mod tests {
                 "input={bad_chars:?}"
             );
         }
+    }
+
+    #[test]
+    fn scrub_fill_secret_args_and_collect_leaks_hide_invalid_handles_and_unknown_keys() {
+        let valid_handle = format!("{SECRET_HANDLE_SCHEME}{SECRET_ENV_PREFIX}DEMO");
+        let mut ok_obj = serde_json::json!({
+            "tool": "iphone_fill_secret",
+            "handle": valid_handle,
+            "submit": true,
+            "then": "elements",
+            "expect_text": "Welcome",
+            "expect_screen_gen": 5
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let mut ok_leaks = Vec::new();
+        collect_fill_secret_leaks(&ok_obj, &mut ok_leaks);
+        assert!(ok_leaks.is_empty(), "valid args must have no leaks: {ok_leaks:?}");
+        let orig = ok_obj.clone();
+        scrub_fill_secret_args(&mut ok_obj, "••••••");
+        assert_eq!(ok_obj, orig, "valid allowlisted args must remain intact");
+
+        // Hallucinated raw password in handle + unknown extra keys (`password`, `text`, nested `extra`).
+        let mut bad_obj = serde_json::json!({
+            "handle": "env://MyRawPassword123!",
+            "password": "ExtraRawPassword456!",
+            "text": "AlsoSecret789!",
+            "extra": {"nested": "NestedSecret000!"},
+            "submit": false
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let mut leaks = Vec::new();
+        collect_fill_secret_leaks(&bad_obj, &mut leaks);
+        assert!(leaks.contains(&"env://MyRawPassword123!".to_owned()), "{leaks:?}");
+        assert!(leaks.contains(&"MyRawPassword123!".to_owned()), "{leaks:?}");
+        assert!(leaks.contains(&"ExtraRawPassword456!".to_owned()), "{leaks:?}");
+        assert!(leaks.contains(&"AlsoSecret789!".to_owned()), "{leaks:?}");
+        assert!(leaks.contains(&"NestedSecret000!".to_owned()), "{leaks:?}");
+
+        scrub_fill_secret_args(&mut bad_obj, "••••••");
+        assert_eq!(bad_obj["handle"], INVALID_SECRET_HANDLE_PLACEHOLDER);
+        assert_eq!(bad_obj["password"], "••••••");
+        assert_eq!(bad_obj["text"], "••••••");
+        assert_eq!(bad_obj["extra"], "••••••");
+        assert_eq!(bad_obj["submit"], false);
+
+        // Non-string handle (e.g. number or object) is also replaced.
+        let mut non_str = serde_json::json!({"handle": 999888, "secret": 1234}).as_object().unwrap().clone();
+        scrub_fill_secret_args(&mut non_str, "••••••");
+        assert_eq!(non_str["handle"], INVALID_SECRET_HANDLE_PLACEHOLDER);
+        assert_eq!(non_str["secret"], "••••••");
     }
 }

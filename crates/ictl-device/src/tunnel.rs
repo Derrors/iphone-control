@@ -70,12 +70,15 @@ impl Drop for SecretItemsGuard {
 /// [`Tunnel::paste_text`] / [`Tunnel::paste_secret`] 存下的原剪贴板，等粘贴弹窗答完再写回
 /// （[`Tunnel::restore_pasteboard`] / [`Tunnel::scrub_pasteboard`]）。
 ///
-/// 手动实现 `Debug`（不打印 `text` 明文）与 `Drop`（退出时 volatile 清零 `text` 整个堆容量）。
+/// 手动实现 `Debug`（不打印 `text` 明文）与 `Drop`（退出时 volatile 清零 `items` 与 `text` 整个堆容量）。
 pub struct PendingRestore {
     items: Vec<pasteboard::Item>,
     /// 粘贴用的文字和写进去后的改动计数：剪贴板还是它，才说明期间没人改过
     text: String,
     change_count: Option<i64>,
+    /// True when produced by [`Tunnel::paste_secret`]: forces immediate [`Tunnel::scrub_pasteboard`] regardless of
+    /// `due_only` timers and during `forget_device` / daemon shutdown.
+    is_secret: bool,
 }
 
 impl std::fmt::Debug for PendingRestore {
@@ -84,21 +87,34 @@ impl std::fmt::Debug for PendingRestore {
             .field("items_len", &self.items.len())
             .field("text", &"[REDACTED]")
             .field("change_count", &self.change_count)
+            .field("is_secret", &self.is_secret)
             .finish()
     }
 }
 
 impl Drop for PendingRestore {
     fn drop(&mut self) {
+        zeroize_pasteboard_items(&mut self.items);
         zeroize_string(&mut self.text);
     }
 }
 
 impl PendingRestore {
+    /// Returns `true` when this pending restore holds a secret pasted by [`Tunnel::paste_secret`].
+    pub fn is_secret(&self) -> bool {
+        self.is_secret
+    }
+
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn for_test(text: &str) -> Self {
-        Self { items: Vec::new(), text: text.to_owned(), change_count: None }
+        Self { items: Vec::new(), text: text.to_owned(), change_count: None, is_secret: false }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn for_test_secret(text: &str) -> Self {
+        Self { items: Vec::new(), text: text.to_owned(), change_count: None, is_secret: true }
     }
 }
 
@@ -534,7 +550,12 @@ impl Tunnel {
                 "Pressing Cmd-V failed (it may have gone through; take a screenshot first): {e}"
             ))
         })?;
-        Ok(saved.map(|items| PendingRestore { items, text: text.to_owned(), change_count: written.change_count }))
+        Ok(saved.map(|items| PendingRestore {
+            items,
+            text: text.to_owned(),
+            change_count: written.change_count,
+            is_secret: false,
+        }))
     }
 
     /// 把 [`Self::paste_text`] 存下的原剪贴板写回去。剪贴板已经不是粘贴的那段文字（期间有人复制了别的）就不动它
@@ -622,7 +643,7 @@ impl Tunnel {
                 "Pressing Cmd-V failed (it may have gone through; attempted to scrub pasteboard): {safe_err}"
             )));
         }
-        Ok(PendingRestore { items: saved.unwrap_or_default(), text: secret.to_owned(), change_count })
+        Ok(PendingRestore { items: saved.unwrap_or_default(), text: secret.to_owned(), change_count, is_secret: true })
     }
 
     /// Force-scrubs the device pasteboard after [`Self::paste_secret`].
@@ -1107,10 +1128,36 @@ mod tests {
     fn pending_restore_redacts_debug_and_zeroizes_buffers() {
         let secret = "S3cr3t!P@ssw0rd#99";
         let pending = PendingRestore::for_test(secret);
+        assert!(!pending.is_secret());
         let dbg = format!("{pending:?}");
         assert!(!dbg.contains(secret), "Debug must never expose secret text: {dbg}");
         assert!(dbg.contains("[REDACTED]"), "{dbg}");
         drop(pending);
+
+        let mut secret_pending = PendingRestore {
+            items: pasteboard::text_items(secret),
+            text: secret.to_owned(),
+            change_count: Some(9),
+            is_secret: true,
+        };
+        assert!(secret_pending.is_secret());
+        let dbg_sec = format!("{secret_pending:?}");
+        assert!(!dbg_sec.contains(secret), "secret PendingRestore Debug leaked secret: {dbg_sec}");
+        assert!(dbg_sec.contains("is_secret: true"), "{dbg_sec}");
+        // Verify Drop zeroizes both `items` and `text` capacity before deallocation.
+        let item_bytes = &mut secret_pending.items[0].data[0].1;
+        let item_cap = item_bytes.capacity();
+        assert!(item_cap >= secret.len());
+        zeroize_bytes(item_bytes);
+        let item_ptr = item_bytes.as_ptr();
+        for i in 0..item_cap {
+            assert_eq!(unsafe { std::ptr::read_volatile(item_ptr.add(i)) }, 0, "item byte {i} not zeroized");
+        }
+        drop(secret_pending);
+
+        let secret_test = PendingRestore::for_test_secret(secret);
+        assert!(secret_test.is_secret());
+        drop(secret_test);
 
         let mut buf = secret.to_owned();
         let cap = buf.capacity();

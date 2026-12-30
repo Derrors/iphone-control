@@ -3224,3 +3224,104 @@ async fn fill_secret_task_classifications_and_witness_gate() {
 
     task.end(End::Completed, "done");
 }
+
+#[tokio::test]
+async fn fill_secret_invalid_handle_and_unknown_args_never_leak_to_sse_jsonl_replay_or_raw_html() {
+    let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let ts = Arc::new(Tasks::load(Some(dir.path().to_path_buf())));
+    let (task, token) = ts.open("secret-scrub-audit", "claude", Some(PHONE), Vec::new(), None).unwrap();
+    let mut sub = task.subscribe().await;
+    let valid_handle =
+        format!("{}{}VALID_PW", ictl_protocol::SECRET_HANDLE_SCHEME, ictl_protocol::env::SECRET_ENV_PREFIX);
+    let mut gone = None;
+
+    // 1. Direct `TaskStep` with raw password in `handle` and unknown `password` key (single step).
+    let step1 = Request::TaskStep {
+        tool: "iphone_fill_secret".into(),
+        args: serde_json::json!({
+            "handle": "RawSingleHandlePw!111",
+            "password": "RawSingleExtraPw!222",
+            "submit": false
+        }),
+        steer: true,
+    };
+    assert!(matches!(ts.handle(&step1, Some(&token), None, &mut gone).await.unwrap(), Response::Text { .. }));
+
+    // 2. Direct `TaskStep` with `env://RawPrefixedPw!333` + valid handle with unknown `text` key inside nested
+    //    `iphone_batch` `when` (`then_steps` and `else_steps`).
+    let step2 = Request::TaskStep {
+        tool: "iphone_batch".into(),
+        args: serde_json::json!({
+            "steps": [
+                {
+                    "tool": "when",
+                    "text": "Sign In",
+                    "then_steps": [
+                        {
+                            "tool": "iphone_fill_secret",
+                            "handle": "env://RawBatchThenPw!333",
+                            "password": "RawBatchThenExtra!444"
+                        }
+                    ],
+                    "else_steps": [
+                        {
+                            "tool": "when",
+                            "text": "Fallback",
+                            "then_steps": [
+                                {
+                                    "tool": "iphone_fill_secret",
+                                    "handle": valid_handle,
+                                    "text": "RawBatchElseExtra!555"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }),
+        steer: true,
+    };
+    assert!(matches!(ts.handle(&step2, Some(&token), None, &mut gone).await.unwrap(), Response::Text { .. }));
+
+    // 3. `auto_step` with an invalid `Request::FillSecret` handle (defense-in-depth even if a raw client skipped preflight).
+    let bad_req = Request::FillSecret { handle: "RawAutoStepPw!666".into(), submit: true };
+    let auto_id = ts.auto_step(&task, &bad_req);
+    ts.auto_step_done(&task, auto_id, &Response::error("invalid handle"), 5);
+
+    // 4. Verify live SSE `step` events never broadcast any hallucinated plaintext.
+    let mut sse_events = Vec::new();
+    while let Ok((_, ev)) = sub.rx.try_recv() {
+        sse_events.push(serde_json::to_string(&ev).unwrap());
+    }
+    let sse_joined = sse_events.join("\n");
+    assert!(sse_joined.contains(ictl_protocol::INVALID_SECRET_HANDLE_PLACEHOLDER), "{sse_joined}");
+    assert!(sse_joined.contains(&valid_handle), "{sse_joined}");
+
+    task.end(End::Completed, "done");
+    ts.flush();
+
+    let log_path = dir.path().join(format!("{}.jsonl", task.id()));
+    let raw_jsonl = std::fs::read_to_string(&log_path).unwrap();
+    let rep = crate::replay::TaskReplayReport::from_jsonl_file(&log_path).unwrap();
+    let replay_text = rep.redacted().render_text();
+    let raw_html = crate::report::render_html(&rep, false);
+    let redacted_html = crate::report::render_html(&rep, true);
+
+    let forbidden = [
+        "RawSingleHandlePw!111",
+        "RawSingleExtraPw!222",
+        "RawBatchThenPw!333",
+        "RawBatchThenExtra!444",
+        "RawBatchElseExtra!555",
+        "RawAutoStepPw!666",
+    ];
+    for leak in forbidden {
+        assert!(!sse_joined.contains(leak), "SSE step event leaked {leak}: {sse_joined}");
+        assert!(!raw_jsonl.contains(leak), "on-disk JSONL leaked {leak}: {raw_jsonl}");
+        assert!(!replay_text.contains(leak), "replay text leaked {leak}: {replay_text}");
+        assert!(!raw_html.contains(leak), "export --raw HTML leaked {leak}");
+        assert!(!redacted_html.contains(leak), "redacted HTML leaked {leak}");
+    }
+    assert!(raw_jsonl.contains(ictl_protocol::INVALID_SECRET_HANDLE_PLACEHOLDER), "{raw_jsonl}");
+    assert!(raw_jsonl.contains(&valid_handle), "{raw_jsonl}");
+}

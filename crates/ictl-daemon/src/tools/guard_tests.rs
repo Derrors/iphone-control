@@ -4520,16 +4520,26 @@ async fn fill_secret_control_modes_read_only_guide_and_dry_run_rehearsal() {
 
     let prefix = crate::protocol::env::SECRET_ENV_PREFIX;
     let var_name = format!("{prefix}DRY_PW");
+    let empty_var = format!("{prefix}EMPTY_PW");
     let handle = format!("{}{var_name}", crate::protocol::SECRET_HANDLE_SCHEME);
+    let missing_handle = format!("{}{prefix}MISSING_PW", crate::protocol::SECRET_HANDLE_SCHEME);
+    let empty_handle = format!("{}{empty_var}", crate::protocol::SECRET_HANDLE_SCHEME);
     let secret_val = "DryRunSecret#998877";
 
     let p = phone_with_cfg("fill-secret-modes", |cfg| {
         cfg.allow_secret_handles = true;
     })
     .await;
-    let v_key = var_name.clone();
-    *p.d.test_secret_lookup.lock().unwrap() =
-        Some(Arc::new(move |k: &str| (k == v_key).then(|| secret_val.to_owned())));
+    let (v_key, v_empty) = (var_name.clone(), empty_var.clone());
+    *p.d.test_secret_lookup.lock().unwrap() = Some(Arc::new(move |k: &str| {
+        if k == v_key {
+            Some(secret_val.to_owned())
+        } else if k == v_empty {
+            Some(String::new())
+        } else {
+            None
+        }
+    }));
     {
         let mut s = p.screen.lock().unwrap();
         s.front = SETTINGS.into();
@@ -4586,6 +4596,46 @@ async fn fill_secret_control_modes_read_only_guide_and_dry_run_rehearsal() {
     let r_prot = p.ask(req.clone(), CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() }).await;
     assert!(matches!(&r_prot, Response::Error { .. }), "DryRun on protected app must refuse: {r_prot:?}");
     assert_eq!(r_prot.delivery(&req), Delivery::NotSent);
+
+    // 4b. DryRun refuses syntax-valid handles whose env var is missing or empty (kills M23).
+    p.screen.lock().unwrap().front = SETTINGS.into();
+    for bad_dry_handle in [&missing_handle, &empty_handle] {
+        let bad_req = Request::FillSecret { handle: bad_dry_handle.clone(), submit: false };
+        let r_bad =
+            p.ask(bad_req.clone(), CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() }).await;
+        assert!(matches!(&r_bad, Response::Error { .. }), "DryRun must refuse unset/empty {bad_dry_handle}: {r_bad:?}");
+        assert_eq!(r_bad.delivery(&bad_req), Delivery::NotSent);
+        assert_eq!(r_bad.failure_stage(), Some(FailureStage::Preflight));
+    }
+
+    // 4c. DryRun fails closed when foreground app is unknown (`front == ""` or `activeAppInfo` fails) under privacy guard.
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.front = String::new();
+    }
+    p.d.inner.lock().await.cache.elements = None;
+    let r_unk_empty =
+        p.ask(req.clone(), CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() }).await;
+    assert!(
+        matches!(&r_unk_empty, Response::Error { .. }),
+        "DryRun must fail closed on empty foreground app: {r_unk_empty:?}"
+    );
+    assert_eq!(r_unk_empty.delivery(&req), Delivery::NotSent);
+    assert_eq!(r_unk_empty.failure_stage(), Some(FailureStage::Preflight));
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.front = SETTINGS.into();
+        s.fail_active_app = true;
+    }
+    let r_unk_err = p.ask(req.clone(), CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() }).await;
+    assert!(
+        matches!(&r_unk_err, Response::Error { .. }),
+        "DryRun must fail closed when activeAppInfo fails: {r_unk_err:?}"
+    );
+    assert_eq!(r_unk_err.delivery(&req), Delivery::NotSent);
+    assert_eq!(r_unk_err.failure_stage(), Some(FailureStage::Preflight));
+    assert!(p.d.annotations.subscribe().0.is_empty(), "refused DryRun calls must emit 0 annotations");
+    p.screen.lock().unwrap().fail_active_app = false;
 
     // 5. DryRun on valid focused SecureTextField emits DryRun box annotation with handle only, 0 keys, unchanged screen_gen.
     p.screen.lock().unwrap().front = SETTINGS.into();
@@ -4659,4 +4709,113 @@ async fn fill_secret_post_unlock_refuses_direct_into_password_even_with_skip_key
     assert!(ask_out.is_none());
     assert!(p.screen.lock().unwrap().keys_received.is_empty());
     task.end(ictl_tasks::End::Completed, "done");
+}
+
+#[tokio::test]
+async fn fill_secret_unknown_foreground_fails_closed_and_shutdown_scrubs_secret_pasteboard() {
+    use std::sync::atomic::Ordering;
+
+    let prefix = crate::protocol::env::SECRET_ENV_PREFIX;
+    let var_name = format!("{prefix}UNK_FG");
+    let handle = format!("{}{var_name}", crate::protocol::SECRET_HANDLE_SCHEME);
+    let secret_val = "UnknownFgSecret#77";
+
+    // 1. Unknown foreground app (`front == ""` and `activeAppInfo` error) MUST fail closed for BOTH standalone MCP
+    //    and AI tasks (0 keys sent, 0 confirmation prompts emitted).
+    let p = phone_with_cfg("fill-secret-unk-fg", |cfg| {
+        cfg.allow_secret_handles = true;
+    })
+    .await;
+    let v_key = var_name.clone();
+    *p.d.test_secret_lookup.lock().unwrap() =
+        Some(Arc::new(move |k: &str| (k == v_key).then(|| secret_val.to_owned())));
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.front = String::new();
+        s.keyboard_shown = true;
+        s.focused_id = Some("pw-unk".into());
+        s.focused_type = Some("XCUIElementTypeSecureTextField".into());
+        s.focused_enabled = true;
+    }
+    let req = Request::FillSecret { handle: handle.clone(), submit: false };
+
+    // 1a. Standalone MCP with empty foreground string.
+    let r_standalone_empty = p.ask(req.clone(), CallCtx::default()).await;
+    assert!(matches!(&r_standalone_empty, Response::Error { .. }), "{r_standalone_empty:?}");
+    assert_eq!(r_standalone_empty.delivery(&req), Delivery::NotSent);
+    assert_eq!(r_standalone_empty.failure_stage(), Some(FailureStage::Preflight));
+    assert!(p.screen.lock().unwrap().keys_received.is_empty());
+
+    // 1b. AI task with empty foreground string: refuses preflight immediately without prompting "unknown app".
+    let (task, token) = p.d.tasks.open("Unknown FG Task", "claude", Some(UDID), Vec::new(), None).unwrap();
+    let r_task_empty = tokio::time::timeout(
+        Duration::from_secs(2),
+        p.ask(req.clone(), CallCtx { task: Some(token.clone()), ..Default::default() }),
+    )
+    .await
+    .expect("AI task with unknown foreground must refuse immediately without waiting for confirmation");
+    assert!(matches!(&r_task_empty, Response::Error { .. }), "{r_task_empty:?}");
+    assert_eq!(r_task_empty.delivery(&req), Delivery::NotSent);
+    assert_eq!(r_task_empty.failure_stage(), Some(FailureStage::Preflight));
+    assert!(p.screen.lock().unwrap().keys_received.is_empty());
+
+    // 1c. `activeAppInfo` failure (`fail_active_app = true`) also fails closed in AI task & standalone MCP.
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.front = SETTINGS.into();
+        s.fail_active_app = true;
+    }
+    p.d.inner.lock().await.cache.elements = None;
+    let r_task_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        p.ask(req.clone(), CallCtx { task: Some(token), ..Default::default() }),
+    )
+    .await
+    .expect("AI task with failed activeAppInfo must refuse immediately without waiting for confirmation");
+    assert!(matches!(&r_task_err, Response::Error { .. }), "{r_task_err:?}");
+    assert_eq!(r_task_err.delivery(&req), Delivery::NotSent);
+    assert_eq!(r_task_err.failure_stage(), Some(FailureStage::Preflight));
+    assert!(p.screen.lock().unwrap().keys_received.is_empty());
+    task.end(ictl_tasks::End::Completed, "done");
+
+    // 2. `restore_pasteboard(&mut g, true)` ignores `due_only` for secret PendingRestore (`is_secret() == true`)
+    //    and routes directly to `scrub_secret_pasteboard`, while keeping ordinary PendingRestore until due.
+    let d_scrub = crate::core::tests::test_daemon("fill-secret-shutdown-scrub");
+    let absent_mux = d_scrub.path().join("absent-usbmuxd.sock");
+    let ep =
+        ictl_device::Endpoint { udid: UDID.into(), device_id: 11, link: ictl_device::Link::Usb, network_address: None };
+    let dev = ictl_device::Device::from_endpoint_at(
+        &ep,
+        ictl_device::UsbmuxdAddr::UnixSocket(absent_mux.to_string_lossy().into_owned()),
+    );
+    let (tunnel1, _peer1) = ictl_device::Tunnel::for_test_duplex();
+    {
+        let mut g = d_scrub.inner.lock().await;
+        g.conn.set_device_for_test(Some(dev.clone()));
+        g.session.tunnel = Some(tunnel1);
+
+        // Ordinary pasteboard restore respects `due_only = true` (45 s window).
+        g.dev.pending_paste = Some((Instant::now(), ictl_device::PendingRestore::for_test("ordinary")));
+        d_scrub.restore_pasteboard(&mut g, true).await;
+        assert!(g.dev.pending_paste.is_some(), "non-secret paste must still wait for due_only");
+        assert_eq!(d_scrub.test_secret_scrub_calls.load(Ordering::SeqCst), 0);
+
+        // Secret pasteboard restore ignores `due_only = true` and scrubs immediately.
+        g.dev.pending_paste = Some((Instant::now(), ictl_device::PendingRestore::for_test_secret(secret_val)));
+        d_scrub.restore_pasteboard(&mut g, true).await;
+        assert!(g.dev.pending_paste.is_none(), "secret paste must be taken and scrubbed immediately");
+        assert_eq!(d_scrub.test_secret_scrub_calls.load(Ordering::SeqCst), 1);
+
+        // Arm a fresh secret PendingRestore and verify `Daemon::shutdown()` scrubs it BEFORE `drop_session`.
+        g.dev.pending_paste = Some((Instant::now(), ictl_device::PendingRestore::for_test_secret(secret_val)));
+    }
+    tokio::time::timeout(Duration::from_secs(5), d_scrub.shutdown())
+        .await
+        .expect("Daemon::shutdown must scrub secret pasteboard and exit promptly");
+    assert_eq!(
+        d_scrub.test_secret_scrub_calls.load(Ordering::SeqCst),
+        2,
+        "Daemon::shutdown must invoke scrub_secret_pasteboard before drop_session"
+    );
+    assert!(d_scrub.inner.lock().await.dev.pending_paste.is_none());
 }

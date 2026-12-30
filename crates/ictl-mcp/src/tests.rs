@@ -4622,19 +4622,25 @@ async fn fill_secret_mcp_schema_batch_delivery_and_dry_run() {
     assert!(check_args("iphone_fill_secret", &args(json!({"handle": handle, "submit": true})), &[], true).is_ok());
     assert!(check_args("iphone_fill_secret", &args(json!({"handle": handle, "text": "no"})), &[], true).is_err());
 
-    // Batch accepts static valid handle, rejects invalid handle at preflight, and refuses `{{var}}` handle injection.
+    // Batch accepts static valid handle, rejects invalid handle at preflight, and refuses `{{var}}` handle injection
+    // specifically via `ArgSlot::StaticOnly` (kills M25, even when prefixed with `env://ICTL_SECRET_`).
     assert!(batch_steps(&args(json!({"steps": [{"tool": "iphone_fill_secret", "handle": handle}]}))).is_ok());
     assert!(batch_steps(&args(json!({"steps": [{"tool": "iphone_fill_secret", "handle": "env://HOME"}]}))).is_err());
-    assert!(
-        batch_steps(&args(json!({
+    let prefixed_tpl =
+        format!("{}{}{{h}}", protocol::SECRET_HANDLE_SCHEME, protocol::env::SECRET_ENV_PREFIX).replace("{h}", "{{h}}");
+    for tpl in ["{{h}}".to_owned(), prefixed_tpl] {
+        let err = batch_steps(&args(json!({
             "steps": [
                 {"tool": "read_field", "text": "Hint", "into": "h"},
-                {"tool": "iphone_fill_secret", "handle": "{{h}}"}
+                {"tool": "iphone_fill_secret", "handle": tpl}
             ]
         })))
-        .is_err(),
-        "batch must forbid interpolating untrusted read_field variables into iphone_fill_secret handle"
-    );
+        .expect_err("batch must forbid interpolating untrusted read_field variables into iphone_fill_secret handle");
+        assert!(
+            err.contains("does not support {{var}} interpolation") || err.contains("不支持 {{var}} 模板插值"),
+            "expected ArgSlot::StaticOnly interpolation refusal for {tpl:?}, got: {err}"
+        );
+    }
 
     // 2. End-to-end socket dispatch: Drive (Sent + field unverified + expect_text), DryRun (NotSent + dry_run), and batch.
     let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
@@ -4760,4 +4766,90 @@ async fn fill_secret_mcp_schema_batch_delivery_and_dry_run() {
     };
 
     tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
+}
+
+#[tokio::test]
+async fn fill_secret_in_task_scrubs_hallucinated_plaintext_before_preflight() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let sock = dir.path().join("fill-secret-task-scrub.sock");
+    let listener = protocol::ipc::Listener::bind(&sock).unwrap();
+
+    let daemon = tokio::spawn(async move {
+        let mut seen_steps: Vec<Value> = Vec::new();
+        let mut seen_dones: Vec<Value> = Vec::new();
+        let mut next_step = 1u64;
+        while seen_dones.len() < 2 {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let raw: Value = serde_json::from_str(&line).unwrap();
+            let op = raw["op"].as_str().unwrap_or_default();
+            let reply = match op {
+                "task_step" => {
+                    seen_steps.push(raw);
+                    let id = next_step;
+                    next_step += 1;
+                    Response::text(json!({"step": id, "said": []}).to_string())
+                }
+                "task_step_done" => {
+                    seen_dones.push(raw);
+                    Response::text("ok")
+                }
+                other => panic!("hallucinated invalid fill_secret must fail preflight without sending {other}: {raw}"),
+            };
+            let mut out = serde_json::to_string(&reply).unwrap();
+            out.push('\n');
+            peer.write_all(out.as_bytes()).await.unwrap();
+        }
+        (seen_steps, seen_dones)
+    });
+
+    let server = McpServer::new(sock, false, None);
+
+    // 1. Single-step hallucinated raw password in `handle` + unknown `"password"` field.
+    let single_params = CallToolRequestParams::new("iphone_fill_secret")
+        .with_arguments(args(json!({"handle": "MyRawPassword123!", "password": "ExtraRawPassword456!"})));
+    let CallToolResponse::Complete(r1) = protocol::as_task(
+        Some("tok".into()),
+        None,
+        server.call_tool_in_task_until(single_params, std::future::pending()),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected Complete")
+    };
+    assert_eq!(r1.is_error, Some(true), "invalid call must fail preflight: {r1:?}");
+
+    // 2. Nested inside `iphone_batch` `when` branch.
+    let batch_params = CallToolRequestParams::new("iphone_batch").with_arguments(args(json!({
+        "steps": [{
+            "tool": "when",
+            "text": "Login",
+            "then_steps": [{
+                "tool": "iphone_fill_secret",
+                "handle": "env://BatchRawPassword789!",
+                "password": "BatchExtraPassword000!"
+            }]
+        }]
+    })));
+    let CallToolResponse::Complete(r2) = protocol::as_task(
+        Some("tok".into()),
+        None,
+        server.call_tool_in_task_until(batch_params, std::future::pending()),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected Complete")
+    };
+    assert_eq!(r2.is_error, Some(true), "invalid batch call must fail preflight: {r2:?}");
+
+    let (steps, dones) = tokio::time::timeout(Duration::from_secs(3), daemon).await.unwrap().unwrap();
+    let wire = format!("{}{}", serde_json::to_string(&steps).unwrap(), serde_json::to_string(&dones).unwrap());
+    for leak in ["MyRawPassword123!", "ExtraRawPassword456!", "BatchRawPassword789!", "BatchExtraPassword000!"] {
+        assert!(!wire.contains(leak), "TaskStep/TaskStepDone leaked {leak}: {wire}");
+    }
+    assert_eq!(steps[0]["args"]["handle"], protocol::INVALID_SECRET_HANDLE_PLACEHOLDER);
+    assert_eq!(steps[0]["args"]["password"], task::HIDDEN);
 }

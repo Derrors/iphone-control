@@ -145,7 +145,7 @@ impl Drop for TokenFile {
 
 /// Variables of this program's settings that the agent has no use for and shouldn't see: notification keys, the
 /// viewer's login (the agent's MCP server reads the settings file itself, so nothing it needs is lost)
-const HIDDEN_FROM_AGENT: [&str; 9] = [
+const HIDDEN_FROM_AGENT: [&str; 10] = [
     ictl_protocol::env::TG_BOT_TOKEN,
     ictl_protocol::env::BARK_KEY,
     ictl_protocol::env::VIEWER_TOKEN,
@@ -159,6 +159,8 @@ const HIDDEN_FROM_AGENT: [&str; 9] = [
     ictl_protocol::env::MCP_URL,
     // control mode for viewer-launched tasks is owned dynamically by the daemon task, not inherited from host shell
     ictl_protocol::env::MODE,
+    // secret handle opt-in belongs to the daemon process only, never the agent child
+    ictl_protocol::env::ALLOW_SECRET_HANDLES,
 ];
 
 /// The oldest Codex a task is given to: the first one checked to take every option of [`CODEX_ISOLATION`] and
@@ -305,6 +307,24 @@ fn behind_shim(shim: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
     }
 }
 
+fn strip_agent_env_from(
+    cmd: &mut tokio::process::Command,
+    backend: Backend,
+    env_keys: impl IntoIterator<Item = std::ffi::OsString>,
+) {
+    for k in HIDDEN_FROM_AGENT {
+        cmd.env_remove(k);
+    }
+    if backend != Backend::Codex {
+        cmd.env_remove(ictl_protocol::env::CODEX_API_KEY);
+    }
+    for k in env_keys {
+        if ictl_protocol::env::is_secret_env_key(&k.to_string_lossy()) {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
 /// The agent's program, without the variables it has no use for
 fn agent_command(backend: Backend, program: &Path) -> tokio::process::Command {
     #[cfg(unix)]
@@ -316,12 +336,7 @@ fn agent_command(backend: Backend, program: &Path) -> tokio::process::Command {
         cmd.args(script);
         cmd
     };
-    for k in HIDDEN_FROM_AGENT {
-        cmd.env_remove(k);
-    }
-    if backend != Backend::Codex {
-        cmd.env_remove(ictl_protocol::env::CODEX_API_KEY);
-    }
+    strip_agent_env_from(&mut cmd, backend, std::env::vars_os().map(|(k, _)| k));
     // on Windows [`Running`] stops it: what it started is found through it, so it can't be killed before that
     cmd.kill_on_drop(cfg!(unix));
     cmd
@@ -1768,6 +1783,31 @@ mod tests {
         while pid_running(gc) {
             assert!(tokio::time::Instant::now() < deadline, "detached grandchild {gc} survived normal exit cleanup");
             tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[test]
+    fn strip_agent_env_removes_allow_secret_handles_and_secret_prefix_keys() {
+        let secret_upper = format!("{}LOGIN", ictl_protocol::env::SECRET_ENV_PREFIX);
+        let secret_lower = "ictl_secret_alt".to_owned();
+        let keys = vec![
+            std::ffi::OsString::from(&secret_upper),
+            std::ffi::OsString::from(&secret_lower),
+            std::ffi::OsString::from("HOME"),
+        ];
+        for backend in [Backend::Claude, Backend::Codex] {
+            let mut cmd = tokio::process::Command::new("true");
+            strip_agent_env_from(&mut cmd, backend, keys.clone());
+            let removed: Vec<String> = cmd
+                .as_std()
+                .get_envs()
+                .filter(|(_, v)| v.is_none())
+                .map(|(k, _)| k.to_string_lossy().into_owned())
+                .collect();
+            assert!(removed.contains(&ictl_protocol::env::ALLOW_SECRET_HANDLES.to_owned()), "{removed:?}");
+            assert!(removed.contains(&secret_upper), "{removed:?}");
+            assert!(removed.contains(&secret_lower), "{removed:?}");
+            assert!(!removed.contains(&"HOME".to_owned()), "{removed:?}");
         }
     }
 }

@@ -234,6 +234,12 @@ pub fn to_request(name: &str, args: &Map<String, Value>) -> Result<Request, Stri
                 Request::TypeText { text, submit }
             }
         }
+        "iphone_fill_secret" => {
+            let handle = a.s("handle")?;
+            protocol::validate_secret_handle(&handle).map_err(|e| e.to_string())?;
+            let submit = a.b_or("submit", false)?;
+            Request::FillSecret { handle, submit }
+        }
         "iphone_press_button" => Request::PressButton { button: a.s("button")? },
         "iphone_list_apps" => Request::ListApps { include_system: a.b_or("include_system", false)? },
         "iphone_launch_app" => Request::LaunchApp { app: a.s("app")? },

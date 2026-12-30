@@ -22,9 +22,14 @@ use crate::config::IosBackend;
 pub(super) use app::{AlertProbe, LaunchOutcome};
 #[cfg(test)]
 pub(super) use app::{NativeLaunchOps, resolve_app_for_url_with, run_native_launch, terminate_pids_for_bundle};
+#[cfg(test)]
+pub(in crate::tools) use ax::AxRetryErr;
 pub(crate) use ax::display_size_to_record;
 #[cfg(test)]
 pub(super) use ax::{apply_ax_completeness, resolve_bundle_for_exe};
+pub(super) use hid::takes_typing;
+#[cfg(test)]
+pub(super) use hid::{NativePasteOps, PastePromptCheck, run_native_fill_secret_paste};
 
 /// See [`IosBackend::drives_natively`]
 fn native_for(backend: IosBackend, info: Option<&DeviceInfo>) -> bool {

@@ -924,7 +924,7 @@ impl Response {
     }
 
     pub fn field_readback(&self, req: &Request) -> Option<&'static str> {
-        if !matches!(req, Request::ReplaceText { .. })
+        if !matches!(req, Request::ReplaceText { .. } | Request::FillSecret { .. })
             && !matches!(req, Request::TypeText { text, .. } if !text.is_empty())
         {
             return None;

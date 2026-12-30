@@ -309,6 +309,7 @@ fn arg_slot(tool: &str, key: &str) -> ArgSlot {
         | ("assert" | "when" | "read_field", "index") => ArgSlot::Uint,
 
         ("iphone_annotate", "kind")
+        | ("iphone_fill_secret", "handle")
         | (
             _,
             "tool" | "into" | "then_steps" | "else_steps" | "state" | "field" | "match" | "scroll" | "method"

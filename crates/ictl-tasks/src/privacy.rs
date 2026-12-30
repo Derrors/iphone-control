@@ -385,6 +385,7 @@ pub fn privacy_check(req: &Request) -> Option<PrivacyCheck> {
         | Request::Touch { phase: TouchPhase::Down | TouchPhase::Move, .. }
         | Request::TypeText { .. }
         | Request::ReplaceText { .. }
+        | Request::FillSecret { .. }
         | Request::Keys { .. } => Some(PrivacyCheck::Foreground),
         Request::WebTargets | Request::WebEval { .. } => Some(PrivacyCheck::Web),
         Request::ListApps { .. } => Some(PrivacyCheck::AppList),

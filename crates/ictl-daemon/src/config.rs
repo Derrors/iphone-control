@@ -72,6 +72,8 @@ pub struct Config {
     pub confirm_timeout: Option<Duration>,
     /// Privacy guard policy for sensitive apps, screenshot masking, OTP redaction, and password/OTP input gating (`1A`)
     pub privacy_policy: ictl_tasks::PrivacyPolicy,
+    /// Opt-in gate for `iphone_fill_secret` opaque secret handles (`IPHONE_CONTROL_ALLOW_SECRET_HANDLES`, off by default)
+    pub allow_secret_handles: bool,
     /// Incoming / active phone call guard (`IPHONE_CONTROL_CALL_GUARD`, on by default): blocks device actions and
     /// pauses AI tasks when `com.apple.InCallService` is frontmost or a top incoming-call banner is detected
     pub call_guard: bool,
@@ -243,6 +245,25 @@ pub(crate) fn switched_on(v: Option<&str>) -> bool {
 /// An on-by-default setting turned off explicitly by `0`, `false`, `no` or `off` (any case)
 pub(crate) fn switched_off(v: Option<&str>) -> bool {
     v.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+}
+
+/// Parses `IPHONE_CONTROL_ALLOW_SECRET_HANDLES`: defaults to `false`; only `1`/`true`/`on`/`yes` (any case) enables
+/// it, `0`/`false`/`off`/`no` silently keeps it off, and any other non-empty value logs a warning and fails closed.
+pub(crate) fn parse_allow_secret_handles(v: Option<&str>) -> bool {
+    let Some(raw) = v.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => true,
+        "0" | "false" | "off" | "no" => false,
+        _ => {
+            tracing::warn!(
+                "{}={raw:?} is not a recognized boolean (1/true/on/yes/0/false/off/no): keeping secret handles disabled",
+                crate::protocol::env::ALLOW_SECRET_HANDLES
+            );
+            false
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -456,6 +477,9 @@ impl Config {
                 env(crate::protocol::env::PROTECTED_APPS).as_deref(),
                 env(crate::protocol::env::UNPROTECT_APPS).as_deref(),
             ),
+            allow_secret_handles: parse_allow_secret_handles(
+                env(crate::protocol::env::ALLOW_SECRET_HANDLES).as_deref(),
+            ),
             call_guard: !switched_off(env(crate::protocol::env::CALL_GUARD).as_deref()),
             banner_guard: BannerGuardMode::parse(env(crate::protocol::env::BANNER_GUARD).as_deref()),
             type_keys: KeyLayout::parse(env(crate::protocol::env::TYPE_KEYS).as_deref()),
@@ -513,6 +537,7 @@ impl Config {
             guard_sensitive: true,
             confirm_timeout: Some(ictl_tasks::DEFAULT_CONFIRM_TIMEOUT),
             privacy_policy: ictl_tasks::PrivacyPolicy::default(),
+            allow_secret_handles: false,
             call_guard: true,
             banner_guard: BannerGuardMode::Block,
             type_keys: None,
@@ -1262,8 +1287,22 @@ mod tests {
         assert!(!cfg.notify.any());
         assert!(!cfg.own_wifi_discovery);
         assert!(!cfg.skip_keyboard_check);
+        assert!(!cfg.allow_secret_handles);
         assert_eq!(cfg.ios_backend, IosBackend::Auto);
         let _lease = cfg.maintenance_shared().expect("isolated maintenance lock needs no writable HOME");
+    }
+
+    #[test]
+    fn parse_allow_secret_handles_defaults_off_and_fails_closed() {
+        assert!(!parse_allow_secret_handles(None));
+        assert!(!parse_allow_secret_handles(Some("")));
+        assert!(!parse_allow_secret_handles(Some("   ")));
+        for on in ["1", "true", "TRUE", "On", "yes", "  YES "] {
+            assert!(parse_allow_secret_handles(Some(on)), "expected true for {on:?}");
+        }
+        for off in ["0", "false", "OFF", "no", "invalid", "2", "enable", "true1"] {
+            assert!(!parse_allow_secret_handles(Some(off)), "expected false for {off:?}");
+        }
     }
 
     #[test]

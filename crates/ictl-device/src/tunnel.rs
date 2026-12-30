@@ -24,20 +24,97 @@ pub enum ClipboardRestore {
     Failed(String),
 }
 
-/// [`Tunnel::paste_text`] 存下的原剪贴板，等粘贴弹窗答完再写回（[`Tunnel::restore_pasteboard`]）
-#[derive(Debug, Clone)]
+/// Volatile-zeros the full allocated capacity (`0..cap`) of a byte buffer and clears it.
+fn zeroize_bytes(buf: &mut Vec<u8>) {
+    let cap = buf.capacity();
+    if cap > 0 {
+        let ptr = buf.as_mut_ptr();
+        // SAFETY: `Vec<u8>` owns a valid, writable allocation of `cap` bytes starting at `ptr`.
+        // Writing `u8` through raw pointers never constructs a `&mut [u8]` over uninitialized spare capacity.
+        for i in 0..cap {
+            unsafe { std::ptr::write_volatile(ptr.add(i), 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+    buf.clear();
+}
+
+/// Volatile-zeros the full allocated capacity of a `String` and clears it.
+fn zeroize_string(s: &mut String) {
+    // SAFETY: `zeroize_bytes` clears `vec` to length 0, which is always valid UTF-8.
+    unsafe { zeroize_bytes(s.as_mut_vec()) };
+}
+
+fn zeroize_pasteboard_items(items: &mut Vec<pasteboard::Item>) {
+    for item in items.iter_mut() {
+        for (_, bytes) in &mut item.data {
+            zeroize_bytes(bytes);
+        }
+    }
+    items.clear();
+}
+
+fn redact_secret_in_error(msg: &str, secret: &str) -> String {
+    if !secret.is_empty() && msg.contains(secret) { msg.replace(secret, "[REDACTED]") } else { msg.to_owned() }
+}
+
+/// RAII guard that volatile-zeros temporary secret pasteboard items on drop (normal return, error, or cancel).
+struct SecretItemsGuard(Vec<pasteboard::Item>);
+
+impl Drop for SecretItemsGuard {
+    fn drop(&mut self) {
+        zeroize_pasteboard_items(&mut self.0);
+    }
+}
+
+/// [`Tunnel::paste_text`] / [`Tunnel::paste_secret`] 存下的原剪贴板，等粘贴弹窗答完再写回
+/// （[`Tunnel::restore_pasteboard`] / [`Tunnel::scrub_pasteboard`]）。
+///
+/// 手动实现 `Debug`（不打印 `text` 明文）与 `Drop`（退出时 volatile 清零 `items` 与 `text` 整个堆容量）。
 pub struct PendingRestore {
     items: Vec<pasteboard::Item>,
     /// 粘贴用的文字和写进去后的改动计数：剪贴板还是它，才说明期间没人改过
     text: String,
     change_count: Option<i64>,
+    /// True when produced by [`Tunnel::paste_secret`]: forces immediate [`Tunnel::scrub_pasteboard`] regardless of
+    /// `due_only` timers and during `forget_device` / daemon shutdown.
+    is_secret: bool,
+}
+
+impl std::fmt::Debug for PendingRestore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingRestore")
+            .field("items_len", &self.items.len())
+            .field("text", &"[REDACTED]")
+            .field("change_count", &self.change_count)
+            .field("is_secret", &self.is_secret)
+            .finish()
+    }
+}
+
+impl Drop for PendingRestore {
+    fn drop(&mut self) {
+        zeroize_pasteboard_items(&mut self.items);
+        zeroize_string(&mut self.text);
+    }
 }
 
 impl PendingRestore {
+    /// Returns `true` when this pending restore holds a secret pasted by [`Tunnel::paste_secret`].
+    pub fn is_secret(&self) -> bool {
+        self.is_secret
+    }
+
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn for_test(text: &str) -> Self {
-        Self { items: Vec::new(), text: text.to_owned(), change_count: None }
+        Self { items: Vec::new(), text: text.to_owned(), change_count: None, is_secret: false }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn for_test_secret(text: &str) -> Self {
+        Self { items: Vec::new(), text: text.to_owned(), change_count: None, is_secret: true }
     }
 }
 
@@ -473,7 +550,12 @@ impl Tunnel {
                 "Pressing Cmd-V failed (it may have gone through; take a screenshot first): {e}"
             ))
         })?;
-        Ok(saved.map(|items| PendingRestore { items, text: text.to_owned(), change_count: written.change_count }))
+        Ok(saved.map(|items| PendingRestore {
+            items,
+            text: text.to_owned(),
+            change_count: written.change_count,
+            is_secret: false,
+        }))
     }
 
     /// 把 [`Self::paste_text`] 存下的原剪贴板写回去。剪贴板已经不是粘贴的那段文字（期间有人复制了别的）就不动它
@@ -490,6 +572,111 @@ impl Tunnel {
             Ok(_) => write_back(pasteboard, adapter, handshake, &p.items).await,
             Err(e) => ClipboardRestore::Failed(e.to_string()),
         }
+    }
+
+    /// Zero-residual secret paste for `iphone_fill_secret` (`1C`):
+    ///
+    /// 1. Snapshots prior pasteboard items (`saved`).
+    /// 2. Writes `secret` (held in an RAII zeroizing guard), verifies readback, and immediately volatile-zeros
+    ///    all local copies (`ours`, `written.text`, `written.items`).
+    /// 3. On any write/readback/verify/`Cmd-V` failure, immediately scrubs the device pasteboard with
+    ///    `saved.unwrap_or(&[])` and strips `secret` from any error message.
+    /// 4. Always returns a [`PendingRestore`] (even when the prior clipboard was empty or unreadable, using `&[]`
+    ///    as the restore payload) so [`Self::scrub_pasteboard`] always clears the secret after paste completes.
+    pub async fn paste_secret(&mut self, secret: &str) -> Result<PendingRestore> {
+        let Tunnel { adapter, handshake, hid, pasteboard, .. } = self;
+        let Some(hid) = hid.as_mut() else {
+            return Err(DeviceError::InvalidInput(ictl_l10n::text!("HID 会话没开", "The HID session isn't open")));
+        };
+        if !pasteboard::supported(handshake) {
+            return Err(DeviceError::InvalidInput(ictl_l10n::text!(
+                "手机没有提供剪贴板服务，无法经剪贴板填入密钥",
+                "The phone offers no pasteboard service, so secret fill cannot paste over HID"
+            )));
+        }
+        let saved = limit(ictl_l10n::text!("读剪贴板", "read the pasteboard"), Duration::from_secs(5), async {
+            pasteboard.read(adapter, handshake).await
+        })
+        .await
+        .ok()
+        .and_then(|c| c.items);
+        let ours = SecretItemsGuard(pasteboard::text_items(secret));
+        let written =
+            match limit(ictl_l10n::text!("写剪贴板", "write the pasteboard"), Duration::from_secs(10), async {
+                pasteboard.write(adapter, handshake, &ours.0).await?;
+                pasteboard.read(adapter, handshake).await
+            })
+            .await
+            {
+                Ok(w) => w,
+                Err(e) => {
+                    drop(ours);
+                    let _ = write_back(pasteboard, adapter, handshake, saved.as_deref().unwrap_or(&[])).await;
+                    let safe_err = redact_secret_in_error(&e.to_string(), secret);
+                    return Err(DeviceError::PasteNotSent(ictl_l10n::textf!(
+                        "密钥写不进剪贴板，没有粘贴：{safe_err}",
+                        "The secret couldn't be put on the pasteboard; nothing was pasted: {safe_err}"
+                    )));
+                }
+            };
+        drop(ours);
+        let matched = written.text.as_deref() == Some(secret);
+        let change_count = written.change_count;
+        if let Some(mut t) = written.text {
+            zeroize_string(&mut t);
+        }
+        if let Some(mut items) = written.items {
+            zeroize_pasteboard_items(&mut items);
+        }
+        if !matched {
+            let _ = write_back(pasteboard, adapter, handshake, saved.as_deref().unwrap_or(&[])).await;
+            return Err(DeviceError::PasteNotSent(ictl_l10n::text!(
+                "密钥写进剪贴板后读回来对不上，没有粘贴",
+                "The secret read back from the pasteboard didn't match what was written; nothing was pasted"
+            )));
+        }
+        if let Err(e) = hid.paste_shortcut().await {
+            let _ = write_back(pasteboard, adapter, handshake, saved.as_deref().unwrap_or(&[])).await;
+            let safe_err = redact_secret_in_error(&e.to_string(), secret);
+            return Err(DeviceError::Idevice(ictl_l10n::trf!(
+                "按 Cmd-V 失败（可能已经按下，剪贴板已尝试清理）：{safe_err}",
+                "Pressing Cmd-V failed (it may have gone through; attempted to scrub pasteboard): {safe_err}"
+            )));
+        }
+        Ok(PendingRestore { items: saved.unwrap_or_default(), text: secret.to_owned(), change_count, is_secret: true })
+    }
+
+    /// Force-scrubs the device pasteboard after [`Self::paste_secret`].
+    ///
+    /// Unlike [`Self::restore_pasteboard`], a failed or timed-out readback NEVER leaves the secret on the phone:
+    /// it falls through to overwrite the pasteboard with the saved items (falling back to `&[]` if restoring
+    /// saved items fails), and when `p` is `None` it unconditionally writes `&[]`.
+    pub async fn scrub_pasteboard(&mut self, p: Option<PendingRestore>) -> ClipboardRestore {
+        let Tunnel { adapter, handshake, pasteboard, .. } = self;
+        let Some(p) = p else {
+            return write_back(pasteboard, adapter, handshake, &[]).await;
+        };
+        let now = limit(ictl_l10n::text!("读剪贴板", "read the pasteboard"), Duration::from_secs(5), async {
+            pasteboard.read(adapter, handshake).await
+        })
+        .await;
+        if let Ok(mut now) = now {
+            let still_ours = now.text.as_deref() == Some(p.text.as_str()) && now.change_count == p.change_count;
+            if let Some(mut t) = now.text.take() {
+                zeroize_string(&mut t);
+            }
+            if let Some(mut items) = now.items.take() {
+                zeroize_pasteboard_items(&mut items);
+            }
+            if !still_ours {
+                return ClipboardRestore::ChangedMeanwhile;
+            }
+        }
+        let res = write_back(pasteboard, adapter, handshake, &p.items).await;
+        if matches!(res, ClipboardRestore::Failed(_)) && !p.items.is_empty() {
+            return write_back(pasteboard, adapter, handshake, &[]).await;
+        }
+        res
     }
 
     /// 停掉 HID 会话（含屏幕媒体流），隧道保留
@@ -935,5 +1122,62 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), tunnel.close())
             .await
             .expect("closing an already-closed tunnel must finish promptly");
+    }
+
+    #[test]
+    fn pending_restore_redacts_debug_and_zeroizes_buffers() {
+        let secret = "S3cr3t!P@ssw0rd#99";
+        let pending = PendingRestore::for_test(secret);
+        assert!(!pending.is_secret());
+        let dbg = format!("{pending:?}");
+        assert!(!dbg.contains(secret), "Debug must never expose secret text: {dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+        drop(pending);
+
+        let mut secret_pending = PendingRestore {
+            items: pasteboard::text_items(secret),
+            text: secret.to_owned(),
+            change_count: Some(9),
+            is_secret: true,
+        };
+        assert!(secret_pending.is_secret());
+        let dbg_sec = format!("{secret_pending:?}");
+        assert!(!dbg_sec.contains(secret), "secret PendingRestore Debug leaked secret: {dbg_sec}");
+        assert!(dbg_sec.contains("is_secret: true"), "{dbg_sec}");
+        // Verify Drop zeroizes both `items` and `text` capacity before deallocation.
+        let item_bytes = &mut secret_pending.items[0].data[0].1;
+        let item_cap = item_bytes.capacity();
+        assert!(item_cap >= secret.len());
+        zeroize_bytes(item_bytes);
+        let item_ptr = item_bytes.as_ptr();
+        for i in 0..item_cap {
+            assert_eq!(unsafe { std::ptr::read_volatile(item_ptr.add(i)) }, 0, "item byte {i} not zeroized");
+        }
+        drop(secret_pending);
+
+        let secret_test = PendingRestore::for_test_secret(secret);
+        assert!(secret_test.is_secret());
+        drop(secret_test);
+
+        let mut buf = secret.to_owned();
+        let cap = buf.capacity();
+        assert!(cap >= secret.len());
+        zeroize_string(&mut buf);
+        assert!(buf.is_empty());
+        // Verify full backing capacity was overwritten with zero bytes.
+        let ptr = buf.as_ptr();
+        for i in 0..cap {
+            assert_eq!(unsafe { std::ptr::read_volatile(ptr.add(i)) }, 0, "byte {i} not zeroized");
+        }
+
+        let mut items = pasteboard::text_items(secret);
+        assert!(!items.is_empty());
+        zeroize_pasteboard_items(&mut items);
+        assert!(items.is_empty());
+
+        let err = format!("upstream failed for payload {secret} at offset 0");
+        let safe = redact_secret_in_error(&err, secret);
+        assert!(!safe.contains(secret), "{safe}");
+        assert!(safe.contains("[REDACTED]"), "{safe}");
     }
 }

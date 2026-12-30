@@ -22,7 +22,7 @@ const ROTATION_FRESH: Duration = Duration::from_secs(1);
 
 /// Error split for [`Daemon::with_ax_retry`] so callers keep distinct tunnel vs AX error messages
 #[derive(Debug)]
-pub(super) enum AxRetryErr {
+pub(in crate::tools) enum AxRetryErr {
     NotConnected,
     Tunnel(ictl_device::DeviceError),
     Op(ictl_device::DeviceError),

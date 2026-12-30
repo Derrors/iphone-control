@@ -165,9 +165,15 @@ impl Daemon {
     }
 
     /// 把 HID 粘贴前存下的剪贴板写回去（[`Self::hid_paste`]）。`due_only`：只在粘贴过了 [`PASTE_RESTORE_AFTER`] 时写
-    /// （巡检用）。写回失败不重试：剪贴板不归我们管，留着粘贴的文字比反复改它好
+    /// （巡检用）。写回失败不重试：剪贴板不归我们管，留着粘贴的文字比反复改它好。
+    /// 若待清理条目属于 `iphone_fill_secret`（`is_secret() == true`），无视 `due_only` 立即转交
+    /// [`Self::scrub_secret_pasteboard`] 强制擦除，绝不等待 45 秒或因读超时放弃。
     pub(crate) async fn restore_pasteboard(&self, g: &mut Inner, due_only: bool) {
-        let Some((at, _)) = &g.dev.pending_paste else { return };
+        let Some((at, pending)) = &g.dev.pending_paste else { return };
+        if pending.is_secret() {
+            self.scrub_secret_pasteboard(g).await;
+            return;
+        }
         if due_only && at.elapsed() < PASTE_RESTORE_AFTER {
             return;
         }

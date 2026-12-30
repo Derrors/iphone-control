@@ -1138,6 +1138,7 @@ fn scrub_batch_steps(steps: &mut [Value], depth: usize) {
         let Some(obj) = step.as_object_mut() else { continue };
         match obj.get("tool").and_then(Value::as_str) {
             Some("iphone_annotate" | "annotate") => scrub_annotate_obj(obj),
+            Some("iphone_fill_secret" | "fill_secret") => ictl_protocol::scrub_fill_secret_args(obj, "••••••"),
             Some("when") => {
                 for branch in ["then_steps", "else_steps"] {
                     if let Some(arr) = obj.get_mut(branch).and_then(Value::as_array_mut) {
@@ -1151,13 +1152,19 @@ fn scrub_batch_steps(steps: &mut [Value], depth: usize) {
 }
 
 /// Defense-in-depth scrubbing of sensitive text (e.g. OTP codes, paths, emails) inside annotation step arguments
-/// before persisting `"step"` events to disk or broadcasting to viewers (Must-Fix 6).
+/// and invalid/unknown arguments passed to `iphone_fill_secret` before persisting `"step"` events to disk or
+/// broadcasting to viewers.
 fn scrub_step_args(tool: &str, args: &Value) -> Value {
     let mut out = args.clone();
     match tool {
         "iphone_annotate" | "annotate" => {
             if let Some(obj) = out.as_object_mut() {
                 scrub_annotate_obj(obj);
+            }
+        }
+        "iphone_fill_secret" | "fill_secret" => {
+            if let Some(obj) = out.as_object_mut() {
+                ictl_protocol::scrub_fill_secret_args(obj, "••••••");
             }
         }
         "iphone_batch" => {

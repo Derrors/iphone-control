@@ -1,10 +1,10 @@
 ---
-description: "iphone-control 全部 21 个核心 MCP 工具与 8 个可选开发者工具（日志、崩溃、安装 App、Web Inspector、受控 AFC 文件收发）参数与用法说明。"
+description: "iphone-control 全部 22 个核心 MCP 工具与 8 个可选开发者工具（日志、崩溃、安装 App、Web Inspector、受控 AFC 文件收发）参数与用法说明。"
 ---
 
 # 工具一览
 
-MCP 服务提供 21 个工具，开启[开发者工具](#开发者工具-显式开启)后 29 个。坐标单位是**点**，和整屏截图的像素一一对应（iPhone 15 Pro Max 是 430×932），agent 从截图上读到的位置可以直接点。坐标随屏幕方向变化：转屏后同一个位置的坐标不同，要重新截图。不同设备屏幕尺寸不同，iPad mini 5 竖放是 768×1024。
+MCP 服务提供 22 个工具，开启[开发者工具](#开发者工具-显式开启)后 30 个。坐标单位是**点**，和整屏截图的像素一一对应（iPhone 15 Pro Max 是 430×932），agent 从截图上读到的位置可以直接点。坐标随屏幕方向变化：转屏后同一个位置的坐标不同，要重新截图。不同设备屏幕尺寸不同，iPad mini 5 竖放是 768×1024。
 
 ## 看屏幕
 
@@ -31,6 +31,7 @@ MCP 服务提供 21 个工具，开启[开发者工具](#开发者工具-显式�
 | `iphone_swipe` | 滑动；列表停稳后才返回。`seconds` 默认 0.3，最多 10。`hold` 先在起点按住几秒再移动，用来拖动要先长按才拿得起来的东西（主屏幕图标、可排序的列表项），0.6 左右即可；`seconds + hold` 总计不超过 10 秒 |
 | `iphone_pinch` | 以 `(x, y)` 为中心执行双指缩放/旋转：`scale`（`0.1..=10.0`，默认 `1.0`，`>1` 放大、`<1` 缩小）、`rotation_deg`（`-360..=360` 顺时针角度，默认 `0`）、`seconds`（`0.1..=10.0`，默认 `0.35`）。自动按屏幕边界计算安全旋转半径，过贴边或空手势在预检拒绝；iOS 27+ 走多点触控 HID（含双指释放恢复），iOS 17–26 走 WDA W3C 双指手势；也可在 `iphone_batch` 中配合 `{{var}}` 使用 |
 | `iphone_type_text` | 在当前输入框输入文字（支持中文），输完读回核对，丢字会补上；`submit` 时按回车。输入密码、验证码等敏感内容时传 `secret: true`：手机端照常输入，但在 AI 任务日志和控制台里只显示 `••••••`。`replace: true` 替换当前普通输入框的全文（`text` 为空时清空），核对全文后才会按回车；原生控制下先选中原文再粘贴覆盖，失败时原文还在（开启 `IPHONE_CONTROL_TYPE_KEYS` 后若按键已发出才失败，原文可能已被改写）；经 WDA 时先清空输入框，清空后失败原文就没了 |
+| `iphone_fill_secret` | 使用宿主机环境变量中的不透明密钥句柄（格式 `env://ICTL_SECRET_<NAME>`，需在守护进程显式配置 `IPHONE_CONTROL_ALLOW_SECRET_HANDLES=1`）填入当前获焦的真实 `SecureTextField` 密码框（可选 `submit: true` 按回车），密钥明文全程不进入模型上下文、MCP 响应或任务日志；普通输入框即使标着「密码」也硬拒绝，绝不盲输（无视 `IPHONE_CONTROL_SKIP_KEYBOARD_CHECK`）；AI 任务内默认发起零明文人工确认并做 TOCTOU 二次校验；原生控制粘贴后立即强制清理设备剪贴板与内存缓冲；支持 `dry_run` 预演（零按键/零剪贴板）与 `iphone_batch` 静态句柄步骤（禁止 `{{var}}` 注入句柄名） |
 | `iphone_press_button` | `home`、`volume_up`、`volume_down`、`lock` |
 | `iphone_launch_app` / `iphone_terminate_app` | 启动 / 结束 App，可以用名字（如「设置」）或 Bundle ID。按名字查找时先精确匹配显示名，再匹配内置的 32 个常见系统 App 英/简/繁别名（如 `Settings`/`设置`/`設定`、`Photos`/`相册`、`Messages`/`信息`），最后不区分大小写子串匹配（自动忽略隐藏系统服务）。启动时若目标 App 已在前台（SpringBoard 除外），核查无阻塞弹窗后直接返回，不触发冗余重启 |
 | `iphone_open_url` | 打开链接或 URL Scheme |

@@ -430,6 +430,7 @@ fn all_request_variant_samples() -> Vec<Request> {
         Request::Pinch { x: 200.0, y: 400.0, scale: 2.0, rotation_deg: 45.0, duration_ms: 350 },
         Request::TypeText { text: "hello".into(), submit: true },
         Request::ReplaceText { text: "world".into(), submit: false },
+        Request::FillSecret { handle: format!("{SECRET_HANDLE_SCHEME}{}DEMO", env::SECRET_ENV_PREFIX), submit: true },
         Request::PressButton { button: "home".into() },
         Request::Touch { phase: TouchPhase::Move, x: 5.0, y: 6.0 },
         Request::Keys {
@@ -537,6 +538,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
             Request::Pinch { .. } => "pinch",
             Request::TypeText { .. } => "type_text",
             Request::ReplaceText { .. } => "replace_text",
+            Request::FillSecret { .. } => "fill_secret",
             Request::PressButton { .. } => "press_button",
             Request::Touch { .. } => "touch",
             Request::Keys { .. } => "keys",
@@ -598,7 +600,48 @@ fn all_request_variants_keep_stable_wire_op_names() {
         let roundtrip: Request = serde_json::from_str(&wire).unwrap();
         assert_eq!(&roundtrip, req, "round-trip mismatch for op={want_op}");
     }
-    assert_eq!(ops.len(), 62, "update golden test list whenever Request variants change");
+    assert_eq!(ops.len(), 63, "update golden test list whenever Request variants change");
+}
+
+#[test]
+fn fill_secret_request_wire_validation_and_delivery() {
+    let handle = format!("{SECRET_HANDLE_SCHEME}{}LOGIN", env::SECRET_ENV_PREFIX);
+    let no_submit = Request::FillSecret { handle: handle.clone(), submit: false };
+    assert!(no_submit.is_device_action());
+    assert!(no_submit.reports_delivery());
+    assert!(no_submit.check_required_text().is_ok());
+
+    let wire = serde_json::to_string(&no_submit).unwrap();
+    assert!(!wire.contains("submit"), "submit=false must be omitted on wire: {wire}");
+    assert_eq!(serde_json::from_str::<Request>(&wire).unwrap(), no_submit);
+
+    let with_submit = Request::FillSecret { handle: handle.clone(), submit: true };
+    let wire_submit = serde_json::to_string(&with_submit).unwrap();
+    assert!(wire_submit.contains(r#""submit":true"#), "{wire_submit}");
+    assert_eq!(serde_json::from_str::<Request>(&wire_submit).unwrap(), with_submit);
+
+    // Invalid handles fail check_required_text cleanly.
+    let bad = Request::FillSecret { handle: "env://HOME".into(), submit: false };
+    assert!(bad.check_required_text().is_err());
+
+    // Delivery & field readback semantics: Sent on normal text, NotSent on dry_run / Preflight error, unverified readback.
+    let ok_resp = Response::text_with("ok", Outcome { field_verified: Some(false), ..Default::default() });
+    assert_eq!(ok_resp.delivery(&no_submit), Delivery::Sent);
+    assert_eq!(ok_resp.field_readback(&no_submit), Some("unverified"));
+
+    let dry_resp =
+        Response::text_with("dry", Outcome { dry_run: true, delivery: Some(Delivery::NotSent), ..Default::default() });
+    assert_eq!(dry_resp.delivery(&no_submit), Delivery::NotSent);
+
+    let err_resp = Response::error("refused").with_failure(Delivery::NotSent, FailureStage::Preflight);
+    assert_eq!(err_resp.delivery(&no_submit), Delivery::NotSent);
+    assert_eq!(err_resp.failure_stage(), Some(FailureStage::Preflight));
+
+    // Zero size growth on Response (`< 128` bytes, baseline `<= 120`).
+    assert!(std::mem::size_of::<Response>() <= 120, "Response grew: {}", std::mem::size_of::<Response>());
+    assert!(env::is_secret_env_key(&format!("{}TOKEN", env::SECRET_ENV_PREFIX)));
+    assert!(env::is_secret_env_key("ictl_secret_lowercase"));
+    assert!(!env::is_secret_env_key(env::VIEWER_TOKEN));
 }
 
 #[test]
@@ -1515,7 +1558,7 @@ fn all_request_variants_round_trip_through_envelope_with_all_meta_fields() {
     };
 
     let cases = all_request_variant_samples();
-    assert_eq!(cases.len(), 62);
+    assert_eq!(cases.len(), 63);
 
     for req in cases {
         let env = RequestEnvelope::new(req.clone(), full_meta.clone());

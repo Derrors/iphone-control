@@ -6,52 +6,47 @@
 
 ## [Unreleased]
 
-### 安全
+## [0.6.2] - 2026-12-31
 
-- 新增不透明密钥句柄输入工具 `iphone_fill_secret`（`1C`，零新增第三方依赖，`size_of::<Response>()` 零增长，核心 MCP 工具由 21 个增至 22 个、`BATCH_TOOLS` 由 16 增至 17）：通过 `IPHONE_CONTROL_ALLOW_SECRET_HANDLES=1` 显式开启（默认关闭、非法值告警并失败关闭），仅接受精确小写前缀与大写白名单变量名格式 `env://ICTL_SECRET_<NAME>`；密钥仅由守护进程在本地读入退出即 volatile 清零的 `ZeroizingString` 缓冲，明文与字符长度全程不进入模型上下文、MCP 返回、任务 JSONL、`task replay`、离线 HTML 报告与 `diagnose` 诊断包（`ICTL_SECRET_*` 脱敏为 `<set (secret handle)>`，`task run` 与 Web 控制台启动的 Agent 子进程自动剥离本开关与所有 `ICTL_SECRET_*` 变量）。输入前硬校验实时获焦且启用的真实 `SecureTextField`（普通 `TextField` 即使标着「密码」也硬拒，绝不走盲贴或受 `IPHONE_CONTROL_SKIP_KEYBOARD_CHECK` 绕过），AI 任务内强制经无 `allow_clean` 的 `PendingSecretFill` 发起零明文人工确认并在重锁后复核前台/焦点/控制模式防 TOCTOU，iOS 27+ 原生粘贴（`Tunnel::paste_secret` / `scrub_pasteboard`）在成功与失败路径均立即强制清理设备剪贴板与内存、绝不读回明文（`field_verified: Some(false)`）且对底层错误消息做明文擦除，并支持零触控 `DryRun` 蓝色虚线预演标注。
-- 默认开启隐私守卫（`IPHONE_CONTROL_PRIVACY_GUARD`，支持 `IPHONE_CONTROL_PROTECTED_APPS` 精确/`.*` 前缀增补与精确匹配的 `IPHONE_CONTROL_UNPROTECT_APPS` 豁免且拒绝 `*`）：保护 Apple 钱包/密码、主流密码管理器、2FA 验证器及银行/支付 App（不含微信），普通独立 MCP 预检硬拒绝（保留控制台人类观看/操作、`Takeover` 与 `PressButton`/`TerminateApp`/`Touch(Up)`/`Status`/`ForegroundApp` 逃生通道），AI 任务挂起人工确认且仅本次任务内存有效、绝不落盘（与 `--app` 合并单次弹窗）；同步新增截图 RGB8 通知横幅/多任务卡片中性灰遮罩（严格早于 `mark_last_tap`）、全量受约束 UI/日志/崩溃输出及查找入口的上下文验证码脱敏（`[OTP_REDACTED]`，先脱敏再过滤/匹配堵死枚举侧信道且不影响锁屏解锁）、`SecureTextField`/验证码框零明文输入门禁与错误原文压制，以及共享截图缓存 `CachedShot` 防跨主体泄露隔离。
-- 所有调用通道打开链接时默认在预检阶段硬拒绝危险与混淆 URL 协议（`javascript`、`data`、`file`、`blob`、`vbscript`、`shortcuts`、`workflow`、`itms-services` 及冒号前含控制字符、空白或非 RFC 3986 格式的协议），不解锁手机也不弹窗（App Store 的 `itms-apps` / `itms-appss` 正常放行）；AI 任务内无论是否限定 `--app`，打开 `tel`、`telprompt`、`sms`、`facetime`、`facetime-audio`、`mailto`、`prefs`、`app-prefs` 一律要求单次人工确认且不扩充白名单。
-- AI 任务人工确认默认启用 120 秒 fail-closed 超时自动拒绝（`IPHONE_CONTROL_CONFIRM_TIMEOUT_SECS`，正整数夹紧 `15..=3600`，设 `0` 恢复无限等待）：用户接管期间暂停倒计时，超时仅自动拒绝该步并恢复任务继续运行，不终止整个任务。
+新增默认开启的隐私与来电/通知横幅守卫、渐进式安全控制模式与控制台实时屏幕标注、不透明密钥句柄输入、`iphone_batch` 结构化流控、双指缩放/旋转、原生无障碍按压、受控 AFC 文件收发、免 `ffmpeg` 原生 HEVC 录屏，以及任务回放与离线 HTML 审计报告。
+
+### 升级注意事项
+
+- 默认开启隐私守卫（`IPHONE_CONTROL_PRIVACY_GUARD`）：Apple 钱包、密码、主流密码管理器、2FA 验证器、钱包及银行/支付 App（不含微信）在普通独立 MCP 下会被拦截，在 AI 任务中需单次人工确认；截图会自动灰块遮罩验证码与受保护应用的通知横幅及多任务卡片，输出与查找路径会将验证码脱敏为 `[OTP_REDACTED]`，并对密码/验证码输入框加门禁。可通过 `IPHONE_CONTROL_PROTECTED_APPS` 与 `IPHONE_CONTROL_UNPROTECT_APPS` 自定义，或在专用测试机上设 `IPHONE_CONTROL_PRIVACY_GUARD=off` 关闭（#505）。
+- `iphone_open_url` 现在会直接拦截危险或畸形 URL 协议（`javascript:`、`data:`、`file:`、`blob:`、`vbscript:`、`shortcuts:`、`workflow:`、`itms-services:` 等），不解锁手机（`itms-apps:` / `itms-appss:` 照常放行）；AI 任务内打开 `tel:`、`telprompt:`、`sms:`、`facetime:`、`facetime-audio:`、`mailto:`、`prefs:`、`app-prefs:` 一律要求单次人工确认且不扩充 `--app` 范围（#504）。
+- AI 任务人工确认默认在 120 秒无人回复后自动拒绝该步（不再无限等待），用户接管期间暂停倒计时；可通过 `IPHONE_CONTROL_CONFIRM_TIMEOUT_SECS` 调整，设 `0` 恢复无限等待（#504）。
+- 默认开启来电保护（`IPHONE_CONTROL_CALL_GUARD`）与顶部通知横幅保护（`IPHONE_CONTROL_BANNER_GUARD=block`）：来电或通话期间会阻断设备操作、自动暂停活跃 AI 任务并推送不含来电人信息的提醒；操作落入屏幕顶部 30% 且有推送横幅遮挡时会默认阻断防误触（可设 `dismiss` 自动上滑收起或 `off` 关闭）（#509）。
+
+### 新功能
+
+- 渐进式安全控制模式（`drive`、`dry_run`、`guide`、`read_only`）：支持 `--mode` / `IPHONE_CONTROL_MODE`、`iphone-control task mode` 与控制台任务条动态切换，可在不触碰手机的情况下预演操作、用标注引导人工操作或限制为只读观察；非 `drive` 任务运行期间允许人在控制台直接点按（#516）。
+- `iphone_annotate` 可在控制台实时画面上叠加不阻断点击的方框、点位与箭头标注（同步记入任务日志、回放与离线 HTML 审计报告），不触碰手机（#516）。
+- `iphone_fill_secret`（需显式设 `IPHONE_CONTROL_ALLOW_SECRET_HANDLES=1` 开启，核心 MCP 工具增至 22 个）：用守护进程本地环境变量句柄 `env://ICTL_SECRET_<NAME>` 填入已获焦的真实 iOS 密码框（`SecureTextField`），密钥明文不进入模型上下文、MCP 报文、任务日志或诊断包（#518）。
+- `iphone_batch` 新增声明式 `assert`、`when`（`then_steps` / `else_steps`）、`read_field` 与 `{{var}}` 变量插值，单次展开最多 20 步，并禁止 `read_field` 读取密码框内容（#513）。
+- `iphone_pinch` 支持双指缩放与旋转手势，同时覆盖 iOS 27+ 原生控制与 iOS 17–26 WDA，并可在 `iphone_batch` 中使用（#514）。
+- `iphone_tap_element` 新增 `method` 参数（`auto`、`hid`、`ax`），在 iOS 27+ 上可直接触发原生无障碍按压动作（#514）。
+- `iphone_pull` / `iphone_push`（开启 `IPHONE_CONTROL_DEV_TOOLS=1` 后可用，可选开发者工具增至 8 个）及 CLI `iphone-control pull` / `push` 支持经 AFC 在 `<data_dir>/files/` 沙箱与设备白名单目录间校验 SHA-256 收发文件（#514）。
+- `iphone_wait_auth` 在不长持设备锁的前提下暂停自动化并提醒人工直接在手机上完成 Face ID、Touch ID、密码、验证码或登录认证，完成后（或命中 `expect_text` 后）自动继续（#509）。
+- 屏幕观察与动作工具新增单调 `screen_gen` 代次，动作支持传 `expect_screen_gen` 在执行前拒绝因画面已变而过时的操作；动作工具与 `iphone_batch` 同步支持内置后置断言 `expect_text` / `expect_disappeared` 与 `expect_timeout`（#508）。
+- `iphone-control record [-o FILE] [-d SECS]` 与 `iphone-control task run --record [--record-out FILE]` 支持免 `ffmpeg` 直接将 iOS 27+ 画面录制成标准分片 HEVC MP4（#511）。
+- `iphone-control task replay <id> [--json]` 可回放已完成任务（支持在线、本地离线 JSONL 与 `--url` 远端），展示 6 阶段耗时拆分与 P50/P90/Max 统计（#507）。
+- `iphone-control task export <id> [-o FILE] [--raw]` 与控制台「导出报告」按钮可生成零脚本的单文件离线 HTML 审计报告（默认脱敏，控制台强制脱敏），控制台任务步骤同步显示耗时与分阶段明细（#507）。
+- `iphone-control doctor --json` 支持输出结构化 JSON 诊断报告（默认已脱敏，加 `--raw` 输出原文）（#506）。
+- `iphone-control diagnose [-o FILE]` 可一键收集始终脱敏的 `.tar.gz` 排障诊断包（含 `doctor` 报告、状态快照、脱敏配置与状态、任务摘要与日志尾行，绝不含截图、密码或凭据），守护进程不可达时自动离线采集（#506）。
 
 ### 改进
 
-- 新增纯计算稀疏无障碍树自动检测（`3B-1`，零新增第三方依赖，`Data`/`Response` 体积 0 字节增长）：`ictl-ui` 基于完整未过滤元素树执行精确二维矩形面积并集扫描线与细粒度交互控件计数（`Tree::coverage` / `Tree::is_sparse`，自动剔除占屏 > 40% 的单块巨幅地图/画布节点以免漏判，同时硬排除 `incomplete` 未读全树、转圈加载中（`loading` / `ActivityIndicator`）页面、锁屏/密码键盘、极简原生登录页/主屏图标页以及可见弹窗/表单/软键盘）；`iphone_list_elements` 与动作/批量的 `then: "elements"` 在稀疏界面返回 `structuredContent.sparse_tree: true`（非稀疏时省略）并附带双语提示，引导改用 `iphone_screenshot(grid=true)` 按坐标操作。
-- 新增渐进式安全控制模式（`drive` / `dry_run` / `guide` / `read_only`）与控制台实时屏幕标注（`2E`，零新增第三方依赖，`size_of::<Response>() < 128` 零增长）：
-  - **单调不可提权控制模式格（`Drive < DryRun < Guide < ReadOnly`）与失败关闭线缆/HTTP 封装**：支持 `iphone-control mcp --mode`、`iphone-control task run --mode` 与 `IPHONE_CONTROL_MODE`，以及仅限人工调用的动态切模式（`iphone-control task mode <mode> [id]` 与 Web 控制台任务条切换；由非 `drive` 切回 `drive` 自动置 `recheck = true` 要求先重读屏幕；非 `drive` 运行期间允许人类在控制台/CLI 直接点按，但继续锁定 `SelectDevice` 切设备）。非 `drive` 请求与 `TaskOpen` 最高优先级经 `op: "mode_guarded"` 编码（旧守护进程解析期硬拒）；`mcp --url --mode` 透传 `X-Ictl-Mode`，遇到未声明 `x-iphone-control-mode-guard: 1` 的旧控制台预检硬拒，绝不静默降级为 `drive`。
-  - **零副作用 `DryRun` 预演（`DryRunPermit`）**：通过专用 `Daemon::handle_dry_run` 结构化隔离，绝不进入任何写设备执行路径、不递增 `screen_gen`、不清空 `g.cache.elements`，仍严格执行危险 URL 拦截、`1A` 隐私隔离（且不写 `protected_approved`）、来电保护与仅阻断版顶部横幅守卫（即使配置 `BannerGuardMode::Dismiss` 也绝不滑动）；同时向控制台推送蓝色虚线预览叠加层并返回 `[DRY-RUN]` 与 `Outcome { dry_run: true }`（`delivery: "not_sent"`），MCP 自动跳过 `Settle`/`AlertCheck`、`expect_*` 标为 `expectation.skipped: "dry_run"`、`iphone_batch` 记为 `status: "dry_run"` 并继续预演后续步骤。
-  - **实时屏幕标注（`iphone_annotate`，核心 MCP 工具由 20 个增至 21 个，`BATCH_TOOLS` 15 → 16）**：守护进程 `AnnotationHub`（标签经 `redact_diagnostics` 脱敏、上限 8 条、TTL 夹紧 `500..=30000 ms`、切设备/断连自动清空）经 `Request::AnnotationEvents` → 控制台 `StateHub`（0 观看者或离线立即中止零开销）→ `event: annotate` SSE → 穿透点击（`pointer-events: none`）、纯 `textContent` 防 XSS 的 SVG 叠加层（`guide` 琥珀色虚线、`dry_run` 蓝色虚线），并完整接入任务 JSONL 落盘、`task replay` 与零脚本 HTML 审计报告。
-- 新增三项原生/双栈硬能力（`2D`，零新增第三方依赖，`size_of::<Response>() < 128` 零增长）：
-  - **双指缩放/旋转手势（`iphone_pinch`，核心 MCP 工具由 19 个增至 20 个）**：`ictl-types` 共用自适应安全半径几何（`PinchPlan`，中心过贴边或空捏合预检拒绝返回 `Delivery::NotSent`）；iOS 27+ 原生路线走 CoreDevice 多点触控 HID（`build_multitouch_report`）并扩展双触点 `InputRecovery` 与 `close()`/`finish_contacts` 双指释放恢复（覆盖四向旋转）；iOS 17–26 WDA 路线走节拍对齐 W3C `/actions`（`finger1`/`finger2`）；全量接入 `scope_check` / `privacy_check` / `sensitive_check` / `call_guard` / 全轨迹顶部 30% `banner_guard`，并接入 `iphone_batch`（与 `one_gesture: true` 互斥）。
-  - **无障碍原生动作 `ax_press`（`iphone_tap_element(method: "auto" | "hid" | "ax")`）**：非默认 `method` 一律经失败关闭线缆信封 `tap_method` 编码（旧守护进程解析期硬拒，即使与 `within`/`expect_screen_gen` 同传亦不退化）；`ictl-ax` → `ictl-ui::{Node, Element}` 1:1 透传 `ax_object` 句柄；新增 `AXPTranslatorRequest`（`requestType = 7`、`actionType = 5`），设备返回非 0 `AxActionFailed` 映射为 `Delivery::NotSent` 且不拆健康 `remoteAXService` 会话；WDA 路线显式传 `method="ax"` 在预检期明确拒绝；`Daemon::native_ax_press` 按值消费 `SensitivePermit`（D31 编译期见证）确保高危按钮人工确认零旁路。
-  - **受控 AFC 文件收发（`IPHONE_CONTROL_DEV_TOOLS=1` 新增 `iphone_pull` / `iphone_push`，开发者工具由 6 个增至 8 个；CLI 新增 `iphone-control pull` / `iphone-control push` 与补全）**：守护进程宿主读写无条件锁定在 `<data_dir>/files/` 沙箱内（`0700`/`0600`、`O_NOFOLLOW`、同目录 `.tmp-afc-*` 原子落盘、拒绝目录穿越与符号链接逃逸，零越界分支）；远端路径规范化且 `push` 仅允许写入白名单目录（`/Downloads/`、`/PublicStaging/`、`/DCIM/`、`/Books/`、`/Documents/`、`/Recordings/`）；USB + Wi-Fi 双栈（`com.apple.afc.shim.remote` / Lockdown `com.apple.afc`）256 KiB 分块流式传输、256 MiB 上限与边传边算 SHA-256（`Data::AfcTransfer`）；走 `Lane::Apart` 独立 `afc_lock` 不阻塞实时看屏；AI 任务内全部 `AfcPush` 与 `/DCIM`/`/PhotoData` `AfcPull` 一律要求人工确认（其余路径在限定范围任务内确认）；CLI 经 `<data_dir>/files/.cli-staging/` 暂存中转并由 RAII 守卫确保清理。
-- 升级 `iphone_batch` 支持增强型结构化流控与运行时变量插值（`3A-1`），并新增零轮询守护进程纯观察原语 `Request::QueryElement`（复用 `Data::Element` 并新增可选 `absence_unverified` 标志保持零增长 `Response`、绝不递增 `screen_gen`、温热 `g.cache.elements` 供紧接 `reuse_elements: true` 点击免二次走树、执行 `1A` 前台隐私门禁与 OTP 脱敏防枚举、无条件清空 `SecureTextField` 文本值，且有意排除出 `ictl_tasks::observes()` 以防止批量局部探测绕过人工接管交回后的 `must_look_first`）：
-  - 新增三种批量专用原语（`assert`、`when`、`read_field`）与严格预检硬配额（`BATCH_MAX_STEPS = 20` 按展开后总节点计费、`BATCH_MAX_DEPTH = 3`、`BATCH_MAX_VARS = 16`、`BATCH_MAX_VAR_CHARS = 1024`、变量名 `^[A-Za-z_][A-Za-z0-9_]{0,31}$`、无循环，且与 `one_gesture: true` 严格互斥）。
-  - `assert` 支持 `present`/`absent` 与 `timeout`（`0` 即时走 `QueryElement`，`0..=10` 秒走 `WaitFor`/`WaitForDisappearance`），在残缺树/空树/模糊平面作用域返回 `absence_unverified` 时对 `absent` 失败关闭，全程透传 `expect_app` 并将 `expect_screen_gen` 跨全部步骤持续传播，失败中止记 `assertion_failed`；`when` 即时查树分流至 `then_steps` / 可选 `else_steps`（`absent` 遇 `absence_unverified` 时失败关闭中止）并将未走分支精确计入 `skipped_steps`；`read_field` 支持提取 11 种文本与几何字段写入 `structuredContent.batch.vars`，命中 `SecureTextField` 读取 `value`/`value_or_label` 硬拒中止（`secret_field_redacted`），值超 1024 字符硬拒中止（`var_too_long`）；纯只读批处理带 `then` 时跳过冗余 `Request::Settle`。
-  - 新增单趟 `{{var}}` 变量插值：预检校验占位符语法、词法前置 `read_field` 声明与数值参数精确单占位符约束，运行期对未走分支变量报 `unbound_var`、非法数值/参数报 `invalid_var_value`，替换后完整重跑 `check_args` + `to_request` + `check_required_text` 并穿过守护进程执行点门禁（含 `1B` URL 协议硬拒），同步在 AI 任务日志中递归脱敏嵌套 `when` 分支内的 `secret: true` 输入。
-- 新增零 `ffmpeg` 纯 Rust 原生 HEVC 录屏（`iphone-control record [-o 文件] [-d 秒]` 与 `iphone-control task run --record [--record-out 文件]`）及可选 `audio_only` CoreDevice HID 保活模式（`IPHONE_CONTROL_MEDIA_MODE=full|audio_only`）：
-  - `ictl-video::fmp4` 直接将 iOS 27+ Annex-B HEVC 帧封装为标准 ISO/IEC 14496-12 + 14496-15（`hvc1` + `hvcC`）分片 MP4（`ftyp` + `moov` + 每秒渐进 `moof`/`mdat` 分片），完整解析 H.265 SPS 子层 PTL 与 conformance window 裁剪，写入顺时针 `tkhd` 旋转矩阵，支持单帧收尾与中途 SPS/分辨率变化时无损刷盘。
-  - `iphone-control record` 仅在收到首个合法关键帧后以 `0600`（Unix `O_NOFOLLOW`）延迟建文件，单帧 16 MiB 上限且采用取消安全增量帧读器，冷启动首帧后最多缓冲 100 ms 等待 `ScreenMsg::Info` 旋转角（零丢帧），并持有共享维护锁防更新打断；`task run --record` / `--record-out` 支持本机任务后台录屏至 `<data_dir>/tasks/<id>.mp4`（或自定义路径）、前置拒绝 `--url` 远端并在 `std::process::exit` 前显式刷盘收尾（失败仅告警不改退出码）。
-  - `IPHONE_CONTROL_MEDIA_MODE=audio_only`（默认 `full`）在无人看画面/录屏时仅开音频保活流免去手机端 60fps HEVC 编码，接入控制台或 `record` 时自动升级 `full`，全部退出并经 250 ms 防抖（防 ABA 重连与按住手指打断）后关流，折叠屏非主屏自动回退 `full`，崩溃残留灵动岛清理 `clear_left_viewed` 保持显式 `full`。
-- 新增真实设备环境守卫与人机协作认证交接（`IPHONE_CONTROL_CALL_GUARD`、`IPHONE_CONTROL_BANNER_GUARD` 与 `iphone_wait_auth`）：
-  - 来电 / 通话自动保护（`IPHONE_CONTROL_CALL_GUARD`，默认开启）：前台为 `com.apple.InCallService` 或顶部浮层出现成对来电应答控件时，在预检与作用域确认之前即阻断设备操作（`delivery: "not_sent"`），幂等暂停活跃 AI 任务（同步写入 `state: "paused"`、`control(by: "call_guard")` 并置 `recheck`），推送去 PII 的 `call-paused` 通知（60 秒冷却），同时豁免控制台人工操作、`Takeover` 与 `Touch(Up)`。
-  - 顶部推送横幅防误触（`IPHONE_CONTROL_BANNER_GUARD`，默认 `block`，可选 `dismiss` / `off`）：仅在落点位于旋后屏幕顶部 30% 热区时触发（`Swipe` 仅校起点，屏幕中下部零额外开销；显式排除系统 `Alert`/`Sheet` 弹窗与导航/状态栏），支持无泄露阻断或自动快速上滑收起并复检浮层/前台与更新 `screen_gen` 后继续。
-  - 新增 `iphone_wait_auth` 工具（核心 MCP 工具增至 19 个）：不长持设备锁的人工认证等待通道，无人看画面时先释放空闲原生 HID 会话以便弹出软键盘与 Face ID，发送脱敏截断的 `auth-required` 通知，等待期间容忍 `Takeover`/`Paused`、对 `stop`/`say`/断连零延迟唤醒，严格隔离未批准受保护 App，并在完成后更新 `screen_gen` 与 `Task::observed()`。
-- 新增单调递增的观测代次 `screen_gen`（透传于观测与动作类工具的 `structuredContent`）与乐观并发守卫 `expect_screen_gen`（经 `screen_guarded` 线缆信封封装，旧守护进程安全拒绝）：若执行前或人工审批等待期间屏幕已发生变化，预检阶段即拒绝发送并返回 `delivery: "not_sent"`、`stage: "preflight"`、`stale_screen: true` 与当前 `screen_gen`。
-- 动作类工具与 `iphone_batch` 新增内置后置断言 `expect_text` / `expect_disappeared` 及共享 `expect_timeout`（默认 `3.0` 秒），安全复用新鲜元素树缓存，断言失败时在 `structuredContent.expectation` 写明原因并标记 `stage: "readback"`，同时严格保留真实 `delivery` 状态避免误重试。
-- `iphone_batch` 全面对齐统一 `Delivery` 契约（所有返回含预检报错与 `one_gesture` 均输出 `structuredContent.delivery` 与 `structuredContent.batch` 逐步汇总），任意步骤出现 `Delivery::Unknown` 时强制硬停不再执行后续步骤。
-- AI 任务日志（`tasks/<id>.jsonl`）现为每步结束事件记录 6 阶段耗时拆分 `timings_ms`（`admit`、可选 `human_wait`、`lock_wait`、`observe`、`dispatch`、`settle`、`total`，精细拆分 `TapElement` 观察与点击执行并去除嵌套确认双计），并在 `done` 事件附带 `ended` 时间戳。
-- 新增 `iphone-control task replay <id> [--json]` 回放已完成任务的执行轨迹与 6 阶段 P50/P90/Max 分位统计（剥离人工等待的纯自动化耗时与最慢 Top-3 步骤，支持本机在线、离线 JSONL 及 `--url` 远端）。
-- 新增 `iphone-control task export <id> [-o FILE] [--raw]` 与控制台 `GET /api/agent/tasks/<id>/export`（同步在控制台已结束真实任务卡片提供只读可用的「导出报告」按钮，并在步骤旁展示耗时与 6 阶段悬浮明细），生成零 `<script>`、零外链、严格 CSP 的单文件离线 HTML 审计报告（默认/控制台强制执行二次脱敏）。
-- `iphone-control doctor --json` 现可输出结构化 JSON 诊断报告（含 `summary.ok`、各分组检查项、修复建议与设备元信息；默认已脱敏，加 `--raw` 输出原文），与文本输出共用单一 `DoctorReport` 数据源（`Data::Doctor`）。
-- 新增 `iphone-control diagnose [-o FILE]` 一键收集严格白名单、始终强制脱敏的 `.tar.gz` 排障诊断包（含 `doctor` 报告、状态快照、脱敏配置与状态、剥离正文的极简任务统计及按 UTF-8 字符边界截尾的守护进程日志，绝不含截图、密码、凭据或任务正文），守护进程不可达时自动离线降级采集。
-- `iphone_app_logs` 新增单调 `after_seq` 增量游标正序分页（传 `after_seq` 且省略 `since` 时自动不按 60 秒截断），同步返回结构化 `cursor` / `more` / `dropped` / `cursor_reset` / `started_now` 字段，并在开启隐私守卫时彻底阻断受保护进程日志的游标与淘汰计数侧信道。
+- `iphone_list_elements` 与 `then: "elements"` 现在会自动检测稀疏无障碍树（如游戏、地图或自绘画布），返回 `sparse_tree: true` 并引导改用 `iphone_screenshot(grid=true)`（#517）。
+- iOS 27+ 支持设 `IPHONE_CONTROL_MEDIA_MODE=audio_only`，无人观看或录屏时跳过 60 fps HEVC 视频编码以降低发热与带宽，有控制台或 `record` 接入时自动升级为完整视频（#511）。
+- `iphone_batch` 现为所有返回统一输出结构化 `delivery` 与逐步汇总，任一步返回 `unknown` 时立即停止后续步骤（#508）。
+- `iphone_app_logs` 新增 `after_seq` 增量游标分页，便于不漏行、不重行地连续拉取新日志（#506）。
 - Mac 上手机从 Wi-Fi 断开、解锁后仍连不上时，`doctor` 和常见问题会说明怎么不插线恢复（#500）。
 - 因为没找到键盘而拒绝输入时，报错会提到跳过这项检查的设置，供键盘其实开着时使用（iOS 27 及以上）（#503）。
 
 ### 修复
 
 - 由另一个进程显示的弹窗（如 App Store 的「撰写评论」）里可以输入了：之前键盘明明开着，却报「屏幕上没有键盘」并拒绝输入（iOS 27 及以上）（#502、#503）。
-- 守护进程收到停止信号（SIGTERM、`iphone-control service stop`）时，若请求仍在观察屏幕（操作后等待画面稳定、`iphone_wait_for`、等待启动的应用到前台），现在会立即结束等待，手机的屏幕媒体流随即停止，而不是延后 0.5 到 1 秒（`iphone_launch_app` 后最长 2.8 秒）。该媒体流存在期间 iOS 会把相机画面涂黑。操作本身不会被中断（#510）。
+- 守护进程收到停止信号（SIGTERM、`iphone-control service stop`）时，若请求仍在观察屏幕（操作后等待画面稳定、`iphone_wait_for`、等待启动的应用到前台），现在会立即结束等待，手机的屏幕媒体流随即停止，而不是延后 0.5 到 1 秒（`iphone_launch_app` 后最长 2.8 秒）。该媒体流存在期间 iOS 会把相机画面涂黑。操作本身不会被中断（#510、#512）。
 
 ## [0.6.1] - 2026-12-29
 
@@ -837,7 +832,8 @@ Linux 上也能经 Wi-Fi 控制；iOS 17–26 的 iPhone 和 iPad 也能经 Wi-F
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/Derrors/iphone-control/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/Derrors/iphone-control/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/Derrors/iphone-control/compare/v0.5.5...v0.6.0
 [0.5.5]: https://github.com/Derrors/iphone-control/compare/v0.5.4...v0.5.5

@@ -108,6 +108,7 @@ pub(crate) fn elements_output_schema() -> Map<String, Value> {
             "truncated": {"type": "boolean", "description": "matched_count is more than limit: some weren't listed"},
             "incomplete": {"type": "boolean", "description": "the accessibility walk stopped before reading the whole screen"},
             "incomplete_reason": {"type": "string", "description": "why the accessibility walk was incomplete (element_limit, timeout, depth_limit, unreadable, overlays_incomplete)"},
+            "sparse_tree": {"type": "boolean", "description": "true when the complete, unfiltered accessibility tree has almost no granular UI controls (games, maps, WebGL/Canvas); use iphone_screenshot (optionally with grid=true) and coordinate taps instead of polling list_elements"},
             "screen_gen": {"type": "integer", "minimum": 1, "description": "daemon screen observation generation at this read; pass as expect_screen_gen on the next action to guard against stale screens"}
         },
         "required": ["elements"]

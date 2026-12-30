@@ -3976,3 +3976,160 @@ async fn afc_pull_and_push_abort_and_clean_up_on_daemon_shutdown() {
         assert_eq!(backend_calls.load(Ordering::SeqCst), 1, "post-shutdown push must not invoke AFC backend");
     }
 }
+
+/// Regression for 3B-1: `Daemon::list_elements` computes `sparse_tree` on the complete, unfiltered tree BEFORE
+/// `filter` / `limit`, appends bilingual `iphone_screenshot(grid=true)` guidance only when sparse, and excludes
+/// incomplete trees, modal sheets/alerts, and minimal native login screens.
+#[tokio::test]
+async fn list_elements_detects_sparse_tree_before_filter_and_excludes_modals_and_incomplete() {
+    use crate::protocol::Data;
+    let p = phone("sparse-tree-e2e").await;
+
+    // 1. Sparse game/map screen (giant Map canvas >40% + 2 small buttons): `sparse_tree == Some(true)` and
+    //    bilingual text guidance mentions `iphone_screenshot` and `grid=true`.
+    let sparse_map_xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="430" height="932">
+        <XCUIElementTypeMap type="XCUIElementTypeMap" label="Map" x="0" y="50" width="430" height="820"/>
+        <XCUIElementTypeButton type="XCUIElementTypeButton" label="Back" x="16" y="60" width="44" height="44"/>
+        <XCUIElementTypeButton type="XCUIElementTypeButton" label="Layers" x="370" y="60" width="44" height="44"/>
+    </XCUIElementTypeApplication>"#;
+    p.screen.lock().unwrap().page = Some(sparse_map_xml.into());
+
+    let r_zh = ictl_l10n::scope(
+        ictl_l10n::Lang::Zh,
+        p.ask(
+            Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false },
+            CallCtx::default(),
+        ),
+    )
+    .await;
+    let Response::Text {
+        text: zh_text,
+        data: Some(Data::Elements { sparse_tree: Some(true), matched_count: Some(3), .. }),
+        ..
+    } = r_zh
+    else {
+        panic!("expected sparse_tree=Some(true) in Zh, got {r_zh:?}");
+    };
+    assert!(zh_text.contains("iphone_screenshot") && zh_text.contains("grid=true"), "{zh_text}");
+
+    let r_en = ictl_l10n::scope(
+        ictl_l10n::Lang::En,
+        p.ask(
+            Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false },
+            CallCtx::default(),
+        ),
+    )
+    .await;
+    let Response::Text { text: en_text, data: Some(Data::Elements { sparse_tree: Some(true), .. }), .. } = r_en else {
+        panic!("expected sparse_tree=Some(true) in En, got {r_en:?}");
+    };
+    assert!(en_text.contains("iphone_screenshot") && en_text.contains("grid=true"), "{en_text}");
+
+    // 2. Empty canvas (0 elements): `sparse_tree == Some(true)` with guidance.
+    p.screen.lock().unwrap().page = Some(
+        r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="430" height="932"/>"#
+            .into(),
+    );
+    let r_empty = p
+        .ask(
+            Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false },
+            CallCtx::default(),
+        )
+        .await;
+    let Response::Text {
+        text: empty_text,
+        data: Some(Data::Elements { elements: empty_els, sparse_tree: Some(true), .. }),
+        ..
+    } = r_empty
+    else {
+        panic!("expected empty canvas to be sparse, got {r_empty:?}");
+    };
+    assert!(empty_els.is_empty());
+    assert!(empty_text.contains("iphone_screenshot"), "{empty_text}");
+
+    // 3. Rich 10-element Settings page with `filter="DoesNotExist"` (0 matches!) AND with `limit=1`:
+    //    `sparse_tree` MUST remain `None` and text MUST NOT emit the sparse hint (computed BEFORE filter & limit!).
+    let buttons: String = (0..10)
+        .map(|i| {
+            format!(
+                r#"<XCUIElementTypeCell type="XCUIElementTypeCell" label="Setting {i}" x="16" y="{}" width="398" height="44"/>"#,
+                80 + i * 52
+            )
+        })
+        .collect();
+    p.screen.lock().unwrap().page = Some(format!(
+        r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="430" height="932">{buttons}</XCUIElementTypeApplication>"#
+    ));
+    for (filter, limit) in [("DoesNotExist", 50usize), ("", 1usize)] {
+        let r_rich = p
+            .ask(
+                Request::ListElements { filter: filter.into(), limit, max_age_ms: 0, keep_locked: false },
+                CallCtx::default(),
+            )
+            .await;
+        let Response::Text { text, data: Some(Data::Elements { sparse_tree: None, .. }), .. } = r_rich else {
+            panic!("rich page with filter={filter:?} limit={limit} must NOT be sparse: {r_rich:?}");
+        };
+        assert!(!text.contains("iphone_screenshot"), "rich page must not emit sparse hint: {text}");
+    }
+
+    // 4. Native 2-button action sheet (unlabeled Sheet container) & minimal 4-element login screen -> NOT sparse!
+    for (label, xml) in [
+        (
+            "action_sheet",
+            r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="430" height="932">
+                <XCUIElementTypeSheet type="XCUIElementTypeSheet" x="16" y="720" width="398" height="180">
+                    <XCUIElementTypeButton type="XCUIElementTypeButton" label="Delete" x="24" y="740" width="382" height="50"/>
+                    <XCUIElementTypeButton type="XCUIElementTypeButton" label="Cancel" x="24" y="810" width="382" height="50"/>
+                </XCUIElementTypeSheet>
+            </XCUIElementTypeApplication>"#,
+        ),
+        (
+            "minimal_login",
+            r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="430" height="932">
+                <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Sign In" x="160" y="100" width="110" height="30"/>
+                <XCUIElementTypeTextField type="XCUIElementTypeTextField" label="Account" x="40" y="180" width="200" height="40"/>
+                <XCUIElementTypeSecureTextField type="XCUIElementTypeSecureTextField" label="Password" x="40" y="240" width="200" height="40"/>
+                <XCUIElementTypeButton type="XCUIElementTypeButton" label="Continue" x="40" y="300" width="120" height="44"/>
+            </XCUIElementTypeApplication>"#,
+        ),
+    ] {
+        p.screen.lock().unwrap().page = Some(xml.into());
+        let r = p
+            .ask(
+                Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false },
+                CallCtx::default(),
+            )
+            .await;
+        let Response::Text { text, data: Some(Data::Elements { sparse_tree: None, .. }), .. } = r else {
+            panic!("{label} must NOT be classified as sparse: {r:?}");
+        };
+        assert!(!text.contains("iphone_screenshot"), "{label} must not emit sparse hint: {text}");
+    }
+
+    // 5. Incomplete tree (`tree.incomplete == true`, 0 elements) served from fresh cache: `incomplete: Some(true)`
+    //    and `sparse_tree: None` (never misreport an incomplete walk as a sparse canvas).
+    {
+        let mut g = p.d.inner.lock().await;
+        let mut incomplete_tree = ictl_ui::Tree::default();
+        incomplete_tree.screen = Some(ictl_device::ScreenSize { width: 430.0, height: 932.0 });
+        incomplete_tree.incomplete = true;
+        incomplete_tree.incomplete_reason = Some(ictl_ui::IncompleteReason::Timeout);
+        g.cache.elements = Some((Instant::now(), incomplete_tree));
+    }
+    let r_inc = p
+        .ask(
+            Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 5000, keep_locked: false },
+            CallCtx::default(),
+        )
+        .await;
+    let Response::Text {
+        text: inc_text,
+        data: Some(Data::Elements { incomplete: Some(true), sparse_tree: None, .. }),
+        ..
+    } = r_inc
+    else {
+        panic!("incomplete tree must report incomplete=Some(true) and sparse_tree=None: {r_inc:?}");
+    };
+    assert!(!inc_text.contains("grid=true"), "incomplete tree must not emit sparse_tree hint: {inc_text}");
+}

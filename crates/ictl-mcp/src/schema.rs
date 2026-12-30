@@ -356,9 +356,9 @@ pub(crate) fn standard_tools() -> Vec<Tool> {
             "iphone_list_elements",
             ictl_l10n::tr!("列出屏幕上带文字的界面元素,每行一个:类型、标签、名字、值、中心点坐标、尺寸(点)。\n\n\
 何时用:找按钮、输入框、列表项的文字和位置,比截图快、省上下文;找到后用 iphone_tap_element 按文字点。\
-游戏、地图等没有元素树的界面这里是空的,改用 iphone_screenshot。\n\n\
+游戏、地图等没有元素树的界面这里是空的(或标有 sparse_tree: true),改用 iphone_screenshot(可开 grid=true)按坐标操作。\n\n\
 注意:按坐标判断是否在屏幕内,被弹窗遮住的元素也可能列出来,不确定时截图核对。\
-只读:不改变界面,但配置了锁屏密码时会先解锁。", "List the UI elements on screen that carry text, one per line: type, label, name, value, center point and size (points).\n\nWhen to use: to find buttons, text fields and list items with their text and position; faster than a screenshot and uses less context. Then tap one by its text with iphone_tap_element. Games, maps and other screens without an element tree return nothing here; use iphone_screenshot.\n\nNote: visibility is judged by position, so elements hidden behind an alert can still be listed; check with a screenshot when in doubt. Read-only: doesn't change the screen, but unlocks the phone first if a passcode is configured.")
+只读:不改变界面,但配置了锁屏密码时会先解锁。", "List the UI elements on screen that carry text, one per line: type, label, name, value, center point and size (points).\n\nWhen to use: to find buttons, text fields and list items with their text and position; faster than a screenshot and uses less context. Then tap one by its text with iphone_tap_element. Games, maps and other screens without an element tree return almost nothing here (and flag sparse_tree: true); switch to iphone_screenshot (optionally with grid=true) and tap by coordinates.\n\nNote: visibility is judged by position, so elements hidden behind an alert can still be listed; check with a screenshot when in doubt. Read-only: doesn't change the screen, but unlocks the phone first if a passcode is configured.")
                 .into(),
             schema(
                 json!({

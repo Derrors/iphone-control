@@ -85,6 +85,9 @@ impl Daemon {
             Box::pin(self.check_foreground_after_unlock(g, privacy_active, approved_task)).await?;
         }
         let raw_tree = self.tree(g, max_age).await?;
+        // Evaluate sparsity on the complete, unfiltered tree BEFORE `filter`, `limit`, and output redaction so
+        // empty filter results on rich screens never trigger a false `sparse_tree: true`.
+        let sparse = raw_tree.is_sparse();
         let tree = if privacy_active { raw_tree.redacted_for_output() } else { raw_tree };
         let els = &tree.elements;
         let shown: Vec<&elements::Element> =
@@ -98,6 +101,7 @@ impl Daemon {
             truncated: Some(truncated),
             incomplete: tree.incomplete.then_some(true),
             incomplete_reason: tree.incomplete_reason.map(|r| r.as_str().to_owned()),
+            sparse_tree: sparse.then_some(true),
         };
         let more = if truncated {
             ictl_l10n::trf!(
@@ -109,8 +113,12 @@ impl Daemon {
             String::new()
         };
         let limited = self.snapshot_note(g, &tree);
+        let sparse_hint = if sparse { sparse_tree_note() } else { String::new() };
         Ok((
-            if lines.is_empty() { no_elements_text(filter, els.len()) } else { lines.join("\n") } + &more + &limited,
+            if lines.is_empty() { no_elements_text(filter, els.len()) } else { lines.join("\n") }
+                + &more
+                + &limited
+                + &sparse_hint,
             data,
         ))
     }
@@ -1509,6 +1517,15 @@ pub(super) fn incomplete_note(tree: &Tree) -> Option<String> {
         }
         .to_owned(),
     )
+}
+
+/// Bilingual hint appended to `list_elements` when the complete, unfiltered accessibility tree is sparse.
+pub(super) fn sparse_tree_note() -> String {
+    ictl_l10n::tr!(
+        "\n提示：当前界面无障碍元素极少（可能是游戏、地图或自绘画面），请改用 iphone_screenshot（可开启 grid=true）查看画面并按坐标操作，无需重复轮询 iphone_list_elements / iphone_wait_for",
+        "\nNote: this screen exposes very few accessibility elements (likely a game, map, or custom-drawn canvas); use iphone_screenshot (optionally with grid=true) to inspect the screen and tap by coordinates instead of polling iphone_list_elements / iphone_wait_for"
+    )
+    .to_owned()
 }
 
 /// 树里有弹窗就返回提醒

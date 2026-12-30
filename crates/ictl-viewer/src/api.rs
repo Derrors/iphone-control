@@ -522,19 +522,27 @@ pub(super) struct ElementList {
     incomplete: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     incomplete_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sparse_tree: Option<bool>,
 }
 
 pub(super) fn element_list(data: Option<protocol::Data>) -> ElementList {
     match data {
-        Some(protocol::Data::Elements { elements, matched_count, truncated, incomplete, incomplete_reason }) => {
-            ElementList {
-                elements: elements.into_iter().map(|e| json!(e)).collect(),
-                matched_count,
-                truncated,
-                incomplete,
-                incomplete_reason,
-            }
-        }
+        Some(protocol::Data::Elements {
+            elements,
+            matched_count,
+            truncated,
+            incomplete,
+            incomplete_reason,
+            sparse_tree,
+        }) => ElementList {
+            elements: elements.into_iter().map(|e| json!(e)).collect(),
+            matched_count,
+            truncated,
+            incomplete,
+            incomplete_reason,
+            sparse_tree: sparse_tree.filter(|&v| v),
+        },
         _ => ElementList::default(),
     }
 }

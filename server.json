@@ -3,7 +3,7 @@
   "name": "io.github.Derrors/iphone-control",
   "title": "iphone-control",
   "description": "Control real iPhones & iPads over USB/Wi-Fi (Linux, macOS, Windows). Single Rust binary, no Xcode.",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "websiteUrl": "https://derrors.github.io/iphone-control/en/",
   "icons": [
     {

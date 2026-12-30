@@ -1456,6 +1456,10 @@ impl McpServer {
             Ok(s) => s,
             Err(e) => return input_error(e, "iphone_batch", Delivery::NotSent, Some(FailureStage::Preflight)),
         };
+        let reuse = match Args(args).b_or("reuse_elements", false) {
+            Ok(b) => b,
+            Err(e) => return input_error(e, "iphone_batch", Delivery::NotSent, Some(FailureStage::Preflight)),
+        };
         let one_gesture = match Args(args).b_or("one_gesture", false) {
             Ok(b) => b,
             Err(e) => return input_error(e, "iphone_batch", Delivery::NotSent, Some(FailureStage::Preflight)),
@@ -1464,7 +1468,7 @@ impl McpServer {
             Ok(b) => b,
             Err(e) => return input_error(e, "iphone_batch", Delivery::NotSent, Some(FailureStage::Preflight)),
         };
-        let total = steps.len();
+        let total = batch::count_steps(&steps);
         // 每一步都要求还是开始时控制的那台：自动选设备时拔掉它会改控另一台，剩下的步骤不能落到那台上
         let target = match self.controlled_target().await {
             Ok(t) if t.endpoint.is_some() => t,
@@ -1484,7 +1488,7 @@ impl McpServer {
         let mut lines = Vec::new();
         let mut latest_screen_gen: Option<u64> = None;
         let mut pending_screen_gen = expect_screen_gen;
-        let all_wait = steps.iter().all(|s| matches!(s, Step::Wait(_)));
+        let all_wait = steps.iter().all(|s| matches!(s, Step::Wait(_) | Step::TemplatedWait { .. }));
         let starts_with_lock = matches!(steps.first(), Some(Step::Request { req, .. }) if batch::is_lock_button(req));
         let mut guard = match stop_on_app_change {
             false => None,
@@ -1519,6 +1523,7 @@ impl McpServer {
                         stopped_reason: Some("stale_screen"),
                         one_gesture,
                         steps: Vec::new(),
+                        vars: std::collections::BTreeMap::new(),
                     });
                     return self
                         .finish(
@@ -1594,6 +1599,7 @@ impl McpServer {
                     stopped_reason: Some("stale_screen"),
                     one_gesture,
                     steps: Vec::new(),
+                    vars: std::collections::BTreeMap::new(),
                 });
                 return self
                     .finish(
@@ -1626,6 +1632,7 @@ impl McpServer {
                         stopped_reason: Some("step_error"),
                         one_gesture,
                         steps: Vec::new(),
+                        vars: std::collections::BTreeMap::new(),
                     }),
                 };
                 return self
@@ -1646,10 +1653,55 @@ impl McpServer {
         let mut check = false;
         let mut step_reports: Vec<BatchStepReport> = Vec::with_capacity(total);
         let mut completed_steps: usize = 0;
-        for (i, step) in steps.into_iter().enumerate() {
-            let n = i + 1;
-            match step {
-                Step::Wait(d) => {
+        let mut branch_skipped: usize = 0;
+        let mut vars: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        let mut tree_clean = false;
+        let mut screen_may_move = false;
+
+        let mut stack: Vec<batch::IndexedStep> = batch::index_steps(steps).into_iter().rev().collect();
+        let remaining_count =
+            |s: &[batch::IndexedStep]| -> usize { s.iter().map(batch::IndexedStep::node_count).sum() };
+
+        #[allow(clippy::too_many_arguments)]
+        let build_stop_input = |step_reports: Vec<BatchStepReport>,
+                                vars: std::collections::BTreeMap<String, String>,
+                                completed_steps: usize,
+                                skipped_steps: usize,
+                                failed_step: usize,
+                                stopped_reason: &'static str,
+                                stage: Option<FailureStage>,
+                                stale_screen: bool,
+                                expected_screen_gen: Option<u64>,
+                                latest_screen_gen: Option<u64>|
+         -> InputResult {
+            debug_assert_eq!(completed_steps + 1 + skipped_steps, total);
+            InputResult {
+                delivery: aggregate_batch_delivery(&step_reports),
+                stage,
+                field: None,
+                paste_prompt_unconfirmed: false,
+                stale_screen,
+                expected_screen_gen,
+                screen_gen: latest_screen_gen,
+                expectation: None,
+                batch: Some(BatchSummary {
+                    total_steps: total,
+                    completed_steps,
+                    skipped_steps,
+                    failed_step: Some(failed_step),
+                    stopped_reason: Some(stopped_reason),
+                    one_gesture,
+                    steps: step_reports,
+                    vars,
+                }),
+            }
+        };
+
+        while let Some(indexed) = stack.pop() {
+            let n = indexed.id;
+            let rem = remaining_count(&stack);
+            match indexed.kind {
+                batch::IndexedStepKind::Wait(d) => {
                     if let Some(expected) = guard.as_ref().filter(|g| !g.fresh).and_then(|g| g.app.as_deref()) {
                         // looks only: a phone that locked itself meanwhile isn't unlocked for a wait
                         let stopped = match self.query_foreground_app(&target, true).await {
@@ -1668,7 +1720,7 @@ impl McpServer {
                                     ictl_l10n::trf!(
                                         "第 {n} 步前检测到前台 App 已变为 {current}(原为 {expected}),已中止,包括第 {n} 步在内共 {} 步没有执行",
                                         "Foreground app changed to {current} (was {expected}) before step {n}; stopped, {} remaining step(s) didn't run",
-                                        total - i
+                                        rem + 1
                                     ),
                                 ))
                             }
@@ -1677,7 +1729,7 @@ impl McpServer {
                                 ictl_l10n::trf!(
                                     "第 {n} 步前检查前台 App 失败({message}),已中止,包括第 {n} 步在内共 {} 步没有执行",
                                     "Failed to check foreground app before step {n} ({message}); stopped, {} remaining step(s) didn't run",
-                                    total - i
+                                    rem + 1
                                 ),
                             )),
                         };
@@ -1690,32 +1742,25 @@ impl McpServer {
                                 delivery: Delivery::NotSent,
                                 screen_gen: latest_screen_gen,
                             });
-                            let inp = InputResult {
-                                delivery: aggregate_batch_delivery(&step_reports),
-                                stage: Some(FailureStage::Preflight),
-                                field: None,
-                                paste_prompt_unconfirmed: false,
-                                stale_screen: false,
-                                expected_screen_gen: None,
-                                screen_gen: latest_screen_gen,
-                                expectation: None,
-                                batch: Some(BatchSummary {
-                                    total_steps: total,
-                                    completed_steps,
-                                    skipped_steps: total - n,
-                                    failed_step: Some(n),
-                                    stopped_reason: Some(reason),
-                                    one_gesture,
-                                    steps: step_reports,
-                                }),
-                            };
+                            let inp = build_stop_input(
+                                step_reports,
+                                vars,
+                                completed_steps,
+                                branch_skipped + rem,
+                                n,
+                                reason,
+                                Some(FailureStage::Preflight),
+                                false,
+                                None,
+                                latest_screen_gen,
+                            );
                             return self
                                 .finish(
                                     Err(lines.join("\n")),
                                     then,
                                     ExpectOpts::default(),
                                     true,
-                                    true,
+                                    screen_may_move,
                                     Some(inp),
                                     latest_screen_gen,
                                     Some(&target),
@@ -1725,6 +1770,10 @@ impl McpServer {
                     }
                     tokio::time::sleep(d).await;
                     completed_steps += 1;
+                    tree_clean = false;
+                    if !d.is_zero() {
+                        screen_may_move = true;
+                    }
                     step_reports.push(BatchStepReport {
                         step: n,
                         tool: "wait".into(),
@@ -1738,12 +1787,1198 @@ impl McpServer {
                         g.fresh = false;
                     }
                 }
-                Step::Request { tool, req } => {
+                batch::IndexedStepKind::TemplatedWait { args: raw_args } => {
+                    let d = match batch::resolve_wait_step(&raw_args, &vars) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            let msg = err.message();
+                            lines.push(ictl_l10n::trf!("{n}. wait → 出错:{msg}", "{n}. wait → error: {msg}"));
+                            if rem > 0 {
+                                lines.push(ictl_l10n::trf!(
+                                    "第 {n} 步出错,后面 {rem} 步没有执行",
+                                    "Step {n} failed, the remaining {rem} step(s) didn't run"
+                                ));
+                            }
+                            step_reports.push(BatchStepReport {
+                                step: n,
+                                tool: "wait".into(),
+                                status: "error",
+                                delivery: Delivery::NotSent,
+                                screen_gen: latest_screen_gen,
+                            });
+                            let inp = build_stop_input(
+                                step_reports,
+                                vars,
+                                completed_steps,
+                                branch_skipped + rem,
+                                n,
+                                err.stopped_reason(),
+                                Some(FailureStage::Preflight),
+                                false,
+                                None,
+                                latest_screen_gen,
+                            );
+                            return self
+                                .finish(
+                                    Err(lines.join("\n")),
+                                    then,
+                                    ExpectOpts::default(),
+                                    false,
+                                    screen_may_move,
+                                    Some(inp),
+                                    latest_screen_gen,
+                                    Some(&target),
+                                )
+                                .await;
+                        }
+                    };
+                    stack.push(batch::IndexedStep { id: n, kind: batch::IndexedStepKind::Wait(d) });
+                }
+                batch::IndexedStepKind::Assert(assert_step) => {
+                    let (selector, el_state, timeout_ms) = match batch::resolve_assert_step(&assert_step, &vars) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let msg = err.message();
+                            lines.push(ictl_l10n::trf!("{n}. assert → 出错:{msg}", "{n}. assert → error: {msg}"));
+                            if rem > 0 {
+                                lines.push(ictl_l10n::trf!(
+                                    "第 {n} 步出错,后面 {rem} 步没有执行",
+                                    "Step {n} failed, the remaining {rem} step(s) didn't run"
+                                ));
+                            }
+                            step_reports.push(BatchStepReport {
+                                step: n,
+                                tool: "assert".into(),
+                                status: "error",
+                                delivery: Delivery::NotSent,
+                                screen_gen: latest_screen_gen,
+                            });
+                            let inp = build_stop_input(
+                                step_reports,
+                                vars,
+                                completed_steps,
+                                branch_skipped + rem,
+                                n,
+                                err.stopped_reason(),
+                                Some(FailureStage::Preflight),
+                                false,
+                                None,
+                                latest_screen_gen,
+                            );
+                            return self
+                                .finish(
+                                    Err(lines.join("\n")),
+                                    then,
+                                    ExpectOpts::default(),
+                                    false,
+                                    screen_may_move,
+                                    Some(inp),
+                                    latest_screen_gen,
+                                    Some(&target),
+                                )
+                                .await;
+                        }
+                    };
+                    let req = if timeout_ms == 0 {
+                        let max_age_ms = if reuse && tree_clean { BATCH_REUSE_MS } else { 0 };
+                        selector.to_query_request(max_age_ms)
+                    } else {
+                        match el_state {
+                            batch::ElementState::Present => Request::WaitFor {
+                                text: selector.text.clone(),
+                                timeout_ms,
+                                selector: selector.selector.clone(),
+                            },
+                            batch::ElementState::Absent => Request::WaitForDisappearance {
+                                text: selector.text.clone(),
+                                timeout_ms,
+                                selector: selector.selector.clone(),
+                            },
+                        }
+                    };
+                    if guard.as_ref().is_some_and(|g| g.refuses_after_lock(&req)) {
+                        lines.push(ictl_l10n::trf!(
+                            "锁屏后无法保证第 {n} 步(assert)仍在预期前台 App 中,已中止,包括第 {n} 步在内共 {} 步没有执行",
+                            "Cannot guarantee the foreground app for step {n} (assert) after locking the phone; stopped, {} remaining step(s) didn't run",
+                            rem + 1
+                        ));
+                        step_reports.push(BatchStepReport {
+                            step: n,
+                            tool: "assert".into(),
+                            status: "error",
+                            delivery: Delivery::NotSent,
+                            screen_gen: None,
+                        });
+                        let inp = build_stop_input(
+                            step_reports,
+                            vars,
+                            completed_steps,
+                            branch_skipped + rem,
+                            n,
+                            "after_lock",
+                            Some(FailureStage::Preflight),
+                            false,
+                            None,
+                            latest_screen_gen,
+                        );
+                        return self
+                            .finish(
+                                Err(lines.join("\n")),
+                                then,
+                                ExpectOpts::default(),
+                                false,
+                                false,
+                                Some(inp),
+                                latest_screen_gen,
+                                Some(&target),
+                            )
+                            .await;
+                    }
+                    let expect_app = guard.as_ref().and_then(|g| g.expect_for(&req, n == 1));
+                    let step_expect_sg = pending_screen_gen.take();
+                    let resp = self.call_on_guarded(&req, Some(&target), expect_app, step_expect_sg).await;
+                    let step_sg = resp.screen_gen();
+                    if let Some(sg) = step_sg {
+                        latest_screen_gen = Some(sg);
+                    }
+                    if timeout_ms == 0 {
+                        match resp {
+                            Response::Text {
+                                text,
+                                data: Some(protocol::Data::Element { element, absence_unverified }),
+                                ..
+                            } => {
+                                tree_clean = true;
+                                if let Some(g) = &mut guard {
+                                    g.fresh = false;
+                                }
+                                let passed = match el_state {
+                                    batch::ElementState::Present => element.is_some(),
+                                    batch::ElementState::Absent => element.is_none() && !absence_unverified,
+                                };
+                                if passed {
+                                    if step_expect_sg.is_some() {
+                                        pending_screen_gen = step_sg;
+                                    }
+                                    completed_steps += 1;
+                                    step_reports.push(BatchStepReport {
+                                        step: n,
+                                        tool: "assert".into(),
+                                        status: "ok",
+                                        delivery: Delivery::NotSent,
+                                        screen_gen: step_sg,
+                                    });
+                                    lines.push(ictl_l10n::trf!(
+                                        "{n}. assert({}) → 通过 ({text})",
+                                        "{n}. assert({}) → passed ({text})",
+                                        el_state.as_str()
+                                    ));
+                                } else {
+                                    lines.push(ictl_l10n::trf!(
+                                        "{n}. assert({}) → 断言失败 ({text})",
+                                        "{n}. assert({}) → assertion failed ({text})",
+                                        el_state.as_str()
+                                    ));
+                                    if rem > 0 {
+                                        lines.push(ictl_l10n::trf!(
+                                            "第 {n} 步断言失败,后面 {rem} 步没有执行",
+                                            "Step {n} assertion failed, the remaining {rem} step(s) didn't run"
+                                        ));
+                                    }
+                                    step_reports.push(BatchStepReport {
+                                        step: n,
+                                        tool: "assert".into(),
+                                        status: "assertion_failed",
+                                        delivery: Delivery::NotSent,
+                                        screen_gen: step_sg,
+                                    });
+                                    let inp = build_stop_input(
+                                        step_reports,
+                                        vars,
+                                        completed_steps,
+                                        branch_skipped + rem,
+                                        n,
+                                        "assertion_failed",
+                                        Some(FailureStage::Readback),
+                                        false,
+                                        None,
+                                        latest_screen_gen,
+                                    );
+                                    return self
+                                        .finish(
+                                            Err(lines.join("\n")),
+                                            then,
+                                            ExpectOpts::default(),
+                                            false,
+                                            screen_may_move,
+                                            Some(inp),
+                                            latest_screen_gen,
+                                            Some(&target),
+                                        )
+                                        .await;
+                                }
+                            }
+                            Response::Error { message, failure, .. } => {
+                                let stale = failure.is_some_and(|f| f.stale_screen);
+                                let stopped_reason = if stale {
+                                    "stale_screen"
+                                } else if is_app_changed_error(expect_app, failure, &message) {
+                                    "app_changed"
+                                } else {
+                                    "step_error"
+                                };
+                                lines.push(ictl_l10n::trf!(
+                                    "{n}. assert → 出错:{message}",
+                                    "{n}. assert → error: {message}"
+                                ));
+                                if rem > 0 {
+                                    lines.push(ictl_l10n::trf!(
+                                        "第 {n} 步出错,后面 {rem} 步没有执行",
+                                        "Step {n} failed, the remaining {rem} step(s) didn't run"
+                                    ));
+                                }
+                                step_reports.push(BatchStepReport {
+                                    step: n,
+                                    tool: "assert".into(),
+                                    status: "error",
+                                    delivery: Delivery::NotSent,
+                                    screen_gen: step_sg,
+                                });
+                                let inp = build_stop_input(
+                                    step_reports,
+                                    vars,
+                                    completed_steps,
+                                    branch_skipped + rem,
+                                    n,
+                                    stopped_reason,
+                                    failure.map(|f| f.stage).or(Some(FailureStage::Reply)),
+                                    stale,
+                                    stale.then_some(step_expect_sg).flatten(),
+                                    latest_screen_gen,
+                                );
+                                let (finish_then, finish_alert, finish_settle) = if stale {
+                                    (ThenOpts { then: Then::None, settle_ms: 0 }, false, false)
+                                } else {
+                                    (then, false, screen_may_move)
+                                };
+                                return self
+                                    .finish(
+                                        Err(lines.join("\n")),
+                                        finish_then,
+                                        ExpectOpts::default(),
+                                        finish_alert,
+                                        finish_settle,
+                                        Some(inp),
+                                        latest_screen_gen,
+                                        Some(&target),
+                                    )
+                                    .await;
+                            }
+                            _ => {
+                                let msg = ictl_l10n::tr!(
+                                    "守护进程返回了缺少元素数据的意外响应",
+                                    "Daemon returned an unexpected response without element data"
+                                );
+                                lines.push(ictl_l10n::trf!("{n}. assert → 出错:{msg}", "{n}. assert → error: {msg}"));
+                                step_reports.push(BatchStepReport {
+                                    step: n,
+                                    tool: "assert".into(),
+                                    status: "error",
+                                    delivery: Delivery::NotSent,
+                                    screen_gen: step_sg,
+                                });
+                                let inp = build_stop_input(
+                                    step_reports,
+                                    vars,
+                                    completed_steps,
+                                    branch_skipped + rem,
+                                    n,
+                                    "step_error",
+                                    Some(FailureStage::Reply),
+                                    false,
+                                    None,
+                                    latest_screen_gen,
+                                );
+                                return self
+                                    .finish(
+                                        Err(lines.join("\n")),
+                                        then,
+                                        ExpectOpts::default(),
+                                        false,
+                                        screen_may_move,
+                                        Some(inp),
+                                        latest_screen_gen,
+                                        Some(&target),
+                                    )
+                                    .await;
+                            }
+                        }
+                    } else {
+                        match resp {
+                            Response::Text { text, .. } => {
+                                tree_clean = true;
+                                if let Some(g) = &mut guard {
+                                    g.fresh = false;
+                                }
+                                if step_expect_sg.is_some() {
+                                    pending_screen_gen = step_sg;
+                                }
+                                completed_steps += 1;
+                                step_reports.push(BatchStepReport {
+                                    step: n,
+                                    tool: "assert".into(),
+                                    status: "ok",
+                                    delivery: Delivery::NotSent,
+                                    screen_gen: step_sg,
+                                });
+                                lines.push(format!("{n}. assert → {text}"));
+                            }
+                            Response::Error { message, failure, .. } => {
+                                let stale = failure.is_some_and(|f| f.stale_screen);
+                                let app_changed = is_app_changed_error(expect_app, failure, &message);
+                                let preflight_or_connect = failure.is_some_and(|f| {
+                                    matches!(f.stage, FailureStage::Preflight | FailureStage::Connect)
+                                });
+                                let (status, stopped_reason, stage) = if stale {
+                                    ("error", "stale_screen", Some(FailureStage::Preflight))
+                                } else if app_changed {
+                                    ("error", "app_changed", Some(FailureStage::Preflight))
+                                } else if preflight_or_connect {
+                                    ("error", "step_error", failure.map(|f| f.stage))
+                                } else {
+                                    ("assertion_failed", "assertion_failed", Some(FailureStage::Readback))
+                                };
+                                lines.push(if status == "assertion_failed" {
+                                    ictl_l10n::trf!(
+                                        "{n}. assert({}) → 断言失败:{message}",
+                                        "{n}. assert({}) → assertion failed: {message}",
+                                        el_state.as_str()
+                                    )
+                                } else {
+                                    ictl_l10n::trf!("{n}. assert → 出错:{message}", "{n}. assert → error: {message}")
+                                });
+                                if rem > 0 {
+                                    lines.push(ictl_l10n::trf!(
+                                        "第 {n} 步中止,后面 {rem} 步没有执行",
+                                        "Step {n} stopped, the remaining {rem} step(s) didn't run"
+                                    ));
+                                }
+                                step_reports.push(BatchStepReport {
+                                    step: n,
+                                    tool: "assert".into(),
+                                    status,
+                                    delivery: Delivery::NotSent,
+                                    screen_gen: step_sg,
+                                });
+                                let inp = build_stop_input(
+                                    step_reports,
+                                    vars,
+                                    completed_steps,
+                                    branch_skipped + rem,
+                                    n,
+                                    stopped_reason,
+                                    stage,
+                                    stale,
+                                    stale.then_some(step_expect_sg).flatten(),
+                                    latest_screen_gen,
+                                );
+                                let (finish_then, finish_alert, finish_settle) = if stale {
+                                    (ThenOpts { then: Then::None, settle_ms: 0 }, false, false)
+                                } else {
+                                    (then, false, screen_may_move)
+                                };
+                                return self
+                                    .finish(
+                                        Err(lines.join("\n")),
+                                        finish_then,
+                                        ExpectOpts::default(),
+                                        finish_alert,
+                                        finish_settle,
+                                        Some(inp),
+                                        latest_screen_gen,
+                                        Some(&target),
+                                    )
+                                    .await;
+                            }
+                            Response::Image { .. } => {
+                                let msg = ictl_l10n::tr!(
+                                    "断言等待返回了意外的图像响应",
+                                    "Unexpected image response from assert wait"
+                                );
+                                lines.push(ictl_l10n::trf!("{n}. assert → 出错:{msg}", "{n}. assert → error: {msg}"));
+                                step_reports.push(BatchStepReport {
+                                    step: n,
+                                    tool: "assert".into(),
+                                    status: "error",
+                                    delivery: Delivery::NotSent,
+                                    screen_gen: step_sg,
+                                });
+                                let inp = build_stop_input(
+                                    step_reports,
+                                    vars,
+                                    completed_steps,
+                                    branch_skipped + rem,
+                                    n,
+                                    "step_error",
+                                    Some(FailureStage::Reply),
+                                    false,
+                                    None,
+                                    latest_screen_gen,
+                                );
+                                return self
+                                    .finish(
+                                        Err(lines.join("\n")),
+                                        then,
+                                        ExpectOpts::default(),
+                                        false,
+                                        screen_may_move,
+                                        Some(inp),
+                                        latest_screen_gen,
+                                        Some(&target),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+                batch::IndexedStepKind::When { condition, then_steps, else_steps } => {
+                    let then_count: usize = then_steps.iter().map(batch::IndexedStep::node_count).sum();
+                    let else_count: usize = else_steps.iter().map(batch::IndexedStep::node_count).sum();
+                    let rem_with_branches = rem + then_count + else_count;
+                    let (selector, el_state) = match batch::resolve_when_condition(&condition, &vars) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let msg = err.message();
+                            lines.push(ictl_l10n::trf!("{n}. when → 出错:{msg}", "{n}. when → error: {msg}"));
+                            if rem_with_branches > 0 {
+                                lines.push(ictl_l10n::trf!(
+                                    "第 {n} 步出错,后面 {rem_with_branches} 步没有执行",
+                                    "Step {n} failed, the remaining {rem_with_branches} step(s) didn't run"
+                                ));
+                            }
+                            step_reports.push(BatchStepReport {
+                                step: n,
+                                tool: "when".into(),
+                                status: "error",
+                                delivery: Delivery::NotSent,
+                                screen_gen: latest_screen_gen,
+                            });
+                            let inp = build_stop_input(
+                                step_reports,
+                                vars,
+                                completed_steps,
+                                branch_skipped + rem_with_branches,
+                                n,
+                                err.stopped_reason(),
+                                Some(FailureStage::Preflight),
+                                false,
+                                None,
+                                latest_screen_gen,
+                            );
+                            return self
+                                .finish(
+                                    Err(lines.join("\n")),
+                                    then,
+                                    ExpectOpts::default(),
+                                    false,
+                                    screen_may_move,
+                                    Some(inp),
+                                    latest_screen_gen,
+                                    Some(&target),
+                                )
+                                .await;
+                        }
+                    };
+                    let max_age_ms = if reuse && tree_clean { BATCH_REUSE_MS } else { 0 };
+                    let req = selector.to_query_request(max_age_ms);
+                    if guard.as_ref().is_some_and(|g| g.refuses_after_lock(&req)) {
+                        lines.push(ictl_l10n::trf!(
+                            "锁屏后无法保证第 {n} 步(when)仍在预期前台 App 中,已中止,包括第 {n} 步在内共 {} 步没有执行",
+                            "Cannot guarantee the foreground app for step {n} (when) after locking the phone; stopped, {} remaining step(s) didn't run",
+                            rem_with_branches + 1
+                        ));
+                        step_reports.push(BatchStepReport {
+                            step: n,
+                            tool: "when".into(),
+                            status: "error",
+                            delivery: Delivery::NotSent,
+                            screen_gen: None,
+                        });
+                        let inp = build_stop_input(
+                            step_reports,
+                            vars,
+                            completed_steps,
+                            branch_skipped + rem_with_branches,
+                            n,
+                            "after_lock",
+                            Some(FailureStage::Preflight),
+                            false,
+                            None,
+                            latest_screen_gen,
+                        );
+                        return self
+                            .finish(
+                                Err(lines.join("\n")),
+                                then,
+                                ExpectOpts::default(),
+                                false,
+                                false,
+                                Some(inp),
+                                latest_screen_gen,
+                                Some(&target),
+                            )
+                            .await;
+                    }
+                    let expect_app = guard.as_ref().and_then(|g| g.expect_for(&req, n == 1));
+                    let step_expect_sg = pending_screen_gen.take();
+                    let resp = self.call_on_guarded(&req, Some(&target), expect_app, step_expect_sg).await;
+                    let step_sg = resp.screen_gen();
+                    if let Some(sg) = step_sg {
+                        latest_screen_gen = Some(sg);
+                    }
+                    match resp {
+                        Response::Text {
+                            text,
+                            data: Some(protocol::Data::Element { element, absence_unverified }),
+                            ..
+                        } => {
+                            tree_clean = true;
+                            if let Some(g) = &mut guard {
+                                g.fresh = false;
+                            }
+                            if el_state == batch::ElementState::Absent && element.is_none() && absence_unverified {
+                                lines.push(ictl_l10n::trf!(
+                                    "{n}. when(absent) → 无法确认不存在:{text}",
+                                    "{n}. when(absent) → absence unverified: {text}"
+                                ));
+                                if rem_with_branches > 0 {
+                                    lines.push(ictl_l10n::trf!(
+                                        "第 {n} 步出错,后面 {rem_with_branches} 步没有执行",
+                                        "Step {n} failed, the remaining {rem_with_branches} step(s) didn't run"
+                                    ));
+                                }
+                                step_reports.push(BatchStepReport {
+                                    step: n,
+                                    tool: "when".into(),
+                                    status: "error",
+                                    delivery: Delivery::NotSent,
+                                    screen_gen: step_sg,
+                                });
+                                let inp = build_stop_input(
+                                    step_reports,
+                                    vars,
+                                    completed_steps,
+                                    branch_skipped + rem_with_branches,
+                                    n,
+                                    "step_error",
+                                    Some(FailureStage::Readback),
+                                    false,
+                                    None,
+                                    latest_screen_gen,
+                                );
+                                return self
+                                    .finish(
+                                        Err(lines.join("\n")),
+                                        then,
+                                        ExpectOpts::default(),
+                                        false,
+                                        screen_may_move,
+                                        Some(inp),
+                                        latest_screen_gen,
+                                        Some(&target),
+                                    )
+                                    .await;
+                            }
+                            if step_expect_sg.is_some() {
+                                pending_screen_gen = step_sg;
+                            }
+                            let matched = match el_state {
+                                batch::ElementState::Present => element.is_some(),
+                                batch::ElementState::Absent => element.is_none(),
+                            };
+                            completed_steps += 1;
+                            let status = if matched { "matched" } else { "unmatched" };
+                            step_reports.push(BatchStepReport {
+                                step: n,
+                                tool: "when".into(),
+                                status,
+                                delivery: Delivery::NotSent,
+                                screen_gen: step_sg,
+                            });
+                            lines.push(ictl_l10n::trf!(
+                                "{n}. when({}) → {status} ({text})",
+                                "{n}. when({}) → {status} ({text})",
+                                el_state.as_str()
+                            ));
+                            if matched {
+                                branch_skipped += else_count;
+                                stack.extend(then_steps.into_iter().rev());
+                            } else {
+                                branch_skipped += then_count;
+                                stack.extend(else_steps.into_iter().rev());
+                            }
+                        }
+                        Response::Error { message, failure, .. } => {
+                            let stale = failure.is_some_and(|f| f.stale_screen);
+                            let stopped_reason = if stale {
+                                "stale_screen"
+                            } else if is_app_changed_error(expect_app, failure, &message) {
+                                "app_changed"
+                            } else {
+                                "step_error"
+                            };
+                            lines.push(ictl_l10n::trf!("{n}. when → 出错:{message}", "{n}. when → error: {message}"));
+                            if rem_with_branches > 0 {
+                                lines.push(ictl_l10n::trf!(
+                                    "第 {n} 步出错,后面 {rem_with_branches} 步没有执行",
+                                    "Step {n} failed, the remaining {rem_with_branches} step(s) didn't run"
+                                ));
+                            }
+                            step_reports.push(BatchStepReport {
+                                step: n,
+                                tool: "when".into(),
+                                status: "error",
+                                delivery: Delivery::NotSent,
+                                screen_gen: step_sg,
+                            });
+                            let inp = build_stop_input(
+                                step_reports,
+                                vars,
+                                completed_steps,
+                                branch_skipped + rem_with_branches,
+                                n,
+                                stopped_reason,
+                                failure.map(|f| f.stage).or(Some(FailureStage::Reply)),
+                                stale,
+                                stale.then_some(step_expect_sg).flatten(),
+                                latest_screen_gen,
+                            );
+                            let (finish_then, finish_alert, finish_settle) = if stale {
+                                (ThenOpts { then: Then::None, settle_ms: 0 }, false, false)
+                            } else {
+                                (then, false, screen_may_move)
+                            };
+                            return self
+                                .finish(
+                                    Err(lines.join("\n")),
+                                    finish_then,
+                                    ExpectOpts::default(),
+                                    finish_alert,
+                                    finish_settle,
+                                    Some(inp),
+                                    latest_screen_gen,
+                                    Some(&target),
+                                )
+                                .await;
+                        }
+                        _ => {
+                            let msg = ictl_l10n::tr!(
+                                "守护进程返回了缺少元素数据的意外响应",
+                                "Daemon returned an unexpected response without element data"
+                            );
+                            lines.push(ictl_l10n::trf!("{n}. when → 出错:{msg}", "{n}. when → error: {msg}"));
+                            step_reports.push(BatchStepReport {
+                                step: n,
+                                tool: "when".into(),
+                                status: "error",
+                                delivery: Delivery::NotSent,
+                                screen_gen: step_sg,
+                            });
+                            let inp = build_stop_input(
+                                step_reports,
+                                vars,
+                                completed_steps,
+                                branch_skipped + rem_with_branches,
+                                n,
+                                "step_error",
+                                Some(FailureStage::Reply),
+                                false,
+                                None,
+                                latest_screen_gen,
+                            );
+                            return self
+                                .finish(
+                                    Err(lines.join("\n")),
+                                    then,
+                                    ExpectOpts::default(),
+                                    false,
+                                    screen_may_move,
+                                    Some(inp),
+                                    latest_screen_gen,
+                                    Some(&target),
+                                )
+                                .await;
+                        }
+                    }
+                }
+                batch::IndexedStepKind::ReadField(rf) => {
+                    let selector = match batch::resolve_read_field_selector(&rf.selector, &vars) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            let msg = err.message();
+                            lines.push(ictl_l10n::trf!(
+                                "{n}. read_field → 出错:{msg}",
+                                "{n}. read_field → error: {msg}"
+                            ));
+                            if rem > 0 {
+                                lines.push(ictl_l10n::trf!(
+                                    "第 {n} 步出错,后面 {rem} 步没有执行",
+                                    "Step {n} failed, the remaining {rem} step(s) didn't run"
+                                ));
+                            }
+                            step_reports.push(BatchStepReport {
+                                step: n,
+                                tool: "read_field".into(),
+                                status: "error",
+                                delivery: Delivery::NotSent,
+                                screen_gen: latest_screen_gen,
+                            });
+                            let inp = build_stop_input(
+                                step_reports,
+                                vars,
+                                completed_steps,
+                                branch_skipped + rem,
+                                n,
+                                err.stopped_reason(),
+                                Some(FailureStage::Preflight),
+                                false,
+                                None,
+                                latest_screen_gen,
+                            );
+                            return self
+                                .finish(
+                                    Err(lines.join("\n")),
+                                    then,
+                                    ExpectOpts::default(),
+                                    false,
+                                    screen_may_move,
+                                    Some(inp),
+                                    latest_screen_gen,
+                                    Some(&target),
+                                )
+                                .await;
+                        }
+                    };
+                    let max_age_ms = if reuse && tree_clean { BATCH_REUSE_MS } else { 0 };
+                    let req = selector.to_query_request(max_age_ms);
+                    if guard.as_ref().is_some_and(|g| g.refuses_after_lock(&req)) {
+                        lines.push(ictl_l10n::trf!(
+                            "锁屏后无法保证第 {n} 步(read_field)仍在预期前台 App 中,已中止,包括第 {n} 步在内共 {} 步没有执行",
+                            "Cannot guarantee the foreground app for step {n} (read_field) after locking the phone; stopped, {} remaining step(s) didn't run",
+                            rem + 1
+                        ));
+                        step_reports.push(BatchStepReport {
+                            step: n,
+                            tool: "read_field".into(),
+                            status: "error",
+                            delivery: Delivery::NotSent,
+                            screen_gen: None,
+                        });
+                        let inp = build_stop_input(
+                            step_reports,
+                            vars,
+                            completed_steps,
+                            branch_skipped + rem,
+                            n,
+                            "after_lock",
+                            Some(FailureStage::Preflight),
+                            false,
+                            None,
+                            latest_screen_gen,
+                        );
+                        return self
+                            .finish(
+                                Err(lines.join("\n")),
+                                then,
+                                ExpectOpts::default(),
+                                false,
+                                false,
+                                Some(inp),
+                                latest_screen_gen,
+                                Some(&target),
+                            )
+                            .await;
+                    }
+                    let expect_app = guard.as_ref().and_then(|g| g.expect_for(&req, n == 1));
+                    let step_expect_sg = pending_screen_gen.take();
+                    let resp = self.call_on_guarded(&req, Some(&target), expect_app, step_expect_sg).await;
+                    let step_sg = resp.screen_gen();
+                    if let Some(sg) = step_sg {
+                        latest_screen_gen = Some(sg);
+                    }
+                    match resp {
+                        Response::Text { text, data: Some(protocol::Data::Element { element, .. }), .. } => {
+                            tree_clean = true;
+                            if let Some(g) = &mut guard {
+                                g.fresh = false;
+                            }
+                            match element {
+                                Some(hit) => match batch::extract_field(&hit, rf.field) {
+                                    Ok(val) => {
+                                        if step_expect_sg.is_some() {
+                                            pending_screen_gen = step_sg;
+                                        }
+                                        vars.insert(rf.into.clone(), val.clone());
+                                        completed_steps += 1;
+                                        step_reports.push(BatchStepReport {
+                                            step: n,
+                                            tool: "read_field".into(),
+                                            status: "ok",
+                                            delivery: Delivery::NotSent,
+                                            screen_gen: step_sg,
+                                        });
+                                        lines.push(format!("{n}. read_field → {} = {:?}", rf.into, val));
+                                    }
+                                    Err(err) => {
+                                        let msg = err.message();
+                                        lines.push(ictl_l10n::trf!(
+                                            "{n}. read_field → 出错:{msg}",
+                                            "{n}. read_field → error: {msg}"
+                                        ));
+                                        if rem > 0 {
+                                            lines.push(ictl_l10n::trf!(
+                                                "第 {n} 步出错,后面 {rem} 步没有执行",
+                                                "Step {n} failed, the remaining {rem} step(s) didn't run"
+                                            ));
+                                        }
+                                        step_reports.push(BatchStepReport {
+                                            step: n,
+                                            tool: "read_field".into(),
+                                            status: "error",
+                                            delivery: Delivery::NotSent,
+                                            screen_gen: step_sg,
+                                        });
+                                        let stage = if matches!(err, batch::ExtractError::SecretFieldRedacted) {
+                                            FailureStage::Preflight
+                                        } else {
+                                            FailureStage::Readback
+                                        };
+                                        let inp = build_stop_input(
+                                            step_reports,
+                                            vars,
+                                            completed_steps,
+                                            branch_skipped + rem,
+                                            n,
+                                            err.stopped_reason(),
+                                            Some(stage),
+                                            false,
+                                            None,
+                                            latest_screen_gen,
+                                        );
+                                        return self
+                                            .finish(
+                                                Err(lines.join("\n")),
+                                                then,
+                                                ExpectOpts::default(),
+                                                false,
+                                                screen_may_move,
+                                                Some(inp),
+                                                latest_screen_gen,
+                                                Some(&target),
+                                            )
+                                            .await;
+                                    }
+                                },
+                                None if rf.required => {
+                                    lines.push(format!("{n}. read_field → {text}"));
+                                    if rem > 0 {
+                                        lines.push(ictl_l10n::trf!(
+                                            "第 {n} 步未找到目标元素,后面 {rem} 步没有执行",
+                                            "Step {n} did not find the target element, the remaining {rem} step(s) didn't run"
+                                        ));
+                                    }
+                                    step_reports.push(BatchStepReport {
+                                        step: n,
+                                        tool: "read_field".into(),
+                                        status: "missed",
+                                        delivery: Delivery::NotSent,
+                                        screen_gen: step_sg,
+                                    });
+                                    let inp = build_stop_input(
+                                        step_reports,
+                                        vars,
+                                        completed_steps,
+                                        branch_skipped + rem,
+                                        n,
+                                        "not_found",
+                                        Some(FailureStage::Preflight),
+                                        false,
+                                        None,
+                                        latest_screen_gen,
+                                    );
+                                    return self
+                                        .finish(
+                                            Err(lines.join("\n")),
+                                            then,
+                                            ExpectOpts::default(),
+                                            false,
+                                            screen_may_move,
+                                            Some(inp),
+                                            latest_screen_gen,
+                                            Some(&target),
+                                        )
+                                        .await;
+                                }
+                                None => {
+                                    let val = if rf.default_templated {
+                                        match batch::interpolate_text(&rf.default, &vars) {
+                                            Ok(v) => v,
+                                            Err(err) => {
+                                                let msg = err.message();
+                                                lines.push(ictl_l10n::trf!(
+                                                    "{n}. read_field → 出错:{msg}",
+                                                    "{n}. read_field → error: {msg}"
+                                                ));
+                                                if rem > 0 {
+                                                    lines.push(ictl_l10n::trf!(
+                                                        "第 {n} 步出错,后面 {rem} 步没有执行",
+                                                        "Step {n} failed, the remaining {rem} step(s) didn't run"
+                                                    ));
+                                                }
+                                                step_reports.push(BatchStepReport {
+                                                    step: n,
+                                                    tool: "read_field".into(),
+                                                    status: "error",
+                                                    delivery: Delivery::NotSent,
+                                                    screen_gen: step_sg,
+                                                });
+                                                let inp = build_stop_input(
+                                                    step_reports,
+                                                    vars,
+                                                    completed_steps,
+                                                    branch_skipped + rem,
+                                                    n,
+                                                    err.stopped_reason(),
+                                                    Some(FailureStage::Preflight),
+                                                    false,
+                                                    None,
+                                                    latest_screen_gen,
+                                                );
+                                                return self
+                                                    .finish(
+                                                        Err(lines.join("\n")),
+                                                        then,
+                                                        ExpectOpts::default(),
+                                                        false,
+                                                        screen_may_move,
+                                                        Some(inp),
+                                                        latest_screen_gen,
+                                                        Some(&target),
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                    } else {
+                                        rf.default.clone()
+                                    };
+                                    let len = val.chars().count();
+                                    if len > BATCH_MAX_VAR_CHARS {
+                                        let err = batch::ExtractError::VarTooLong { len };
+                                        let msg = err.message();
+                                        lines.push(ictl_l10n::trf!(
+                                            "{n}. read_field → 出错:{msg}",
+                                            "{n}. read_field → error: {msg}"
+                                        ));
+                                        step_reports.push(BatchStepReport {
+                                            step: n,
+                                            tool: "read_field".into(),
+                                            status: "error",
+                                            delivery: Delivery::NotSent,
+                                            screen_gen: step_sg,
+                                        });
+                                        let inp = build_stop_input(
+                                            step_reports,
+                                            vars,
+                                            completed_steps,
+                                            branch_skipped + rem,
+                                            n,
+                                            err.stopped_reason(),
+                                            Some(FailureStage::Readback),
+                                            false,
+                                            None,
+                                            latest_screen_gen,
+                                        );
+                                        return self
+                                            .finish(
+                                                Err(lines.join("\n")),
+                                                then,
+                                                ExpectOpts::default(),
+                                                false,
+                                                screen_may_move,
+                                                Some(inp),
+                                                latest_screen_gen,
+                                                Some(&target),
+                                            )
+                                            .await;
+                                    }
+                                    if step_expect_sg.is_some() {
+                                        pending_screen_gen = step_sg;
+                                    }
+                                    vars.insert(rf.into.clone(), val.clone());
+                                    completed_steps += 1;
+                                    step_reports.push(BatchStepReport {
+                                        step: n,
+                                        tool: "read_field".into(),
+                                        status: "defaulted",
+                                        delivery: Delivery::NotSent,
+                                        screen_gen: step_sg,
+                                    });
+                                    lines.push(format!("{n}. read_field → {} = {:?} (default)", rf.into, val));
+                                }
+                            }
+                        }
+                        Response::Error { message, failure, .. } => {
+                            let stale = failure.is_some_and(|f| f.stale_screen);
+                            let stopped_reason = if stale {
+                                "stale_screen"
+                            } else if is_app_changed_error(expect_app, failure, &message) {
+                                "app_changed"
+                            } else {
+                                "step_error"
+                            };
+                            lines.push(ictl_l10n::trf!(
+                                "{n}. read_field → 出错:{message}",
+                                "{n}. read_field → error: {message}"
+                            ));
+                            if rem > 0 {
+                                lines.push(ictl_l10n::trf!(
+                                    "第 {n} 步出错,后面 {rem} 步没有执行",
+                                    "Step {n} failed, the remaining {rem} step(s) didn't run"
+                                ));
+                            }
+                            step_reports.push(BatchStepReport {
+                                step: n,
+                                tool: "read_field".into(),
+                                status: "error",
+                                delivery: Delivery::NotSent,
+                                screen_gen: step_sg,
+                            });
+                            let inp = build_stop_input(
+                                step_reports,
+                                vars,
+                                completed_steps,
+                                branch_skipped + rem,
+                                n,
+                                stopped_reason,
+                                failure.map(|f| f.stage).or(Some(FailureStage::Reply)),
+                                stale,
+                                stale.then_some(step_expect_sg).flatten(),
+                                latest_screen_gen,
+                            );
+                            let (finish_then, finish_alert, finish_settle) = if stale {
+                                (ThenOpts { then: Then::None, settle_ms: 0 }, false, false)
+                            } else {
+                                (then, false, screen_may_move)
+                            };
+                            return self
+                                .finish(
+                                    Err(lines.join("\n")),
+                                    finish_then,
+                                    ExpectOpts::default(),
+                                    finish_alert,
+                                    finish_settle,
+                                    Some(inp),
+                                    latest_screen_gen,
+                                    Some(&target),
+                                )
+                                .await;
+                        }
+                        _ => {
+                            let msg = ictl_l10n::tr!(
+                                "守护进程返回了缺少元素数据的意外响应",
+                                "Daemon returned an unexpected response without element data"
+                            );
+                            lines.push(ictl_l10n::trf!(
+                                "{n}. read_field → 出错:{msg}",
+                                "{n}. read_field → error: {msg}"
+                            ));
+                            step_reports.push(BatchStepReport {
+                                step: n,
+                                tool: "read_field".into(),
+                                status: "error",
+                                delivery: Delivery::NotSent,
+                                screen_gen: step_sg,
+                            });
+                            let inp = build_stop_input(
+                                step_reports,
+                                vars,
+                                completed_steps,
+                                branch_skipped + rem,
+                                n,
+                                "step_error",
+                                Some(FailureStage::Reply),
+                                false,
+                                None,
+                                latest_screen_gen,
+                            );
+                            return self
+                                .finish(
+                                    Err(lines.join("\n")),
+                                    then,
+                                    ExpectOpts::default(),
+                                    false,
+                                    screen_may_move,
+                                    Some(inp),
+                                    latest_screen_gen,
+                                    Some(&target),
+                                )
+                                .await;
+                        }
+                    }
+                }
+                batch::IndexedStepKind::TemplatedRequest { tool, args: raw_args, reuse: step_reuse } => {
+                    let req = match batch::resolve_request_step(&tool, &raw_args, step_reuse, &vars) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            let msg = err.message();
+                            lines.push(ictl_l10n::trf!("{n}. {tool} → 出错:{msg}", "{n}. {tool} → error: {msg}"));
+                            if rem > 0 {
+                                lines.push(ictl_l10n::trf!(
+                                    "第 {n} 步出错,后面 {rem} 步没有执行",
+                                    "Step {n} failed, the remaining {rem} step(s) didn't run"
+                                ));
+                            }
+                            step_reports.push(BatchStepReport {
+                                step: n,
+                                tool,
+                                status: "error",
+                                delivery: Delivery::NotSent,
+                                screen_gen: latest_screen_gen,
+                            });
+                            let inp = build_stop_input(
+                                step_reports,
+                                vars,
+                                completed_steps,
+                                branch_skipped + rem,
+                                n,
+                                err.stopped_reason(),
+                                Some(FailureStage::Preflight),
+                                false,
+                                None,
+                                latest_screen_gen,
+                            );
+                            return self
+                                .finish(
+                                    Err(lines.join("\n")),
+                                    then,
+                                    ExpectOpts::default(),
+                                    false,
+                                    screen_may_move,
+                                    Some(inp),
+                                    latest_screen_gen,
+                                    Some(&target),
+                                )
+                                .await;
+                        }
+                    };
+                    stack.push(batch::IndexedStep { id: n, kind: batch::IndexedStepKind::Request { tool, req } });
+                }
+                batch::IndexedStepKind::Request { tool, req } => {
                     if guard.as_ref().is_some_and(|g| g.refuses_after_lock(&req)) {
                         lines.push(ictl_l10n::trf!(
                             "锁屏后无法保证第 {n} 步({tool})仍在预期前台 App 中,已中止,包括第 {n} 步在内共 {} 步没有执行",
                             "Cannot guarantee the foreground app for step {n} ({tool}) after locking the phone; stopped, {} remaining step(s) didn't run",
-                            total - i
+                            rem + 1
                         ));
                         step_reports.push(BatchStepReport {
                             step: n,
@@ -1752,25 +2987,18 @@ impl McpServer {
                             delivery: Delivery::NotSent,
                             screen_gen: None,
                         });
-                        let inp = InputResult {
-                            delivery: aggregate_batch_delivery(&step_reports),
-                            stage: Some(FailureStage::Preflight),
-                            field: None,
-                            paste_prompt_unconfirmed: false,
-                            stale_screen: false,
-                            expected_screen_gen: None,
-                            screen_gen: latest_screen_gen,
-                            expectation: None,
-                            batch: Some(BatchSummary {
-                                total_steps: total,
-                                completed_steps,
-                                skipped_steps: total - n,
-                                failed_step: Some(n),
-                                stopped_reason: Some("after_lock"),
-                                one_gesture,
-                                steps: step_reports,
-                            }),
-                        };
+                        let inp = build_stop_input(
+                            step_reports,
+                            vars,
+                            completed_steps,
+                            branch_skipped + rem,
+                            n,
+                            "after_lock",
+                            Some(FailureStage::Preflight),
+                            false,
+                            None,
+                            latest_screen_gen,
+                        );
                         return self
                             .finish(
                                 Err(lines.join("\n")),
@@ -1785,7 +3013,7 @@ impl McpServer {
                             .await;
                     }
                     // checked by the daemon under the device lock the step then runs under, so nothing gets in between
-                    let expect_app = guard.as_ref().and_then(|g| g.expect_for(&req, i == 0));
+                    let expect_app = guard.as_ref().and_then(|g| g.expect_for(&req, n == 1));
                     let step_expect_sg = pending_screen_gen.take();
                     let resp = self.call_on_guarded(&req, Some(&target), expect_app, step_expect_sg).await;
                     let step_sg = resp.screen_gen();
@@ -1799,11 +3027,10 @@ impl McpServer {
                             if tool == "iphone_tap_element" && tap_missed(outcome.as_deref()) =>
                         {
                             lines.push(format!("{n}. {tool} → {text}"));
-                            if n < total {
+                            if rem > 0 {
                                 lines.push(ictl_l10n::trf!(
-                                    "第 {n} 步没点到,后面 {} 步没有执行",
-                                    "Step {n} tapped nothing, the remaining {} step(s) didn't run",
-                                    total - n
+                                    "第 {n} 步没点到,后面 {rem} 步没有执行",
+                                    "Step {n} tapped nothing, the remaining {rem} step(s) didn't run"
                                 ));
                             }
                             step_reports.push(BatchStepReport {
@@ -1813,32 +3040,25 @@ impl McpServer {
                                 delivery: Delivery::NotSent,
                                 screen_gen: step_sg,
                             });
-                            let inp = InputResult {
-                                delivery: aggregate_batch_delivery(&step_reports),
-                                stage: Some(FailureStage::Preflight),
-                                field: None,
-                                paste_prompt_unconfirmed: false,
-                                stale_screen: false,
-                                expected_screen_gen: None,
-                                screen_gen: latest_screen_gen,
-                                expectation: None,
-                                batch: Some(BatchSummary {
-                                    total_steps: total,
-                                    completed_steps,
-                                    skipped_steps: total - n,
-                                    failed_step: Some(n),
-                                    stopped_reason: Some("tap_missed"),
-                                    one_gesture,
-                                    steps: step_reports,
-                                }),
-                            };
+                            let inp = build_stop_input(
+                                step_reports,
+                                vars,
+                                completed_steps,
+                                branch_skipped + rem,
+                                n,
+                                "tap_missed",
+                                Some(FailureStage::Preflight),
+                                false,
+                                None,
+                                latest_screen_gen,
+                            );
                             return self
                                 .finish(
                                     Err(lines.join("\n")),
                                     then,
                                     ExpectOpts::default(),
                                     false,
-                                    completed_steps > 0,
+                                    screen_may_move,
                                     Some(inp),
                                     latest_screen_gen,
                                     Some(&target),
@@ -1848,11 +3068,10 @@ impl McpServer {
                         Response::Text { mut text, .. } if step_delivery == Delivery::Unknown => {
                             add_delivery_hint(&mut text, Delivery::Unknown);
                             lines.push(format!("{n}. {tool} → {text}"));
-                            if n < total {
+                            if rem > 0 {
                                 lines.push(ictl_l10n::trf!(
-                                    "第 {n} 步投递结果不确定,已中止,后面 {} 步没有执行",
-                                    "Step {n} delivery is unknown; stopped, the remaining {} step(s) didn't run",
-                                    total - n
+                                    "第 {n} 步投递结果不确定,已中止,后面 {rem} 步没有执行",
+                                    "Step {n} delivery is unknown; stopped, the remaining {rem} step(s) didn't run"
                                 ));
                             }
                             step_reports.push(BatchStepReport {
@@ -1862,25 +3081,18 @@ impl McpServer {
                                 delivery: Delivery::Unknown,
                                 screen_gen: step_sg,
                             });
-                            let inp = InputResult {
-                                delivery: aggregate_batch_delivery(&step_reports),
-                                stage: Some(FailureStage::Unknown),
-                                field: None,
-                                paste_prompt_unconfirmed: false,
-                                stale_screen: false,
-                                expected_screen_gen: None,
-                                screen_gen: latest_screen_gen,
-                                expectation: None,
-                                batch: Some(BatchSummary {
-                                    total_steps: total,
-                                    completed_steps,
-                                    skipped_steps: total - n,
-                                    failed_step: Some(n),
-                                    stopped_reason: Some("delivery_unknown"),
-                                    one_gesture,
-                                    steps: step_reports,
-                                }),
-                            };
+                            let inp = build_stop_input(
+                                step_reports,
+                                vars,
+                                completed_steps,
+                                branch_skipped + rem,
+                                n,
+                                "delivery_unknown",
+                                Some(FailureStage::Unknown),
+                                false,
+                                None,
+                                latest_screen_gen,
+                            );
                             return self
                                 .finish(
                                     Err(lines.join("\n")),
@@ -1895,14 +3107,21 @@ impl McpServer {
                                 .await;
                         }
                         Response::Text { text, outcome, .. } => {
+                            if req.is_device_action() {
+                                tree_clean = false;
+                                if step_delivery != Delivery::NotSent {
+                                    screen_may_move = true;
+                                }
+                            } else if matches!(req, Request::WaitFor { .. } | Request::WaitForDisappearance { .. }) {
+                                tree_clean = true;
+                            }
                             check = needs_alert_check(&req, outcome.as_deref());
                             lines.push(format!("{n}. {tool} → {text}"));
                             let on_course = guard.as_mut().is_none_or(|g| g.after(&req, outcome.as_deref()));
-                            if !on_course && n < total {
+                            if !on_course && rem > 0 {
                                 lines.push(ictl_l10n::trf!(
-                                    "第 {n} 步切换 App 未确认生效(被弹窗挡住或目标未到达前台),已中止,后面 {} 步没有执行",
-                                    "Step {n} did not confirm switching apps (blocked by an alert or target not in foreground); stopped, the remaining {} step(s) didn't run",
-                                    total - n
+                                    "第 {n} 步切换 App 未确认生效(被弹窗挡住或目标未到达前台),已中止,后面 {rem} 步没有执行",
+                                    "Step {n} did not confirm switching apps (blocked by an alert or target not in foreground); stopped, the remaining {rem} step(s) didn't run"
                                 ));
                                 step_reports.push(BatchStepReport {
                                     step: n,
@@ -1911,37 +3130,33 @@ impl McpServer {
                                     delivery: step_delivery,
                                     screen_gen: step_sg,
                                 });
-                                let inp = InputResult {
-                                    delivery: aggregate_batch_delivery(&step_reports),
-                                    stage: Some(FailureStage::Readback),
-                                    field: None,
-                                    paste_prompt_unconfirmed: false,
-                                    stale_screen: false,
-                                    expected_screen_gen: None,
-                                    screen_gen: latest_screen_gen,
-                                    expectation: None,
-                                    batch: Some(BatchSummary {
-                                        total_steps: total,
-                                        completed_steps,
-                                        skipped_steps: total - n,
-                                        failed_step: Some(n),
-                                        stopped_reason: Some("app_switch_unconfirmed"),
-                                        one_gesture,
-                                        steps: step_reports,
-                                    }),
-                                };
+                                let inp = build_stop_input(
+                                    step_reports,
+                                    vars,
+                                    completed_steps,
+                                    branch_skipped + rem,
+                                    n,
+                                    "app_switch_unconfirmed",
+                                    Some(FailureStage::Readback),
+                                    false,
+                                    None,
+                                    latest_screen_gen,
+                                );
                                 return self
                                     .finish(
                                         Err(lines.join("\n")),
                                         then,
                                         ExpectOpts::default(),
                                         check,
-                                        true,
+                                        screen_may_move,
                                         Some(inp),
                                         latest_screen_gen,
                                         Some(&target),
                                     )
                                     .await;
+                            }
+                            if step_expect_sg.is_some() {
+                                pending_screen_gen = step_sg;
                             }
                             completed_steps += 1;
                             step_reports.push(BatchStepReport {
@@ -1953,6 +3168,9 @@ impl McpServer {
                             });
                         }
                         Response::Image { caption, .. } => {
+                            if step_expect_sg.is_some() {
+                                pending_screen_gen = step_sg;
+                            }
                             completed_steps += 1;
                             step_reports.push(BatchStepReport {
                                 step: n,
@@ -1972,23 +3190,17 @@ impl McpServer {
                                 "{n}. {tool} → 出错:{message}",
                                 "{n}. {tool} → error: {message}"
                             ));
-                            if n < total {
+                            if rem > 0 {
                                 lines.push(ictl_l10n::trf!(
-                                    "第 {n} 步出错,后面 {} 步没有执行",
-                                    "Step {n} failed, the remaining {} step(s) didn't run",
-                                    total - n
+                                    "第 {n} 步出错,后面 {rem} 步没有执行",
+                                    "Step {n} failed, the remaining {rem} step(s) didn't run"
                                 ));
                             }
                             let stopped_reason = if stale {
                                 "stale_screen"
                             } else if step_delivery == Delivery::Unknown {
                                 "delivery_unknown"
-                            } else if expect_app.is_some()
-                                && failure.is_some_and(|f| {
-                                    f.delivery == Delivery::NotSent && f.stage == FailureStage::Preflight
-                                })
-                                && (message.contains("前台 App") || message.contains("Foreground app"))
-                            {
+                            } else if is_app_changed_error(expect_app, failure, &message) {
                                 "app_changed"
                             } else {
                                 "step_error"
@@ -2000,29 +3212,22 @@ impl McpServer {
                                 delivery: step_delivery,
                                 screen_gen: step_sg,
                             });
-                            let inp = InputResult {
-                                delivery: aggregate_batch_delivery(&step_reports),
-                                stage: failure.map(|f| f.stage).or(Some(FailureStage::Unknown)),
-                                field: None,
-                                paste_prompt_unconfirmed: false,
-                                stale_screen: stale,
-                                expected_screen_gen: stale.then_some(step_expect_sg).flatten(),
-                                screen_gen: latest_screen_gen,
-                                expectation: None,
-                                batch: Some(BatchSummary {
-                                    total_steps: total,
-                                    completed_steps,
-                                    skipped_steps: total - n,
-                                    failed_step: Some(n),
-                                    stopped_reason: Some(stopped_reason),
-                                    one_gesture,
-                                    steps: step_reports,
-                                }),
-                            };
+                            let inp = build_stop_input(
+                                step_reports,
+                                vars,
+                                completed_steps,
+                                branch_skipped + rem,
+                                n,
+                                stopped_reason,
+                                failure.map(|f| f.stage).or(Some(FailureStage::Unknown)),
+                                stale,
+                                stale.then_some(step_expect_sg).flatten(),
+                                latest_screen_gen,
+                            );
                             let (finish_then, finish_alert, finish_settle) = if stale {
                                 (ThenOpts { then: Then::None, settle_ms: 0 }, false, false)
                             } else {
-                                (then, true, true)
+                                (then, true, screen_may_move || step_delivery != Delivery::NotSent)
                             };
                             return self
                                 .finish(
@@ -2041,6 +3246,7 @@ impl McpServer {
                 }
             }
         }
+        debug_assert_eq!(completed_steps + branch_skipped, total);
         let delivery = aggregate_batch_delivery(&step_reports);
         let inp = InputResult {
             delivery,
@@ -2054,23 +3260,41 @@ impl McpServer {
             batch: Some(BatchSummary {
                 total_steps: total,
                 completed_steps,
-                skipped_steps: 0,
+                skipped_steps: branch_skipped,
                 failed_step: None,
                 stopped_reason: None,
                 one_gesture,
                 steps: step_reports,
+                vars,
             }),
         };
-        self.finish(Ok(lines.join("\n")), then, expect, check, true, Some(inp), latest_screen_gen, Some(&target)).await
+        self.finish(
+            Ok(lines.join("\n")),
+            then,
+            expect,
+            check,
+            screen_may_move,
+            Some(inp),
+            latest_screen_gen,
+            Some(&target),
+        )
+        .await
     }
 }
 
-/// Classifies delivery for a single `iphone_batch` step. Read-only waits (`WaitFor` / `WaitForDisappearance`) never
-/// mutate device state and always report [`Delivery::NotSent`] (even on timeout/error); state-changing steps outside
-/// [`Request::reports_delivery`] (`PressButton`, `LaunchApp`, `TerminateApp`, `OpenUrl`) report [`Delivery::Sent`] on
-/// `Response::Text`, and conservatively report [`Delivery::Unknown`] on `Response::Error` lacking a `failure` witness.
+fn is_app_changed_error(expect_app: Option<&str>, failure: Option<protocol::ActionFailure>, message: &str) -> bool {
+    expect_app.is_some()
+        && failure.is_some_and(|f| f.delivery == Delivery::NotSent && f.stage == FailureStage::Preflight)
+        && (message.contains("前台 App") || message.contains("Foreground app"))
+}
+
+/// Classifies delivery for a single `iphone_batch` step. Read-only queries/waits (`QueryElement` / `WaitFor` /
+/// `WaitForDisappearance`) never mutate device state and always report [`Delivery::NotSent`] (even on timeout/error);
+/// state-changing steps outside [`Request::reports_delivery`] (`PressButton`, `LaunchApp`, `TerminateApp`, `OpenUrl`)
+/// report [`Delivery::Sent`] on `Response::Text`, and conservatively report [`Delivery::Unknown`] on `Response::Error`
+/// lacking a `failure` witness.
 fn batch_step_delivery(req: &Request, resp: &Response) -> Delivery {
-    if matches!(req, Request::WaitFor { .. } | Request::WaitForDisappearance { .. }) {
+    if matches!(req, Request::QueryElement { .. } | Request::WaitFor { .. } | Request::WaitForDisappearance { .. }) {
         return Delivery::NotSent;
     }
     match resp {
@@ -2131,6 +3355,7 @@ fn observes_controlled_device(req: &Request) -> bool {
             | Request::Screenshot { .. }
             | Request::ListElements { .. }
             | Request::ElementAt { .. }
+            | Request::QueryElement { .. }
             | Request::WaitFor { .. }
             | Request::WaitForDisappearance { .. }
             | Request::WaitAuth { .. }

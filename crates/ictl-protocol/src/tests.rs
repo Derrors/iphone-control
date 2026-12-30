@@ -382,6 +382,18 @@ fn all_request_variant_samples() -> Vec<Request> {
         Request::Screenshot { region: Some((1.0, 2.0, 30.0, 40.0)), max_age_ms: 500, grid: true, mark_last_tap: true },
         Request::ListElements { filter: "ok".into(), limit: 50, max_age_ms: 200, keep_locked: true },
         Request::ElementAt { x: 120.5, y: 240.0 },
+        Request::QueryElement {
+            text: "Done".into(),
+            index: 1,
+            max_age_ms: 5000,
+            selector: ElementSelector {
+                kind: Some("Button".into()),
+                id: Some("btn_done".into()),
+                mode: MatchMode::Exact,
+                within: None,
+                within_kind: None,
+            },
+        },
         Request::ScrollCollect(ScrollCollect {
             down: true,
             max_scrolls: 5,
@@ -487,6 +499,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
             Request::Screenshot { .. } => "screenshot",
             Request::ListElements { .. } => "list_elements",
             Request::ElementAt { .. } => "element_at",
+            Request::QueryElement { .. } => "query_element",
             Request::ScrollCollect(_) => "scroll_collect",
             Request::Tap { .. } => "tap",
             Request::TapSequence { .. } => "tap_sequence",
@@ -552,7 +565,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
         let roundtrip: Request = serde_json::from_str(&wire).unwrap();
         assert_eq!(&roundtrip, req, "round-trip mismatch for op={want_op}");
     }
-    assert_eq!(ops.len(), 56, "update golden test list whenever Request variants change");
+    assert_eq!(ops.len(), 57, "update golden test list whenever Request variants change");
 }
 
 #[test]
@@ -657,6 +670,7 @@ fn all_data_variants_round_trip_and_never_fall_into_unknown() {
                 traits: Some(1),
                 enabled: Some(true),
             })),
+            absence_unverified: false,
         },
         Data::ScrollCollection {
             stop_reason: ScrollStop::Found,
@@ -739,11 +753,22 @@ fn all_data_variants_round_trip_and_never_fall_into_unknown() {
         assert_eq!(&roundtrip, case, "round-trip mismatch for Data type={want_tag}");
     }
     assert_eq!(tags.len(), 10, "update golden test list whenever Data variants change");
-    // Also verify empty hit-test round-trips cleanly.
-    let empty_hit = Data::Element { element: None };
+    // Also verify empty hit-test round-trips cleanly (omitting `absence_unverified` when false)
+    // and `absence_unverified: true` round-trips faithfully.
+    let empty_hit = Data::Element { element: None, absence_unverified: false };
     let val = serde_json::to_value(&empty_hit).unwrap();
     assert_eq!(val["type"], "element");
+    assert!(val.get("absence_unverified").is_none(), "false absence_unverified must be omitted on wire: {val}");
     assert_eq!(serde_json::from_value::<Data>(val).unwrap(), empty_hit);
+
+    let legacy_empty: Data = serde_json::from_str(r#"{"type":"element","element":null}"#).unwrap();
+    assert_eq!(legacy_empty, empty_hit);
+
+    let unverified = Data::Element { element: None, absence_unverified: true };
+    let uval = serde_json::to_value(&unverified).unwrap();
+    assert_eq!(uval["type"], "element");
+    assert_eq!(uval["absence_unverified"], true);
+    assert_eq!(serde_json::from_value::<Data>(uval).unwrap(), unverified);
 }
 
 #[test]
@@ -1443,7 +1468,7 @@ fn all_request_variants_round_trip_through_envelope_with_all_meta_fields() {
     };
 
     let cases = all_request_variant_samples();
-    assert_eq!(cases.len(), 56);
+    assert_eq!(cases.len(), 57);
 
     for req in cases {
         let env = RequestEnvelope::new(req.clone(), full_meta.clone());
@@ -1616,4 +1641,82 @@ fn screen_gen_and_stale_screen_response_helpers_and_wire_compat() {
     assert!(!cleared_connect.is_stale_screen());
     assert_eq!(cleared_connect.screen_gen(), None);
     assert_eq!(cleared_connect.failure_stage(), Some(FailureStage::Connect));
+}
+
+#[test]
+fn query_element_wire_envelope_validation_and_classification() {
+    // 1. Minimal QueryElement omits zero/empty default fields and keeps Response < 128 bytes.
+    assert!(std::mem::size_of::<Response>() < 128, "Response grew to {}", std::mem::size_of::<Response>());
+    let plain =
+        Request::QueryElement { text: "Next".into(), index: 0, max_age_ms: 0, selector: ElementSelector::default() };
+    assert!(!plain.is_device_action());
+    assert!(!plain.reports_delivery());
+    plain.check_required_text().unwrap();
+    let plain_wire = serde_json::to_string(&plain).unwrap();
+    assert_eq!(plain_wire, r#"{"op":"query_element","text":"Next"}"#);
+    assert_eq!(serde_json::from_str::<Request>(&plain_wire).unwrap(), plain);
+
+    // 2. Empty/whitespace text without kind/id is rejected; kind or id alone is accepted.
+    for bad in [
+        Request::QueryElement { text: String::new(), index: 0, max_age_ms: 0, selector: ElementSelector::default() },
+        Request::QueryElement { text: "   ".into(), index: 0, max_age_ms: 0, selector: ElementSelector::default() },
+        Request::QueryElement {
+            text: "  ".into(),
+            index: 0,
+            max_age_ms: 0,
+            selector: ElementSelector { kind: Some("   ".into()), ..Default::default() },
+        },
+        Request::QueryElement {
+            text: "OK".into(),
+            index: 0,
+            max_age_ms: 0,
+            selector: ElementSelector { within: Some("   ".into()), ..Default::default() },
+        },
+    ] {
+        assert!(bad.check_required_text().is_err(), "must reject {bad:?}");
+    }
+    for ok in [
+        Request::QueryElement {
+            text: String::new(),
+            index: 0,
+            max_age_ms: 0,
+            selector: ElementSelector { kind: Some("TextField".into()), ..Default::default() },
+        },
+        Request::QueryElement {
+            text: String::new(),
+            index: 2,
+            max_age_ms: 10_000,
+            selector: ElementSelector { id: Some("order_id".into()), ..Default::default() },
+        },
+    ] {
+        ok.check_required_text().unwrap();
+        let w = serde_json::to_string(&ok).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&w).unwrap(), ok);
+    }
+
+    // 3. Scoped QueryElement wraps in `scoped`; adding `expect_screen_gen` wraps in `screen_guarded`.
+    let scoped = Request::QueryElement {
+        text: "Delete".into(),
+        index: 0,
+        max_age_ms: 0,
+        selector: ElementSelector { within: Some("Alice".into()), ..Default::default() },
+    };
+    let scoped_env = RequestEnvelope::on_endpoint(scoped.clone(), Some("usb:1".into()), RequestMeta::default());
+    let scoped_val = scoped_env.to_json_value().unwrap();
+    assert_eq!(scoped_val["op"], "scoped");
+    assert_eq!(scoped_val["endpoint"], "usb:1");
+    assert_eq!(scoped_val["request"]["op"], "query_element");
+    assert_eq!(scoped_val["request"]["within"], "Alice");
+    assert_eq!(serde_json::from_value::<RequestEnvelope>(scoped_val).unwrap(), scoped_env);
+
+    let guarded_env = RequestEnvelope::on_endpoint(
+        scoped,
+        Some("usb:1".into()),
+        RequestMeta { expect_screen_gen: Some(9), ..Default::default() },
+    );
+    let guarded_val = guarded_env.to_json_value().unwrap();
+    assert_eq!(guarded_val["op"], SCREEN_GUARDED);
+    assert_eq!(guarded_val["screen_gen"], 9);
+    assert_eq!(guarded_val["request"]["op"], "query_element");
+    assert_eq!(serde_json::from_value::<RequestEnvelope>(guarded_val).unwrap(), guarded_env);
 }

@@ -598,8 +598,9 @@ fn ended_message() -> &'static str {
 }
 
 /// Requests that show the agent the screen: after one, it may act again (`TaskState::recheck`).
-/// Single-point queries (`Request::ElementAt`) are intentionally excluded: probing one coordinate (which may hit
-/// nothing) does not show the current screen after a human takeover.
+/// Local single-target probes (`Request::ElementAt` and `Request::QueryElement`) are intentionally excluded:
+/// probing one coordinate or one batch selector (which may miss) does not show the current screen after a human
+/// takeover, and must not silently clear `TaskState::recheck` before a subsequent action in `iphone_batch`.
 pub fn observes(req: &Request) -> bool {
     matches!(
         req,

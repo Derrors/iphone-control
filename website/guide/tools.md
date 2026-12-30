@@ -32,7 +32,7 @@ MCP 服务提供 19 个工具，开启[开发者工具](#开发者工具-显式�
 | `iphone_press_button` | `home`、`volume_up`、`volume_down`、`lock` |
 | `iphone_launch_app` / `iphone_terminate_app` | 启动 / 结束 App，可以用名字（如「设置」）或 Bundle ID。按名字查找时先精确匹配显示名，再匹配内置的 32 个常见系统 App 英/简/繁别名（如 `Settings`/`设置`/`設定`、`Photos`/`相册`、`Messages`/`信息`），最后不区分大小写子串匹配（自动忽略隐藏系统服务）。启动时若目标 App 已在前台（SpringBoard 除外），核查无阻塞弹窗后直接返回，不触发冗余重启 |
 | `iphone_open_url` | 打开链接或 URL Scheme |
-| `iphone_batch` | 一次执行最多 20 步，出错就停。步骤全是坐标点击时，`one_gesture` 把它们放进一个手势里依次点完，适合在同一个键盘上连按。`stop_on_app_change` 在前台 App 意外切换（误点广告、App 闪退）时停下。MCP 客户端取消调用时，剩下的步骤不再执行；没选定设备时，执行中控制的设备变了也会停下报错 |
+| `iphone_batch` | 一次执行结构化批量步骤（展开后总节点数最多 20 步，`when` 最大嵌套 3 层，无循环），出错就停。除动作与 `wait` 外，内置 `assert`（`timeout=0` 零轮询即时查树或 `timeout` 0–10 秒等待 `present`/`absent`，失败报 `assertion_failed`）、`when`（即时查树按 `present`/`absent` 走 `then_steps` / 可选 `else_steps`，未走分支计入 `skipped_steps`）、`read_field`（按选择器提取 `value_or_label`/`value`/`label`/`id`/`kind`/`x`/`y`/`width`/`height`/`center_x`/`center_y` 到变量 `into`，最多 16 变量、单值 ≤ 1024 字符，命中 `SecureTextField` 读 `value`/`value_or_label` 硬拒防泄密，`required=false` 支持 `default`）及 `{{var}}` 运行时插值（数值坐标仅允许精确单占位符 `"{{cx}}"`，替换后二次校验并走守护进程全部执行点门禁；结果输出至 `structuredContent.batch.vars`）。步骤全是顶层静态坐标点击时，`one_gesture` 把它们放进一个手势里依次点完（与结构化原语和 `{{var}}` 互斥）。`stop_on_app_change` 在前台 App 意外切换时停下。MCP 客户端取消调用或自动选台发生设备切换时也会立即停下报错 |
 
 点击、长按、滑动、输入和 `iphone_batch` 都会在 `structuredContent.delivery` 中明确报告输入的发送状态（使用 `then` / `expect_*` 时，界面回读与断言结果另由 `readback` / `expectation` 报告；批量调用还会附带 `structuredContent.batch` 逐步状态，任何步骤出现 `unknown` 都会强制硬停不再执行后续步骤）。观测类与动作类工具同时透传单调递增的 `structuredContent.screen_gen`，配合动作上的 `expect_screen_gen` 可在屏幕已变化（含审批期间变动）时于预检阶段安全拒绝：
 

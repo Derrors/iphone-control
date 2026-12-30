@@ -45,6 +45,7 @@ pub fn wants_alert_check(req: &Request) -> bool {
         | Request::ScrollCollect(_)
         | Request::ListElements { .. }
         | Request::ElementAt { .. }
+        | Request::QueryElement { .. }
         | Request::ListApps { .. }
         | Request::Settle { .. }
         | Request::AlertCheck
@@ -296,6 +297,7 @@ pub(crate) struct BatchSummary {
     pub(crate) stopped_reason: Option<&'static str>,
     pub(crate) one_gesture: bool,
     pub(crate) steps: Vec<BatchStepReport>,
+    pub(crate) vars: std::collections::BTreeMap<String, String>,
 }
 
 impl BatchSummary {
@@ -308,6 +310,7 @@ impl BatchSummary {
             stopped_reason: None,
             one_gesture: false,
             steps: Vec::new(),
+            vars: std::collections::BTreeMap::new(),
         }
     }
 
@@ -326,6 +329,9 @@ impl BatchSummary {
             obj.insert("one_gesture".into(), json!(true));
         }
         obj.insert("steps".into(), Value::Array(self.steps.iter().map(BatchStepReport::to_json).collect()));
+        if !self.vars.is_empty() {
+            obj.insert("vars".into(), json!(self.vars));
+        }
         Value::Object(obj)
     }
 }

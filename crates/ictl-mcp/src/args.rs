@@ -109,7 +109,7 @@ pub(crate) fn checked_scroll(dir: &str, max: usize) -> Result<protocol::ScrollSe
 
 pub(crate) fn element_selector(a: &Args) -> Result<protocol::ElementSelector, String> {
     let kind = a.s_or("kind", "")?.trim().to_owned();
-    let id = a.s_or("id", "")?;
+    let id = a.s_or("id", "")?.trim().to_owned();
     let mode = match a.s_or("match", "auto")?.as_str() {
         "auto" => protocol::MatchMode::Auto,
         "exact" => protocol::MatchMode::Exact,

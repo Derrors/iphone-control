@@ -370,6 +370,7 @@ pub fn privacy_check(req: &Request) -> Option<PrivacyCheck> {
         Request::Screenshot { .. }
         | Request::ListElements { .. }
         | Request::ElementAt { .. }
+        | Request::QueryElement { .. }
         | Request::ScrollCollect(_)
         | Request::Settle { .. }
         | Request::WaitFor { .. }

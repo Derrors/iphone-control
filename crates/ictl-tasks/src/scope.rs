@@ -93,6 +93,7 @@ pub fn scope_check(req: &Request) -> Option<Check> {
         | Request::Screenshot { .. }
         | Request::ListElements { .. }
         | Request::ElementAt { .. }
+        | Request::QueryElement { .. }
         | Request::ListApps { .. }
         | Request::Settle { .. }
         | Request::AlertCheck
@@ -532,6 +533,7 @@ pub fn sensitive_check(req: &Request) -> Option<SensitiveCheck> {
         | Request::Screenshot { .. }
         | Request::ListElements { .. }
         | Request::ElementAt { .. }
+        | Request::QueryElement { .. }
         | Request::ListApps { .. }
         | Request::Settle { .. }
         | Request::AlertCheck

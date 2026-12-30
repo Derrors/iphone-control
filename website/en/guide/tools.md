@@ -18,7 +18,7 @@ The MCP server provides 21 tools, 29 with the [developer tools](#developer-tools
 | `iphone_list_apps` | Installed apps; read-only, no `then` |
 | `iphone_annotate` | Draw a click-through point-coordinate overlay on the live Web Viewer screen (`box` / `point` / `arrow` / `clear`, amber dashed `guide` style, redacted `label`, `ttl_ms` 500–30000 ms defaulting to 4000 ms, capped at 8 active overlays) without touching the phone or bumping `screen_gen`; allowed in `drive` / `dry_run` / `guide`, refused in `read_only`; also usable in `iphone_batch` with `{{var}}` |
 
-With [auto-unlock](./auto-unlock) on, `iphone_screenshot`, `iphone_list_elements` and `iphone_wait_for` also unlock a locked phone first. They are marked read-only because they don't change what's on screen. `iphone_status`, `iphone_wait_auth` and `iphone_list_apps` don't unlock it.
+With [auto-unlock](./auto-unlock) on, `iphone_screenshot`, `iphone_list_elements` and `iphone_wait_for` unlock a locked phone first only in the default `drive` mode; in `dry_run`, `guide` and `read_only` modes they never touch or unlock a locked phone and fail preflight asking you to unlock it manually. They are marked read-only because they don't change what's on screen. `iphone_status`, `iphone_wait_auth` and `iphone_list_apps` never unlock it.
 
 ## Acting
 

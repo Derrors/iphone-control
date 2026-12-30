@@ -356,7 +356,7 @@ impl<'de> Deserialize<'de> for RequestEnvelope {
                     }
                     (request, endpoint)
                 }
-                WireGuardedOwned::ModeGuarded { mode, endpoint, screen_gen, request } => {
+                WireGuardedOwned::ModeGuarded { mode, endpoint, screen_gen, mut request } => {
                     if mode.is_drive() {
                         return Err(serde::de::Error::custom("mode_guarded request requires a non-drive control mode"));
                     }
@@ -372,11 +372,11 @@ impl<'de> Deserialize<'de> for RequestEnvelope {
                     if raw.meta.control_mode.is_some_and(|top| top != mode) {
                         return Err(serde::de::Error::custom("conflicting control_mode and mode"));
                     }
-                    if let Request::TaskOpen { mode: task_mode, .. } = &request
-                        && !task_mode.is_drive()
-                        && *task_mode != mode
-                    {
-                        return Err(serde::de::Error::custom("conflicting task_open mode and mode_guarded mode"));
+                    if let Request::TaskOpen { mode: task_mode, .. } = &mut request {
+                        if !task_mode.is_drive() && *task_mode != mode {
+                            return Err(serde::de::Error::custom("conflicting task_open mode and mode_guarded mode"));
+                        }
+                        *task_mode = task_mode.stricter(mode);
                     }
                     raw.meta.control_mode = Some(mode);
                     (request, endpoint)
@@ -384,7 +384,15 @@ impl<'de> Deserialize<'de> for RequestEnvelope {
             };
             Ok(Self { request, endpoint, meta: raw.meta })
         } else {
-            let request: Request = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            let mut request: Request = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            if let Some(meta_mode) = raw.meta.control_mode
+                && let Request::TaskOpen { mode: task_mode, .. } = &mut request
+            {
+                if !task_mode.is_drive() && !meta_mode.is_drive() && *task_mode != meta_mode {
+                    return Err(serde::de::Error::custom("conflicting task_open mode and control_mode"));
+                }
+                *task_mode = task_mode.stricter(meta_mode);
+            }
             Ok(Self { request, endpoint: None, meta: raw.meta })
         }
     }
@@ -496,6 +504,36 @@ mod tests {
         assert_eq!(open_wire["mode"], "read_only");
         let open_decoded: RequestEnvelope = serde_json::from_value(open_wire).unwrap();
         assert_eq!(open_decoded.meta.control_mode, Some(ControlMode::ReadOnly));
+        assert!(matches!(open_decoded.request, Request::TaskOpen { mode: ControlMode::ReadOnly, .. }));
+
+        // Must-Fix 3: `mode_guarded` wrapping `TaskOpen` whose inner `mode` was omitted (defaults to `Drive`) MUST
+        // propagate the outer guarded mode into `TaskOpen.mode` so daemon task opening can never fall back to `Drive`.
+        let wrapped_default_open: RequestEnvelope = serde_json::from_str(
+            r#"{"op":"mode_guarded","mode":"guide","request":{"op":"task_open","title":"t","owner":"o"}}"#,
+        )
+        .unwrap();
+        assert_eq!(wrapped_default_open.meta.control_mode, Some(ControlMode::Guide));
+        assert!(
+            matches!(wrapped_default_open.request, Request::TaskOpen { mode: ControlMode::Guide, .. }),
+            "TaskOpen.mode must inherit mode_guarded mode: {:?}",
+            wrapped_default_open.request
+        );
+        let meta_wrapped_open = RequestEnvelope::new(
+            Request::TaskOpen { title: "t".into(), owner: "o".into(), apps: vec![], mode: ControlMode::Drive },
+            RequestMeta { control_mode: Some(ControlMode::DryRun), ..Default::default() },
+        );
+        let meta_open_decoded: RequestEnvelope =
+            serde_json::from_value(meta_wrapped_open.to_json_value().unwrap()).unwrap();
+        assert!(matches!(meta_open_decoded.request, Request::TaskOpen { mode: ControlMode::DryRun, .. }));
+
+        // M06: `Outcome { dry_run: true, delivery: None }` reports `Delivery::NotSent` for mutating actions, whereas
+        // `dry_run: false` reports `Delivery::Sent`.
+        let tap = Request::Tap { x: 10.0, y: 20.0, count: 1 };
+        let dry_resp =
+            crate::Response::text_with("[DRY-RUN] tap", crate::Outcome { dry_run: true, ..Default::default() });
+        assert_eq!(dry_resp.delivery(&tap), crate::Delivery::NotSent);
+        let live_resp = crate::Response::text_with("tapped", crate::Outcome { dry_run: false, ..Default::default() });
+        assert_eq!(live_resp.delivery(&tap), crate::Delivery::Sent);
 
         // Fail-closed rejections: drive inside mode_guarded, screen_gen=0, conflicting control_mode/screen_gen.
         for bad in [

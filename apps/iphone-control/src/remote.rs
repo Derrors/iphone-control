@@ -191,9 +191,42 @@ impl Remote {
         if !resp.status().is_success() {
             bail!("{}", failure(resp).await);
         }
+        let mode_guarded = resp
+            .headers()
+            .get(ictl_mcp::MODE_GUARD_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() == "1");
+        if !mode.is_drive() && !mode_guarded {
+            // Drop the response stream immediately so the remote viewer drops its task lease (abandoning any Drive task
+            // opened by a pre-2E viewer) before `task run` ever spawns a child process.
+            drop(resp);
+            bail!(
+                "{}",
+                ictl_l10n::trf!(
+                    "远端控制台不支持 --mode {mode}（版本过旧），已中止启动任务以防静默降级为 drive；请先升级远端 iphone-control",
+                    "Remote viewer does not support --mode {mode} (too old); aborted task open to avoid silently degrading to drive — upgrade the remote iphone-control first"
+                )
+            );
+        }
         let mut events = Events::new(resp);
         match events.next().await? {
-            Some(e) if e.event == "opened" => Ok((serde_json::from_value(e.data)?, events)),
+            Some(e) if e.event == "opened" => {
+                if !mode.is_drive() {
+                    let ack_mode =
+                        e.data.get("mode").and_then(Value::as_str).and_then(ictl_protocol::ControlMode::parse);
+                    if ack_mode != Some(mode) {
+                        drop(events);
+                        bail!(
+                            "{}",
+                            ictl_l10n::trf!(
+                                "远端控制台未确认所请求的控制模式 {mode}，已中止启动任务以防降级为 drive",
+                                "Remote viewer did not confirm requested control mode {mode}; aborted task open to avoid degrading to drive"
+                            )
+                        );
+                    }
+                }
+                Ok((serde_json::from_value(e.data)?, events))
+            }
             _ => bail!(ictl_l10n::tr!("控制台没有开出任务", "The viewer didn't open the task")),
         }
     }
@@ -529,5 +562,105 @@ mod tests {
         for local in ["http://127.0.0.1:8202", "http://localhost:8202", "http://[::1]:8202"] {
             assert!(Remote::new(local, None, None).is_ok(), "{local}");
         }
+    }
+
+    #[tokio::test]
+    async fn open_with_mode_fails_closed_against_legacy_viewer_and_accepts_2e_viewer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        async fn spawn_sse_viewer(
+            extra_header: &'static str,
+            opened_json: &'static str,
+        ) -> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<()>, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+            let handle = tokio::spawn(async move {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let mut req = [0u8; 2048];
+                    let _ = s.read(&mut req).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{extra_header}Transfer-Encoding: chunked\r\n\r\n"
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let body = format!("event: opened\ndata: {opened_json}\n\n");
+                    let chunk = format!("{:x}\r\n{body}\r\n", body.len());
+                    let _ = s.write_all(chunk.as_bytes()).await;
+                    let _ = s.flush().await;
+                    // Wait until client closes the stream (lease abandoned on refusal or drop).
+                    let mut drain = [0u8; 64];
+                    while matches!(s.read(&mut drain).await, Ok(n) if n > 0) {}
+                    let _ = closed_tx.send(());
+                }
+            });
+            (addr, closed_rx, handle)
+        }
+
+        // 1. Legacy viewer (missing `x-iphone-control-mode-guard: 1` and `mode`):
+        //    - Non-drive (`Guide`) MUST fail closed and drop the SSE stream immediately (abandoning remote lease).
+        let (legacy_addr, legacy_closed, legacy_srv) =
+            spawn_sse_viewer("", r#"{"id":"legacy-1","token":"tok-1"}"#).await;
+        let legacy_remote = Remote::new(&format!("http://{legacy_addr}"), None, None).unwrap();
+        let err = match legacy_remote.open_with_mode("t", "claude", &[], ictl_protocol::ControlMode::Guide).await {
+            Ok(_) => panic!("non-drive open_with_mode must fail closed against legacy viewer"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("guide")
+                || err.to_string().contains("升级")
+                || err.to_string().contains("upgrade"),
+            "{err}"
+        );
+        tokio::time::timeout(Duration::from_secs(2), legacy_closed)
+            .await
+            .expect("client must close SSE lease stream immediately on legacy refusal")
+            .unwrap();
+        legacy_srv.abort();
+
+        //    - Default `Drive` still works against a legacy viewer for backward compatibility.
+        let (legacy_drive_addr, _rx2, legacy_drive_srv) =
+            spawn_sse_viewer("", r#"{"id":"legacy-2","token":"tok-2"}"#).await;
+        let legacy_drive = Remote::new(&format!("http://{legacy_drive_addr}"), None, None).unwrap();
+        let (task, _events) = legacy_drive
+            .open_with_mode("t", "claude", &[], ictl_protocol::ControlMode::Drive)
+            .await
+            .expect("Drive mode stays compatible with legacy viewers");
+        assert_eq!(task.id, "legacy-2");
+        drop(_events);
+        legacy_drive_srv.abort();
+
+        // 2. 2E viewer advertising `x-iphone-control-mode-guard: 1` + matching `"mode":"guide"` succeeds.
+        let (ok_addr, _rx3, ok_srv) =
+            spawn_sse_viewer("x-iphone-control-mode-guard: 1\r\n", r#"{"id":"v2e-1","token":"tok-3","mode":"guide"}"#)
+                .await;
+        let ok_remote = Remote::new(&format!("http://{ok_addr}"), None, None).unwrap();
+        let (task_ok, _events_ok) = ok_remote
+            .open_with_mode("t", "claude", &[], ictl_protocol::ControlMode::Guide)
+            .await
+            .expect("2E viewer with matching header and mode must succeed");
+        assert_eq!(task_ok.id, "v2e-1");
+        drop(_events_ok);
+        ok_srv.abort();
+
+        // 3. Mismatched `opened.mode` (e.g. viewer silently opened `drive` instead of `guide`) fails closed.
+        let (bad_addr, bad_closed, bad_srv) = spawn_sse_viewer(
+            "x-iphone-control-mode-guard: 1\r\n",
+            r#"{"id":"v2e-bad","token":"tok-4","mode":"drive"}"#,
+        )
+        .await;
+        let bad_remote = Remote::new(&format!("http://{bad_addr}"), None, None).unwrap();
+        assert!(
+            bad_remote.open_with_mode("t", "claude", &[], ictl_protocol::ControlMode::Guide).await.is_err(),
+            "mismatched opened.mode must fail closed"
+        );
+        tokio::time::timeout(Duration::from_secs(2), bad_closed)
+            .await
+            .expect("client must drop mismatched stream immediately")
+            .unwrap();
+        bad_srv.abort();
     }
 }

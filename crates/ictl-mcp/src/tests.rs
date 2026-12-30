@@ -4191,11 +4191,43 @@ async fn control_mode_dry_run_single_step_batch_and_iphone_annotate_wire_behavio
         .is_err()
     );
 
+    // Must-Fix 6: `task::redact` scrubs OTP codes in top-level `iphone_annotate` and nested `iphone_batch` `when`
+    // branches before `TaskStep` is sent to the daemon.
+    let redacted_ann = task::redact(
+        "iphone_annotate",
+        &args(json!({"kind": "box", "x": 1, "y": 2, "width": 10, "height": 10, "label": "输入验证码 482910"})),
+    );
+    assert!(
+        !redacted_ann["label"].as_str().unwrap().contains("482910"),
+        "top-level annotate label must redact OTP: {redacted_ann:?}"
+    );
+    let redacted_batch = task::redact(
+        "iphone_batch",
+        &args(json!({
+            "steps": [{
+                "tool": "when",
+                "text": "Login",
+                "then_steps": [
+                    {"tool": "iphone_annotate", "kind": "point", "x": 10, "y": 20, "label": "OTP 482910"}
+                ]
+            }]
+        })),
+    );
+    let nested_lbl = redacted_batch["steps"][0]["then_steps"][0]["label"].as_str().unwrap();
+    assert!(!nested_lbl.contains("482910"), "nested batch annotate label must redact OTP: {nested_lbl}");
+
     // 2. End-to-end MCP server in `DryRun` mode over a mock daemon socket:
+    //    - Single-step `iphone_tap` WITHOUT `expect_text` (M06: daemon returns `Outcome { dry_run: true, delivery: None }`
+    //      -> `Response::delivery` must yield `Delivery::NotSent`)
     //    - Single-step `iphone_tap` with `expect_text` + `then: "elements"`:
     //      * Wire envelope uses highest-priority `op = "mode_guarded"`, `mode = "dry_run"`
     //      * Skips `Settle`, `AlertCheck`, and `WaitFor(expect_text)` (reports `expectation.skipped == "dry_run"`)
     //      * Reports `dry_run: true` and `delivery: "not_sent"`
+    //    - Single-step `iphone_tap_element` in `DryRun` with `tapped_nothing: true` + `expect_text` (Must-Fix 7):
+    //      * Must fail (`is_error == Some(true)`), `stage == "preflight"`, `expectation.skipped == "tapped_nothing"`,
+    //        `dry_run: true`, `delivery: "not_sent"`.
+    //    - `iphone_annotate` with `expect_screen_gen` (Must-Fix 7): accepted by `check_args` and forwarded inside
+    //      `mode_guarded` with `screen_gen`.
     //    - `iphone_batch` in `DryRun` mode:
     //      * Each dry-run action reports `status: "dry_run"`, `delivery: "not_sent"`, increments `completed_steps`,
     //        and continues to the next step without triggering `Settle` or `AlertCheck`.
@@ -4205,7 +4237,7 @@ async fn control_mode_dry_run_single_step_batch_and_iphone_annotate_wire_behavio
 
     let daemon = async move {
         let mut received: Vec<Value> = Vec::new();
-        for _ in 0..6 {
+        for _ in 0..12 {
             let Ok((stream, _)) = listener.accept().await else { break };
             let (r, mut w) = stream.into_split();
             let mut line = String::new();
@@ -4222,15 +4254,29 @@ async fn control_mode_dry_run_single_step_batch_and_iphone_annotate_wire_behavio
                 }
                 Request::Tap { x, y, .. } => {
                     received.push(raw);
+                    // Deliberately leave `delivery: None` to prove `Response::delivery` classifies `dry_run: true` as
+                    // `Delivery::NotSent` (kills M06).
                     Response::text_with(
                         format!("[DRY-RUN] tap ({x:.0}, {y:.0})"),
+                        Outcome { dry_run: true, delivery: None, screen_gen: Some(5), ..Default::default() },
+                    )
+                }
+                Request::TapElement { text, .. } => {
+                    received.push(raw);
+                    Response::text_with(
+                        format!("[DRY-RUN] \"{text}\" not found; not tapped"),
                         Outcome {
                             dry_run: true,
+                            tapped_nothing: true,
                             delivery: Some(Delivery::NotSent),
                             screen_gen: Some(5),
                             ..Default::default()
                         },
                     )
+                }
+                Request::Annotate(_) => {
+                    received.push(raw);
+                    Response::text_with("Annotated", Outcome { screen_gen: Some(5), ..Default::default() })
                 }
                 Request::TypeText { text, .. } => {
                     received.push(raw);
@@ -4271,6 +4317,19 @@ async fn control_mode_dry_run_single_step_batch_and_iphone_annotate_wire_behavio
 
     let srv = McpServer::new_with_mode(sock.clone(), false, None, ControlMode::DryRun);
     let client = async move {
+        // M06: Single-step dry_run WITHOUT `expect_text`, relying on `Outcome { dry_run: true, delivery: None }`.
+        let r0 = srv
+            .call_tool_inner(CallToolRequestParams::new("iphone_tap").with_arguments(args(json!({
+                "x": 10, "y": 20
+            }))))
+            .await
+            .unwrap();
+        let CallToolResponse::Complete(res0) = r0 else { panic!() };
+        assert_ne!(res0.is_error, Some(true), "dry_run plain tap must succeed: {res0:?}");
+        let sc0 = res0.structured_content.as_ref().unwrap();
+        assert_eq!(sc0["dry_run"], true);
+        assert_eq!(sc0["delivery"], "not_sent");
+
         // Single-step dry_run with `expect_text` + `then: "elements"`
         let r1 = srv
             .call_tool_inner(CallToolRequestParams::new("iphone_tap").with_arguments(args(json!({
@@ -4285,6 +4344,31 @@ async fn control_mode_dry_run_single_step_batch_and_iphone_annotate_wire_behavio
         assert_eq!(sc1["delivery"], "not_sent");
         assert_eq!(sc1["expectation"]["skipped"], "dry_run");
         assert_eq!(sc1["readback"]["settle"], "not_requested");
+
+        // Must-Fix 7a: Single-step dry_run `iphone_tap_element` with `tapped_nothing: true` + `expect_text` MUST fail!
+        let r_miss = srv
+            .call_tool_inner(CallToolRequestParams::new("iphone_tap_element").with_arguments(args(json!({
+                "text": "MissingBtn", "expect_text": "Done"
+            }))))
+            .await
+            .unwrap();
+        let CallToolResponse::Complete(res_miss) = r_miss else { panic!() };
+        assert_eq!(res_miss.is_error, Some(true), "dry_run missed target + expect_text must fail: {res_miss:?}");
+        let sc_miss = res_miss.structured_content.as_ref().unwrap();
+        assert_eq!(sc_miss["dry_run"], true);
+        assert_eq!(sc_miss["delivery"], "not_sent");
+        assert_eq!(sc_miss["stage"], "preflight");
+        assert_eq!(sc_miss["expectation"]["skipped"], "tapped_nothing");
+
+        // Must-Fix 7b: `iphone_annotate` accepts optional `expect_screen_gen` and forwards it in the wire envelope.
+        let r_ann = srv
+            .call_tool_inner(CallToolRequestParams::new("iphone_annotate").with_arguments(args(json!({
+                "kind": "point", "x": 100, "y": 200, "label": "Look here", "expect_screen_gen": 5
+            }))))
+            .await
+            .unwrap();
+        let CallToolResponse::Complete(res_ann) = r_ann else { panic!() };
+        assert_ne!(res_ann.is_error, Some(true), "iphone_annotate with expect_screen_gen must succeed: {res_ann:?}");
 
         // Batch dry_run with 2 actions + `expect_text`
         let r2 = srv
@@ -4310,11 +4394,14 @@ async fn control_mode_dry_run_single_step_batch_and_iphone_annotate_wire_behavio
 
     let (received, ()) =
         tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
-    // 1 Tap + 1 ListElements (from then=elements) + 2 batch steps (Tap + TypeText) = 4 non-Daemon calls.
-    assert_eq!(received.len(), 4, "received: {received:?}");
+    // 1 plain Tap + 1 Tap + 1 ListElements + 1 TapElement + 1 Annotate + 2 batch steps = 7 non-Daemon calls.
+    assert_eq!(received.len(), 7, "received: {received:?}");
     assert_eq!(received[0]["op"], protocol::MODE_GUARDED);
     assert_eq!(received[0]["mode"], "dry_run");
     assert_eq!(received[0]["request"]["op"], "tap");
-    assert_eq!(received[2]["op"], protocol::MODE_GUARDED);
-    assert_eq!(received[3]["op"], protocol::MODE_GUARDED);
+    assert_eq!(received[4]["op"], protocol::MODE_GUARDED);
+    assert_eq!(received[4]["screen_gen"], 5);
+    assert_eq!(received[4]["request"]["op"], "annotate");
+    assert_eq!(received[5]["op"], protocol::MODE_GUARDED);
+    assert_eq!(received[6]["op"], protocol::MODE_GUARDED);
 }

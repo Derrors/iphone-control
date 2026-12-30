@@ -63,6 +63,7 @@ impl Daemon {
         keep_locked: bool,
         privacy_active: bool,
         approved_task: Option<&ictl_tasks::Task>,
+        control_mode: crate::protocol::ControlMode,
     ) -> crate::error::Result<(String, crate::protocol::Data)> {
         if keep_locked {
             // only looking (a read-only viewer): the passcode isn't typed for it
@@ -80,7 +81,7 @@ impl Daemon {
                 .into());
             }
         } else {
-            self.ensure_unlocked(g).await?;
+            self.ensure_unlocked_for_mode(g, control_mode).await?;
             Box::pin(self.check_foreground_after_unlock(g, privacy_active, approved_task)).await?;
         }
         let raw_tree = self.tree(g, max_age).await?;
@@ -120,6 +121,7 @@ impl Daemon {
     /// Note: on native iOS 27+, `HIT_TEST` queries the system-wide element at `(x, y)` and returns its raw single-node
     /// attributes without walking parent hosts, so cross-process elements hosted via `REMOTE_HOST` or rotated iPad
     /// SpringBoard views may report host- or panel-relative frames, and UIKit rows may resolve to an inner label/view.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn element_at(
         &self,
         g: &mut Inner,
@@ -127,8 +129,9 @@ impl Daemon {
         y: f64,
         privacy_active: bool,
         approved_task: Option<&ictl_tasks::Task>,
+        control_mode: crate::protocol::ControlMode,
     ) -> crate::error::Result<(String, crate::protocol::Data)> {
-        self.ensure_unlocked(g).await?;
+        self.ensure_unlocked_for_mode(g, control_mode).await?;
         Box::pin(self.check_foreground_after_unlock(g, privacy_active, approved_task)).await?;
         let mut hit = match self.route(g) {
             Route::Native => self.native_element_at(g, x, y).await?.map(|e| hit_from_ax(&e)),
@@ -163,8 +166,9 @@ impl Daemon {
         selector: &crate::protocol::ElementSelector,
         privacy_active: bool,
         approved_task: Option<&ictl_tasks::Task>,
+        control_mode: crate::protocol::ControlMode,
     ) -> crate::error::Result<(String, crate::protocol::Data)> {
-        self.ensure_unlocked(g).await?;
+        self.ensure_unlocked_for_mode(g, control_mode).await?;
         Box::pin(self.check_foreground_after_unlock(g, privacy_active, approved_task)).await?;
         let raw_tree = self.tree(g, max_age).await?;
         let tree = if privacy_active { raw_tree.redacted_for_output() } else { raw_tree };
@@ -477,10 +481,11 @@ impl Daemon {
         timeout: Duration,
         disappeared: bool,
         privacy: PrivacyCtx<'_>,
+        control_mode: crate::protocol::ControlMode,
         may_continue: &mut dyn FnMut() -> bool,
     ) -> crate::error::Result<String> {
         let privacy_active = privacy.active;
-        self.ensure_unlocked(g).await?;
+        self.ensure_unlocked_for_mode(g, control_mode).await?;
         Box::pin(self.check_foreground_after_unlock(g, privacy.active, privacy.approved_task)).await?;
         let t0 = Instant::now();
         let device = g.conn.device().cloned();

@@ -467,11 +467,17 @@ async fn serve_conn_with_timeouts(
                 }
                 // also streams; an opened task's connection is its lease, so it isn't held against updates either
                 (
-                    Ok((req @ (protocol::Request::TaskOpen { .. } | protocol::Request::TaskEvents { .. }), _, _, lang)),
+                    Ok((
+                        req @ (protocol::Request::TaskOpen { .. } | protocol::Request::TaskEvents { .. }),
+                        _,
+                        ctx,
+                        lang,
+                    )),
                     Ok(lease),
                 ) => {
                     drop(lease);
-                    ictl_l10n::scope(lang, task_stream(&daemon, reader, w, req, peer, shutdown)).await;
+                    ictl_l10n::scope(lang, task_stream(&daemon, reader, w, req, ctx.control_mode, peer, shutdown))
+                        .await;
                     return;
                 }
                 // realtime screen annotations stream (`2E`): decoupled from maintenance lease like screen/task streams
@@ -612,17 +618,20 @@ async fn task_stream(
     reader: BufReader<ictl_protocol::ipc::OwnedReadHalf>,
     w: ictl_protocol::ipc::OwnedWriteHalf,
     req: protocol::Request,
+    control_mode: Option<protocol::ControlMode>,
     peer: Option<u32>,
     shutdown: CancellationToken,
 ) {
-    task_stream_with_timeout(daemon, reader, w, req, peer, shutdown, TASK_STREAM_WRITE_TIMEOUT).await;
+    task_stream_with_timeout(daemon, reader, w, req, control_mode, peer, shutdown, TASK_STREAM_WRITE_TIMEOUT).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn task_stream_with_timeout(
     daemon: &Arc<Daemon>,
     mut reader: BufReader<ictl_protocol::ipc::OwnedReadHalf>,
     mut w: ictl_protocol::ipc::OwnedWriteHalf,
     req: protocol::Request,
+    control_mode: Option<protocol::ControlMode>,
     peer: Option<u32>,
     shutdown: CancellationToken,
     write_timeout: std::time::Duration,
@@ -652,6 +661,7 @@ async fn task_stream_with_timeout(
         )
         .into()),
         protocol::Request::TaskOpen { title, owner, apps, mode } => {
+            let mode = crate::mode::effective_mode(mode, control_mode);
             let latch = held.as_ref().expect("TaskOpen holds select_latch");
             match daemon.resolve_scope(latch, &apps).await {
                 Err(m) => Err(m),
@@ -1014,8 +1024,16 @@ mod tests {
                 let (daemon, id) = (d.clone(), t.id().to_owned());
                 let follow = tokio::task::spawn_local(async move {
                     let shutdown = daemon.bg.token();
-                    task_stream(&daemon, BufReader::new(r), w, protocol::Request::TaskEvents { id }, None, shutdown)
-                        .await
+                    task_stream(
+                        &daemon,
+                        BufReader::new(r),
+                        w,
+                        protocol::Request::TaskEvents { id },
+                        None,
+                        None,
+                        shutdown,
+                    )
+                    .await
                 });
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 // more than the channel holds, while nobody reads the socket
@@ -1058,8 +1076,16 @@ mod tests {
                 let (daemon, id) = (d.clone(), t.id().to_owned());
                 let follow = tokio::task::spawn_local(async move {
                     let shutdown = daemon.bg.token();
-                    task_stream(&daemon, BufReader::new(r), w, protocol::Request::TaskEvents { id }, None, shutdown)
-                        .await
+                    task_stream(
+                        &daemon,
+                        BufReader::new(r),
+                        w,
+                        protocol::Request::TaskEvents { id },
+                        None,
+                        None,
+                        shutdown,
+                    )
+                    .await
                 });
                 let mut lines = tokio::io::BufReader::new(theirs).lines();
                 // Read the initial answer + `task` event + enough live events to move `last_seq` well past the cap.
@@ -1499,8 +1525,17 @@ mod tests {
                         apps: vec![],
                         mode: protocol::ControlMode::Drive,
                     };
-                    task_stream_with_timeout(&d2, BufReader::new(r), w, req, None, shutdown, Duration::from_secs(10))
-                        .await;
+                    task_stream_with_timeout(
+                        &d2,
+                        BufReader::new(r),
+                        w,
+                        req,
+                        None,
+                        None,
+                        shutdown,
+                        Duration::from_secs(10),
+                    )
+                    .await;
                 });
 
                 // Wait until the task is opened, then flood emitted step events until `w.write_all` blocks.
@@ -1595,8 +1630,17 @@ mod tests {
                         apps: vec![],
                         mode: protocol::ControlMode::Drive,
                     };
-                    task_stream_with_timeout(&d2, BufReader::new(r), w, req, None, shutdown, Duration::from_millis(60))
-                        .await;
+                    task_stream_with_timeout(
+                        &d2,
+                        BufReader::new(r),
+                        w,
+                        req,
+                        None,
+                        None,
+                        shutdown,
+                        Duration::from_millis(60),
+                    )
+                    .await;
                 });
 
                 let open_deadline = Instant::now() + Duration::from_secs(2);
@@ -1847,5 +1891,65 @@ mod tests {
         let life_dir = tmp.path().join("nested/life");
         let _lock = try_lifecycle_lock(&life_dir.join("ctl.sock")).unwrap().expect("free lock");
         assert_private(&life_dir);
+    }
+
+    /// Must-Fix 3: `mode_guarded` wrapping `TaskOpen` over the control socket propagates `mode` into the opened task
+    /// (and conflicting `mode_guarded` vs `TaskOpen.mode` fails closed at deserialization).
+    #[tokio::test]
+    async fn mode_guarded_task_open_preserves_control_mode_over_socket() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let d = core::tests::test_daemon("mode-guarded-task-open");
+                d.fake_controlled("00008150-000D");
+                let socket = d.path().join("ctl.sock");
+                let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+                let daemon = d.clone();
+                tokio::task::spawn_local(async move {
+                    let shutdown = daemon.bg.token();
+                    while let Ok((s, _)) = listener.accept().await {
+                        tokio::task::spawn_local(serve_conn(daemon.clone(), s, shutdown.clone()));
+                    }
+                });
+
+                // 1. Conflicting `mode_guarded` (`guide`) vs inner `TaskOpen.mode` (`dry_run`) fails closed.
+                let mut bad_conn = ictl_protocol::ipc::Stream::connect(&socket).await.unwrap();
+                bad_conn
+                    .write_all(
+                        br#"{"op":"mode_guarded","mode":"guide","request":{"op":"task_open","title":"bad","owner":"test","mode":"dry_run"}}"#,
+                    )
+                    .await
+                    .unwrap();
+                bad_conn.write_all(b"\n").await.unwrap();
+                let mut bad_line = String::new();
+                tokio::io::BufReader::new(bad_conn).read_line(&mut bad_line).await.unwrap();
+                let bad_resp: protocol::Response = serde_json::from_str(&bad_line).unwrap();
+                assert!(matches!(bad_resp, protocol::Response::Error { .. }), "{bad_resp:?}");
+                assert!(d.tasks.active().is_none(), "conflicting TaskOpen must not register a task");
+
+                // 2. Valid `mode_guarded` (`guide`) wrapping `TaskOpen` (default inner mode) opens a `Guide` task.
+                let conn = ictl_protocol::ipc::Stream::connect(&socket).await.unwrap();
+                let (r, mut w) = conn.into_split();
+                w.write_all(
+                    br#"{"op":"mode_guarded","mode":"guide","request":{"op":"task_open","title":"guided","owner":"test"}}"#,
+                )
+                .await
+                .unwrap();
+                w.write_all(b"\n").await.unwrap();
+                let mut reader = tokio::io::BufReader::new(r);
+                let mut opened_line = String::new();
+                reader.read_line(&mut opened_line).await.unwrap();
+                let opened_resp: protocol::Response = serde_json::from_str(&opened_line).unwrap();
+                assert!(matches!(opened_resp, protocol::Response::Text { .. }), "{opened_resp:?}");
+
+                let list = protocol::task_list(&socket).await.unwrap();
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0].mode, protocol::ControlMode::Guide);
+
+                drop(w);
+                drop(reader);
+            })
+            .await;
     }
 }

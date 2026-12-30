@@ -3085,7 +3085,31 @@ async fn control_mode_lifecycle_anti_escalation_human_passthrough_and_replay_rep
     assert!(matches!(resp, Response::Error { .. }), "invalid mode must be rejected");
     assert_eq!(task.mode(), ControlMode::Guide);
 
-    // 4. Record an annotation (with an OTP code + XSS tag in label) and a dry_run step.
+    // 4. Record an annotation (with an OTP code + XSS tag in label), announced `iphone_annotate` + nested
+    //    `iphone_batch` `iphone_annotate` steps (Must-Fix 6 / M11), and a dry_run step.
+    let ann_step_req = Request::TaskStep {
+        tool: "iphone_annotate".into(),
+        args: serde_json::json!({"kind": "box", "x": 10, "y": 20, "width": 120, "height": 44, "label": "点这里 验证码 482910"}),
+        steer: true,
+    };
+    assert!(matches!(ts.handle(&ann_step_req, Some(&token), None, &mut gone).await.unwrap(), Response::Text { .. }));
+    let batch_ann_step_req = Request::TaskStep {
+        tool: "iphone_batch".into(),
+        args: serde_json::json!({
+            "steps": [{
+                "tool": "when",
+                "text": "Login",
+                "then_steps": [
+                    {"tool": "iphone_annotate", "kind": "point", "x": 50, "y": 60, "label": "输入验证码 482910"}
+                ]
+            }]
+        }),
+        steer: true,
+    };
+    assert!(matches!(
+        ts.handle(&batch_ann_step_req, Some(&token), None, &mut gone).await.unwrap(),
+        Response::Text { .. }
+    ));
     task.record_annotate(
         &AnnotationSpec {
             kind: AnnotationKind::Box,
@@ -3134,6 +3158,16 @@ async fn control_mode_lifecycle_anti_escalation_human_passthrough_and_replay_rep
     assert_eq!(reloaded.infos()[0].mode, ControlMode::Drive);
 
     let log_path = dir.path().join(format!("{}.jsonl", task.id()));
+    // M11 + Must-Fix 6: raw on-disk JSONL (before any replay-time secondary redaction) MUST ALREADY scrub OTP codes
+    // from BOTH `annotate` events and `step` events (`iphone_annotate` and nested `iphone_batch` `when` branches)!
+    let raw_jsonl = std::fs::read_to_string(&log_path).unwrap();
+    assert!(raw_jsonl.contains("\"event\":\"annotate\""), "{raw_jsonl}");
+    assert!(raw_jsonl.contains("\"tool\":\"iphone_annotate\""), "{raw_jsonl}");
+    assert!(
+        !raw_jsonl.contains("482910"),
+        "raw on-disk JSONL must never retain plaintext OTP in annotate or step events: {raw_jsonl}"
+    );
+
     let rep = crate::replay::TaskReplayReport::from_jsonl_file(&log_path).unwrap();
     assert_eq!(rep.task.mode, ControlMode::Drive);
     assert_eq!(rep.stats.dry_run_steps, 1);
@@ -3142,6 +3176,10 @@ async fn control_mode_lifecycle_anti_escalation_human_passthrough_and_replay_rep
     assert!(
         rep.timeline.iter().any(|i| matches!(i, crate::replay::TimelineItem::Mode { mode: ControlMode::Drive, .. }))
     );
+
+    // Even unredacted `--raw` HTML export must not contain the OTP because it was scrubbed at ingestion time!
+    let raw_html = crate::report::render_html(&rep, false);
+    assert!(!raw_html.contains("482910"), "raw HTML must not contain OTP scrubbed at write time");
 
     let text = rep.redacted().render_text();
     assert!(text.contains("[DRY-RUN]"), "{text}");

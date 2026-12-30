@@ -127,6 +127,47 @@ pub(crate) fn mode_preflight_refusal(mode: ControlMode, req: &Request) -> Option
     }
 }
 
+/// Recomputes the effective monotonic control mode against live task state right after acquiring an execution lock
+/// or returning from a human confirmation/pause wait (`2E` Must-Fix 1 TOCTOU guard).
+///
+/// - Refuses immediately with `Delivery::NotSent + FailureStage::Preflight` if the task was downgraded to `Guide` or
+///   `ReadOnly` (for blocked requests), OR downgraded to `DryRun` for a mutating request that originally entered as
+///   `Drive` (so an in-flight `Drive` write never touches the phone after switching to `dry_run`).
+/// - Returns the live effective [`ControlMode`] so downstream observation helpers honor the latest mode too.
+pub(crate) fn recheck_mode_for_admitted(
+    check: ictl_tasks::TaskQueueCheck<'_>,
+    request_mode: Option<ControlMode>,
+    req: &Request,
+) -> Result<ControlMode, Response> {
+    let cur = effective_mode(check.actor_mode(), request_mode);
+    if let Some(r) = mode_preflight_refusal(cur, req) {
+        return Err(r);
+    }
+    if cur == ControlMode::DryRun && is_mode_mutating(req) {
+        return Err(Response::error(ictl_l10n::tr!(
+            "任务刚切换为 dry_run（预演）模式，原排队中的操作已取消（未发送到手机）；请重新发起预演",
+            "The task switched to dry_run mode while queued; the pending action was cancelled (not sent to the phone), please retry in dry_run"
+        ))
+        .with_failure(Delivery::NotSent, FailureStage::Preflight));
+    }
+    Ok(cur)
+}
+
+/// Like [`recheck_mode_for_admitted`] for a request already inside [`Daemon::handle_dry_run`]: refuses with
+/// `Delivery::NotSent + FailureStage::Preflight` if the task was downgraded further to `Guide` or `ReadOnly` while
+/// waiting for the device lock.
+pub(crate) fn recheck_mode_for_dry_run(
+    check: ictl_tasks::TaskQueueCheck<'_>,
+    request_mode: Option<ControlMode>,
+    req: &Request,
+) -> Result<(), Response> {
+    let cur = effective_mode(check.actor_mode(), request_mode);
+    if let Some(r) = mode_preflight_refusal(cur, req) {
+        return Err(r);
+    }
+    Ok(())
+}
+
 impl Daemon {
     /// Executes [`Request::Annotate`] off-device: briefly validates attachment, device, and `expect_screen_gen` under
     /// `self.inner` (microseconds, zero phone I/O), redacts & broadcasts to [`crate::annotate::AnnotationHub`], and
@@ -158,6 +199,9 @@ impl Daemon {
             Ok(g) => g,
             Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
         };
+        if let Err(r) = recheck_mode_for_admitted(admission.queue_check(), ctx.control_mode, req) {
+            return r;
+        }
         if let Err(r) = dispatch_admit(req, queued_at, ctx, g.conn.device().map(|d| d.udid.as_str())) {
             return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
@@ -264,6 +308,9 @@ impl Daemon {
             Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
         };
         let g = &mut *g_guard;
+        if let Err(r) = recheck_mode_for_dry_run(permit.queue_check(), ctx.control_mode, &req) {
+            return r;
+        }
 
         if let Err(r) = dispatch_admit(&req, queued_at, &ctx, g.conn.device().map(|d| d.udid.as_str())) {
             return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
@@ -499,6 +546,30 @@ impl Daemon {
                 };
                 Ok((label, spec, false))
             }
+            Request::LaunchApp { app } => match self.dry_run_resolve_app(g, app, false).await {
+                Ok(bid) => {
+                    let summary = ictl_l10n::trf!("[DRY-RUN] 启动 App「{bid}」", "[DRY-RUN] launch app \"{bid}\"");
+                    let label = format_dry_label(summary.clone());
+                    Ok((summary, top_badge_spec(screen, label), false))
+                }
+                Err(r) => Err(r),
+            },
+            Request::TerminateApp { app } => match self.dry_run_resolve_app(g, app, false).await {
+                Ok(bid) => {
+                    let summary = ictl_l10n::trf!("[DRY-RUN] 结束 App「{bid}」", "[DRY-RUN] terminate app \"{bid}\"");
+                    let label = format_dry_label(summary.clone());
+                    Ok((summary, top_badge_spec(screen, label), false))
+                }
+                Err(r) => Err(r),
+            },
+            Request::UninstallApp { app } => match self.dry_run_resolve_app(g, app, true).await {
+                Ok(bid) => {
+                    let summary = ictl_l10n::trf!("[DRY-RUN] 卸载应用「{bid}」", "[DRY-RUN] uninstall app \"{bid}\"");
+                    let label = format_dry_label(summary.clone());
+                    Ok((summary, top_badge_spec(screen, label), false))
+                }
+                Err(r) => Err(r),
+            },
             other => {
                 let summary = dry_run_badge_summary(other, self.cfg.privacy_policy.enabled);
                 let label = format_dry_label(summary.clone());
@@ -536,6 +607,61 @@ impl Daemon {
         }
     }
 
+    /// Read-only app resolution for `dry_run` (`2E` Must-Fix 4): uses [`Self::list_apps`] without invalidating
+    /// `g.dev`'s cached app lists. When `exact_uninstall` is true, enforces exact uninstall matching and WDA-runner
+    /// protection identically to [`Self::uninstall_target_of`].
+    async fn dry_run_resolve_app(&self, g: &mut Inner, app: &str, exact_uninstall: bool) -> Result<String, Response> {
+        let app = app.trim();
+        if app.is_empty() {
+            return Err(Response::error(ictl_l10n::tr!("app 不能为空", "app can't be empty"))
+                .with_failure(Delivery::NotSent, FailureStage::Preflight));
+        }
+        if exact_uninstall {
+            let user = self
+                .list_apps(g, false)
+                .await
+                .map_err(|e| Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight))?;
+            let system = self
+                .list_apps(g, true)
+                .await
+                .map_err(|e| Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight))?;
+            let mut all = Vec::with_capacity(user.len() + system.len());
+            all.extend_from_slice(&user);
+            all.extend_from_slice(&system);
+            let bid = crate::devtools::uninstall_target(app, &all)
+                .map_err(|m| Response::error(m).with_failure(Delivery::NotSent, FailureStage::Preflight))?;
+            if crate::devtools::is_wda_runner(&bid, g.persisted.wda_bundle.as_deref()) {
+                return Err(Response::error(ictl_l10n::trf!(
+                    "{bid} 是 WebDriverAgent,iphone-control 靠它控制手机,不能卸载",
+                    "{bid} is WebDriverAgent, which iphone-control needs to control the phone; it can't be uninstalled"
+                ))
+                .with_failure(Delivery::NotSent, FailureStage::Preflight));
+            }
+            return Ok(bid);
+        }
+        if ictl_device::apps::looks_like_bundle_id(app) {
+            return Ok(app.to_owned());
+        }
+        let user = self
+            .list_apps(g, false)
+            .await
+            .map_err(|e| Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight))?;
+        if let Some(a) = user.iter().find(|a| !a.hidden && a.name == app) {
+            return Ok(a.bundle_id.clone());
+        }
+        let system = self
+            .list_apps(g, true)
+            .await
+            .map_err(|e| Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight))?;
+        ictl_device::apps::resolve(app, [&user[..], &system[..]]).ok_or_else(|| {
+            Response::error(ictl_l10n::trf!(
+                "找不到名为 \"{app}\" 的 App,用 iphone_list_apps 查看",
+                "No app named \"{app}\"; see iphone_list_apps"
+            ))
+            .with_failure(Delivery::NotSent, FailureStage::Preflight)
+        })
+    }
+
     async fn dry_run_privacy_check(
         &self,
         g: &mut Inner,
@@ -545,10 +671,35 @@ impl Daemon {
     ) -> Result<(), Response> {
         use ictl_tasks::PrivacyCheck;
         let bundle = match check {
-            PrivacyCheck::Foreground => self.live_foreground_cached(g, probe).await,
-            PrivacyCheck::Launch(app) | PrivacyCheck::Uninstall(app) => Some(app.clone()),
+            PrivacyCheck::Foreground | PrivacyCheck::Web => match self.live_foreground_cached(g, probe).await {
+                Some(fg) => Some(fg),
+                None => {
+                    let fg = Box::pin(self.front_app_for_privacy(g)).await;
+                    (!fg.is_empty()).then_some(fg)
+                }
+            },
+            PrivacyCheck::Launch(app) => {
+                if ictl_device::apps::looks_like_bundle_id(app.trim()) {
+                    Some(app.trim().to_owned())
+                } else {
+                    match self.dry_run_resolve_app(g, app, false).await {
+                        Ok(bid) => Some(bid),
+                        Err(_) => Some(app.clone()),
+                    }
+                }
+            }
+            PrivacyCheck::Uninstall(app) => {
+                if ictl_device::apps::looks_like_bundle_id(app.trim()) {
+                    Some(app.trim().to_owned())
+                } else {
+                    match self.dry_run_resolve_app(g, app, true).await {
+                        Ok(bid) => Some(bid),
+                        Err(_) => Some(app.clone()),
+                    }
+                }
+            }
             PrivacyCheck::Url(url) => Box::pin(self.resolve_url_bundle_best_effort(g, url)).await,
-            PrivacyCheck::Web | PrivacyCheck::AppList | PrivacyCheck::Logs => None,
+            PrivacyCheck::AppList | PrivacyCheck::Logs => None,
         };
         let Some(bid) = bundle.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(());
@@ -621,6 +772,9 @@ impl Daemon {
         let sel = ui_selector(text, selector);
         let target_desc = describe_selector(text, selector);
         let max_age = if sel.has_scope() { Duration::ZERO } else { max_age };
+        if let Err(e) = self.check_unlocked_readonly(g, ControlMode::DryRun).await {
+            return Err(e.response().with_failure(Delivery::NotSent, FailureStage::Preflight));
+        }
         let t_obs = Instant::now();
         let (tree, from_cache) = match self.tree_with_source(g, max_age).await {
             Ok(v) => v,

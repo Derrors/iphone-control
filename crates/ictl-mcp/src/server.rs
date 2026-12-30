@@ -1066,7 +1066,41 @@ impl McpServer {
             (Response::Text { text, outcome, .. }, mut input) if req.is_device_action() => {
                 let missed = tap_missed(outcome.as_deref());
                 let dry_run = outcome.as_deref().is_some_and(|o| o.dry_run);
-                if dry_run {
+                if missed && !expect.is_empty() {
+                    let mut inp = input.unwrap_or(InputResult {
+                        delivery: Delivery::NotSent,
+                        stage: Some(FailureStage::Preflight),
+                        field: None,
+                        paste_prompt_unconfirmed: false,
+                        stale_screen: false,
+                        dry_run,
+                        expected_screen_gen: None,
+                        screen_gen: resp_screen_gen,
+                        expectation: None,
+                        batch: None,
+                    });
+                    inp.delivery = Delivery::NotSent;
+                    inp.stage = Some(FailureStage::Preflight);
+                    inp.dry_run = dry_run;
+                    inp.expectation = Some(ExpectationReport {
+                        passed: false,
+                        expect_text: expect.expect_text,
+                        expect_disappeared: expect.expect_disappeared,
+                        reason: None,
+                        skipped: Some("tapped_nothing"),
+                    });
+                    self.finish(
+                        Err(text),
+                        then,
+                        ExpectOpts::default(),
+                        false,
+                        false,
+                        Some(inp),
+                        resp_screen_gen,
+                        target,
+                    )
+                    .await
+                } else if dry_run {
                     if !expect.is_empty() {
                         let inp = input.get_or_insert(InputResult {
                             delivery: Delivery::NotSent,
@@ -1093,39 +1127,6 @@ impl McpServer {
                     // Dry-run never moved the screen: skip post-action Settle, AlertCheck, and expect polling.
                     self.finish(Ok(text), then, ExpectOpts::default(), false, false, input, resp_screen_gen, target)
                         .await
-                } else if missed && !expect.is_empty() {
-                    let mut inp = input.unwrap_or(InputResult {
-                        delivery: Delivery::NotSent,
-                        stage: Some(FailureStage::Preflight),
-                        field: None,
-                        paste_prompt_unconfirmed: false,
-                        stale_screen: false,
-                        dry_run: false,
-                        expected_screen_gen: None,
-                        screen_gen: resp_screen_gen,
-                        expectation: None,
-                        batch: None,
-                    });
-                    inp.delivery = Delivery::NotSent;
-                    inp.stage = Some(FailureStage::Preflight);
-                    inp.expectation = Some(ExpectationReport {
-                        passed: false,
-                        expect_text: expect.expect_text,
-                        expect_disappeared: expect.expect_disappeared,
-                        reason: None,
-                        skipped: Some("tapped_nothing"),
-                    });
-                    self.finish(
-                        Err(text),
-                        then,
-                        ExpectOpts::default(),
-                        false,
-                        false,
-                        Some(inp),
-                        resp_screen_gen,
-                        target,
-                    )
-                    .await
                 } else {
                     // 结果里已经说了有弹窗（启动 App 被挡）、守护进程已完成完整弹窗核对且确认无弹窗，或盲贴已通过
                     // `paste_prompt_unconfirmed` 告知调用方自行确认，就不再追加阻塞式弹窗检查

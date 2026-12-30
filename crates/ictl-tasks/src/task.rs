@@ -457,6 +457,7 @@ impl Task {
         if parent_step.is_some() {
             st.nested_steps.insert(id);
         }
+        let args = scrub_step_args(tool, args);
         let mut d = json!({"id": id, "tool": tool, "args": args, "status": status});
         if let Some(t) = thought {
             d["thought"] = t.into();
@@ -1120,4 +1121,51 @@ fn first_lines(text: &str) -> String {
         out.push("…");
     }
     out.join("\n")
+}
+
+fn scrub_annotate_obj(obj: &mut serde_json::Map<String, Value>) {
+    if let Some(label) = obj.get("label").and_then(Value::as_str) {
+        let redacted = ictl_ui::redact::redact_diagnostics(label).0;
+        obj.insert("label".into(), Value::String(redacted));
+    }
+}
+
+fn scrub_batch_steps(steps: &mut [Value], depth: usize) {
+    if depth > 16 {
+        return;
+    }
+    for step in steps {
+        let Some(obj) = step.as_object_mut() else { continue };
+        match obj.get("tool").and_then(Value::as_str) {
+            Some("iphone_annotate" | "annotate") => scrub_annotate_obj(obj),
+            Some("when") => {
+                for branch in ["then_steps", "else_steps"] {
+                    if let Some(arr) = obj.get_mut(branch).and_then(Value::as_array_mut) {
+                        scrub_batch_steps(arr, depth + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Defense-in-depth scrubbing of sensitive text (e.g. OTP codes, paths, emails) inside annotation step arguments
+/// before persisting `"step"` events to disk or broadcasting to viewers (Must-Fix 6).
+fn scrub_step_args(tool: &str, args: &Value) -> Value {
+    let mut out = args.clone();
+    match tool {
+        "iphone_annotate" | "annotate" => {
+            if let Some(obj) = out.as_object_mut() {
+                scrub_annotate_obj(obj);
+            }
+        }
+        "iphone_batch" => {
+            if let Some(steps) = out.get_mut("steps").and_then(Value::as_array_mut) {
+                scrub_batch_steps(steps, 1);
+            }
+        }
+        _ => {}
+    }
+    out
 }

@@ -754,6 +754,7 @@ async fn wait_for_reuses_fresh_element_cache_and_populates_cache_on_fresh_read()
                 Duration::ZERO,
                 false,
                 PrivacyCtx { active: false, approved_task: None },
+                crate::protocol::ControlMode::Drive,
                 &mut || true,
             )
             .await;
@@ -771,6 +772,7 @@ async fn wait_for_reuses_fresh_element_cache_and_populates_cache_on_fresh_read()
                 Duration::ZERO,
                 false,
                 PrivacyCtx { active: false, approved_task: None },
+                crate::protocol::ControlMode::Drive,
                 &mut || true,
             )
             .await;
@@ -3324,4 +3326,434 @@ async fn control_modes_dry_run_guide_read_only_banner_no_dismiss_and_monotonic_l
     assert!(matches!(r_drive, Response::Text { .. }), "after observing, Drive tap succeeds: {r_drive:?}");
 
     task.end(ictl_tasks::End::Completed, "done");
+}
+
+/// Kills Must-Fix 1: downgrading a task's control mode while a request is queued on `self.inner` (or paused across
+/// async resolution in `UninstallApp`) is rechecked with the execution lock held across `Lane::Device`,
+/// `Lane::Annotate`, `handle_dry_run`, and `Lane::Apart`, so zero writes/annotations escape.
+#[tokio::test]
+async fn control_mode_toctou_lock_held_recheck_blocks_downgraded_in_flight_actions() {
+    use crate::protocol::{AnnotationKind, AnnotationSpec, ControlMode, Delivery, FailureStage};
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let p = phone("control-mode-toctou").await;
+            let _ = p
+                .ask(
+                    Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false },
+                    CallCtx::default(),
+                )
+                .await;
+            p.acted();
+            let (_, mut ann_rx) = p.d.annotations.subscribe();
+
+            // 1. `Lane::Device`: Drive Tap queued on held `self.inner`, then downgraded to Guide / ReadOnly / DryRun before release.
+            for target_mode in [ControlMode::Guide, ControlMode::ReadOnly, ControlMode::DryRun] {
+                let (task, token) =
+                    p.d.tasks
+                        .open_with_mode("TOCTOU Device", "claude", Some(UDID), vec![], None, ControlMode::Drive)
+                        .unwrap();
+                let tap = Request::Tap { x: 100.0, y: 200.0, count: 1 };
+                let hold = p.d.inner.lock().await;
+                let d_clone = p.d.clone();
+                let tap_clone = tap.clone();
+                let tok_clone = token.clone();
+                let inflight = tokio::task::spawn_local(async move {
+                    d_clone
+                        .handle(tap_clone, Instant::now(), CallCtx { task: Some(tok_clone), ..Default::default() })
+                        .await
+                });
+                // Wait until the spawned request is waiting on `self.inner`.
+                for _ in 0..50 {
+                    if p.d.waiting.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                task.control_mode_as_user(target_mode).unwrap();
+                drop(hold);
+                let resp = tokio::time::timeout(Duration::from_secs(2), inflight).await.unwrap().unwrap();
+                assert!(
+                    matches!(resp, Response::Error { .. }),
+                    "downgrade to {target_mode} must refuse queued Tap: {resp:?}"
+                );
+                assert_eq!(resp.delivery(&tap), Delivery::NotSent);
+                assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));
+                assert!(p.acted().is_empty(), "downgrade to {target_mode} must emit ZERO WDA actions");
+                task.end(ictl_tasks::End::Completed, "done");
+            }
+
+            // 2. `Lane::Annotate`: Guide task Annotate queued on held `self.inner`, downgraded to ReadOnly before release.
+            {
+                let (task, token) =
+                    p.d.tasks
+                        .open_with_mode("TOCTOU Ann", "claude", Some(UDID), vec![], None, ControlMode::Guide)
+                        .unwrap();
+                let ann = Request::Annotate(AnnotationSpec {
+                    kind: AnnotationKind::Point,
+                    x: Some(120.0),
+                    y: Some(240.0),
+                    width: None,
+                    height: None,
+                    x2: None,
+                    y2: None,
+                    label: Some("queued".into()),
+                    ttl_ms: Some(2000),
+                });
+                let hold = p.d.inner.lock().await;
+                let d_clone = p.d.clone();
+                let ann_clone = ann.clone();
+                let inflight = tokio::task::spawn_local(async move {
+                    d_clone.handle(ann_clone, Instant::now(), CallCtx { task: Some(token), ..Default::default() }).await
+                });
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                task.control_mode_as_user(ControlMode::ReadOnly).unwrap();
+                drop(hold);
+                let resp = tokio::time::timeout(Duration::from_secs(2), inflight).await.unwrap().unwrap();
+                assert!(
+                    matches!(resp, Response::Error { .. }),
+                    "ReadOnly downgrade must refuse queued Annotate: {resp:?}"
+                );
+                assert_eq!(resp.delivery(&ann), Delivery::NotSent);
+                assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));
+                assert!(ann_rx.try_recv().is_err(), "refused Annotate must publish nothing");
+                task.end(ictl_tasks::End::Completed, "done");
+            }
+
+            // 3. `handle_dry_run`: DryRun Tap queued on held `self.inner`, downgraded to Guide before release.
+            {
+                let (task, token) =
+                    p.d.tasks
+                        .open_with_mode("TOCTOU Dry", "claude", Some(UDID), vec![], None, ControlMode::DryRun)
+                        .unwrap();
+                let tap = Request::Tap { x: 100.0, y: 200.0, count: 1 };
+                let hold = p.d.inner.lock().await;
+                let d_clone = p.d.clone();
+                let tap_clone = tap.clone();
+                let inflight = tokio::task::spawn_local(async move {
+                    d_clone.handle(tap_clone, Instant::now(), CallCtx { task: Some(token), ..Default::default() }).await
+                });
+                for _ in 0..50 {
+                    if p.d.waiting.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                task.control_mode_as_user(ControlMode::Guide).unwrap();
+                drop(hold);
+                let resp = tokio::time::timeout(Duration::from_secs(2), inflight).await.unwrap().unwrap();
+                assert!(matches!(resp, Response::Error { .. }), "Guide downgrade must refuse queued DryRun: {resp:?}");
+                assert_eq!(resp.delivery(&tap), Delivery::NotSent);
+                assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));
+                assert!(ann_rx.try_recv().is_err(), "refused DryRun must publish no annotation");
+                task.end(ictl_tasks::End::Completed, "done");
+            }
+
+            // 4. `Lane::Apart` `UninstallApp`: downgraded to ReadOnly while async app resolution is paused before `device.uninstall`.
+            {
+                let (task, token) =
+                    p.d.tasks
+                        .open_with_mode("TOCTOU Uninstall", "claude", Some(UDID), vec![], None, ControlMode::Drive)
+                        .unwrap();
+                let mut sub = task.subscribe().await;
+                let entered = Arc::new(tokio::sync::Notify::new());
+                let release = Arc::new(tokio::sync::Notify::new());
+                let ops = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+                *p.d.test_uninstall_resolve.lock().unwrap() = Some(crate::core::UninstallResolveHook {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                    bundle_id: "com.example.demo".into(),
+                });
+                *p.d.test_device_ops.lock().unwrap() = Some(ops.clone());
+
+                let req = Request::UninstallApp { app: "com.example.demo".into() };
+                let d_clone = p.d.clone();
+                let req_clone = req.clone();
+                let tok_clone = token.clone();
+                let inflight = tokio::task::spawn_local(async move {
+                    d_clone
+                        .handle(req_clone, Instant::now(), CallCtx { task: Some(tok_clone), ..Default::default() })
+                        .await
+                });
+                // Approve the unconditional ScopeGate::Always confirmation, then wait until `uninstall_target_of` is paused.
+                answer_next_confirm(&p.d, task.id(), &mut sub, true).await;
+                tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.unwrap();
+                task.control_mode_as_user(ControlMode::ReadOnly).unwrap();
+                release.notify_one();
+
+                let resp = tokio::time::timeout(Duration::from_secs(2), inflight).await.unwrap().unwrap();
+                assert!(matches!(resp, Response::Error { .. }), "downgrade mid-UninstallApp must refuse: {resp:?}");
+                assert_eq!(resp.delivery(&req), Delivery::NotSent);
+                assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));
+                assert!(ops.lock().unwrap().is_empty(), "uninstall must NEVER reach device after downgrade");
+
+                *p.d.test_uninstall_resolve.lock().unwrap() = None;
+                *p.d.test_device_ops.lock().unwrap() = None;
+                task.end(ictl_tasks::End::Completed, "done");
+            }
+        })
+        .await;
+}
+
+/// Kills Must-Fix 4: `dry_run` resolves display names for `LaunchApp`/`TerminateApp`/`UninstallApp` without
+/// invalidating cached app lists, enforces `1A` privacy on resolved protected bundle IDs AND `WebEval` foreground,
+/// and rejects unknown apps or WebDriverAgentRunner with `Delivery::NotSent + FailureStage::Preflight`.
+#[tokio::test]
+async fn dry_run_privacy_resolves_app_display_names_web_foreground_and_validates_targets() {
+    use crate::protocol::{ControlMode, Delivery, FailureStage};
+
+    let p = phone("dry-run-mustfix-4").await;
+    let fake_app = |name: &str, bundle_id: &str| ictl_device::AppInfo {
+        name: name.into(),
+        bundle_id: bundle_id.into(),
+        executable: name.into(),
+        path: format!("/Applications/{name}.app"),
+        hidden: false,
+        schemes: vec![],
+    };
+    {
+        let mut g = p.d.inner.lock().await;
+        g.dev.insert_apps(
+            false,
+            vec![
+                fake_app("微信", "com.tencent.xin"),
+                fake_app("WebDriverAgent", "com.example.WebDriverAgentRunner.xctrunner"),
+            ],
+        );
+        g.dev.insert_apps(
+            true,
+            vec![fake_app("密码", "com.apple.Passwords"), fake_app("设置", "com.apple.Preferences")],
+        );
+    }
+    let (_, mut ann_rx) = p.d.annotations.subscribe();
+    let dry_ctx = || CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() };
+
+    // 1. Display name resolving to protected `com.apple.Passwords` is blocked by 1A in `LaunchApp` and `UninstallApp`.
+    for req in [Request::LaunchApp { app: "密码".into() }, Request::UninstallApp { app: "密码".into() }] {
+        let r = p.ask(req.clone(), dry_ctx()).await;
+        assert!(matches!(r, Response::Error { .. }), "protected display name must be blocked in dry_run: {r:?}");
+        assert_eq!(r.delivery(&req), Delivery::NotSent);
+        assert_eq!(r.failure_stage(), Some(FailureStage::Preflight));
+        assert!(ann_rx.try_recv().is_err(), "blocked dry_run must emit no annotation");
+    }
+
+    // 2. Unknown app names fail preflight across LaunchApp / TerminateApp / UninstallApp, and WDA runner is rejected.
+    for req in [
+        Request::LaunchApp { app: "NoSuchApp".into() },
+        Request::TerminateApp { app: "NoSuchApp".into() },
+        Request::UninstallApp { app: "NoSuchApp".into() },
+        Request::UninstallApp { app: "WebDriverAgent".into() },
+    ] {
+        let r = p.ask(req.clone(), dry_ctx()).await;
+        assert!(matches!(r, Response::Error { .. }), "invalid target must fail in dry_run: {r:?}");
+        assert_eq!(r.delivery(&req), Delivery::NotSent);
+        assert_eq!(r.failure_stage(), Some(FailureStage::Preflight));
+        assert!(ann_rx.try_recv().is_err(), "failed dry_run must emit no annotation");
+    }
+
+    // 3. Unprotected display name resolves to bundle ID and preserves `g.dev` cached apps.
+    let launch_wx = Request::LaunchApp { app: "微信".into() };
+    let r_wx = p.ask(launch_wx.clone(), dry_ctx()).await;
+    let Response::Text { text, .. } = &r_wx else { panic!("expected dry_run Text, got {r_wx:?}") };
+    assert!(r_wx.is_dry_run());
+    assert_eq!(r_wx.delivery(&launch_wx), Delivery::NotSent);
+    assert!(text.contains("com.tencent.xin"), "dry_run must report resolved bundle ID: {text}");
+    assert!(ann_rx.try_recv().is_ok(), "successful dry_run LaunchApp must publish preview annotation");
+    assert!(p.d.inner.lock().await.dev.has_cached_apps(), "dry_run must not invalidate cached app lists");
+
+    // 4. `WebEval` in `dry_run` checks foreground app against 1A privacy policy.
+    let web_eval = Request::WebEval { target: "tab".into(), expression: "1+1".into(), timeout_ms: 1000 };
+    p.screen.lock().unwrap().front = "com.apple.Passbook".into();
+    let r_web_blocked = p.ask(web_eval.clone(), dry_ctx()).await;
+    assert!(
+        matches!(r_web_blocked, Response::Error { .. }),
+        "dry_run WebEval on protected foreground must be blocked: {r_web_blocked:?}"
+    );
+    assert_eq!(r_web_blocked.delivery(&web_eval), Delivery::NotSent);
+    assert_eq!(r_web_blocked.failure_stage(), Some(FailureStage::Preflight));
+
+    p.screen.lock().unwrap().front = SETTINGS.into();
+    let r_web_ok = p.ask(web_eval.clone(), dry_ctx()).await;
+    assert!(matches!(r_web_ok, Response::Text { .. }) && r_web_ok.is_dry_run(), "{r_web_ok:?}");
+}
+
+/// Kills Must-Fix 5: non-`drive` modes (`read_only`, `guide`, `dry_run`) NEVER auto-unlock a locked phone even when
+/// an auto-unlock passcode is configured, failing preflight (`Delivery::NotSent + FailureStage::Preflight`) with 0
+/// WDA actions and 0 `screen_gen` bump across all observation requests (plus `dry_run` `TapElement`).
+#[tokio::test]
+async fn non_drive_control_modes_never_auto_unlock_locked_phone() {
+    use crate::protocol::{ControlMode, Delivery, ElementSelector, FailureStage, TapMethod};
+
+    let p = phone("non-drive-no-unlock").await;
+    // Prime WDA's one-time `/appium/settings` read setup while unlocked, then lock the phone.
+    let _ = p
+        .ask(
+            Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false },
+            CallCtx::default(),
+        )
+        .await;
+    // Configure an auto-unlock passcode so `ensure_unlocked` WOULD swipe and type it if accidentally called.
+    p.d.cfg.write_passcode(UDID, "123456").unwrap();
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.locked = true;
+        s.front = SPRINGBOARD.into();
+    }
+    {
+        let mut g = p.d.inner.lock().await;
+        g.cache.unlocked_at = None;
+    }
+    p.acted();
+    let gen0 = p.d.inner.lock().await.screen_gen;
+
+    let ask_raw = |req: Request, mode: ControlMode| {
+        let d = p.d.clone();
+        async move {
+            ictl_l10n::scope(
+                ictl_l10n::Lang::En,
+                d.handle(req, Instant::now(), CallCtx { control_mode: Some(mode), ..Default::default() }),
+            )
+            .await
+        }
+    };
+
+    let observe_reqs = vec![
+        Request::Screenshot { region: None, max_age_ms: 0, grid: false, mark_last_tap: false },
+        Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false },
+        Request::ElementAt { x: 50.0, y: 120.0 },
+        Request::QueryElement { text: "Go".into(), index: 0, max_age_ms: 0, selector: ElementSelector::default() },
+        Request::WaitFor { text: "Go".into(), timeout_ms: 200, selector: ElementSelector::default() },
+        Request::WaitForDisappearance { text: "Go".into(), timeout_ms: 200, selector: ElementSelector::default() },
+        Request::ForegroundApp { keep_locked: false },
+    ];
+
+    for mode in [ControlMode::ReadOnly, ControlMode::Guide, ControlMode::DryRun] {
+        for req in &observe_reqs {
+            let r = ask_raw(req.clone(), mode).await;
+            assert!(
+                matches!(r, Response::Error { .. }),
+                "locked phone in {mode} must refuse {req:?} without auto-unlocking: {r:?}"
+            );
+            assert_eq!(r.delivery(req), Delivery::NotSent, "{mode} {req:?}");
+            assert_eq!(r.failure_stage(), Some(FailureStage::Preflight), "{mode} {req:?}");
+        }
+    }
+
+    // DryRun TapElement on a locked phone also refuses without unlocking or reading the lock screen.
+    let dry_tap_el = Request::TapElement {
+        text: "Go".into(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: None,
+        selector: ElementSelector::default(),
+        method: TapMethod::Auto,
+    };
+    let r_dry_el = ask_raw(dry_tap_el.clone(), ControlMode::DryRun).await;
+    assert!(matches!(r_dry_el, Response::Error { .. }), "dry_run TapElement on locked phone must refuse: {r_dry_el:?}");
+    assert_eq!(r_dry_el.delivery(&dry_tap_el), Delivery::NotSent);
+    assert_eq!(r_dry_el.failure_stage(), Some(FailureStage::Preflight));
+
+    assert!(p.acted().is_empty(), "non-drive modes must send ZERO unlock swipes or passcode keys");
+    assert_eq!(p.d.inner.lock().await.screen_gen, gen0, "non-drive locked refusal must never bump screen_gen");
+}
+
+/// Kills surviving mutants M14 (`forget_device` clears `AnnotationHub` + broadcasts `Clear`), M18 (`dry_run`
+/// `TapElement` hitting a top-30% element under `BannerGuardMode::Dismiss` refuses without swiping), and M20
+/// (direct `handle_dry_run` defense-in-depth blocks `javascript:` URL even when `check_request` is bypassed).
+#[tokio::test]
+async fn control_mode_forget_device_clear_banner_tap_element_and_dry_run_url_defense() {
+    use crate::protocol::{
+        AnnotationKind, AnnotationSpec, AnnotationStyle, ControlMode, Delivery, ElementSelector, FailureStage,
+        TapMethod,
+    };
+
+    let p = phone_with_cfg("control-mode-mutants", |cfg| {
+        cfg.banner_guard = crate::config::BannerGuardMode::Dismiss;
+    })
+    .await;
+    let _ = p
+        .ask(
+            Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false },
+            CallCtx::default(),
+        )
+        .await;
+    p.acted();
+    let gen0 = p.d.inner.lock().await.screen_gen;
+
+    // M18: `DryRun` `TapElement` targeting `TopBtn` (y=40, top 30%) under `NotificationShortLookView` + `Dismiss`
+    // MUST refuse with `Delivery::NotSent + FailureStage::Preflight` and emit ZERO swipes.
+    const BANNER_PAGE: &str = r#"<XCUIElementTypeApplication name="Settings" x="0" y="0" width="390" height="844">
+      <XCUIElementTypeOther name="NotificationShortLookView" label="通知 · 刚刚 新消息" x="10" y="20" width="370" height="84" visible="true" enabled="true"/>
+      <XCUIElementTypeButton label="TopBtn" x="140" y="40" width="110" height="44" visible="true" enabled="true"/>
+    </XCUIElementTypeApplication>"#;
+    p.screen.lock().unwrap().page = Some(BANNER_PAGE.into());
+    p.d.inner.lock().await.cache.elements = None;
+
+    let tap_top = Request::TapElement {
+        text: "TopBtn".into(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: None,
+        selector: ElementSelector::default(),
+        method: TapMethod::Auto,
+    };
+    let r_m18 = p.ask(tap_top.clone(), CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() }).await;
+    assert!(matches!(r_m18, Response::Error { .. }), "M18: dry_run TapElement under banner must refuse: {r_m18:?}");
+    assert_eq!(r_m18.delivery(&tap_top), Delivery::NotSent);
+    assert_eq!(r_m18.failure_stage(), Some(FailureStage::Preflight));
+    assert!(p.acted().is_empty(), "M18: BannerGuardMode::Dismiss must NOT swipe during dry_run TapElement");
+    assert_eq!(p.d.inner.lock().await.screen_gen, gen0);
+
+    // M20: Directly invoke `handle_dry_run` bypassing `Daemon::handle`'s `check_request`, proving `handle_dry_run`'s
+    // own `1B` blocked-URL defense-in-depth rejects `javascript:alert(1)` without publishing any annotation.
+    let (_, mut ann_rx) = p.d.annotations.subscribe();
+    let blocked_url = Request::OpenUrl { url: "javascript:alert(1)".into() };
+    let (pending, _) = p.d.tasks.admit(&blocked_url, None, &mut None, &mut None).await.unwrap();
+    let dry_permit = pending.into_dry_run();
+    let mut timing = ictl_tasks::StepTimingDelta::default();
+    let r_m20 =
+        p.d.handle_dry_run(
+            blocked_url.clone(),
+            Instant::now(),
+            p.d.gate.generation(),
+            CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() },
+            dry_permit,
+            &mut timing,
+        )
+        .await;
+    assert!(
+        matches!(r_m20, Response::Error { .. }),
+        "M20: handle_dry_run itself must block javascript: URL: {r_m20:?}"
+    );
+    assert_eq!(r_m20.delivery(&blocked_url), Delivery::NotSent);
+    assert_eq!(r_m20.failure_stage(), Some(FailureStage::Preflight));
+    assert!(ann_rx.try_recv().is_err(), "M20: blocked URL must publish no annotation");
+
+    // M14: `forget_device` clears active annotations in `AnnotationHub` and broadcasts `AnnotationKind::Clear`.
+    p.d.annotations.publish(
+        UDID,
+        AnnotationStyle::Guide,
+        &AnnotationSpec {
+            kind: AnnotationKind::Point,
+            x: Some(100.0),
+            y: Some(200.0),
+            width: None,
+            height: None,
+            x2: None,
+            y2: None,
+            label: Some("before-disconnect".into()),
+            ttl_ms: Some(10_000),
+        },
+    );
+    let (snap_before, mut clear_rx) = p.d.annotations.subscribe();
+    assert_eq!(snap_before.len(), 1, "annotation should be active before disconnect");
+    {
+        let mut g = p.d.inner.lock().await;
+        p.d.forget_device(&mut g).await;
+    }
+    let (snap_after, _) = p.d.annotations.subscribe();
+    assert!(snap_after.is_empty(), "M14: forget_device must clear active annotations");
+    let clear_ev = clear_rx.try_recv().expect("M14: forget_device must broadcast AnnotationKind::Clear");
+    assert_eq!(clear_ev.kind, AnnotationKind::Clear);
 }

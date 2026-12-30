@@ -880,6 +880,9 @@ impl Daemon {
                 Ok(g) => g,
                 Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
             };
+            if let Err(r) = crate::mode::recheck_mode_for_admitted(permit.queue_check(), ctx.control_mode, req) {
+                return r;
+            }
             match self.admit_pass(&g, req, *queued_at, received_gen, ctx, long) {
                 Ok(v) => v,
                 Err(r) => return r,
@@ -964,13 +967,17 @@ impl Daemon {
                     continue;
                 }
             }
+            crate::mode::recheck_mode_for_admitted(admission.queue_check(), ctx.control_mode, req)?;
 
             let (device, resp_dev, pass) = self.admit_pass(&g, req, *queued_at, received_gen, ctx, None)?;
             let rsd = g.session.tunnel.as_ref().and_then(ictl_device::Tunnel::afc_rsd_target);
             drop(g);
 
             match self.preflight_task_check(req, admission.queue_check(), &mut ctx.gone) {
-                TaskCheck::Admitted => return Ok((afc_guard, device, resp_dev, pass, rsd)),
+                TaskCheck::Admitted => {
+                    crate::mode::recheck_mode_for_admitted(admission.queue_check(), ctx.control_mode, req)?;
+                    return Ok((afc_guard, device, resp_dev, pass, rsd));
+                }
                 TaskCheck::Refused(r) => return Err(r),
                 TaskCheck::Retry => {
                     drop(pass);
@@ -1024,6 +1031,9 @@ impl Daemon {
         verified: VerifiedAdmission,
         timing: &mut ictl_tasks::StepTimingDelta,
     ) -> Response {
+        if let Err(r) = crate::mode::recheck_mode_for_admitted(verified.queue_check(), ctx.control_mode, &req) {
+            return r;
+        }
         let text = |r: crate::error::Result<String>| {
             r.map(|t| Response::text_with(t, crate::protocol::Outcome::default())).unwrap_or_else(Response::error)
         };
@@ -1093,6 +1103,11 @@ impl Daemon {
                             queued_at = Instant::now();
                             continue;
                         }
+                    }
+                    if let Err(r) =
+                        crate::mode::recheck_mode_for_admitted(verified.queue_check(), ctx.control_mode, &req)
+                    {
+                        return r;
                     }
                     match self.admit_pass(&g, &req, queued_at, received_gen, &ctx, None) {
                         Ok(v) => v,
@@ -1234,6 +1249,7 @@ impl Daemon {
                         ctx.expect_endpoint.as_deref(),
                         &req,
                         admission,
+                        ctx.control_mode,
                         &mut queued_at,
                         &mut ctx.gone,
                     )
@@ -1466,6 +1482,11 @@ impl Daemon {
                             Ok(g) => g,
                             Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
                         };
+                        if let Err(r) =
+                            crate::mode::recheck_mode_for_admitted(admission.queue_check(), ctx.control_mode, &req)
+                        {
+                            return r;
+                        }
                         let (device, _resp_dev, pass) =
                             match self.admit_pass(&g, &req, queued_at, received_gen, &ctx, None) {
                                 Ok(v) => v,
@@ -1502,7 +1523,17 @@ impl Daemon {
                         // resumption, then re-validate from the start.
                         drop(g);
                         match self.preflight_task_check(&req, admission.queue_check(), &mut ctx.gone) {
-                            TaskCheck::Admitted => break (device, pass, bid),
+                            TaskCheck::Admitted => {
+                                if let Err(r) = crate::mode::recheck_mode_for_admitted(
+                                    admission.queue_check(),
+                                    ctx.control_mode,
+                                    &req,
+                                ) {
+                                    drop(pass);
+                                    return r;
+                                }
+                                break (device, pass, bid);
+                            }
                             TaskCheck::Refused(r) => return r,
                             TaskCheck::Retry => {
                                 drop(pass);
@@ -1578,6 +1609,12 @@ impl Daemon {
                                     self.tasks.still(admission.queue_check(), &req),
                                     ictl_tasks::Still::Admitted
                                 )
+                                && crate::mode::recheck_mode_for_admitted(
+                                    admission.queue_check(),
+                                    ctx.control_mode,
+                                    &req,
+                                )
+                                .is_ok()
                         })
                         .await;
                     drop(afc_guard);
@@ -1625,6 +1662,12 @@ impl Daemon {
                                     self.tasks.still(admission.queue_check(), &req),
                                     ictl_tasks::Still::Admitted
                                 )
+                                && crate::mode::recheck_mode_for_admitted(
+                                    admission.queue_check(),
+                                    ctx.control_mode,
+                                    &req,
+                                )
+                                .is_ok()
                         })
                         .await;
                     drop(afc_guard);
@@ -1721,6 +1764,11 @@ impl Daemon {
                 }
             };
             let g = &mut *g_guard;
+            let cur_mode = match crate::mode::recheck_mode_for_admitted(admission.queue_check(), ctx.control_mode, &req)
+            {
+                Ok(m) => m,
+                Err(r) => return r,
+            };
             self.maybe_block_identity(g).await;
             if let Err(r) = admit(&req, queued_at, &ctx, g.conn.device().map(|d| d.udid.as_str())) {
                 return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
@@ -1953,6 +2001,7 @@ impl Daemon {
                     return false;
                 }
                 matches!(self.tasks.still(admission.queue_check(), req), ictl_tasks::Still::Admitted)
+                    && crate::mode::recheck_mode_for_admitted(admission.queue_check(), ctx.control_mode, req).is_ok()
             };
             let mut tap_ask: Option<crate::tools::SensitiveAsk> = None;
             let response = if background {
@@ -1974,6 +2023,7 @@ impl Daemon {
                             view,
                             ctx.expect_app.as_deref(),
                             ctx.watched,
+                            cur_mode,
                             &mut may_continue,
                             admission,
                             privacy_permit,
@@ -2038,6 +2088,7 @@ impl Daemon {
                     view,
                     ctx.expect_app.as_deref(),
                     ctx.watched,
+                    cur_mode,
                     &mut may_continue,
                     admission,
                     privacy_permit,
@@ -2143,6 +2194,7 @@ impl Daemon {
         view: Option<&str>,
         expect_app: Option<&str>,
         watched: bool,
+        control_mode: crate::protocol::ControlMode,
         may_continue: &mut dyn FnMut(&Request) -> bool,
         permit: &ictl_tasks::TaskPermit,
         _privacy: ictl_tasks::PrivacyPermit,
@@ -2181,9 +2233,10 @@ impl Daemon {
                         mark_last_tap,
                         privacy_active,
                         approved_task,
+                        control_mode,
                     )
                     .await
-                    .unwrap_or_else(Response::error);
+                    .unwrap_or_else(crate::error::Error::response);
                 return with_unlock_note(r, g.dev.unlocked.take());
             }
             Request::ListElements { filter, limit, max_age_ms, keep_locked } => self
@@ -2195,6 +2248,7 @@ impl Daemon {
                     keep_locked,
                     privacy_active,
                     approved_task,
+                    control_mode,
                 )
                 .await
                 .map(|(text, elements)| {
@@ -2202,7 +2256,7 @@ impl Daemon {
                     text
                 }),
             Request::ElementAt { x, y } => {
-                self.element_at(g, x, y, privacy_active, approved_task).await.map(|(text, hit)| {
+                self.element_at(g, x, y, privacy_active, approved_task, control_mode).await.map(|(text, hit)| {
                     data = Some(hit);
                     text
                 })
@@ -2216,6 +2270,7 @@ impl Daemon {
                     selector,
                     privacy_active,
                     approved_task,
+                    control_mode,
                 )
                 .await
                 .map(|(text, hit)| {
@@ -2376,21 +2431,37 @@ impl Daemon {
                 data = Some(crate::protocol::Data::Alert { text: alert });
                 text
             }),
-            Request::ForegroundApp { keep_locked } => self.foreground_app(g, keep_locked).await.map(|app| {
-                let text = ictl_l10n::trf!("前台 App:{app}", "Foreground app: {app}");
-                outcome.foreground_app = Some(app);
-                text
-            }),
-            Request::WaitFor { ref text, timeout_ms, ref selector } => {
-                self.wait_for(g, text, selector, Duration::from_millis(timeout_ms), false, pctx, &mut || {
-                    may_continue(&req)
+            Request::ForegroundApp { keep_locked } => {
+                self.foreground_app(g, keep_locked, control_mode).await.map(|app| {
+                    let text = ictl_l10n::trf!("前台 App:{app}", "Foreground app: {app}");
+                    outcome.foreground_app = Some(app);
+                    text
                 })
+            }
+            Request::WaitFor { ref text, timeout_ms, ref selector } => {
+                self.wait_for(
+                    g,
+                    text,
+                    selector,
+                    Duration::from_millis(timeout_ms),
+                    false,
+                    pctx,
+                    control_mode,
+                    &mut || may_continue(&req),
+                )
                 .await
             }
             Request::WaitForDisappearance { ref text, timeout_ms, ref selector } => {
-                self.wait_for(g, text, selector, Duration::from_millis(timeout_ms), true, pctx, &mut || {
-                    may_continue(&req)
-                })
+                self.wait_for(
+                    g,
+                    text,
+                    selector,
+                    Duration::from_millis(timeout_ms),
+                    true,
+                    pctx,
+                    control_mode,
+                    &mut || may_continue(&req),
+                )
                 .await
             }
             Request::WaitAuth { .. } => unreachable!("handled in Lane::WaitAuth"),

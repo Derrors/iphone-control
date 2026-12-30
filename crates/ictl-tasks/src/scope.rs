@@ -616,6 +616,15 @@ impl<'a> TaskQueueCheck<'a> {
     pub(crate) fn kind(self) -> &'a AdmissionKind {
         self.kind
     }
+
+    /// Live progressive safety control mode of the underlying task, or `ControlMode::Drive` for non-task / supervisor
+    /// calls. Consulted after acquiring locks so dynamic mode downgrades while queued or paused are never bypassed.
+    pub fn actor_mode(self) -> ictl_protocol::ControlMode {
+        match self.kind {
+            AdmissionKind::Actor(t) => t.mode(),
+            AdmissionKind::Free | AdmissionKind::Supervisor => ictl_protocol::ControlMode::Drive,
+        }
+    }
 }
 
 /// Unresolved admission token returned by [`crate::Tasks::admit`] (`A6-a`).

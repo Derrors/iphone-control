@@ -692,7 +692,7 @@ pub struct Daemon {
     pub(crate) wake: Arc<tokio::sync::Notify>,
     /// Actions waiting for the device lock: a background check doesn't start while there are any
     /// ([`ictl_protocol::BACKGROUND`])
-    waiting: std::sync::atomic::AtomicUsize,
+    pub(crate) waiting: std::sync::atomic::AtomicUsize,
     /// An action started waiting: a background check that runs gives the phone up
     give_way: tokio::sync::Notify,
     /// When the last action was done: background checks wait for a quiet moment (`dispatch::quiet_before`)

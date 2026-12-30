@@ -11,7 +11,7 @@ use tokio::io::AsyncWriteExt;
 
 use super::events::personalize_event;
 use super::pipe::{Pipe, streamed};
-use super::server::{Reply, in_lang, json_reply, reply, reply_with, stream};
+use super::server::{Reply, in_lang, json_reply, reply, reply_with, stream, stream_with};
 use super::{Ctx, FeedGuard, Head, Pass, protocol, sse};
 
 /// `GET /stream` (MJPEG) or `/video` (H.264, or the phone's own HEVC with `src=device`) of the device the page shows
@@ -296,7 +296,8 @@ pub(super) async fn open_task(ctx: &Ctx, head: &Head, b: &Value, by: &str) -> Re
         Ok(o) => o,
         Err(m) => return json_reply(409, &json!({"ok": false, "message": m})),
     };
-    let first = format!("event: opened\ndata: {}\n\n", json!({"id": opened.id, "token": opened.token}));
+    let first =
+        format!("event: opened\ndata: {}\n\n", json!({"id": opened.id, "token": opened.token, "mode": mode.as_str()}));
     let lang = head.lang;
     let mut mcp_guard = CloseTaskMcpOnDrop {
         sessions: ctx.mcp_sessions.clone(),
@@ -304,7 +305,7 @@ pub(super) async fn open_task(ctx: &Ctx, head: &Head, b: &Value, by: &str) -> Re
         tok_key: crate::auth::task_token_key(&opened.token),
         closed: false,
     };
-    stream(
+    stream_with(
         "text/event-stream",
         streamed(move |mut pipe| {
             in_lang(lang, async move {
@@ -339,5 +340,6 @@ pub(super) async fn open_task(ctx: &Ctx, head: &Head, b: &Value, by: &str) -> Re
                 }
             })
         }),
+        &[(ictl_mcp::MODE_GUARD_HEADER, "1")],
     )
 }

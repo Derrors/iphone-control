@@ -18,7 +18,7 @@ MCP 服务提供 21 个工具，开启[开发者工具](#开发者工具-显式�
 | `iphone_list_apps` | 已安装的 App；只读，没有 `then` |
 | `iphone_annotate` | 仅在控制台实时画面上叠加点坐标非阻断标注（`box` / `point` / `arrow` / `clear`，默认样式 `guide` 琥珀色虚线，支持 `label` 脱敏标签与 `ttl_ms` 500～30000 ms，默认 4000 ms，最多保留 8 条），不触碰手机也不增加 `screen_gen`；在 `drive` / `dry_run` / `guide` 模式下可用，`read_only` 模式下拒绝；也可在 `iphone_batch` 中配合 `{{var}}` 使用 |
 
-开启[自动解锁](./auto-unlock)时，手机锁着的话，`iphone_screenshot`、`iphone_list_elements`、`iphone_wait_for` 也会先解锁。这些工具标为「只读」，指的是不改界面内容。`iphone_status`、`iphone_wait_auth`、`iphone_list_apps` 不会解锁。
+开启[自动解锁](./auto-unlock)时，手机锁着的话，`iphone_screenshot`、`iphone_list_elements`、`iphone_wait_for` 仅在默认的 `drive` 模式下会先自动解锁；在 `dry_run`、`guide`、`read_only` 模式下不会触碰或解锁锁屏手机，直接报错提示先手动解锁。这些工具标为「只读」，指的是不改界面内容。`iphone_status`、`iphone_wait_auth`、`iphone_list_apps` 始终不会解锁。
 
 ## 操作
 

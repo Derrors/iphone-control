@@ -228,7 +228,10 @@ impl Daemon {
                 return Box::pin(self.settle_native(g, t0, max, native_seed, privacy_active, may_continue)).await;
             }
             Route::Hid | Route::Unavailable => {
-                tokio::time::sleep(max.min(Duration::from_millis(500))).await;
+                self.sleep_until_shutdown(max.min(Duration::from_millis(500))).await;
+                if !may_continue() {
+                    return Ok(settle_cut_short());
+                }
                 return Ok(ictl_l10n::tr!("WDA 不可用,等了 0.5 秒", "WDA unavailable, waited 0.5 s").into());
             }
         };
@@ -240,6 +243,9 @@ impl Daemon {
                 // 元素很少：改看画面
                 let note = maybe_redact_note(alert_note(&first), privacy_active);
                 let msg = self.settle_visually(g, t0, max, may_continue).await?;
+                if !may_continue() {
+                    return Ok(msg + &note);
+                }
                 let change = self.change_note(g, None).await;
                 return Ok(msg + &change + &note);
             }
@@ -289,6 +295,9 @@ impl Daemon {
         if msg.is_empty() {
             let left = max.saturating_sub(t0.elapsed()).max(Duration::from_millis(600));
             let msg = self.settle_visually(g, Instant::now(), left, may_continue).await?;
+            if !may_continue() {
+                return Ok(msg + &note);
+            }
             let change = self.change_note(g, None).await;
             return Ok(msg + &change + &note);
         }
@@ -323,6 +332,8 @@ impl Daemon {
     /// Anti-leak rule (`1A`): NEVER stores a frame into shared `g.cache.screenshot` when the foreground app is
     /// protected (even if an active AI task approved it in `protected_approved`) or unidentified (`None`).
     async fn capture_thumb(&self, g: &mut Inner, cache: bool) -> crate::error::Result<Vec<u8>> {
+        #[cfg(test)]
+        self.test_capture_thumb_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (png, via) = self.raw_png(g).await?;
         let captured_at = Instant::now();
         if cache {
@@ -384,6 +395,9 @@ impl Daemon {
         max: Duration,
         may_continue: &mut dyn FnMut() -> bool,
     ) -> crate::error::Result<String> {
+        if !may_continue() {
+            return Ok(settle_cut_short());
+        }
         // When native control already has an open HID media stream and `ffmpeg` is available, track
         // stillness directly from the live 60 fps HEVC feed (reusing the warm decoder) and store the
         // settled grayscale thumbnail in `seen.thumb` so `change_note` compares immediately without
@@ -432,7 +446,7 @@ impl Daemon {
                 ));
             }
             prev = Some(cur);
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            self.sleep_until_shutdown(Duration::from_millis(150)).await;
         }
     }
 
@@ -610,7 +624,10 @@ impl Daemon {
                 if !may_continue() {
                     return Err(wait_interrupted(&desc, t0.elapsed()));
                 }
-                tokio::time::sleep(Duration::from_millis(300).min(timeout.saturating_sub(t0.elapsed()))).await;
+                self.sleep_until_shutdown(Duration::from_millis(300).min(timeout.saturating_sub(t0.elapsed()))).await;
+                if !may_continue() {
+                    return Err(wait_interrupted(&desc, t0.elapsed()));
+                }
             }
         }
         .await;
@@ -1625,5 +1642,93 @@ mod shutdown_settle_tests {
         assert!(!d.shutting_down(), "not shutting down before SIGTERM");
         d.bg.cancel();
         assert!(d.shutting_down(), "bg.cancel() (serve() right after SIGTERM) makes may_continue stop waits at once");
+    }
+
+    #[tokio::test]
+    async fn settle_native_sparse_skips_change_note_png_when_cut_short() {
+        let d = crate::core::tests::test_daemon("settle-native-sparse-shutdown");
+        let app_el = ictl_ax::Element {
+            object: Some(ictl_ax::ObjectRef { pid: 42, id: 1, is_app: true }),
+            label: "Game".into(),
+            xc_type: 2,
+            frame: Some((0.0, 0.0, 390.0, 844.0)),
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        };
+        let btn_el = ictl_ax::Element {
+            object: Some(ictl_ax::ObjectRef { pid: 42, id: 2, is_app: false }),
+            parent: Some(0),
+            label: "Play".into(),
+            xc_type: 9,
+            frame: Some((100.0, 400.0, 190.0, 44.0)),
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        };
+        let seed = ictl_device::ax::AxScreen {
+            app: vec![app_el, btn_el],
+            app_complete: true,
+            app_cutoff: None,
+            overlays: Vec::new(),
+            overlays_complete: true,
+            overlays_cutoff: None,
+            app_pid: 42,
+            springboard_front: false,
+            at: Instant::now(),
+        };
+
+        let mut g = d.inner.lock().await;
+        g.conn.info = Some(ictl_device::DeviceInfo {
+            udid: "TEST-NATIVE-SPARSE-SHUTDOWN".into(),
+            name: "iPhone".into(),
+            product_type: "iPhone16,2".into(),
+            product_version: "27.3".into(),
+        });
+        g.cache.sparse_pid = Some((Instant::now(), 42));
+        g.cache.before_action = Some(Seen { at: Some(Instant::now()), tree: None, thumb: Some(vec![7u8; 64]) });
+        g.cache.seen.thumb = None;
+
+        // First two checks inside `native_settle` return true so `is_known_sparse` returns `msg == ""` and enters
+        // `settle_native`'s `if msg.is_empty()` branch; then shutdown arrives before `settle_visually` grabs a frame.
+        let checks = AtomicUsize::new(0);
+        let mut go = || checks.fetch_add(1, Ordering::SeqCst) < 2;
+        let msg =
+            d.settle_native(&mut g, Instant::now(), Duration::from_secs(3), Some(seed), false, &mut go).await.unwrap();
+        assert!(msg.contains("not settled") || msg.contains("还没稳定"), "expected cut-short message, got {msg:?}");
+        assert_eq!(
+            d.test_capture_thumb_calls.load(Ordering::SeqCst),
+            0,
+            "cut-short sparse settle_native must skip change_note and never capture a full PNG"
+        );
+        assert!(
+            g.cache.before_action.is_some(),
+            "change_note must not be invoked once settle_visually returned due to !may_continue()"
+        );
+        drop(g);
+
+        // `Daemon::native_settle` itself wires `DaemonNativeSettleOps::sleep` to `sleep_until_shutdown`:
+        // cancelling `bg` mid-`react_wait` (300 ms) wakes immediately with 0 AX calls and an empty tree.
+        let shutdown = d.bg.token();
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            shutdown.cancel();
+        });
+        let mut g = d.inner.lock().await;
+        g.cache.sparse_pid = None;
+        g.cache.acted_at = Some(Instant::now());
+        let t0 = Instant::now();
+        let (cut_msg, settled, tree) =
+            d.native_settle(&mut g, Duration::from_secs(3), None, &mut || !d.shutting_down()).await.unwrap();
+        drop(g);
+        stopper.await.unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(150),
+            "Daemon::native_settle react_wait must wake promptly on bg.cancel(), took {:?}",
+            t0.elapsed()
+        );
+        assert!(!settled);
+        assert!(cut_msg.contains("not settled") || cut_msg.contains("还没稳定"), "{cut_msg:?}");
+        assert!(tree.elements.is_empty());
     }
 }

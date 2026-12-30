@@ -1604,6 +1604,7 @@ impl Daemon {
                                 }
                             }
                             !gone_fired
+                                && !self.shutting_down()
                                 && pass.same_lease()
                                 && matches!(
                                     self.tasks.still(admission.queue_check(), &req),
@@ -1657,6 +1658,7 @@ impl Daemon {
                                 }
                             }
                             !gone_fired
+                                && !self.shutting_down()
                                 && pass.same_lease()
                                 && matches!(
                                     self.tasks.still(admission.queue_check(), &req),

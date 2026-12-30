@@ -144,7 +144,7 @@ impl super::LeaveOps for DaemonNativeLaunchOps<'_> {
     }
 
     async fn sleep(&mut self, dur: Duration) {
-        tokio::time::sleep(dur).await;
+        self.daemon.sleep_until_shutdown(dur).await;
     }
 }
 

@@ -3507,6 +3507,234 @@ async fn native_screen_check_lock_queries_lockdown_only_without_closing_hid_or_r
     lockdown_task.abort();
 }
 
+/// Regression for #512 review: `run_native_settle` wakes immediately on `bg.cancel()` across `react_wait`,
+/// the sparse `REACT` top-up, the 150 ms sparse confirmation pause, and the rich-app `sparse_hint` `REACT` top-up,
+/// and never issues a second `ax_snapshot` or SpringBoard overlay RPC once shutting down.
+#[tokio::test]
+async fn native_settle_interrupts_react_and_sparse_sleeps_and_skips_second_snapshot_on_shutdown() {
+    use std::collections::VecDeque;
+    use tokio_util::sync::CancellationToken;
+
+    let make_snap = |pid: i64| ictl_device::ax::AxScreen {
+        app: Vec::new(),
+        app_complete: true,
+        app_cutoff: None,
+        overlays: Vec::new(),
+        overlays_complete: true,
+        overlays_cutoff: None,
+        app_pid: pid,
+        springboard_front: false,
+        at: Instant::now(),
+    };
+    let make_tree = |count: usize| {
+        let buttons: String = (0..count)
+            .map(|i| format!(r#"<Button label="B{i}" x="10" y="{}" width="80" height="40"/>"#, 10 + i * 50))
+            .collect();
+        let xml = format!(r#"<Application x="0" y="0" width="390" height="844">{buttons}</Application>"#);
+        let src = elements::Source::from_xml(&xml);
+        Tree::of(&src, ScreenSize { width: 390.0, height: 844.0 })
+    };
+
+    struct FakeSettleOps {
+        token: CancellationToken,
+        acted_at: Option<Instant>,
+        sparse_pid: Option<(Instant, i64)>,
+        snaps: VecDeque<(ictl_device::ax::AxScreen, Tree)>,
+        snapshot_calls: usize,
+        overlay_calls: usize,
+        sleep_calls: Vec<Duration>,
+        cancel_after_first_snapshot: bool,
+        cancel_on_sleep_ms: Option<u64>,
+    }
+
+    impl FakeSettleOps {
+        fn new(token: CancellationToken, acted_at: Option<Instant>, sparse_pid: Option<(Instant, i64)>) -> Self {
+            Self {
+                token,
+                acted_at,
+                sparse_pid,
+                snaps: VecDeque::new(),
+                snapshot_calls: 0,
+                overlay_calls: 0,
+                sleep_calls: Vec::new(),
+                cancel_after_first_snapshot: false,
+                cancel_on_sleep_ms: None,
+            }
+        }
+    }
+
+    impl NativeSettleOps for FakeSettleOps {
+        async fn ax_snapshot(&mut self) -> crate::error::Result<ictl_device::ax::AxScreen> {
+            self.snapshot_calls += 1;
+            let (s, t) = self.snaps.pop_front().expect("unexpected extra ax_snapshot");
+            self.snaps.push_front((s.clone(), t));
+            Ok(s)
+        }
+
+        async fn snapshot_tree(&mut self, _snap: &ictl_device::ax::AxScreen) -> crate::error::Result<Tree> {
+            let (_, t) = self.snaps.pop_front().expect("missing paired tree");
+            if self.cancel_after_first_snapshot {
+                self.cancel_after_first_snapshot = false;
+                self.token.cancel();
+            }
+            Ok(t)
+        }
+
+        async fn with_overlays_or(
+            &mut self,
+            _snap: ictl_device::ax::AxScreen,
+            prev: Tree,
+        ) -> crate::error::Result<Tree> {
+            self.overlay_calls += 1;
+            Ok(prev)
+        }
+
+        async fn sleep(&mut self, dur: Duration) {
+            self.sleep_calls.push(dur);
+            if let Some(delay_ms) = self.cancel_on_sleep_ms.take() {
+                let tok = self.token.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    tok.cancel();
+                });
+            }
+            if dur.is_zero() || self.token.is_cancelled() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                () = self.token.cancelled() => {}
+                () = tokio::time::sleep(dur) => {}
+            }
+        }
+
+        fn shutting_down(&self) -> bool {
+            self.token.is_cancelled()
+        }
+
+        fn acted_at(&self) -> Option<Instant> {
+            self.acted_at
+        }
+
+        fn sparse_pid(&self) -> Option<(Instant, i64)> {
+            self.sparse_pid
+        }
+
+        fn set_sparse_pid(&mut self, val: Option<(Instant, i64)>) {
+            self.sparse_pid = val;
+        }
+
+        fn now(&self) -> Instant {
+            Instant::now()
+        }
+    }
+
+    // 1. Shutdown during initial `react_wait` (300 ms): wakes promptly with 0 AX snapshots and empty tree.
+    {
+        let tok = CancellationToken::new();
+        let mut ops = FakeSettleOps::new(tok.clone(), Some(Instant::now()), None);
+        ops.cancel_on_sleep_ms = Some(20);
+        let t0 = Instant::now();
+        let (msg, settled, tree) =
+            run_native_settle(&mut ops, Duration::from_secs(3), None, &mut || !tok.is_cancelled()).await.unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(150), "react_wait must interrupt on shutdown: {:?}", t0.elapsed());
+        assert!(!settled);
+        assert!(msg.contains("not settled") || msg.contains("还没稳定"), "{msg}");
+        assert!(tree.elements.is_empty());
+        assert_eq!(ops.snapshot_calls, 0);
+        assert_eq!(ops.overlay_calls, 0);
+    }
+
+    // 2. Shutdown arrives during the first sparse `snapshot_tree`: returns immediately with 1 snapshot, 0 sleeps,
+    //    no second sparse confirmation `ax_snapshot`, and 0 overlay RPCs.
+    {
+        let tok = CancellationToken::new();
+        let mut ops = FakeSettleOps::new(tok.clone(), None, None);
+        ops.snaps.push_back((make_snap(77), make_tree(1)));
+        ops.cancel_after_first_snapshot = true;
+        let (msg, settled, tree) =
+            run_native_settle(&mut ops, Duration::from_secs(3), None, &mut || !tok.is_cancelled()).await.unwrap();
+        assert!(!settled);
+        assert!(msg.contains("not settled") || msg.contains("还没稳定"), "{msg}");
+        assert_eq!(tree.elements.len(), 1);
+        assert_eq!(ops.snapshot_calls, 1, "must not issue second sparse confirmation ax_snapshot");
+        assert!(ops.sleep_calls.is_empty(), "must not sleep once already shutting down");
+        assert_eq!(ops.overlay_calls, 0, "shutting down must skip extra SpringBoard overlay RPC");
+    }
+
+    // 3. Unknown-sparse app enters the 150 ms sparse confirmation sleep (`REACT` already elapsed): shutdown mid-sleep
+    //    wakes promptly and skips the second `ax_snapshot` + overlay RPC.
+    {
+        let tok = CancellationToken::new();
+        let mut ops = FakeSettleOps::new(tok.clone(), None, None);
+        ops.snaps.push_back((make_snap(88), make_tree(2)));
+        ops.cancel_on_sleep_ms = Some(15);
+        let t0 = Instant::now();
+        let (msg, settled, tree) =
+            run_native_settle(&mut ops, Duration::from_secs(3), None, &mut || !tok.is_cancelled()).await.unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(100), "150 ms sparse sleep must interrupt: {:?}", t0.elapsed());
+        assert!(!settled);
+        assert!(msg.contains("not settled") || msg.contains("还没稳定"), "{msg}");
+        assert_eq!(tree.elements.len(), 2);
+        assert_eq!(ops.snapshot_calls, 1, "must not run second ax_snapshot after interrupted 150 ms pause");
+        assert_eq!(ops.overlay_calls, 0);
+    }
+
+    // 4. Sparse-hint shortened `REACT` to 100 ms, then switched to a different sparse app (needs `REACT` top-up):
+    //    shutdown during the `REACT` top-up wakes promptly and skips the 150 ms sleep + second `ax_snapshot`.
+    {
+        let tok = CancellationToken::new();
+        let acted = Instant::now() - Duration::from_millis(110);
+        let mut ops = FakeSettleOps::new(tok.clone(), Some(acted), Some((Instant::now(), 55)));
+        ops.snaps.push_back((make_snap(89), make_tree(1)));
+        ops.cancel_on_sleep_ms = Some(15);
+        let t0 = Instant::now();
+        let (msg, settled, _) =
+            run_native_settle(&mut ops, Duration::from_secs(3), None, &mut || !tok.is_cancelled()).await.unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(120), "sparse REACT top-up must interrupt: {:?}", t0.elapsed());
+        assert!(!settled);
+        assert!(msg.contains("not settled") || msg.contains("还没稳定"), "{msg}");
+        assert_eq!(ops.snapshot_calls, 1);
+        assert_eq!(ops.sleep_calls.len(), 1, "must stop after interrupted REACT top-up without entering 150 ms sleep");
+        assert_eq!(ops.overlay_calls, 0);
+    }
+
+    // 5. Sparse-hint tap switched into a rich UIKit app (`>= VISUAL_SETTLE_BELOW`) needing the `else` branch `REACT`
+    //    top-up: shutdown during top-up wakes promptly without a confirming `ax_snapshot`.
+    {
+        let tok = CancellationToken::new();
+        let acted = Instant::now() - Duration::from_millis(110);
+        let mut ops = FakeSettleOps::new(tok.clone(), Some(acted), Some((Instant::now(), 55)));
+        ops.snaps.push_back((make_snap(90), make_tree(14)));
+        ops.cancel_on_sleep_ms = Some(15);
+        let t0 = Instant::now();
+        let (msg, settled, tree) =
+            run_native_settle(&mut ops, Duration::from_secs(3), None, &mut || !tok.is_cancelled()).await.unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(120), "rich REACT top-up must interrupt: {:?}", t0.elapsed());
+        assert!(!settled);
+        assert!(msg.contains("not settled") || msg.contains("还没稳定"), "{msg}");
+        assert_eq!(tree.elements.len(), 14);
+        assert_eq!(ops.snapshot_calls, 1, "must not run confirming ax_snapshot after interrupted rich top-up");
+        assert_eq!(ops.overlay_calls, 0);
+    }
+
+    // 6. Control (no shutdown): unknown-sparse app completes the 150 ms pause + second `ax_snapshot`, caches
+    //    `sparse_pid`, attaches overlays, and returns empty `msg` to hand off to visual settle.
+    {
+        let tok = CancellationToken::new();
+        let mut ops = FakeSettleOps::new(tok.clone(), None, None);
+        ops.snaps.push_back((make_snap(91), make_tree(2)));
+        ops.snaps.push_back((make_snap(91), make_tree(2)));
+        let (msg, settled, _) =
+            run_native_settle(&mut ops, Duration::from_secs(3), None, &mut || !tok.is_cancelled()).await.unwrap();
+        assert!(msg.is_empty(), "confirmed sparse screen must hand off to visual settle: {msg:?}");
+        assert!(!settled);
+        assert_eq!(ops.snapshot_calls, 2);
+        assert_eq!(ops.overlay_calls, 1);
+        assert_eq!(ops.sparse_pid.map(|(_, pid)| pid), Some(91));
+    }
+}
+
 #[tokio::test]
 async fn skip_keyboard_check_skips_pre_paste_ax_and_goes_straight_to_blind_paste() {
     fn empty_screen(overlays_complete: bool) -> ictl_device::ax::AxScreen {

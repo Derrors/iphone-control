@@ -35,6 +35,7 @@ struct Screen {
     fail_active_app: bool,
     fail_active_app_after_actions: bool,
     source_calls: usize,
+    screenshot_calls: usize,
     /// Optional artificial delay for `GET /source` (observe stage testing).
     source_delay: Duration,
     /// Optional artificial delay for `POST .../actions` (tap dispatch stage testing).
@@ -86,6 +87,7 @@ fn answer(screen: &std::sync::Mutex<Screen>, png: &str, method: &str, path: &str
     } else if ends("/rotation") {
         json!({"z": s.rotation})
     } else if ends("/screenshot") {
+        s.screenshot_calls += 1;
         json!(png)
     } else if path.starts_with("/source") {
         s.source_calls += 1;
@@ -142,6 +144,7 @@ async fn phone_with_cfg(name: &str, f: impl FnOnce(&mut crate::config::Config)) 
         fail_active_app: false,
         fail_active_app_after_actions: false,
         source_calls: 0,
+        screenshot_calls: 0,
         source_delay: Duration::ZERO,
         actions_delay: Duration::ZERO,
     }));
@@ -3756,4 +3759,220 @@ async fn control_mode_forget_device_clear_banner_tap_element_and_dry_run_url_def
     assert!(snap_after.is_empty(), "M14: forget_device must clear active annotations");
     let clear_ev = clear_rx.try_recv().expect("M14: forget_device must broadcast AnnotationKind::Clear");
     assert_eq!(clear_ev.kind, AnnotationKind::Clear);
+}
+
+/// Regression for #512 review: on a sparse WDA page (`Polled::FewElements`) when `before_action.thumb` is set and
+/// `seen.thumb` is empty, daemon shutdown arriving during `poll_stable` must skip `change_note` (0 `/screenshot` PNG
+/// captures) after `settle_visually` returns early.
+#[tokio::test]
+async fn wda_few_elements_settle_skips_change_note_png_when_shutdown_starts() {
+    use std::sync::atomic::Ordering;
+
+    let p = phone("wda-few-elements-shutdown").await;
+    // `PAGE` has a single button (< VISUAL_SETTLE_BELOW), so `poll_stable` always returns `Polled::FewElements`.
+    // Delay `/source` so `bg.cancel()` lands after `settle()` has entered `poll_stable` but before `settle_visually`.
+    p.screen.lock().unwrap().source_delay = Duration::from_millis(60);
+    {
+        let mut g = p.d.inner.lock().await;
+        let mut before = Seen::default();
+        before.saw_thumb(vec![9u8; 64]);
+        g.cache.before_action = Some(before);
+        g.cache.seen.thumb = None;
+    }
+
+    let shutdown = p.d.bg.token();
+    let stopper = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        shutdown.cancel();
+    });
+    let t0 = Instant::now();
+    let resp = p.ask(Request::Settle { max_ms: 3000 }, CallCtx::default()).await;
+    stopper.await.unwrap();
+
+    assert!(t0.elapsed() < Duration::from_millis(500), "settle must return promptly on shutdown: {:?}", t0.elapsed());
+    let Response::Text { text, .. } = resp else { panic!("expected cut-short Text reply, got {resp:?}") };
+    assert!(text.contains("not settled") || text.contains("还没稳定"), "{text}");
+    let (sources, shots) = {
+        let s = p.screen.lock().unwrap();
+        (s.source_calls, s.screenshot_calls)
+    };
+    assert!(sources >= 1, "must have entered poll_stable -> Polled::FewElements, source_calls={sources}");
+    assert_eq!(shots, 0, "Polled::FewElements cut-short must skip change_note and never fetch GET /screenshot");
+    assert_eq!(
+        p.d.test_capture_thumb_calls.load(Ordering::SeqCst),
+        0,
+        "Polled::FewElements cut-short must never call capture_thumb"
+    );
+}
+
+/// Regression for #512 review: `Lane::WaitAuth` (`run_wait_auth`) wakes immediately on `bg.cancel()` during its long
+/// Phase 2 polling sleep (well below `SHUTDOWN_CONN_DRAIN`) and refuses immediately with `NotSent + Preflight` when
+/// shutdown has already started.
+#[tokio::test]
+async fn wait_auth_exits_promptly_on_daemon_shutdown() {
+    use crate::protocol::{Delivery, FailureStage};
+
+    let p = phone("wait-auth-shutdown").await;
+    let (task, token) = p.d.tasks.open("WaitAuth Shutdown", "claude", Some(UDID), vec![], None).unwrap();
+    let req = Request::WaitAuth { reason: "Complete Face ID".into(), timeout_ms: 10_000, expect_text: None };
+    let mut ctx = CallCtx { task: Some(token), ..Default::default() };
+    let admission = ictl_tasks::TaskPermit::test_actor(task.clone());
+    let mut timing = ictl_tasks::StepTimingDelta::default();
+
+    // 1. Mid-wait shutdown wakes Phase 2 out of a 5 s poll sleep immediately with NotSent + Preflight.
+    let shutdown = p.d.bg.token();
+    let stopper = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        shutdown.cancel();
+    });
+    let t0 = Instant::now();
+    let r_mid =
+        p.d.run_wait_auth(
+            &req,
+            "Complete Face ID",
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+            None,
+            Instant::now(),
+            p.d.gate.generation(),
+            &mut ctx,
+            &admission,
+            false,
+            &mut timing,
+        )
+        .await;
+    stopper.await.unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "WaitAuth must wake immediately on bg.cancel(), took {:?}",
+        t0.elapsed()
+    );
+    assert!(matches!(&r_mid, Response::Error { .. }), "expected shutdown error, got {r_mid:?}");
+    assert_eq!(r_mid.delivery(&req), Delivery::NotSent);
+    assert_eq!(r_mid.failure_stage(), Some(FailureStage::Preflight));
+
+    // 2. Subsequent WaitAuth after shutdown has already begun returns immediately without touching the device.
+    let sources_before = p.screen.lock().unwrap().source_calls;
+    let t1 = Instant::now();
+    let r_after =
+        p.d.run_wait_auth(
+            &req,
+            "Complete Face ID",
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+            None,
+            Instant::now(),
+            p.d.gate.generation(),
+            &mut ctx,
+            &admission,
+            false,
+            &mut timing,
+        )
+        .await;
+    assert!(t1.elapsed() < Duration::from_millis(100), "already-stopping WaitAuth took {:?}", t1.elapsed());
+    assert!(matches!(&r_after, Response::Error { .. }), "{r_after:?}");
+    assert_eq!(r_after.delivery(&req), Delivery::NotSent);
+    assert_eq!(r_after.failure_stage(), Some(FailureStage::Preflight));
+    assert_eq!(
+        p.screen.lock().unwrap().source_calls,
+        sources_before,
+        "already-stopping WaitAuth must not probe the device"
+    );
+    task.end(ictl_tasks::End::Completed, "done");
+}
+
+/// Regression for #512 review: `Lane::Apart` (`AfcPull` and `AfcPush`) include `!self.shutting_down()` in their
+/// streaming cancellation closures so daemon shutdown aborts at the next chunk boundary, cleans up `.tmp-afc-*`,
+/// and refuses newly started transfers at preflight without hitting the AFC backend.
+#[tokio::test]
+async fn afc_pull_and_push_abort_and_clean_up_on_daemon_shutdown() {
+    use crate::protocol::{Delivery, FailureStage};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Mid-pull shutdown: `may_continue()` turns false immediately, partial `.tmp-afc-*` is removed, target absent.
+    {
+        let p = phone("afc-pull-shutdown").await;
+        let shutdown = p.d.bg.token();
+        let backend_calls = Arc::new(AtomicUsize::new(0));
+        let calls_pull = backend_calls.clone();
+        *p.d.test_afc.lock().unwrap() = Some(crate::afc::TestAfcBackend {
+            pull: Arc::new(move |_remote, w, _max_bytes, may_continue| {
+                calls_pull.fetch_add(1, Ordering::SeqCst);
+                assert!(may_continue(), "may_continue() must start true before shutdown");
+                w.write_all(b"partial-afc-chunk-before-sigterm")?;
+                shutdown.cancel();
+                assert!(
+                    !may_continue(),
+                    "AfcPull may_continue() must immediately return false once daemon shutdown begins"
+                );
+                Err(ictl_device::DeviceError::Idevice("aborted on daemon shutdown".into()))
+            }),
+            push: Arc::new(|_remote, _r, _max_bytes, _may_continue| unreachable!("push not expected in pull sub-case")),
+        });
+
+        let pull_req = Request::AfcPull {
+            remote_path: "/Downloads/large.bin".into(),
+            local_rel_path: Some("pull/aborted.bin".into()),
+        };
+        let r = p.ask(pull_req.clone(), CallCtx::default()).await;
+        assert!(matches!(r, Response::Error { .. }), "mid-pull shutdown must error: {r:?}");
+        assert_eq!(backend_calls.load(Ordering::SeqCst), 1);
+
+        let pull_dir = p.d.cfg.data_dir.join(crate::afc::FILES_SUBDIR).join("pull");
+        assert!(!pull_dir.join("aborted.bin").exists(), "aborted pull must not commit target file");
+        let leftovers: Vec<_> = std::fs::read_dir(&pull_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".tmp-afc-"))
+            .collect();
+        assert!(leftovers.is_empty(), "aborted pull must clean up .tmp-afc-* temp files: {leftovers:?}");
+
+        // Once shutting down, a new AfcPull is refused at preflight before touching the backend.
+        let r_after = p.ask(pull_req.clone(), CallCtx::default()).await;
+        assert!(matches!(r_after, Response::Error { .. }), "{r_after:?}");
+        assert_eq!(r_after.delivery(&pull_req), Delivery::NotSent);
+        assert_eq!(r_after.failure_stage(), Some(FailureStage::Preflight));
+        assert_eq!(backend_calls.load(Ordering::SeqCst), 1, "post-shutdown pull must not invoke AFC backend");
+    }
+
+    // 2. Mid-push shutdown: `may_continue()` turns false immediately, partial upload is aborted, post-shutdown push
+    //    fails at preflight with 0 backend invocations.
+    {
+        let p = phone("afc-push-shutdown").await;
+        let files_root = p.d.cfg.data_dir.join(crate::afc::FILES_SUBDIR);
+        ictl_fs::ensure_private_dir(&files_root).unwrap();
+        std::fs::write(files_root.join("upload.bin"), b"payload-to-push-before-sigterm").unwrap();
+
+        let shutdown = p.d.bg.token();
+        let backend_calls = Arc::new(AtomicUsize::new(0));
+        let calls_push = backend_calls.clone();
+        *p.d.test_afc.lock().unwrap() = Some(crate::afc::TestAfcBackend {
+            pull: Arc::new(|_remote, _w, _max_bytes, _may_continue| unreachable!("pull not expected in push sub-case")),
+            push: Arc::new(move |_remote, r, _max_bytes, may_continue| {
+                calls_push.fetch_add(1, Ordering::SeqCst);
+                assert!(may_continue(), "may_continue() must start true before shutdown");
+                let mut chunk = [0u8; 8];
+                let _ = r.read(&mut chunk)?;
+                shutdown.cancel();
+                assert!(
+                    !may_continue(),
+                    "AfcPush may_continue() must immediately return false once daemon shutdown begins"
+                );
+                Err(ictl_device::DeviceError::Idevice("aborted on daemon shutdown".into()))
+            }),
+        });
+
+        let push_req =
+            Request::AfcPush { local_rel_path: "upload.bin".into(), remote_path: "/Downloads/upload.bin".into() };
+        let r = p.ask(push_req.clone(), CallCtx::default()).await;
+        assert!(matches!(r, Response::Error { .. }), "mid-push shutdown must error: {r:?}");
+        assert_eq!(backend_calls.load(Ordering::SeqCst), 1);
+
+        let r_after = p.ask(push_req.clone(), CallCtx::default()).await;
+        assert!(matches!(r_after, Response::Error { .. }), "{r_after:?}");
+        assert_eq!(r_after.delivery(&push_req), Delivery::NotSent);
+        assert_eq!(r_after.failure_stage(), Some(FailureStage::Preflight));
+        assert_eq!(backend_calls.load(Ordering::SeqCst), 1, "post-shutdown push must not invoke AFC backend");
+    }
 }

@@ -941,6 +941,7 @@ async fn tap_element_scroll_real_wiring_verifies_probe_foreground_and_overlay_gu
             max_age: Duration::from_secs(60),
             scroll: Some(crate::protocol::ScrollSearch { down: true, max: 2 }),
             selector,
+            method: crate::protocol::TapMethod::Auto,
             sensitive_guard: TapSensitive::Exempt(ictl_tasks::SensitivePermit::test_permit()),
             privacy: PrivacyCtx::default(),
             env_guard_active: false,

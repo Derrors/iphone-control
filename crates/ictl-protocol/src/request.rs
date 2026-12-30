@@ -48,6 +48,25 @@ impl MatchMode {
     }
 }
 
+/// How [`Request::TapElement`] activates the matched UI element.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TapMethod {
+    /// Default: coordinate HID tap on iOS 27+ Native, W3C coordinate tap on WDA.
+    #[default]
+    Auto,
+    /// Explicit coordinate HID (Native) or W3C (WDA) tap.
+    Hid,
+    /// Explicit accessibility perform-press action (`AXPTranslatorRequest` type 7 / action 5) on iOS 27+ Native.
+    Ax,
+}
+
+impl TapMethod {
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
 /// Optional structural, matching, and container-scoping constraints for [`Request::TapElement`],
 /// [`Request::WaitFor`], and [`Request::WaitForDisappearance`]. Omitted from JSON when empty so
 /// older daemons accept plain requests unchanged
@@ -101,7 +120,8 @@ impl ElementSelector {
     }
 
     pub fn has_structure(&self) -> bool {
-        self.kind.as_deref().is_some_and(|s| !s.is_empty()) || self.id.as_deref().is_some_and(|s| !s.is_empty())
+        self.kind.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.id.as_deref().is_some_and(|s| !s.trim().is_empty())
     }
 }
 
@@ -130,6 +150,10 @@ fn is_zero(v: &f64) -> bool {
 }
 
 pub(crate) fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
@@ -232,6 +256,18 @@ pub enum Request {
         x: f64,
         y: f64,
     },
+    /// Instant (zero-poll) element lookup on the current (or `max_age_ms` cached) accessibility tree,
+    /// returning `Data::Element { element, absence_unverified }` and `Outcome { screen_gen }`.
+    QueryElement {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        text: String,
+        #[serde(default, skip_serializing_if = "is_zero_usize")]
+        index: usize,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        max_age_ms: u64,
+        #[serde(flatten)]
+        selector: ElementSelector,
+    },
     /// Inspect successive visible viewports, leaving a matching element on screen.
     ScrollCollect(ScrollCollect),
     Tap {
@@ -257,6 +293,10 @@ pub enum Request {
         /// Optional type/id/match constraints; omitted when empty for compatibility with older daemons
         #[serde(default, skip_serializing_if = "ElementSelector::is_empty")]
         selector: ElementSelector,
+        /// Activation method (`auto` default, `hid`, or `ax`); omitted when `auto` for legacy wire compatibility.
+        /// Non-auto values are wrapped in [`crate::TAP_METHOD_GUARDED`] so older daemons fail closed at parse time.
+        #[serde(default, skip_serializing_if = "TapMethod::is_auto")]
+        method: TapMethod,
     },
     LongPress {
         x: f64,
@@ -270,6 +310,18 @@ pub enum Request {
         seconds: f64,
         #[serde(default, skip_serializing_if = "is_zero")]
         hold: f64,
+    },
+    /// Two-finger zoom/rotation gesture centered at `(x, y)` in logical screen points.
+    Pinch {
+        x: f64,
+        y: f64,
+        /// Zoom factor (`0.1..=10.0`; `> 1.0` spreads fingers apart to zoom in, `< 1.0` pinches together to zoom out).
+        scale: f64,
+        /// Clockwise rotation in degrees (`-360.0..=360.0`, default `0.0`).
+        #[serde(default, skip_serializing_if = "is_zero")]
+        rotation_deg: f64,
+        /// Gesture duration in milliseconds (`100..=10_000`, default `350`).
+        duration_ms: u64,
     },
     TypeText {
         text: String,
@@ -440,6 +492,29 @@ pub enum Request {
         expression: String,
         timeout_ms: u64,
     },
+    /// Controlled AFC pull: stream a single regular file (`<= 256 MiB`) from the phone's Media directory into the
+    /// daemon's `<data_dir>/files/` sandbox.
+    AfcPull {
+        remote_path: String,
+        /// Relative path inside `<data_dir>/files/`; omitted defaults to `pull/<basename>`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_rel_path: Option<String>,
+    },
+    /// Controlled AFC push: stream a single regular file (`<= 256 MiB`) from the daemon's `<data_dir>/files/` sandbox
+    /// into an allowlisted device directory (`/Downloads/`, `/PublicStaging/`, `/DCIM/`, `/Books/`, `/Documents/`,
+    /// `/Recordings/`).
+    AfcPush {
+        local_rel_path: String,
+        remote_path: String,
+    },
+    /// Broadcasts a temporary visual overlay annotation (`box` / `point` / `arrow` / `clear`) to connected web viewers
+    /// without sending any touch/input to the phone (`2E`). Allowed in `drive`, `dry_run`, and `guide`; refused in
+    /// `read_only`.
+    Annotate(crate::AnnotationSpec),
+    /// Streaming subscription to realtime [`crate::AnnotationEvent`] lines broadcast by the daemon for the controlled
+    /// device (`2E`). Answers with a single `Response::Text("streaming")` line followed by newline-delimited JSON
+    /// [`crate::AnnotationEvent`] records.
+    AnnotationEvents,
     /// Tasks (docs/task-control.md): opens a task bound to the controlled device. Streaming: the daemon answers one
     /// line ([`Response::Text`] whose text is `{"id","token"}`, or [`Response::Error`]), then sends the task's
     /// events (one JSON [`TaskEvent`] per line) until it ends. The connection is the task's lease: when it closes
@@ -453,6 +528,10 @@ pub enum Request {
         /// limit
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         apps: Vec<String>,
+        /// Progressive safety control mode (`drive` default, `dry_run`, `guide`, `read_only`). Omitted when `drive`
+        /// for wire compatibility with older daemons.
+        #[serde(default, skip_serializing_if = "crate::ControlMode::is_drive")]
+        mode: crate::ControlMode,
     },
     /// Streaming like [`Request::TaskOpen`]: the task's events so far, then new ones, until it ends
     TaskEvents {
@@ -580,6 +659,7 @@ impl Request {
         match self {
             Self::InstallApp { .. } => std::time::Duration::from_secs(21 * 60),
             Self::Resign { .. } => std::time::Duration::from_secs(31 * 60),
+            Self::AfcPull { .. } | Self::AfcPush { .. } => std::time::Duration::from_secs(15 * 60),
             Self::WaitAuth { timeout_ms, .. } => {
                 std::time::Duration::from_millis(*timeout_ms).saturating_add(std::time::Duration::from_secs(30))
             }
@@ -597,13 +677,19 @@ impl Request {
                 | Self::TypeText { .. }
                 | Self::ReplaceText { .. }
                 | Self::Swipe { .. }
+                | Self::Pinch { .. }
                 | Self::LongPress { .. }
         )
+    }
+
+    pub(crate) fn uses_explicit_tap_method(&self) -> bool {
+        matches!(self, Self::TapElement { method, .. } if !method.is_auto())
     }
 
     pub(crate) fn element_selector(&self) -> Option<&ElementSelector> {
         match self {
             Self::TapElement { selector, .. }
+            | Self::QueryElement { selector, .. }
             | Self::WaitFor { selector, .. }
             | Self::WaitForDisappearance { selector, .. } => Some(selector),
             _ => None,
@@ -628,6 +714,10 @@ impl Request {
                 ictl_l10n::tr!("text 不能为空(或指定 kind / id)", "text can't be empty (unless kind or id is given)")
                     .into(),
             ),
+            Self::QueryElement { text, selector, .. } if text.trim().is_empty() && !selector.has_structure() => Err(
+                ictl_l10n::tr!("text 不能为空(或指定 kind / id)", "text can't be empty (unless kind or id is given)")
+                    .into(),
+            ),
             Self::WaitAuth { reason, expect_text, .. } => {
                 let trimmed = reason.trim();
                 if trimmed.is_empty() {
@@ -644,6 +734,45 @@ impl Request {
                 }
                 Ok(())
             }
+            Self::Pinch { x, y, scale, rotation_deg, duration_ms } => {
+                ictl_types::validate_pinch_params(*x, *y, *scale, *rotation_deg, *duration_ms)
+                    .map_err(|e| e.to_string())
+            }
+            Self::AfcPull { remote_path, local_rel_path } => {
+                if remote_path.trim().is_empty() || remote_path.contains('\0') {
+                    return Err(ictl_l10n::tr!(
+                        "remote_path 不能为空且不能包含空字节",
+                        "remote_path must be non-empty without NUL bytes"
+                    )
+                    .into());
+                }
+                if local_rel_path.as_deref().is_some_and(|p| p.trim().is_empty() || p.contains('\0')) {
+                    return Err(ictl_l10n::tr!(
+                        "local_rel_path 不能为空且不能包含空字节",
+                        "local_rel_path must be non-empty without NUL bytes"
+                    )
+                    .into());
+                }
+                Ok(())
+            }
+            Self::AfcPush { local_rel_path, remote_path } => {
+                if local_rel_path.trim().is_empty() || local_rel_path.contains('\0') {
+                    return Err(ictl_l10n::tr!(
+                        "local_rel_path 不能为空且不能包含空字节",
+                        "local_rel_path must be non-empty without NUL bytes"
+                    )
+                    .into());
+                }
+                if remote_path.trim().is_empty() || remote_path.contains('\0') {
+                    return Err(ictl_l10n::tr!(
+                        "remote_path 不能为空且不能包含空字节",
+                        "remote_path must be non-empty without NUL bytes"
+                    )
+                    .into());
+                }
+                Ok(())
+            }
+            Self::Annotate(spec) => spec.validate().map_err(|e| e.to_string()),
             _ => Ok(()),
         }
     }
@@ -660,6 +789,7 @@ impl Request {
             | Self::TapSequence { .. }
             | Self::LongPress { .. }
             | Self::Swipe { .. }
+            | Self::Pinch { .. }
             | Self::TypeText { .. }
             | Self::ReplaceText { .. }
             | Self::PressButton { .. }
@@ -672,13 +802,15 @@ impl Request {
             | Self::SelectDevice { .. }
             | Self::InstallApp { .. }
             | Self::UninstallApp { .. }
-            | Self::WebEval { .. } => true,
+            | Self::WebEval { .. }
+            | Self::AfcPush { .. } => true,
             Self::Status
             | Self::ScreenStream
             | Self::MjpegStream
             | Self::Screenshot { .. }
             | Self::ListElements { .. }
             | Self::ElementAt { .. }
+            | Self::QueryElement { .. }
             | Self::ListApps { .. }
             | Self::Settle { .. }
             | Self::AlertCheck
@@ -699,6 +831,9 @@ impl Request {
             | Self::AppLogs { .. }
             | Self::CrashReports { .. }
             | Self::WebTargets
+            | Self::AfcPull { .. }
+            | Self::Annotate(_)
+            | Self::AnnotationEvents
             | Self::TaskOpen { .. }
             | Self::TaskEvents { .. }
             | Self::TaskList

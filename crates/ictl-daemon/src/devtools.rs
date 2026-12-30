@@ -719,7 +719,7 @@ fn compact(mut e: LogEntry) -> LogEntry {
 
 /// The bundle ID to uninstall: `app` is an installed bundle ID, or exactly one app's display name (ignoring case).
 /// Anything else is refused, listing similar names, since a wrong guess deletes an app with its data
-fn uninstall_target(app: &str, apps: &[AppInfo]) -> Result<String, String> {
+pub(crate) fn uninstall_target(app: &str, apps: &[AppInfo]) -> Result<String, String> {
     let app = app.trim();
     if app.is_empty() {
         return Err(ictl_l10n::tr!("app 不能为空", "app can't be empty").into());
@@ -772,7 +772,7 @@ fn executable_for_process(process: &str, apps: &[AppInfo]) -> Option<String> {
 }
 
 /// The WDA runner this daemon signed, or any other WebDriverAgent build
-fn is_wda_runner(bid: &str, signed: Option<&str>) -> bool {
+pub(crate) fn is_wda_runner(bid: &str, signed: Option<&str>) -> bool {
     signed.is_some_and(|s| s.eq_ignore_ascii_case(bid)) || bid.to_ascii_lowercase().contains("webdriveragentrunner")
 }
 

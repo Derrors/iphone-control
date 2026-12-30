@@ -187,6 +187,17 @@ pub const ON_ENDPOINT: &str = "on_endpoint";
 /// A `screen_gen`-guarded request uses a distinct operation so older daemons reject it rather than silently ignoring
 /// `expect_screen_gen`.
 pub const SCREEN_GUARDED: &str = "screen_guarded";
+/// An explicit non-default `TapElement.method` (`hid` / `ax`) uses a distinct operation so older daemons reject it
+/// at parse time instead of ignoring `"method"` and issuing a plain coordinate tap (even when combined with `within`
+/// or `expect_screen_gen`).
+pub const TAP_METHOD_GUARDED: &str = "tap_method";
+/// A non-default [`crate::ControlMode`] (`dry_run` / `guide` / `read_only`) uses the highest-priority distinct
+/// operation so older daemons reject the entire request at parse time rather than silently falling back to `drive`.
+pub const MODE_GUARDED: &str = "mode_guarded";
+/// Metadata key for [`crate::ControlMode`] inside [`RequestMeta`].
+pub const CONTROL_MODE: &str = "control_mode";
+/// Optional HTTP request header carrying a caller-requested [`crate::ControlMode`] to the viewer's `/mcp` endpoint.
+pub const CONTROL_MODE_HEADER: &str = "x-ictl-mode";
 
 /// Request key carrying a task's token (docs/task-control.md): the request is part of that task. While a task is
 /// active the daemon only lets requests with its token act on the phone (and holds them while the task is paused or
@@ -366,6 +377,36 @@ pub async fn exchange_on_endpoint_guarded(
     flag: Option<RequestFlag>,
     endpoint: Option<&str>,
 ) -> Result<Response, ExchangeError> {
+    exchange_on_endpoint_mode_guarded(
+        socket,
+        req,
+        timeout,
+        expect_udid,
+        expect_view,
+        expect_app,
+        expect_screen_gen,
+        None,
+        flag,
+        endpoint,
+    )
+    .await
+}
+
+/// Like [`exchange_on_endpoint_guarded`], also attaching a progressive safety [`crate::ControlMode`] via the
+/// highest-priority [`MODE_GUARDED`] wire envelope whenever `control_mode` is non-`Drive`.
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_on_endpoint_mode_guarded(
+    socket: &std::path::Path,
+    req: &Request,
+    timeout: Option<std::time::Duration>,
+    expect_udid: Option<&str>,
+    expect_view: Option<&str>,
+    expect_app: Option<&str>,
+    expect_screen_gen: Option<u64>,
+    control_mode: Option<crate::ControlMode>,
+    flag: Option<RequestFlag>,
+    endpoint: Option<&str>,
+) -> Result<Response, ExchangeError> {
     use tokio::io::{AsyncWriteExt, BufReader};
     let mut stage = FailureStage::Connect;
     let exchange = async {
@@ -379,6 +420,7 @@ pub async fn exchange_on_endpoint_guarded(
             expect_view: expect_view.map(str::to_owned),
             expect_app: expect_app.map(str::to_owned),
             expect_screen_gen,
+            control_mode: control_mode.filter(|m| !m.is_drive()),
             lang: Some(ictl_l10n::lang()),
             task,
             task_step,
@@ -483,9 +525,48 @@ pub async fn open_task(
     owner: &str,
     apps: &[String],
 ) -> Result<(TaskOpened, TaskStream), String> {
-    let req = Request::TaskOpen { title: title.to_owned(), owner: owner.to_owned(), apps: apps.to_vec() };
+    open_task_with_mode(socket, title, owner, apps, crate::ControlMode::Drive).await
+}
+
+/// Like [`open_task`], with an explicit progressive safety [`crate::ControlMode`]. Non-`Drive` modes are automatically
+/// wrapped in [`MODE_GUARDED`] so older daemons fail closed instead of opening a `drive` task.
+pub async fn open_task_with_mode(
+    socket: &std::path::Path,
+    title: &str,
+    owner: &str,
+    apps: &[String],
+    mode: crate::ControlMode,
+) -> Result<(TaskOpened, TaskStream), String> {
+    let req = Request::TaskOpen { title: title.to_owned(), owner: owner.to_owned(), apps: apps.to_vec(), mode };
     match open_stream(socket, &req).await.map_err(|e| e.to_string())? {
         (Response::Text { text, .. }, s) => Ok((serde_json::from_str(&text).map_err(|e| e.to_string())?, s)),
+        (Response::Error { message, .. }, _) => Err(message),
+        (Response::Image { caption, .. }, _) => Err(caption),
+    }
+}
+
+/// Realtime screen annotation events streamed by the daemon ([`Request::AnnotationEvents`]).
+pub struct AnnotationStream {
+    reader: tokio::io::BufReader<crate::ipc::OwnedReadHalf>,
+    _w: crate::ipc::OwnedWriteHalf,
+}
+
+impl AnnotationStream {
+    /// Reads the next [`crate::AnnotationEvent`]; returns `None` when the daemon closes the stream.
+    pub async fn next(&mut self) -> Option<crate::AnnotationEvent> {
+        loop {
+            let line = read_line_bounded(&mut self.reader, MAX_REPLY_LINE).await.ok()??;
+            if let Ok(e) = serde_json::from_str(&line) {
+                return Some(e);
+            }
+        }
+    }
+}
+
+/// Subscribes to realtime viewer screen annotations ([`Request::AnnotationEvents`]).
+pub async fn annotation_events(socket: &std::path::Path) -> Result<AnnotationStream, String> {
+    match open_stream(socket, &Request::AnnotationEvents).await.map_err(|e| e.to_string())? {
+        (Response::Text { .. }, s) => Ok(AnnotationStream { reader: s.reader, _w: s._w }),
         (Response::Error { message, .. }, _) => Err(message),
         (Response::Image { caption, .. }, _) => Err(caption),
     }

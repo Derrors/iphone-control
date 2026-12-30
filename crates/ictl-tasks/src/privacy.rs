@@ -370,6 +370,7 @@ pub fn privacy_check(req: &Request) -> Option<PrivacyCheck> {
         Request::Screenshot { .. }
         | Request::ListElements { .. }
         | Request::ElementAt { .. }
+        | Request::QueryElement { .. }
         | Request::ScrollCollect(_)
         | Request::Settle { .. }
         | Request::WaitFor { .. }
@@ -380,6 +381,7 @@ pub fn privacy_check(req: &Request) -> Option<PrivacyCheck> {
         | Request::TapSequence { .. }
         | Request::LongPress { .. }
         | Request::Swipe { .. }
+        | Request::Pinch { .. }
         | Request::Touch { phase: TouchPhase::Down | TouchPhase::Move, .. }
         | Request::TypeText { .. }
         | Request::ReplaceText { .. }
@@ -391,6 +393,8 @@ pub fn privacy_check(req: &Request) -> Option<PrivacyCheck> {
         | Request::PressButton { .. }
         | Request::TerminateApp { .. }
         | Request::InstallApp { .. }
+        | Request::AfcPull { .. }
+        | Request::AfcPush { .. }
         | Request::SelectDevice { .. }
         | Request::Status
         | Request::ScreenStream
@@ -410,6 +414,8 @@ pub fn privacy_check(req: &Request) -> Option<PrivacyCheck> {
         // `WaitAuth` must be allowed to start while a protected app, `CoreAuthUI`, or password field is on screen;
         // internal polling in `Lane::WaitAuth` still enforces `privacy_active` isolation on unapproved protected apps.
         | Request::WaitAuth { .. }
+        | Request::Annotate(_)
+        | Request::AnnotationEvents
         | Request::TaskOpen { .. }
         | Request::TaskEvents { .. }
         | Request::TaskList

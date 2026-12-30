@@ -77,6 +77,16 @@ pub enum DeviceError {
     /// 与 [`Self::AxUnanswered`] 用独立变体区分，避免中间成功的 `frontmost_app` / SpringBoard 读树冲掉空树 60 秒重启冷却
     #[error("{}", ictl_l10n::trf!("超时：{0}", "Timed out: {0}", .0))]
     AxEmpty(ictl_l10n::Text),
+    /// The phone's `remoteAXService` rejected an explicit accessibility action (`request::ACTION = 7`, e.g. press) with
+    /// a non-zero error code; the AX session itself remains healthy and open.
+    #[error(
+        "{}",
+        ictl_l10n::trf!(
+            "无障碍动作 {action} 未生效（错误码 {code}）",
+            "Accessibility action {action} failed (error {code})"
+        )
+    )]
+    AxActionFailed { action: i64, code: i64 },
     /// 调用方给的参数不合法（例如 HID 不能输入的字符）。与连接无关，不需要重建会话
     #[error("{0}")]
     InvalidInput(ictl_l10n::Text),

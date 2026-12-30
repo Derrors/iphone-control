@@ -1,10 +1,10 @@
 ---
-description: "Complete reference for all 19 core iphone-control MCP tools and 6 opt-in developer tools (logs, crash reports, app install/remove, and Web Inspector)."
+description: "Complete reference for all 21 core iphone-control MCP tools and 8 opt-in developer tools (logs, crash reports, app install/remove, Web Inspector, and sandboxed AFC file transfer)."
 ---
 
 # Tools
 
-The MCP server provides 19 tools, 25 with the [developer tools](#developer-tools-opt-in). Coordinates are in **points**, matching the pixels of a full-screen screenshot (430×932 on an iPhone 15 Pro Max), so the agent can tap what it reads off a screenshot. Coordinates follow the screen orientation: after a rotation the same spot has different coordinates, so take a new screenshot. Screen sizes differ per device; an iPad mini 5 is 768×1024 in portrait.
+The MCP server provides 21 tools, 29 with the [developer tools](#developer-tools-opt-in). Coordinates are in **points**, matching the pixels of a full-screen screenshot (430×932 on an iPhone 15 Pro Max), so the agent can tap what it reads off a screenshot. Coordinates follow the screen orientation: after a rotation the same spot has different coordinates, so take a new screenshot. Screen sizes differ per device; an iPad mini 5 is 768×1024 in portrait.
 
 ## Looking at the screen
 
@@ -16,8 +16,9 @@ The MCP server provides 19 tools, 25 with the [developer tools](#developer-tools
 | `iphone_wait_for` | Wait for text to appear by default, with optional `kind` (element type), `id` (exact accessibility identifier), `match` (`auto` / `exact` / `contains`), and `within` / `within_kind` (scope matches to a row, dialog, or container); `text` may be `""` when `kind` or `id` is given. With `state: "disappeared"`, wait for a screen without a match. Edited values in input fields do not count. `timeout` defaults to 5 seconds, max 30 |
 | `iphone_wait_auth` | Pause automation and send a redacted `auth-required` notification so a person can complete Face ID / Touch ID / password / 2FA / sign-in on the phone (`reason` required ≤ 200 chars, `timeout` default 120 s in 10–600 s, optional `expect_text` completes as soon as matched); polls off-lock, releases idle native HID sessions when no viewer is open, tolerates `Takeover`/`Paused`, wakes immediately on `stop`/`say`, and returns the updated `screen_gen` |
 | `iphone_list_apps` | Installed apps; read-only, no `then` |
+| `iphone_annotate` | Draw a click-through point-coordinate overlay on the live Web Viewer screen (`box` / `point` / `arrow` / `clear`, amber dashed `guide` style, redacted `label`, `ttl_ms` 500–30000 ms defaulting to 4000 ms, capped at 8 active overlays) without touching the phone or bumping `screen_gen`; allowed in `drive` / `dry_run` / `guide`, refused in `read_only`; also usable in `iphone_batch` with `{{var}}` |
 
-With [auto-unlock](./auto-unlock) on, `iphone_screenshot`, `iphone_list_elements` and `iphone_wait_for` also unlock a locked phone first. They are marked read-only because they don't change what's on screen. `iphone_status`, `iphone_wait_auth` and `iphone_list_apps` don't unlock it.
+With [auto-unlock](./auto-unlock) on, `iphone_screenshot`, `iphone_list_elements` and `iphone_wait_for` unlock a locked phone first only in the default `drive` mode; in `dry_run`, `guide` and `read_only` modes they never touch or unlock a locked phone and fail preflight asking you to unlock it manually. They are marked read-only because they don't change what's on screen. `iphone_status`, `iphone_wait_auth` and `iphone_list_apps` never unlock it.
 
 ## Acting
 
@@ -25,22 +26,25 @@ With [auto-unlock](./auto-unlock) on, `iphone_screenshot`, `iphone_list_elements
 |---|---|
 | `iphone_tap` | Tap coordinates; `count` taps the same point several times (double tap, entries that need quick repeated taps) |
 | `iphone_scroll_collect` | Scroll through a list, collect matching rows and optionally stop when text appears. Swipes in the middle of the screen; on an iPad split view (Settings, Mail) `x` picks the column to scroll, such as the sidebar. On pause or takeover, a connected caller receives the rows collected so far and the stop reason `interrupted`. The phone stays on the final viewport. |
-| `iphone_tap_element` | Tap by text, with optional `kind` (element type), `id` (exact accessibility identifier), `match` (`auto` / `exact` / `contains`; `text` may be `""` when `kind` or `id` is given), and `within` / `within_kind` (scope matches to a row, table, or dialog container, e.g. tap Delete only in Alice's row); if the center is covered by a floating bar or the keyboard it taps a visible part, and if it's fully covered it doesn't tap. With `scroll` (`down` / `up`) it scrolls slowly and looks again when the element isn't on screen, until it is found, the list ends or `max_scrolls` (default 8) is reached |
+| `iphone_tap_element` | Tap by text, with optional `kind` (element type), `id` (exact accessibility identifier), `match` (`auto` / `exact` / `contains`; `text` may be `""` when `kind` or `id` is given), `within` / `within_kind` (scope matches to a row, table, or dialog container, e.g. tap Delete only in Alice's row), and optional `method` (`auto` default / `hid` coordinate tap / `ax` iOS 27+ Native accessibility perform-press action; rejected at preflight on WDA devices while still enforcing sensitive-button confirmation); if the center is covered by a floating bar or the keyboard it taps a visible part, and if it's fully covered it doesn't tap. With `scroll` (`down` / `up`) it scrolls slowly and looks again when the element isn't on screen, until it is found, the list ends or `max_scrolls` (default 8) is reached |
 | `iphone_long_press` | Long press; `seconds` defaults to 1, max 10 |
 | `iphone_swipe` | Swipe; returns once the list has stopped scrolling. `seconds` defaults to 0.3, max 10. `hold` holds still at the start for that many seconds before moving, to drag things that need a long press first (home-screen icons, reorderable rows); about 0.6 works; `seconds + hold` is at most 10 |
+| `iphone_pinch` | Two-finger pinch zoom and/or clockwise rotation centered at `(x, y)`: `scale` (`0.1..=10.0`, default `1.0`, `>1` zooms in, `<1` zooms out), `rotation_deg` (`-360..=360`, default `0`), `seconds` (`0.1..=10.0`, default `0.35`). Computes an adaptive safe radius within screen margins and rejects edge-too-close or no-op parameters at preflight; uses multi-touch CoreDevice HID with two-finger release recovery on iOS 27+ and WDA W3C two-finger actions on iOS 17–26; also usable in `iphone_batch` with `{{var}}` |
 | `iphone_type_text` | Type into the focused field (Chinese supported), read it back and fix dropped characters; `submit` presses Return. Pass `secret: true` for passwords or verification codes: text is typed on the phone as usual, but AI task logs and the viewer show `••••••` instead. `replace: true` replaces the text of a focused, readable field (empty `text` empties it) and verifies the whole value before pressing Return; natively the old text is selected and pasted over, so a failure leaves it there (unless `IPHONE_CONTROL_TYPE_KEYS` already sent keystrokes before a later failure), while through WDA the field is cleared first and after a failure the old text is gone |
 | `iphone_press_button` | `home`, `volume_up`, `volume_down`, `lock` |
 | `iphone_launch_app` / `iphone_terminate_app` | Launch / quit an app by name (e.g. `Settings`) or bundle id. Name lookup checks exact display names first, then 32 built-in Apple system app aliases across English, Simplified Chinese, and Traditional Chinese (e.g. `Settings`/`设置`/`設定`, `Photos`/`相册`, `Messages`/`信息`), then case-insensitive substring match (ignoring hidden system services). If the target app is already in the foreground (except SpringBoard), `iphone_launch_app` checks for blocking alerts and short-circuits without relaunching |
 | `iphone_open_url` | Open a link or URL scheme |
-| `iphone_batch` | Run up to 20 steps in one call, stopping at the first error. When every step is a coordinate tap, `one_gesture` taps them in turn within one gesture, for pressing keys on one keyboard. `stop_on_app_change` stops it when another app unexpectedly comes to the front (a tapped ad, a crash). If the MCP client cancels the call, the remaining steps don't run; with no device selected, it also stops with an error if the controlled device changes |
+| `iphone_batch` | Run a structured batch in one call (up to 20 expanded nodes total, `when` nested up to depth 3, no loops), stopping at the first error. Alongside actions and `wait`, supports `assert` (`present`/`absent` with `timeout=0` instant tree lookup or `0–10` s wait; stops with `assertion_failed`), `when` (instant `present`/`absent` branching into `then_steps` / optional `else_steps`, counting unchosen branch nodes in `skipped_steps`), `read_field` (extract `value_or_label`/`value`/`label`/`id`/`kind`/`x`/`y`/`width`/`height`/`center_x`/`center_y` into `into`, up to 16 vars, ≤ 1024 chars each, hard-refusing `value`/`value_or_label` on `SecureTextField`, with optional `required=false` + `default`), and `{{var}}` runtime interpolation (exact single placeholder `"{{cx}}"` for numeric fields, re-validated and enforced through all daemon execution-point gates; bound variables return in `structuredContent.batch.vars`). When every step is a top-level static coordinate tap (no `assert`/`when`/`read_field`/`{{var}}`), `one_gesture` runs them in one gesture. `stop_on_app_change` stops when another app unexpectedly comes to the front; client cancellation or a controlled-device switch also stops remaining steps |
 
 Taps, long presses, swipes, text input and `iphone_batch` report the delivery status of the requested input in `structuredContent.delivery` (when using `then` or `expect_*`, screen readback and assertion outcomes are reported in `readback` / `expectation`; batches also report per-step progress in `structuredContent.batch` and hard-stop on any `unknown` step). Screen observations and action tools also return a monotonic `structuredContent.screen_gen`; passing it as `expect_screen_gen` rejects stale actions at preflight (`stale_screen: true`, `delivery: "not_sent"`):
 
 | `delivery` value | Meaning | What the agent should do |
 |---|---|---|
 | `sent` | Input was dispatched to the device | Continue, or check `readback` for the resulting screen |
-| `not_sent` | Failed before dispatch (locked, queue timeout, rejected) | Input definitely did not happen; safe to reconsider and retry |
+| `not_sent` | Failed before dispatch (locked, queue timeout, rejected), or rehearsed in `dry_run` mode (with `dry_run: true`) | Input definitely did not happen; safe to reconsider, switch to `drive`, or retry |
 | `unknown` | Connection dropped or timed out after sending | **Do not blindly retry** — inspect the screen first because it may have taken effect |
+
+In `dry_run` mode, device-mutating calls run preflight checks and draw a blue dashed preview overlay in the Web Viewer without sending any input to the phone, bumping `screen_gen`, or running settle/alert checks; structured output sets `dry_run: true` and `delivery: "not_sent"` (with `expectation.skipped: "dry_run"` when `expect_*` is passed), and `iphone_batch` marks those steps `status: "dry_run"` and continues rehearsing subsequent steps. In `guide` mode, mutations are refused at preflight while observations and `iphone_annotate` stay allowed; `read_only` refuses both mutations and `iphone_annotate`.
 
 ### Choosing a row or dialog
 
@@ -61,7 +65,7 @@ Details: [Several devices](./multi-device).
 
 ## Developer tools (opt-in)
 
-Set `IPHONE_CONTROL_DEV_TOOLS=1` for the MCP server to get six more tools. They are off by default, so agents that don't need them don't pay for their descriptions.
+Set `IPHONE_CONTROL_DEV_TOOLS=1` for the MCP server to get eight more tools. They are off by default, so agents that don't need them don't pay for their descriptions.
 
 | Tool | What it does |
 |---|---|
@@ -71,6 +75,8 @@ Set `IPHONE_CONTROL_DEV_TOOLS=1` for the MCP server to get six more tools. They 
 | `iphone_uninstall_app` | Remove an app and its data. Takes only a bundle ID or the full display name (case-insensitive); anything else, or a name several apps share, is refused and the candidates are listed. Never the WebDriverAgent runner |
 | `iphone_web_targets` | List inspectable web pages and WebViews (Safari tabs, debug builds of hybrid apps); the app must be in the foreground |
 | `iphone_web_eval` | Run JavaScript in a page and get the result as JSON: faster, cheaper and more accurate than screenshots for web content |
+| `iphone_pull` | Pull a single regular file (≤ 256 MiB, streaming SHA-256, USB & Wi-Fi) from `/var/mobile/Media` over AFC into the host sandbox `<data_dir>/files/` (optional relative `local_path`, defaulting to `pull/<basename>`; rejects `..` and symlinks; pulling from `/DCIM` or `/PhotoData` in an AI task always requires confirmation) |
+| `iphone_push` | Push a single regular file from the host sandbox `<data_dir>/files/` over AFC into an allowlisted device directory (`/Downloads/`, `/PublicStaging/`, `/DCIM/`, `/Books/`, `/Documents/`, `/Recordings/`; ≤ 256 MiB, SHA-256 verified; always requires confirmation inside an AI task) |
 
 None of these tools unlock the phone. Read [Security](./security) before turning them on.
 

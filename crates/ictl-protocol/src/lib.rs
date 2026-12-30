@@ -21,6 +21,16 @@ mod tests;
 pub use client::*;
 pub use envelope::*;
 pub use ictl_fs::FileLock;
+pub use ictl_types::afc::{AFC_PUSH_ALLOWED_DIRS, MAX_AFC_FILE_BYTES, is_sensitive_afc_pull_path};
+pub use ictl_types::annotate::{
+    ANNOTATION_DEFAULT_TTL_MS, ANNOTATION_MAX_LABEL_CHARS, ANNOTATION_MAX_TTL_MS, ANNOTATION_MIN_TTL_MS,
+    AnnotationError, AnnotationEvent, AnnotationKind, AnnotationSpec, AnnotationStyle,
+};
+pub use ictl_types::mode::{ControlMode, ParseControlModeError};
+pub use ictl_types::pinch::{
+    PINCH_DEFAULT_DURATION_MS, PINCH_HOLD_START_MS, PINCH_MAX_DURATION_MS, PINCH_MAX_ROTATION_DEG, PINCH_MAX_SCALE,
+    PINCH_MIN_DURATION_MS, PINCH_MIN_SCALE, PINCH_NOOP_EPS, PinchError, PinchPlan, validate_pinch_params,
+};
 pub use line::{CappedLineReader, read_line_capped};
 pub use paths::*;
 pub use request::*;

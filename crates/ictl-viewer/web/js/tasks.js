@@ -155,18 +155,29 @@ function follow(task, id) {
     // a step's mark is drawn once: the stream replays the whole task on each (re)connection
     const marked = new Set(task.steps.filter(s => s.gesture && s.id != null).map(s => s.id));
     const parse = e => { try { return JSON.parse(e.data); } catch { return null; } };
+    es.addEventListener('task', e => {
+      const d = parse(e);
+      if (d && d.mode) { task.mode = d.mode; renderAll(); }
+    });
     es.addEventListener('step', e => {
       const d = parse(e); if (!d) return;
       const step = upsertStep(task, d);
       // 接管时回答不会改变任务状态，步骤结束时也要收起「去确认」。
       if (step.confirm && step.status !== 'waiting') renderRunbar();
-      if (d.gesture && !marked.has(d.id)) { marked.add(d.id); const g = d.gesture; drawMark(g.kind, 'ai', { x: g.x, y: g.y }, g.x2 != null ? { x: g.x2, y: g.y2 } : null); }
+      if (d.gesture && !d.dry_run && (!task.mode || task.mode === 'drive') && !marked.has(d.id)) {
+        marked.add(d.id); const g = d.gesture;
+        drawMark(g.kind, 'ai', { x: g.x, y: g.y }, g.x2 != null ? { x: g.x2, y: g.y2 } : null);
+      }
       renderTurns(true, { task, defer: true });
     });
     es.addEventListener('note', e => { const d = parse(e); if (!d) return; upsertNote(task, d); renderTurns(true, { task, defer: true }); });
     es.addEventListener('confirm', e => { const d = parse(e); if (!d) return; upsertStep(task, { id: d.step, status: 'waiting', confirm: d }); task.status = 'waiting'; renderAll(); scrollConvo(); });
     // a state this page doesn't know (a newer daemon's) is left alone: the task keeps the last one it knows
     es.addEventListener('state', e => { const d = parse(e); if (d && ACTIVE.includes(task.status) && ACTIVE.includes(d.state)) { task.status = d.state; renderAll(); } });
+    es.addEventListener('mode', e => {
+      const d = parse(e);
+      if (d && d.mode && ACTIVE.includes(task.status)) { task.mode = d.mode; renderAll(); }
+    });
     es.addEventListener('done', e => { const d = parse(e); if (!d) return; finish(task, d.ok ? 'success' : d.stopped ? 'stopped' : 'failed', d.summary || ''); refreshStatusSoon(); });
     es.onerror = () => {
       if (!ACTIVE.includes(task.status) || task.es !== es) return;
@@ -223,12 +234,20 @@ async function adoptTask(given) {
     if (pending.length) renderAll();
     const t = list.find(x => ACTIVE.includes(x.state));
     if (!t || activeTask() || S.tasks.some(x => x.remoteId === t.id)) return;
-    const task = { id: 't' + (++S.seq), prompt: t.title, status: t.state, steps: [], startedAt: t.started || Date.now(), source: 'live', agent: t.owner, apps: t.apps || [] };
+    const task = { id: 't' + (++S.seq), prompt: t.title, status: t.state, mode: t.mode || 'drive', steps: [], startedAt: t.started || Date.now(), source: 'live', agent: t.owner, apps: t.apps || [] };
     S.tasks.push(task); S.expanded.add(task.id);
     follow(task, t.id);
     renderAll(); scrollConvo();
     show(isExternal(task) ? tr('接上了一个正在进行的外部任务') : tr('接上了一个正在进行的 AI 任务'));
   } catch { /* 下一轮再看 */ } finally { adopting = false; }
+}
+function setTaskMode(mode) {
+  const t = activeTask();
+  if (!t || S.readOnly) return;
+  if ((t.mode || 'drive') === mode) return;
+  if (t.source === 'live') return liveControl(t, 'mode', { mode });
+  t.mode = mode;
+  renderAll();
 }
 // 真实任务只由事件流更新状态、结束步骤和关闭连接。请求失败时动作可能已经送达，继续跟踪，不重发。
 async function liveControl(task, action, body = {}) {
@@ -457,6 +476,8 @@ function describeStep(s) {
     case 'iphone_tap_element': return tr('点击') + q(a.text);
     case 'iphone_long_press': return tr('长按屏幕');
     case 'iphone_swipe': return tr('滑动屏幕');
+    case 'iphone_pinch': return tr('双指缩放或旋转屏幕');
+    case 'iphone_annotate': return a.kind === 'clear' ? tr('清除屏幕标注') : tr('在画面上标注位置') + (a.label ? q(a.label) : '');
     case 'iphone_type_text': return tr('输入') + q(a.text);
     case 'iphone_press_button': return ({ home: tr('按主屏幕键'), lock: tr('锁屏'), volume_up: tr('音量加'), volume_down: tr('音量减') })[a.button] || tr('按键');
     case 'iphone_launch_app': return tr('打开 App') + q(appLabel(a.app));
@@ -480,6 +501,7 @@ function stepHtml(s) {
   }
   const st = STEP_STATUS[s.status] || STEP_STATUS.running;
   const text = s.thought || describeStep(s);
+  const dryTag = s.dry_run ? `<span class="step-dryrun">${esc(tr('预演'))}</span>` : '';
   const fmtMs = v => (!Number.isFinite(v) || v < 0 ? '' : v < 1000 ? `${Math.round(v)}ms` : `${(v / 1000).toFixed(1)}s`);
   const stepMs = Number.isFinite(s.timings_ms?.total) ? s.timings_ms.total : (Number.isFinite(s.ms) ? s.ms : null);
   let tip = '';
@@ -509,7 +531,7 @@ function stepHtml(s) {
       ${timeoutNote}
       <div class="od-cluster"><button type="button" class="btn btn-primary" data-action="approve" data-focus="approve">${icon('check')}<span>${tr('批准并执行')}</span></button><button type="button" class="btn" data-action="reject" data-focus="reject">${tr('拒绝')}</button></div></div>` : '';
   return `<li class="step"><div class="step-rail"><span class="step-dot tone-${st.tone}" title="${st.label}">${icon(st.icon, st.icon === 'loader' ? 'spin' : '')}<span class="sr-only">${st.label}</span></span><span class="step-line"></span></div>
-    <div class="step-body"><p class="step-thought">${esc(text)}${msBadge}</p>${s.status === 'error' ? `<p class="step-result err">${tr('这一步没成功')}</p>` : ''}${confirm}</div></li>`;
+    <div class="step-body"><p class="step-thought">${dryTag}${esc(text)}${msBadge}</p>${s.status === 'error' ? `<p class="step-result err">${tr('这一步没成功')}</p>` : ''}${confirm}</div></li>`;
 }
 /* 谁在执行：本机的 Claude Code / Codex，或者在别处开任务的程序（iphone-control task run 的 --owner）。
  * 外部任务不是这个页面交给 AI 的，所以不能「重新执行」，提示里也不说是 AI */
@@ -607,14 +629,21 @@ function renderRunbar() {
   const btn = (a, l, i, cls = '') => `<button type="button" class="btn btn-sm ${cls}" data-action="${a}" data-focus="rc-${a}">${icon(i)}<span>${l}</span></button>`;
   if (!t) { bar.hidden = true; bar.innerHTML = ''; }
   else {
-    const st = taskStatus(t.status), b = [];
+    const st = taskStatus(t.status), curMode = t.mode || 'drive', b = [];
     if (t.status === 'running') b.push(btn('pause', tr('暂停'), 'pause'), btn('takeover', tr('接管'), 'cursor'));
     if (t.status === 'paused') b.push(btn('resume', tr('继续'), 'play', 'btn-primary'), btn('takeover', tr('接管'), 'cursor'));
     if (t.status === 'takeover') b.push(btn('handback', tr('交还 AI'), 'play', 'btn-primary'));
     if (t.status === 'waiting' || (t.status === 'takeover' && pendingConfirm(t))) b.push(btn('goto-confirm', tr('去确认'), 'arrow', t.status === 'waiting' ? 'btn-primary' : ''));
     if (t.status === 'waiting') b.push(btn('takeover', tr('接管'), 'cursor'));
     b.push(btn('stop', t.pendingControl === 'stop' ? tr('正在停止…') : tr('停止'), 'stop', 'btn-danger'));
-    bar.innerHTML = `<span class="runbar-state t-${st.tone}">${icon(st.icon, st.icon === 'loader' ? 'spin' : '')}<span>${st.label}</span><span class="runbar-time" data-runtime="${esc(t.id)}">${mmss(Date.now() - t.startedAt)}</span></span>${b.join('')}`;
+    const modeBtns = ['drive', 'dry_run', 'guide', 'read_only'].map(m => {
+      const info = taskMode(m);
+      return `<button type="button" data-action="set-mode" data-mode="${m}" data-focus="rc-mode-${m}" aria-pressed="${curMode === m}">${esc(info.label)}</button>`;
+    }).join('');
+    const modeSwitcher = t.source === 'live' && !S.readOnly
+      ? `<div class="runbar-mode" role="group" aria-label="${esc(tr('控制模式'))}">${modeBtns}</div>`
+      : '';
+    bar.innerHTML = `<span class="runbar-state t-${st.tone}">${icon(st.icon, st.icon === 'loader' ? 'spin' : '')}<span>${st.label}</span><span class="runbar-time" data-runtime="${esc(t.id)}">${mmss(Date.now() - t.startedAt)}</span></span>${modeSwitcher}${b.join('')}`;
     if (t.pendingControl) {
       $$('button', bar).forEach(b => { b.disabled = b.dataset.action !== 'stop' || t.pendingControl === 'stop'; });
     }
@@ -639,9 +668,10 @@ function renderGuard() {
   const dock = $('#dock'), handback = $('#dock-handback');
   handback.hidden = !(t && t.status === 'takeover');
   handback.disabled = !!t?.pendingControl;
-  if (!t || t.status === 'takeover') {
+  const nonDriveRunning = t && t.status === 'running' && t.mode && t.mode !== 'drive';
+  if (!t || t.status === 'takeover' || nonDriveRunning) {
     g.hidden = true; g.innerHTML = ''; dock.classList.remove('is-covered'); dock.inert = false;
-    frame.dataset.ctl = t ? 'takeover' : 'user';
+    frame.dataset.ctl = t && t.status === 'takeover' ? 'takeover' : 'user';
     if (typeof renderKeyCapture === 'function') renderKeyCapture();
     return;
   }
@@ -662,15 +692,16 @@ function renderGuard() {
   frame.dataset.ctl = 'ai';
 }
 function renderManual() {
+  const t = activeTask();
   const lock = guarded() || S.mode === 'detecting';
+  const deviceLock = !!t || S.mode === 'detecting';
   const deviceUnavailable = lock || (S.mode === 'live' && !S.udid);
   $$('[data-key]').forEach(b => { b.disabled = deviceUnavailable; });
   typeEl.disabled = deviceUnavailable; $('#type-btn').disabled = deviceUnavailable; $('#type-submit').disabled = deviceUnavailable;
   $('#url').disabled = deviceUnavailable; $('#url-btn').disabled = deviceUnavailable;
-  deviceEl.disabled = lock || S.switching || !S.devices.length || !!S.devicesFixed || !!S.noSwitch;
+  deviceEl.disabled = deviceLock || S.switching || !S.devices.length || !!S.devicesFixed || !!S.noSwitch;
   pickerSync.device();
-  $$('#nav-devices button').forEach(row => { row.disabled = lock || S.switching || !!S.devicesFixed || !!S.noSwitch || row.dataset?.elsewhere === '1'; });
-  const t = activeTask();
+  $$('#nav-devices button').forEach(row => { row.disabled = deviceLock || S.switching || !!S.devicesFixed || !!S.noSwitch || row.dataset?.elsewhere === '1'; });
   $('#vt-agent-label').textContent = t ? `AI · ${{ running: tr('执行中'), waiting: tr('待确认'), paused: tr('已暂停'), takeover: tr('接管中') }[t.status] ?? taskStatus(t.status).label}` : tr('AI 助手');
 }
 /* 系统弹窗（权限请求之类）：手机自己的视频里可能看不到（定位授权弹窗只剩变暗的屏幕），画面用它时问守护进程有没有，有就在

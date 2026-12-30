@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use ictl_protocol::{Request, Response, StepTimingsMs, TaskEvent, TaskInfo};
+use ictl_protocol::{
+    AnnotationSpec, AnnotationStyle, ControlMode, Request, Response, StepTimingsMs, TaskEvent, TaskInfo,
+};
 
 use super::store::{PendingLine, encode_line, read_events_prefix};
 use super::{
@@ -44,7 +46,56 @@ impl Task {
             ended: st.ended,
             steps: st.next_step - 1,
             apps: st.scope.clone(),
+            mode: st.mode,
         }
+    }
+
+    /// Current progressive safety control mode of this task (`Drive` / `DryRun` / `Guide` / `ReadOnly`).
+    pub fn mode(&self) -> ControlMode {
+        self.lock().mode
+    }
+
+    /// Marks an in-flight step as having run in `dry_run` rehearsal mode so its closing `"step"` event records
+    /// `"dry_run": true` and suppresses any misleading real-execution gesture marker.
+    pub fn mark_step_dry_run(&self, step: u64) {
+        let mut st = self.lock();
+        if st.in_flight.contains(&step) {
+            st.dry_run_steps.insert(step);
+        }
+    }
+
+    /// Records a viewer overlay annotation (`iphone_annotate` or `dry_run` rehearsal) into this task's JSONL log,
+    /// scrubbing any sensitive patterns (e.g. OTP codes, paths, emails) from `label` via `redact_diagnostics`.
+    pub fn record_annotate(&self, spec: &AnnotationSpec, style: AnnotationStyle) {
+        let mut st = self.lock();
+        let mut d = json!({
+            "style": style.as_str(),
+            "kind": spec.kind.as_str(),
+            "ttl_ms": spec.clamped_ttl_ms(),
+        });
+        if let Some(x) = spec.x {
+            d["x"] = json!(x);
+        }
+        if let Some(y) = spec.y {
+            d["y"] = json!(y);
+        }
+        if let Some(w) = spec.width {
+            d["width"] = json!(w);
+        }
+        if let Some(h) = spec.height {
+            d["height"] = json!(h);
+        }
+        if let Some(x2) = spec.x2 {
+            d["x2"] = json!(x2);
+        }
+        if let Some(y2) = spec.y2 {
+            d["y2"] = json!(y2);
+        }
+        if let Some(label) = spec.label.as_deref() {
+            let redacted = ictl_ui::redact::redact_diagnostics(label).0;
+            d["label"] = json!(redacted);
+        }
+        self.emit(&mut st, "annotate", d);
     }
 
     pub fn is_active(&self) -> bool {
@@ -230,6 +281,7 @@ impl Task {
         st.step_timings.clear();
         st.step_started.clear();
         st.nested_steps.clear();
+        st.dry_run_steps.clear();
         // and what the user said that the agent never got
         for (id, _) in std::mem::take(&mut st.said) {
             self.emit(&mut st, "note", json!({"id": id, "status": "undelivered"}));
@@ -405,6 +457,7 @@ impl Task {
         if parent_step.is_some() {
             st.nested_steps.insert(id);
         }
+        let args = scrub_step_args(tool, args);
         let mut d = json!({"id": id, "tool": tool, "args": args, "status": status});
         if let Some(t) = thought {
             d["thought"] = t.into();
@@ -455,7 +508,8 @@ impl Task {
         if !looks && let Some(r) = self.refuse_with_said(&mut st) {
             return r;
         }
-        let id = self.begin_step(&mut st, tool, args, gesture(tool, args, ""), "running", None);
+        let initial_gesture = st.mode.is_drive().then(|| gesture(tool, args, "")).flatten();
+        let id = self.begin_step(&mut st, tool, args, initial_gesture, "running", None);
         if !wait_dur.is_zero() {
             st.step_timings.entry(id).or_default().merge(StepTimingDelta {
                 admit: wait_dur,
@@ -536,6 +590,7 @@ impl Task {
         st.in_flight.retain(|&s| s != id);
         st.step_started.remove(&id);
         st.nested_steps.remove(&id);
+        let dry_run = st.dry_run_steps.remove(&id);
         let timings_ms = st.step_timings.remove(&id).unwrap_or_default().to_ms(ms);
         // the user said no to going outside the scope: that's a choice, not something that went wrong
         let declined = st.declined.iter().position(|&s| s == id).map(|i| st.declined.swap_remove(i)).is_some();
@@ -551,10 +606,18 @@ impl Task {
             "result": first_lines(text),
             "timings_ms": timings_ms,
         });
-        // where iphone_tap_element tapped is only known now, from its result
+        if dry_run {
+            d["dry_run"] = json!(true);
+        }
+        // where iphone_tap_element tapped is only known now, from its result (never for dry-run rehearsals)
         let by_text = st.taps_by_text.iter().position(|&s| s == id).map(|i| st.taps_by_text.swap_remove(i));
-        let g = gesture_now
-            .or_else(|| (ok && by_text.is_some()).then(|| gesture("iphone_tap_element", &Value::Null, text)).flatten());
+        let g = if dry_run || !st.mode.is_drive() {
+            None
+        } else {
+            gesture_now.or_else(|| {
+                (ok && by_text.is_some()).then(|| gesture("iphone_tap_element", &Value::Null, text)).flatten()
+            })
+        };
         if let Some(g) = g {
             d["gesture"] = g;
         }
@@ -709,6 +772,7 @@ impl Task {
         st.step_started.remove(&id);
         st.step_timings.remove(&id);
         st.nested_steps.remove(&id);
+        st.dry_run_steps.remove(&id);
         let ended = !st.status.active();
         let (asked, status, result) = match (outcome, ended) {
             (_, true) => (Asked::Ended, "stopped", ictl_l10n::tr!("任务已停止。", "The task was stopped.").to_owned()),
@@ -840,7 +904,13 @@ impl Task {
         self.control(action, None, false, None, None)
     }
 
-    /// `by`: who asked, for the log (a `control` event after the change); `text`: `say`'s message
+    /// The user's dynamic control-mode switch, for tests.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn control_mode_as_user(&self, mode: ControlMode) -> Result<(), String> {
+        self.control("mode", None, false, Some("test"), Some(mode.as_str()))
+    }
+
+    /// `by`: who asked, for the log (a `control` event after the change); `text`: `say`'s message or `mode`'s target
     pub(super) fn control(
         &self,
         action: &str,
@@ -860,6 +930,30 @@ impl Task {
         if action == "say" {
             // whatever the task is doing: given with its next step, once it runs again
             return self.say(&mut st, text, what.get("by").cloned());
+        }
+        if action == "mode" {
+            let Some(next) = text.and_then(ControlMode::parse) else {
+                return Err(ictl_l10n::tr!(
+                    "无效的控制模式：只支持 drive / dry_run / guide / read_only",
+                    "Invalid control mode: expected one of drive, dry_run, guide, read_only"
+                )
+                .into());
+            };
+            let prev = st.mode;
+            st.mode = next;
+            // Closing the human-control safety loop (`2E`): whenever transitioning from a non-Drive mode (where the
+            // human could directly touch the phone) back to Drive, force the agent to re-observe the screen first.
+            if !prev.is_drive() && next.is_drive() {
+                st.recheck = true;
+            }
+            what["mode"] = json!(next.as_str());
+            if prev != next {
+                what["from"] = json!(prev.as_str());
+            }
+            self.emit(&mut st, "mode", json!({"mode": next.as_str(), "from": prev.as_str()}));
+            self.emit(&mut st, "control", what);
+            self.changed.notify_waiters();
+            return Ok(());
         }
         match (action, st.status) {
             ("pause", Status::Running) => self.set_status(&mut st, Status::Paused),
@@ -996,6 +1090,7 @@ pub(super) fn gesture(tool: &str, args: &Value, result: &str) -> Option<Value> {
         "iphone_swipe" => {
             Some(json!({"kind": "swipe", "x": f("from_x")?, "y": f("from_y")?, "x2": f("to_x")?, "y2": f("to_y")?}))
         }
+        "iphone_pinch" => Some(json!({"kind": "pinch", "x": f("x")?, "y": f("y")?})),
         "iphone_tap_element" if !result.is_empty() => {
             let first = result.lines().next()?;
             let at = &first[first.find(" @(")? + 3..];
@@ -1015,6 +1110,7 @@ pub(super) fn request_gesture(req: &Request) -> Option<Value> {
         Request::Swipe { from, to, .. } => {
             Some(json!({"kind": "swipe", "x": from.0, "y": from.1, "x2": to.0, "y2": to.1}))
         }
+        Request::Pinch { x, y, .. } => Some(json!({"kind": "pinch", "x": x, "y": y})),
         _ => None,
     }
 }
@@ -1025,4 +1121,51 @@ fn first_lines(text: &str) -> String {
         out.push("…");
     }
     out.join("\n")
+}
+
+fn scrub_annotate_obj(obj: &mut serde_json::Map<String, Value>) {
+    if let Some(label) = obj.get("label").and_then(Value::as_str) {
+        let redacted = ictl_ui::redact::redact_diagnostics(label).0;
+        obj.insert("label".into(), Value::String(redacted));
+    }
+}
+
+fn scrub_batch_steps(steps: &mut [Value], depth: usize) {
+    if depth > 16 {
+        return;
+    }
+    for step in steps {
+        let Some(obj) = step.as_object_mut() else { continue };
+        match obj.get("tool").and_then(Value::as_str) {
+            Some("iphone_annotate" | "annotate") => scrub_annotate_obj(obj),
+            Some("when") => {
+                for branch in ["then_steps", "else_steps"] {
+                    if let Some(arr) = obj.get_mut(branch).and_then(Value::as_array_mut) {
+                        scrub_batch_steps(arr, depth + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Defense-in-depth scrubbing of sensitive text (e.g. OTP codes, paths, emails) inside annotation step arguments
+/// before persisting `"step"` events to disk or broadcasting to viewers (Must-Fix 6).
+fn scrub_step_args(tool: &str, args: &Value) -> Value {
+    let mut out = args.clone();
+    match tool {
+        "iphone_annotate" | "annotate" => {
+            if let Some(obj) = out.as_object_mut() {
+                scrub_annotate_obj(obj);
+            }
+        }
+        "iphone_batch" => {
+            if let Some(steps) = out.get_mut("steps").and_then(Value::as_array_mut) {
+                scrub_batch_steps(steps, 1);
+            }
+        }
+        _ => {}
+    }
+    out
 }

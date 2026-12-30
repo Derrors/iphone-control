@@ -951,6 +951,7 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
     let mut stored_events: usize = 0;
     let mut undelivered: Vec<(u64, String)> = Vec::new();
     let mut last_note: u64 = 0;
+    let mut mode = ictl_protocol::ControlMode::Drive;
 
     loop {
         buf.clear();
@@ -979,6 +980,9 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
                     if !first_event_seen {
                         first_event_seen = true;
                         if line.event == "task" {
+                            if let Some(m) = line.data["mode"].as_str().and_then(ictl_protocol::ControlMode::parse) {
+                                mode = m;
+                            }
                             first_task = Some(line.data.clone());
                         }
                     }
@@ -986,6 +990,16 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
                         "step" => {
                             if let Some(id) = line.data["id"].as_u64() {
                                 max_step = Some(max_step.map_or(id, |m| m.max(id)));
+                            }
+                        }
+                        "mode" => {
+                            if let Some(m) = line.data["mode"].as_str().and_then(ictl_protocol::ControlMode::parse) {
+                                mode = m;
+                            }
+                        }
+                        "control" if line.data["action"].as_str() == Some("mode") => {
+                            if let Some(m) = line.data["mode"].as_str().and_then(ictl_protocol::ControlMode::parse) {
+                                mode = m;
                             }
                         }
                         "done" => {
@@ -1054,6 +1068,7 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
         writer,
         st: Arc::new(Mutex::new(TaskState {
             status: Status::Running,
+            mode,
             // read again from the file when wanted
             log: Vec::new(),
             unflushed: VecDeque::new(),
@@ -1091,6 +1106,7 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
             step_timings: std::collections::HashMap::new(),
             step_started: std::collections::HashMap::new(),
             nested_steps: std::collections::HashSet::new(),
+            dry_run_steps: std::collections::HashSet::new(),
         })),
         tx: broadcast::channel(16).0,
         changed: Notify::new(),

@@ -44,18 +44,38 @@ pub enum Before {
 /// What text typed with `secret` shows as on the page and in the task's log
 pub const HIDDEN: &str = "••••••";
 
-/// The `iphone_type_text` calls in a tool call: the call itself, or the steps of an `iphone_batch`
+/// The `iphone_type_text` calls in a tool call: the call itself, or any step (including nested `when` branches) of an
+/// `iphone_batch`
+fn collect_batch_typing<'a>(steps: &'a [Value], depth: usize, out: &mut Vec<&'a Map<String, Value>>) {
+    if depth > 16 {
+        return;
+    }
+    for s in steps {
+        let Some(obj) = s.as_object() else { continue };
+        match obj.get("tool").and_then(Value::as_str) {
+            Some("iphone_type_text") => out.push(obj),
+            Some("when") => {
+                for branch in ["then_steps", "else_steps"] {
+                    if let Some(arr) = obj.get(branch).and_then(Value::as_array) {
+                        collect_batch_typing(arr, depth + 1, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn typing<'a>(tool: &str, args: &'a Map<String, Value>) -> Vec<&'a Map<String, Value>> {
     match tool {
         "iphone_type_text" => vec![args],
-        "iphone_batch" => args
-            .get("steps")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_object)
-            .filter(|s| s.get("tool").and_then(Value::as_str) == Some("iphone_type_text"))
-            .collect(),
+        "iphone_batch" => {
+            let mut out = Vec::new();
+            if let Some(steps) = args.get("steps").and_then(Value::as_array) {
+                collect_batch_typing(steps, 1, &mut out);
+            }
+            out
+        }
         _ => Vec::new(),
     }
 }
@@ -76,24 +96,50 @@ pub fn secrets(tool: &str, args: &Map<String, Value>) -> Vec<String> {
         .collect()
 }
 
-/// `args` as the task's log and the page keep them: text typed with `secret` replaced by [`HIDDEN`]. The tool itself
-/// still gets all of it
+fn hide_secret_text(t: &mut Map<String, Value>) {
+    if is_secret(t) && t.get("text").is_some_and(Value::is_string) {
+        t.insert("text".into(), HIDDEN.into());
+    }
+}
+
+fn redact_annotate_label(t: &mut Map<String, Value>) {
+    if let Some(label) = t.get("label").and_then(Value::as_str) {
+        let redacted = ictl_ui::redact::redact_diagnostics(label).0;
+        t.insert("label".into(), Value::String(redacted));
+    }
+}
+
+fn redact_batch_steps(steps: &mut [Value], depth: usize) {
+    if depth > 16 {
+        return;
+    }
+    for step in steps {
+        let Some(s) = step.as_object_mut() else { continue };
+        match s.get("tool").and_then(Value::as_str) {
+            Some("iphone_type_text") => hide_secret_text(s),
+            Some("iphone_annotate") => redact_annotate_label(s),
+            Some("when") => {
+                for branch in ["then_steps", "else_steps"] {
+                    if let Some(arr) = s.get_mut(branch).and_then(Value::as_array_mut) {
+                        redact_batch_steps(arr, depth + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `args` as the task's log and the page keep them: text typed with `secret` replaced by [`HIDDEN`], and
+/// `iphone_annotate` `label` scrubbed via `redact_diagnostics`. The tool itself still gets all of it
 pub fn redact(tool: &str, args: &Map<String, Value>) -> Map<String, Value> {
     let mut args = args.clone();
-    let hide = |t: &mut Map<String, Value>| {
-        if is_secret(t) && t.get("text").is_some_and(Value::is_string) {
-            t.insert("text".into(), HIDDEN.into());
-        }
-    };
     match tool {
-        "iphone_type_text" => hide(&mut args),
+        "iphone_type_text" => hide_secret_text(&mut args),
+        "iphone_annotate" => redact_annotate_label(&mut args),
         "iphone_batch" => {
-            for step in args.get_mut("steps").and_then(Value::as_array_mut).into_iter().flatten() {
-                if let Some(s) = step.as_object_mut()
-                    && s.get("tool").and_then(Value::as_str) == Some("iphone_type_text")
-                {
-                    hide(s);
-                }
+            if let Some(steps) = args.get_mut("steps").and_then(Value::as_array_mut) {
+                redact_batch_steps(steps, 1);
             }
         }
         _ => {}
@@ -236,6 +282,39 @@ mod tests {
             ]})
         );
         assert_eq!(secrets("iphone_batch", &batch), ["hunter2", "123456"]);
+        // Secrets inside nested `when` (`then_steps` / `else_steps`) must also be redacted and collected.
+        let nested_batch = obj(json!({"steps": [
+            {
+                "tool": "when",
+                "text": "登录",
+                "then_steps": [
+                    {"tool": "iphone_type_text", "text": "then-secret", "secret": true}
+                ],
+                "else_steps": [
+                    {"tool": "when", "text": "验证码", "then_steps": [
+                        {"tool": "iphone_type_text", "text": "else-otp", "secret": true}
+                    ]}
+                ]
+            }
+        ]}));
+        assert_eq!(
+            Value::Object(redact("iphone_batch", &nested_batch)),
+            json!({"steps": [
+                {
+                    "tool": "when",
+                    "text": "登录",
+                    "then_steps": [
+                        {"tool": "iphone_type_text", "text": HIDDEN, "secret": true}
+                    ],
+                    "else_steps": [
+                        {"tool": "when", "text": "验证码", "then_steps": [
+                            {"tool": "iphone_type_text", "text": HIDDEN, "secret": true}
+                        ]}
+                    ]
+                }
+            ]})
+        );
+        assert_eq!(secrets("iphone_batch", &nested_batch), ["then-secret", "else-otp"]);
         // another tool's `text` (a tap by text) isn't typed: kept, even with a stray `secret`
         let tap = obj(json!({"text": "hunter2", "secret": true}));
         assert_eq!(redact("iphone_tap_element", &tap), tap);

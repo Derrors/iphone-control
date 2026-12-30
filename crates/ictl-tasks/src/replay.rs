@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
-use ictl_protocol::{StepTimingsMs, TaskEvent, TaskInfo};
+use ictl_protocol::{ControlMode, StepTimingsMs, TaskEvent, TaskInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -47,6 +47,10 @@ pub enum ReplayError {
 }
 
 fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
@@ -100,6 +104,8 @@ pub struct ReplayedStep {
     pub parent_step: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nested_confirm: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm: Option<ReplayedConfirm>,
 }
@@ -131,6 +137,8 @@ pub enum TimelineItem {
         timings_ms: Option<StepTimingsMs>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         nested_confirm: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dry_run: bool,
     },
     Confirm {
         step: u64,
@@ -157,6 +165,31 @@ pub enum TimelineItem {
     State {
         state: String,
     },
+    Mode {
+        mode: ControlMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<ControlMode>,
+    },
+    Annotate {
+        style: String,
+        annotation_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x2: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y2: Option<f64>,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        ttl_ms: u64,
+    },
     Control {
         action: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -165,6 +198,8 @@ pub enum TimelineItem {
         step: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approve: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
     },
     Done {
         ok: bool,
@@ -222,6 +257,10 @@ pub struct ReplayStats {
     pub error_steps: usize,
     pub rejected_steps: usize,
     pub stopped_steps: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub dry_run_steps: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub annotations_count: usize,
     pub confirm_count: usize,
     pub confirm_timeouts: usize,
     pub notes_count: usize,
@@ -353,10 +392,18 @@ impl TaskReplayReport {
                         *who = redact_fn(who);
                     }
                 }
+                TimelineItem::Annotate { label, .. } => {
+                    if let Some(lbl) = label {
+                        *lbl = redact_fn(lbl);
+                    }
+                }
                 TimelineItem::Done { summary, .. } => {
                     *summary = redact_fn(summary);
                 }
-                TimelineItem::Step { .. } | TimelineItem::ConfirmTimeout { .. } | TimelineItem::State { .. } => {}
+                TimelineItem::Step { .. }
+                | TimelineItem::ConfirmTimeout { .. }
+                | TimelineItem::State { .. }
+                | TimelineItem::Mode { .. } => {}
             }
         }
         for slow in &mut self.stats.slowest_steps {
@@ -388,9 +435,10 @@ impl TaskReplayReport {
         out.push_str(&ictl_l10n::trf!("任务 {}  [{}]\n", "Task {}  [{}]\n", self.task.id, self.task.state));
         out.push_str(&ictl_l10n::trf!("  标题: {}\n", "  Title: {}\n", self.task.title));
         out.push_str(&ictl_l10n::trf!(
-            "  发起方: {}  |  墙钟耗时: {}  |  范围: {}\n",
-            "  Owner: {}  |  Wall time: {}  |  Scope: {}\n",
+            "  发起方: {}  |  模式: {}  |  墙钟耗时: {}  |  范围: {}\n",
+            "  Owner: {}  |  Mode: {}  |  Wall time: {}  |  Scope: {}\n",
             self.task.owner,
+            self.task.mode,
             wall,
             scope
         ));
@@ -438,6 +486,9 @@ impl TaskReplayReport {
                         .unwrap_or("")
                         .replace('\n', " ");
                     note = truncate_chars(&note, 48);
+                    if s.dry_run {
+                        note = if note.is_empty() { "[DRY-RUN]".into() } else { format!("[DRY-RUN] {note}") };
+                    }
                     if let Some(t) = s.timings_ms
                         && t.human_wait > 0
                     {
@@ -482,11 +533,37 @@ impl TaskReplayReport {
                 TimelineItem::State { state } if state != "running" => {
                     out.push_str(&ictl_l10n::trf!("    · 状态切换 -> {state}\n", "    · State -> {state}\n"));
                 }
-                TimelineItem::Control { action, by, step, approve } => {
+                TimelineItem::Mode { mode, from } => {
+                    if let Some(prev) = from {
+                        out.push_str(&ictl_l10n::trf!(
+                            "    · 模式切换: {prev} -> {mode}\n",
+                            "    · Mode: {prev} -> {mode}\n"
+                        ));
+                    } else {
+                        out.push_str(&ictl_l10n::trf!("    · 模式切换 -> {mode}\n", "    · Mode -> {mode}\n"));
+                    }
+                }
+                TimelineItem::Annotate { style, annotation_kind, label, x, y, .. } => {
+                    let coord = match (x, y) {
+                        (Some(x), Some(y)) => format!(" @({x:.0},{y:.0})"),
+                        _ => String::new(),
+                    };
+                    let lbl = label
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!(": {}", truncate_chars(&s.replace('\n', " "), 48)))
+                        .unwrap_or_default();
+                    out.push_str(&ictl_l10n::trf!(
+                        "    · 屏幕标注 [{style}/{annotation_kind}{coord}]{lbl}\n",
+                        "    · Annotation [{style}/{annotation_kind}{coord}]{lbl}\n"
+                    ));
+                }
+                TimelineItem::Control { action, by, step, approve, mode } => {
                     let actor = by.as_deref().unwrap_or("user");
-                    let detail = match (step, approve) {
-                        (Some(s), Some(ok)) => format!(" #{s} approve={ok}"),
-                        (Some(s), None) => format!(" #{s}"),
+                    let detail = match (step, approve, mode.as_deref()) {
+                        (Some(s), Some(ok), _) => format!(" #{s} approve={ok}"),
+                        (Some(s), None, _) => format!(" #{s}"),
+                        (None, _, Some(m)) => format!(" -> {m}"),
                         _ => String::new(),
                     };
                     out.push_str(&ictl_l10n::trf!(
@@ -502,9 +579,19 @@ impl TaskReplayReport {
         let st = &self.stats;
         let success_rate = (st.ok_steps * 100).checked_div(st.total_steps).unwrap_or(0);
         out.push('\n');
+        let extra = if st.dry_run_steps > 0 || st.annotations_count > 0 {
+            ictl_l10n::trf!(
+                " | 预演 {} 步 · 标注 {} 次",
+                " | {} dry-run · {} annotation(s)",
+                st.dry_run_steps,
+                st.annotations_count
+            )
+        } else {
+            String::new()
+        };
         out.push_str(&ictl_l10n::trf!(
-            "汇总: {} 步（成功 {} / 失败 {} / 拒绝 {} / 中止 {}，成功率 {}%） | 确认 {} 次（超时 {} 次） | 补充 {} 条\n",
-            "Summary: {} steps ({} ok / {} err / {} rejected / {} stopped, {}% ok) | {} confirms ({} timeouts) | {} notes\n",
+            "汇总: {} 步（成功 {} / 失败 {} / 拒绝 {} / 中止 {}，成功率 {}%） | 确认 {} 次（超时 {} 次） | 补充 {} 条{extra}\n",
+            "Summary: {} steps ({} ok / {} err / {} rejected / {} stopped, {}% ok) | {} confirms ({} timeouts) | {} notes{extra}\n",
             st.total_steps,
             st.ok_steps,
             st.error_steps,
@@ -606,6 +693,7 @@ struct ReplayBuilder {
     confirm_count: usize,
     confirm_timeouts: usize,
     notes_count: usize,
+    annotations_count: usize,
 }
 
 impl ReplayBuilder {
@@ -623,6 +711,7 @@ impl ReplayBuilder {
             confirm_count: 0,
             confirm_timeouts: 0,
             notes_count: 0,
+            annotations_count: 0,
         }
     }
 
@@ -635,6 +724,7 @@ impl ReplayBuilder {
                         .as_array()
                         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
                         .unwrap_or_default();
+                    let mode = data["mode"].as_str().and_then(ControlMode::parse).unwrap_or_default();
                     self.task = Some(TaskInfo {
                         id: s("id"),
                         title: s("title"),
@@ -645,6 +735,7 @@ impl ReplayBuilder {
                         ended: None,
                         steps: 0,
                         apps,
+                        mode,
                     });
                 }
             }
@@ -652,6 +743,7 @@ impl ReplayBuilder {
                 let Some(id) = data["id"].as_u64() else { return };
                 let incoming_parent = data["parent_step"].as_u64();
                 let incoming_status = data["status"].as_str();
+                let incoming_dry_run = data["dry_run"].as_bool().unwrap_or(false);
                 if let Some(&idx) = self.step_idx.get(&id) {
                     let step = &mut self.steps[idx];
                     if let Some(tool) = data["tool"].as_str()
@@ -667,6 +759,9 @@ impl ReplayBuilder {
                         if is_terminal_step_status(status) {
                             self.open_steps.retain(|&s| s != id);
                         }
+                    }
+                    if incoming_dry_run {
+                        step.dry_run = true;
                     }
                     if let Some(ms) = data["ms"].as_u64() {
                         step.ms = Some(ms);
@@ -694,13 +789,14 @@ impl ReplayBuilder {
                         }
                     }
                     if let Some(&tl_idx) = self.step_timeline_idx.get(&id)
-                        && let Some(TimelineItem::Step { status, ms, timings_ms, nested_confirm, .. }) =
+                        && let Some(TimelineItem::Step { status, ms, timings_ms, nested_confirm, dry_run, .. }) =
                             self.timeline.get_mut(tl_idx)
                     {
                         *status = step.status.clone();
                         *ms = step.ms;
                         *timings_ms = step.timings_ms;
                         *nested_confirm = step.nested_confirm;
+                        *dry_run = step.dry_run;
                     }
                 } else {
                     let tool = data["tool"].as_str().unwrap_or_default().to_owned();
@@ -723,6 +819,7 @@ impl ReplayBuilder {
                         gesture: data.get("gesture").filter(|v| !v.is_null()).cloned(),
                         parent_step: incoming_parent,
                         nested_confirm,
+                        dry_run: incoming_dry_run,
                         confirm: None,
                     };
                     let idx = self.steps.len();
@@ -736,6 +833,7 @@ impl ReplayBuilder {
                         ms: data["ms"].as_u64(),
                         timings_ms,
                         nested_confirm,
+                        dry_run: incoming_dry_run,
                     });
                     self.step_timeline_idx.insert(id, tl_idx);
                     if tool != "iphone_confirm" && !is_terminal_step_status(&status) {
@@ -831,13 +929,45 @@ impl ReplayBuilder {
                     self.timeline.push(TimelineItem::State { state: state.to_owned() });
                 }
             }
+            "mode" => {
+                if let Some(mode) = data["mode"].as_str().and_then(ControlMode::parse) {
+                    let from = data["from"].as_str().and_then(ControlMode::parse);
+                    if let Some(task) = self.task.as_mut() {
+                        task.mode = mode;
+                    }
+                    self.timeline.push(TimelineItem::Mode { mode, from });
+                }
+            }
+            "annotate" => {
+                self.annotations_count += 1;
+                self.timeline.push(TimelineItem::Annotate {
+                    style: data["style"].as_str().unwrap_or("guide").to_owned(),
+                    annotation_kind: data["kind"].as_str().unwrap_or("box").to_owned(),
+                    label: data["label"].as_str().map(str::to_owned),
+                    x: data["x"].as_f64(),
+                    y: data["y"].as_f64(),
+                    width: data["width"].as_f64(),
+                    height: data["height"].as_f64(),
+                    x2: data["x2"].as_f64(),
+                    y2: data["y2"].as_f64(),
+                    ttl_ms: data["ttl_ms"].as_u64().unwrap_or(0),
+                });
+            }
             "control" => {
                 if let Some(action) = data["action"].as_str() {
+                    let mode = data["mode"].as_str().map(str::to_owned);
+                    if action == "mode"
+                        && let Some(parsed) = mode.as_deref().and_then(ControlMode::parse)
+                        && let Some(task) = self.task.as_mut()
+                    {
+                        task.mode = parsed;
+                    }
                     self.timeline.push(TimelineItem::Control {
                         action: action.to_owned(),
                         by: data["by"].as_str().map(str::to_owned),
                         step: data["step"].as_u64(),
                         approve: data["approve"].as_bool(),
+                        mode,
                     });
                 }
             }
@@ -884,6 +1014,7 @@ impl ReplayBuilder {
         let mut error_steps = 0usize;
         let mut rejected_steps = 0usize;
         let mut stopped_steps = 0usize;
+        let mut dry_run_steps = 0usize;
         let mut total_steps = 0usize;
         let mut step_total_ms = 0u64;
         let mut human_wait_ms = 0u64;
@@ -904,6 +1035,9 @@ impl ReplayBuilder {
                 continue;
             }
             total_steps += 1;
+            if step.dry_run {
+                dry_run_steps += 1;
+            }
             match step.status.as_str() {
                 "ok" => ok_steps += 1,
                 "error" => error_steps += 1,
@@ -967,6 +1101,8 @@ impl ReplayBuilder {
             error_steps,
             rejected_steps,
             stopped_steps,
+            dry_run_steps,
+            annotations_count: self.annotations_count,
             confirm_count: self.confirm_count,
             confirm_timeouts: self.confirm_timeouts,
             notes_count: self.notes_count,

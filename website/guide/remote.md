@@ -123,13 +123,14 @@ iphone-control task run --url https://<那台机器>:8200 --ca cert.pem -- <启�
 
 | 接口 | 作用 |
 |---|---|
-| `POST /api/agent/tasks/open`，`{title, owner?, apps?}` | 开任务。返回事件流：第一条 `opened` 带 `{id, token}`，之后是任务的事件。**连接保持着就是租约**，断开后任务记为 abandoned；每 15 秒有一条注释防代理掐断 |
+| `POST /api/agent/tasks/open`，`{title, owner?, apps?, mode?}` | 开任务（`mode` 可选 `drive` 默认 / `dry_run` / `guide` / `read_only`）。返回事件流：第一条 `opened` 带 `{id, token}`，之后是任务的事件。**连接保持着就是租约**，断开后任务记为 abandoned；每 15 秒有一条注释防代理掐断 |
 | `GET /api/agent/tasks` | 最近的任务 |
 | `GET /api/agent/tasks/<id>/events` | 任务的事件（先重放，再跟着推送） |
 | `POST /api/agent/tasks/<id>/pause`（`resume`、`takeover`、`handback`、`stop`） | 控制任务 |
+| `POST /api/agent/tasks/<id>/mode`，`{"mode": "dry_run"}` | 动态切换运行中任务的控制模式（`drive` / `dry_run` / `guide` / `read_only`）；仅限人工调用。非 `drive` 模式下人在控制台可直接点击手机，切回 `drive` 时自动要求 AI 先重读屏幕 |
 | `POST /api/agent/tasks/<id>/confirm`，`{"approve": true}` | 回答确认 |
 | `POST /api/agent/tasks/<id>/say`，`{"text": "用第二个账号"}` | 给进行中的任务补一句话，AI 下一次调用工具时看到 |
-| `/mcp`，请求头 `Iphone-Control-Task-Token` | agent 用：只凭任务口令，不用登录 |
+| `/mcp`，请求头 `Iphone-Control-Task-Token`（可选 `X-Ictl-Mode`） | agent 用：只凭任务口令，不用登录；传 `X-Ictl-Mode` 只能进一步收紧控制模式，不能把受限任务提权回 `drive` |
 | `POST /api/agent/tasks/finish`，`{ok, summary}`，同样的请求头 | agent 用：结束任务、写总结 |
 
 ## 经反向代理或隧道访问

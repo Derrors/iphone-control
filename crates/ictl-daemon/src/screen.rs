@@ -255,7 +255,7 @@ fn needs_audio_only_downgrade(d: &Daemon, g: &mut crate::core::Inner) -> bool {
         return true;
     }
     let _ = d;
-    if g.session.tunnel.as_ref().and_then(Tunnel::hid_contact).is_some() {
+    if g.session.tunnel.as_ref().is_some_and(|t| !t.hid_contacts().is_empty()) {
         return false;
     }
     g.session.tunnel.as_mut().and_then(Tunnel::open_hid).is_some_and(|h| !h.is_audio_only())

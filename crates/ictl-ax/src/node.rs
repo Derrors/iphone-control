@@ -287,6 +287,7 @@ fn node(kind: &str, e: &Element, (x, y, w, h): Frame) -> Node {
         name: text(if e.identifier.is_empty() { &e.label } else { &e.identifier }),
         value: shown_value(e),
         frame: Rect { x: whole(x), y: whole(y), w: whole(w), h: whole(h) },
+        ax_object: e.object.map(|o| (o.pid, o.id, o.is_app)),
         children: Vec::new(),
     }
 }
@@ -1018,13 +1019,40 @@ mod tests {
         ]
     }
 
-    /// Written out (`debug … --out`) and read back, a tree is the same
+    /// Written out (`debug … --out`) and read back, a tree is the same (modulo in-memory native `ax_object` refs,
+    /// which WDA XML does not carry), while `to_node -> Tree::of -> redacted_for_output` preserves `ax_object` 1:1.
     #[test]
     fn a_tree_written_as_xml_reads_back_the_same() {
+        fn strip_ax_object(n: &mut Node) {
+            n.ax_object = None;
+            for c in &mut n.children {
+                strip_ax_object(c);
+            }
+        }
         for (i, (app, overlays, web, front)) in reads().iter().enumerate() {
             let t = to_node(app, overlays, 430.0, 932.0, web, *front);
-            assert_eq!(Source::from_xml(&t.to_xml()), t, "read {i}");
+            let mut without_ax = t.clone();
+            for r in &mut without_ax.roots {
+                strip_ax_object(r);
+            }
+            assert_eq!(Source::from_xml(&t.to_xml()), without_ax, "read {i}");
         }
+        // Verify exact `ax_object` propagation through `Tree::of` and `redacted_for_output`.
+        let app = vec![
+            el(10, 1, None, "Clock", 2, (0.0, 0.0, 430.0, 932.0)),
+            el(10, 42, Some(0), "Alarm", 9, (20.0, 820.0, 80.0, 44.0)),
+        ];
+        let overlays = vec![el(55, 99, None, "Allow", 9, (120.0, 400.0, 100.0, 44.0))];
+        let src = to_node(&app, &overlays, 430.0, 932.0, &HashSet::new(), false);
+        let tree = ictl_ui::Tree::of(&src, ictl_ui::ScreenSize { width: 430.0, height: 932.0 });
+        let alarm = tree.find_matching(ictl_ui::Selector::text("Alarm"));
+        assert_eq!(alarm.len(), 1);
+        assert_eq!(alarm[0].ax_object, Some((10, 42, false)));
+        let allow = tree.find_matching(ictl_ui::Selector::text("Allow"));
+        assert_eq!(allow.len(), 1);
+        assert_eq!(allow[0].ax_object, Some((55, 99, true)));
+        let redacted = tree.redacted_for_output();
+        assert_eq!(redacted.find_matching(ictl_ui::Selector::text("Alarm"))[0].ax_object, Some((10, 42, false)));
     }
 
     /// P-4b: `node::text` no-control-character fast path and slow path match the original char-filter+trim definition

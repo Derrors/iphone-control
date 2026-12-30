@@ -77,7 +77,20 @@ pub(super) async fn post(
             }
             _ => return (400, json!({"ok": false, "message": "apps must be a list of strings"})),
         };
-        return match ctx.agents.start(prompt, backend, &apps).await {
+        let mode = match &b["mode"] {
+            Value::Null => protocol::ControlMode::Drive,
+            Value::String(s) => match protocol::ControlMode::parse(s) {
+                Some(m) => m,
+                None => {
+                    return (
+                        400,
+                        json!({"ok": false, "message": ictl_l10n::tr!("无效的控制模式：只支持 drive / dry_run / guide / read_only", "Invalid control mode: expected drive, dry_run, guide, or read_only")}),
+                    );
+                }
+            },
+            _ => return (400, json!({"ok": false, "message": "mode must be a string"})),
+        };
+        return match ctx.agents.start_with_mode(prompt, backend, &apps, mode).await {
             Ok(id) => (200, json!({"ok": true, "id": id})),
             Err(m) => conflict(m),
         };
@@ -210,7 +223,7 @@ pub(super) fn action(name: &str, b: &Value) -> Option<Request> {
                     Some(v) => usize::try_from(v.as_u64()?).ok()?,
                     None => 0,
                 };
-                Request::TapElement { text, index, max_age_ms: 0, scroll: None, selector }
+                Request::TapElement { text, index, max_age_ms: 0, scroll: None, selector, method: Default::default() }
             } else {
                 let timeout = if b.get("timeout").is_some() { num("timeout")? } else { 5.0 };
                 let timeout_ms = (timeout.clamp(0.5, 30.0) * 1000.0) as u64;

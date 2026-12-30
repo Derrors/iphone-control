@@ -23,6 +23,7 @@ pub fn wants_alert_check(req: &Request) -> bool {
         | Request::TapElement { .. }
         | Request::LongPress { .. }
         | Request::Swipe { .. }
+        | Request::Pinch { .. }
         | Request::TypeText { .. }
         | Request::ReplaceText { .. }
         | Request::LaunchApp { .. }
@@ -37,6 +38,8 @@ pub fn wants_alert_check(req: &Request) -> bool {
         | Request::SelectDevice { .. }
         | Request::InstallApp { .. }
         | Request::UninstallApp { .. }
+        | Request::AfcPull { .. }
+        | Request::AfcPush { .. }
         | Request::WebEval { .. }
         | Request::Status
         | Request::ScreenStream
@@ -45,6 +48,7 @@ pub fn wants_alert_check(req: &Request) -> bool {
         | Request::ScrollCollect(_)
         | Request::ListElements { .. }
         | Request::ElementAt { .. }
+        | Request::QueryElement { .. }
         | Request::ListApps { .. }
         | Request::Settle { .. }
         | Request::AlertCheck
@@ -66,6 +70,8 @@ pub fn wants_alert_check(req: &Request) -> bool {
         | Request::AppLogs { .. }
         | Request::CrashReports { .. }
         | Request::WebTargets
+        | Request::Annotate(_)
+        | Request::AnnotationEvents
         // tasks: not tools, nothing on the screen
         | Request::TaskOpen { .. }
         | Request::TaskEvents { .. }
@@ -115,7 +121,8 @@ pub(crate) fn with_element_data(mut result: CallToolResult, data: Option<protoco
         | protocol::Data::Elements { .. }
         | protocol::Data::Element { .. }
         | protocol::Data::ScrollCollection { .. }
-        | protocol::Data::AppLogs(_)),
+        | protocol::Data::AppLogs(_)
+        | protocol::Data::AfcTransfer(_)),
     ) = data
     {
         result.structured_content = serde_json::to_value(data).ok();
@@ -128,10 +135,16 @@ pub fn to_result(r: Response) -> CallToolResult {
     match r {
         Response::Text { text, outcome, data, .. } => {
             let screen_gen = outcome.as_deref().and_then(|o| o.screen_gen);
+            let dry_run = outcome.as_deref().is_some_and(|o| o.dry_run);
             let mut result = with_element_data(CallToolResult::success(vec![ContentBlock::text(text)]), data);
             if let Some(sg) = screen_gen {
                 let sc = result.structured_content.get_or_insert_with(|| json!({}));
                 sc["screen_gen"] = json!(sg);
+            }
+            if dry_run {
+                let sc = result.structured_content.get_or_insert_with(|| json!({}));
+                sc["dry_run"] = json!(true);
+                sc["delivery"] = json!(Delivery::NotSent);
             }
             result
         }
@@ -171,6 +184,7 @@ pub fn reports_input(name: &str) -> bool {
             | "iphone_tap_element"
             | "iphone_type_text"
             | "iphone_swipe"
+            | "iphone_pinch"
             | "iphone_long_press"
             | "iphone_batch"
     )
@@ -296,6 +310,7 @@ pub(crate) struct BatchSummary {
     pub(crate) stopped_reason: Option<&'static str>,
     pub(crate) one_gesture: bool,
     pub(crate) steps: Vec<BatchStepReport>,
+    pub(crate) vars: std::collections::BTreeMap<String, String>,
 }
 
 impl BatchSummary {
@@ -308,6 +323,7 @@ impl BatchSummary {
             stopped_reason: None,
             one_gesture: false,
             steps: Vec::new(),
+            vars: std::collections::BTreeMap::new(),
         }
     }
 
@@ -326,6 +342,9 @@ impl BatchSummary {
             obj.insert("one_gesture".into(), json!(true));
         }
         obj.insert("steps".into(), Value::Array(self.steps.iter().map(BatchStepReport::to_json).collect()));
+        if !self.vars.is_empty() {
+            obj.insert("vars".into(), json!(self.vars));
+        }
         Value::Object(obj)
     }
 }
@@ -336,6 +355,7 @@ pub(crate) struct InputResult {
     pub(crate) field: Option<&'static str>,
     pub(crate) paste_prompt_unconfirmed: bool,
     pub(crate) stale_screen: bool,
+    pub(crate) dry_run: bool,
     pub(crate) expected_screen_gen: Option<u64>,
     pub(crate) screen_gen: Option<u64>,
     pub(crate) expectation: Option<ExpectationReport>,
@@ -350,6 +370,7 @@ impl InputResult {
             field: None,
             paste_prompt_unconfirmed: false,
             stale_screen: true,
+            dry_run: false,
             expected_screen_gen,
             screen_gen: current_screen_gen,
             expectation: None,

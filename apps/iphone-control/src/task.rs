@@ -35,6 +35,8 @@ pub enum TaskAction {
         owner: String,
         #[arg(long = "app", value_name = "APP", help = ictl_l10n::tr!("任务只在这些 App 里操作（App 名或 Bundle ID，可以写多次）；到了别的 App 每一步都先等你确认。不写就不限制", "Limit the task to these apps (name or bundle ID, repeatable); in any other app each step waits for you first. No limit if not given"))]
         apps: Vec<String>,
+        #[arg(long, value_enum, env = ictl_protocol::env::MODE, default_value_t = crate::CliControlMode::Drive, help = ictl_l10n::tr!("渐进式安全控制模式：drive（默认自主控制）/ dry_run（预演标注不触屏）/ guide（引导标注禁止写操作）/ read_only（只读观察）", "Progressive safety control mode: drive (default), dry_run, guide, or read_only"))]
+        mode: crate::CliControlMode,
         #[arg(long, help = ictl_l10n::tr!("任务期间自动录制屏幕为 fMP4（仅支持本机守护进程、iOS 27+ 原生流，默认保存至 <data_dir>/tasks/<id>.mp4）", "Record the screen to fMP4 during the task (local daemon + iOS 27+ native stream only; defaults to <data_dir>/tasks/<id>.mp4)"))]
         record: bool,
         #[arg(long = "record-out", value_name = "FILE", help = ictl_l10n::tr!("指定任务录屏输出路径（隐含 --record，仅支持本机守护进程）", "Output path for task screen recording (implies --record; local daemon only)"))]
@@ -101,6 +103,13 @@ pub enum TaskAction {
         #[arg(required = true, num_args = 1..)]
         text: Vec<String>,
     },
+    #[command(about = ictl_l10n::tr!("动态切换正在运行任务的控制模式（仅限人工操作，AI 进程无法提权）；省略任务 ID 时自动选中当前活跃任务", "Switch the control mode of an active task (human-only; agents cannot self-escalate); omits task ID to target the active task"))]
+    Mode {
+        #[arg(value_enum, help = ictl_l10n::tr!("目标控制模式：drive / dry_run / guide / read_only", "Target control mode: drive / dry_run / guide / read_only"))]
+        mode: crate::CliControlMode,
+        #[arg(help = ictl_l10n::tr!("任务 ID（省略时自动作用于当前活跃任务）", "Task ID (defaults to the active task when omitted)"))]
+        id: Option<String>,
+    },
     #[command(about = ictl_l10n::tr!("在任务里（IPHONE_CONTROL_TASK_TOKEN）给出结果并结束任务；task run 的命令可以用它写总结", "From inside a task (IPHONE_CONTROL_TASK_TOKEN): end it with a result; a command under task run can use it for its summary"))]
     Finish {
         #[arg(long)]
@@ -112,6 +121,18 @@ pub enum TaskAction {
 /// Commands that print and end (see `restore_sigpipe` in main)
 pub fn prints_and_exits(a: &TaskAction) -> bool {
     matches!(a, TaskAction::List { .. } | TaskAction::Events { .. })
+}
+
+fn resolve_active_task_id(tasks: &[protocol::TaskInfo], id: Option<String>) -> anyhow::Result<String> {
+    if let Some(id) = id {
+        return Ok(id);
+    }
+    tasks.iter().find(|t| t.active()).map(|t| t.id.clone()).ok_or_else(|| {
+        anyhow::anyhow!(ictl_l10n::tr!(
+            "当前没有正在进行的任务；请指定任务 ID 或先启动一个任务",
+            "No active task is running; specify a task ID or start a task first"
+        ))
+    })
 }
 
 /// `url`, `ca`: the viewer of another machine (`--url`, `IPHONE_CONTROL_URL`) instead of the daemon here
@@ -135,7 +156,7 @@ pub async fn run(
         text: None,
     };
     let req = match action {
-        TaskAction::Run { title, owner, apps, record, record_out, command } => {
+        TaskAction::Run { title, owner, apps, mode, record, record_out, command } => {
             let rec = if record || record_out.is_some() {
                 if let Some(ref dest) = record_out {
                     let _ = crate::diagnose::validate_output_path(dest)?;
@@ -144,7 +165,7 @@ pub async fn run(
             } else {
                 None
             };
-            return run_command(&Backend::Local(socket), title, &owner, &apps, rec, &command).await;
+            return run_command(&Backend::Local(socket), title, &owner, &apps, mode.into(), rec, &command).await;
         }
         TaskAction::List { json } => return list(socket, json).await,
         TaskAction::Events { id } => {
@@ -190,6 +211,25 @@ pub async fn run(
             for_pid: None,
             text: Some(text.join(" ")),
         },
+        TaskAction::Mode { mode, id } => {
+            let target_id = match id {
+                Some(id) => id,
+                None => {
+                    let tasks = protocol::task_list(socket).await.map_err(anyhow::Error::msg)?;
+                    resolve_active_task_id(&tasks, None)?
+                }
+            };
+            let mode: protocol::ControlMode = mode.into();
+            Request::TaskControl {
+                id: target_id,
+                action: "mode".into(),
+                step: None,
+                approve: false,
+                by: Some("cli".into()),
+                for_pid: None,
+                text: Some(mode.as_str().to_owned()),
+            }
+        }
     };
     // inside a task (its agent's shell) the token goes along, and the daemon refuses: only the user controls a task
     let token = std::env::var(protocol::TASK_TOKEN_ENV).ok().filter(|t| !t.is_empty());
@@ -227,7 +267,15 @@ fn print_list(tasks: Vec<protocol::TaskInfo>, json: bool) -> anyhow::Result<()> 
     }
     for t in &tasks {
         let title: String = t.title.lines().next().unwrap_or_default().chars().take(60).collect();
-        println!("{}  {:<11} {:>3} {}  {:<10} {title}", t.id, t.state, t.steps, ictl_l10n::tr!("步", "steps"), t.owner);
+        let mode_tag = if t.mode.is_drive() { String::new() } else { format!(" [{}]", t.mode) };
+        println!(
+            "{}  {:<11} {:>3} {}  {:<10}{mode_tag} {title}",
+            t.id,
+            t.state,
+            t.steps,
+            ictl_l10n::tr!("步", "steps"),
+            t.owner
+        );
     }
     Ok(())
 }
@@ -255,8 +303,8 @@ async fn run_remote(url: &str, ca: Option<&Path>, action: TaskAction) -> anyhow:
     }
     let r = remote::Remote::new(url, ca, Some(remote::Remote::login_from_env()?))?;
     let (id, action, body) = match action {
-        TaskAction::Run { title, owner, apps, command, .. } => {
-            return run_command(&Backend::Remote(r), title, &owner, &apps, None, &command).await;
+        TaskAction::Run { title, owner, apps, mode, command, .. } => {
+            return run_command(&Backend::Remote(r), title, &owner, &apps, mode.into(), None, &command).await;
         }
         TaskAction::List { json } => return print_list(r.list().await?, json),
         TaskAction::Events { id } => {
@@ -299,6 +347,17 @@ async fn run_remote(url: &str, ca: Option<&Path>, action: TaskAction) -> anyhow:
         TaskAction::Approve { id, step } => (id, "confirm", json!({"step": step, "approve": true})),
         TaskAction::Reject { id, step } => (id, "confirm", json!({"step": step, "approve": false})),
         TaskAction::Say { id, text } => (id, "say", json!({"text": text.join(" ")})),
+        TaskAction::Mode { mode, id } => {
+            let target_id = match id {
+                Some(id) => id,
+                None => {
+                    let tasks = r.list().await?;
+                    resolve_active_task_id(&tasks, None)?
+                }
+            };
+            let mode: protocol::ControlMode = mode.into();
+            (target_id, "mode", json!({"mode": mode.as_str()}))
+        }
     };
     r.control(&id, action, &body).await
 }
@@ -333,14 +392,22 @@ impl Lease {
 }
 
 impl Backend<'_> {
-    async fn open(&self, title: &str, owner: &str, apps: &[String]) -> anyhow::Result<(protocol::TaskOpened, Lease)> {
+    async fn open(
+        &self,
+        title: &str,
+        owner: &str,
+        apps: &[String],
+        mode: protocol::ControlMode,
+    ) -> anyhow::Result<(protocol::TaskOpened, Lease)> {
         Ok(match self {
             Self::Local(socket) => {
-                let (o, s) = protocol::open_task(socket, title, owner, apps).await.map_err(anyhow::Error::msg)?;
+                let (o, s) = protocol::open_task_with_mode(socket, title, owner, apps, mode)
+                    .await
+                    .map_err(anyhow::Error::msg)?;
                 (o, Lease::Local(s))
             }
             Self::Remote(r) => {
-                let (o, e) = r.open(title, owner, apps).await?;
+                let (o, e) = r.open_with_mode(title, owner, apps, mode).await?;
                 (o, Lease::Remote(e))
             }
         })
@@ -486,12 +553,16 @@ async fn run_command(
     title: Option<String>,
     owner: &str,
     apps: &[String],
+    mode: protocol::ControlMode,
     record: Option<TaskRecordCfg<'_>>,
     command: &[String],
 ) -> anyhow::Result<()> {
     let title = title.unwrap_or_else(|| command.join(" "));
-    let (opened, mut lease) = backend.open(&title, owner, apps).await?;
+    let (opened, mut lease) = backend.open(&title, owner, apps, mode).await?;
     eprintln!("{}", ictl_l10n::trf!("任务 {} 已开始", "Task {} started", opened.id));
+    if !mode.is_drive() {
+        eprintln!("{}", ictl_l10n::trf!("控制模式：{mode}", "Control mode: {mode}"));
+    }
     if !apps.is_empty() {
         eprintln!("{}", ictl_l10n::trf!("只在这些 App 里操作：{}", "Limited to these apps: {}", apps.join(", ")));
     }
@@ -508,8 +579,10 @@ async fn run_command(
         .env(ictl_protocol::env::TASK_ID, &opened.id)
         .envs(backend.env())
         // the login stays with whoever runs `task run`: the agent only works for its task (it can't approve its own
-        // confirmations with a login)
+        // confirmations with a login); strip `IPHONE_CONTROL_MODE` so dynamic human mode switches (`task mode` /
+        // viewer) take effect cleanly without being pinned by the caller's shell environment
         .env_remove(remote::LOGIN_ENV)
+        .env_remove(ictl_protocol::env::MODE)
         .kill_on_drop(true)
         .spawn();
     let mut child = match spawned {
@@ -1020,6 +1093,7 @@ mod tests {
                     ended: None,
                     steps: 1,
                     apps: vec![],
+                    mode: protocol::ControlMode::Drive,
                 }];
                 let resp = Response::text(serde_json::to_string(&tasks).unwrap());
                 w.write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes()).await.unwrap();
@@ -1076,6 +1150,7 @@ mod tests {
                     title: None,
                     owner: "test".into(),
                     apps: vec![],
+                    mode: crate::CliControlMode::Drive,
                     record,
                     record_out,
                     command: vec!["true".into()],
@@ -1099,6 +1174,7 @@ mod tests {
                 title: None,
                 owner: "test".into(),
                 apps: vec![],
+                mode: crate::CliControlMode::Drive,
                 record: false,
                 record_out: Some(existing_dir),
                 command: vec!["true".into()],
@@ -1133,6 +1209,7 @@ mod tests {
                     title: None,
                     owner: "test".into(),
                     apps: vec![],
+                    mode: crate::CliControlMode::Drive,
                     record: false,
                     record_out: Some(link),
                     command: vec!["true".into()],

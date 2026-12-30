@@ -8,7 +8,24 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub mod afc;
+pub mod annotate;
+pub mod mode;
 pub mod models;
+pub mod pinch;
+
+pub use afc::{AFC_PUSH_ALLOWED_DIRS, MAX_AFC_FILE_BYTES, is_sensitive_afc_pull_path};
+pub use annotate::{
+    ANNOTATION_DEFAULT_TTL_MS, ANNOTATION_MAX_LABEL_CHARS, ANNOTATION_MAX_TTL_MS, ANNOTATION_MIN_TTL_MS,
+    AnnotationError, AnnotationEvent, AnnotationKind, AnnotationSpec, AnnotationStyle,
+};
+pub use mode::{ControlMode, ParseControlModeError};
+
+pub use pinch::{
+    PINCH_DEFAULT_DURATION_MS, PINCH_HOLD_START_MS, PINCH_MARGIN_PT, PINCH_MAX_DURATION_MS, PINCH_MAX_ROTATION_DEG,
+    PINCH_MAX_SCALE, PINCH_MIN_DURATION_MS, PINCH_MIN_HALF_PT, PINCH_MIN_SCALE, PINCH_NOOP_EPS, PinchError, PinchPlan,
+    validate_pinch_params,
+};
 
 /// Device link type reported by usbmuxd or Wi-Fi discovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

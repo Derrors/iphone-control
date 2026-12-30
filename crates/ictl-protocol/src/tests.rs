@@ -54,8 +54,9 @@ fn requests_round_trip_as_tagged_json() {
         max_age_ms: 0,
         scroll: None,
         selector: ElementSelector::default(),
+        method: TapMethod::Auto,
     };
-    // without a scroll search or selector the request is what it always was on the wire
+    // without a scroll search, selector, or explicit method the request is what it always was on the wire
     assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"op":"tap_element","text":"x","index":0,"max_age_ms":0}"#);
     let r = Request::TapElement {
         text: "x".into(),
@@ -69,6 +70,7 @@ fn requests_round_trip_as_tagged_json() {
             within: Some("Alice".into()),
             within_kind: Some("Cell".into()),
         },
+        method: TapMethod::Auto,
     };
     assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
     // empty text is allowed when kind or id is provided, and rejected when only within/within_kind is given
@@ -88,6 +90,7 @@ fn requests_round_trip_as_tagged_json() {
             within_kind: Some("Cell".into()),
             ..Default::default()
         },
+        method: TapMethod::Auto,
     };
     assert!(within_only.check_required_text().is_err());
     let empty_wait = Request::WaitFor { text: String::new(), timeout_ms: 5000, selector: ElementSelector::default() };
@@ -188,6 +191,7 @@ fn outcome_decides_delivery_not_text() {
         max_age_ms: 0,
         scroll: None,
         selector: ElementSelector::default(),
+        method: TapMethod::Auto,
     };
     let missed = Response::text_with("Not found", Outcome { tapped_nothing: true, ..Default::default() });
     assert_eq!(missed.delivery(&tap), Delivery::NotSent);
@@ -382,6 +386,18 @@ fn all_request_variant_samples() -> Vec<Request> {
         Request::Screenshot { region: Some((1.0, 2.0, 30.0, 40.0)), max_age_ms: 500, grid: true, mark_last_tap: true },
         Request::ListElements { filter: "ok".into(), limit: 50, max_age_ms: 200, keep_locked: true },
         Request::ElementAt { x: 120.5, y: 240.0 },
+        Request::QueryElement {
+            text: "Done".into(),
+            index: 1,
+            max_age_ms: 5000,
+            selector: ElementSelector {
+                kind: Some("Button".into()),
+                id: Some("btn_done".into()),
+                mode: MatchMode::Exact,
+                within: None,
+                within_kind: None,
+            },
+        },
         Request::ScrollCollect(ScrollCollect {
             down: true,
             max_scrolls: 5,
@@ -404,9 +420,11 @@ fn all_request_variant_samples() -> Vec<Request> {
                 within: None,
                 within_kind: None,
             },
+            method: TapMethod::Auto,
         },
         Request::LongPress { x: 10.0, y: 20.0, seconds: 1.5 },
         Request::Swipe { from: (10.0, 200.0), to: (10.0, 50.0), seconds: 0.3, hold: 0.2 },
+        Request::Pinch { x: 200.0, y: 400.0, scale: 2.0, rotation_deg: 45.0, duration_ms: 350 },
         Request::TypeText { text: "hello".into(), submit: true },
         Request::ReplaceText { text: "world".into(), submit: false },
         Request::PressButton { button: "home".into() },
@@ -453,7 +471,26 @@ fn all_request_variant_samples() -> Vec<Request> {
         Request::UninstallApp { app: "com.example.app".into() },
         Request::WebTargets,
         Request::WebEval { target: "1".into(), expression: "document.title".into(), timeout_ms: 5000 },
-        Request::TaskOpen { title: "demo".into(), owner: "claude".into(), apps: vec!["com.apple.Preferences".into()] },
+        Request::AfcPull { remote_path: "/Downloads/a.txt".into(), local_rel_path: Some("pull/a.txt".into()) },
+        Request::AfcPush { local_rel_path: "push/a.txt".into(), remote_path: "/Downloads/a.txt".into() },
+        Request::Annotate(AnnotationSpec {
+            kind: AnnotationKind::Box,
+            x: Some(10.0),
+            y: Some(20.0),
+            width: Some(80.0),
+            height: Some(40.0),
+            x2: None,
+            y2: None,
+            label: Some("Tap here".into()),
+            ttl_ms: Some(3000),
+        }),
+        Request::AnnotationEvents,
+        Request::TaskOpen {
+            title: "demo".into(),
+            owner: "claude".into(),
+            apps: vec!["com.apple.Preferences".into()],
+            mode: ControlMode::Drive,
+        },
         Request::TaskEvents { id: "t1".into() },
         Request::TaskList,
         Request::TaskControl {
@@ -487,12 +524,14 @@ fn all_request_variants_keep_stable_wire_op_names() {
             Request::Screenshot { .. } => "screenshot",
             Request::ListElements { .. } => "list_elements",
             Request::ElementAt { .. } => "element_at",
+            Request::QueryElement { .. } => "query_element",
             Request::ScrollCollect(_) => "scroll_collect",
             Request::Tap { .. } => "tap",
             Request::TapSequence { .. } => "tap_sequence",
             Request::TapElement { .. } => "tap_element",
             Request::LongPress { .. } => "long_press",
             Request::Swipe { .. } => "swipe",
+            Request::Pinch { .. } => "pinch",
             Request::TypeText { .. } => "type_text",
             Request::ReplaceText { .. } => "replace_text",
             Request::PressButton { .. } => "press_button",
@@ -526,6 +565,10 @@ fn all_request_variants_keep_stable_wire_op_names() {
             Request::UninstallApp { .. } => "uninstall_app",
             Request::WebTargets => "web_targets",
             Request::WebEval { .. } => "web_eval",
+            Request::AfcPull { .. } => "afc_pull",
+            Request::AfcPush { .. } => "afc_push",
+            Request::Annotate(_) => "annotate",
+            Request::AnnotationEvents => "annotation_events",
             Request::TaskOpen { .. } => "task_open",
             Request::TaskEvents { .. } => "task_events",
             Request::TaskList => "task_list",
@@ -552,7 +595,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
         let roundtrip: Request = serde_json::from_str(&wire).unwrap();
         assert_eq!(&roundtrip, req, "round-trip mismatch for op={want_op}");
     }
-    assert_eq!(ops.len(), 56, "update golden test list whenever Request variants change");
+    assert_eq!(ops.len(), 62, "update golden test list whenever Request variants change");
 }
 
 #[test]
@@ -608,6 +651,7 @@ fn all_data_variants_round_trip_and_never_fall_into_unknown() {
             Data::Alert { .. } => "alert",
             Data::Doctor(_) => "doctor",
             Data::AppLogs(_) => "app_logs",
+            Data::AfcTransfer(_) => "afc_transfer",
             Data::Busy => "busy",
             Data::Unknown(_) => panic!("golden cases must not include Data::Unknown"),
         }
@@ -657,6 +701,7 @@ fn all_data_variants_round_trip_and_never_fall_into_unknown() {
                 traits: Some(1),
                 enabled: Some(true),
             })),
+            absence_unverified: false,
         },
         Data::ScrollCollection {
             stop_reason: ScrollStop::Found,
@@ -725,6 +770,14 @@ fn all_data_variants_round_trip_and_never_fall_into_unknown() {
                 message: "timeout".into(),
             }],
         })),
+        Data::AfcTransfer(Box::new(AfcTransferData {
+            direction: AfcDirection::Pull,
+            remote_path: "/Downloads/demo.bin".into(),
+            local_rel_path: "pull/demo.bin".into(),
+            host_path: "/tmp/files/pull/demo.bin".into(),
+            bytes: 128,
+            sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+        })),
         Data::Busy,
     ];
 
@@ -738,12 +791,23 @@ fn all_data_variants_round_trip_and_never_fall_into_unknown() {
         assert!(!matches!(roundtrip, Data::Unknown(_)), "known Data variant {want_tag} fell into Data::Unknown");
         assert_eq!(&roundtrip, case, "round-trip mismatch for Data type={want_tag}");
     }
-    assert_eq!(tags.len(), 10, "update golden test list whenever Data variants change");
-    // Also verify empty hit-test round-trips cleanly.
-    let empty_hit = Data::Element { element: None };
+    assert_eq!(tags.len(), 11, "update golden test list whenever Data variants change");
+    // Also verify empty hit-test round-trips cleanly (omitting `absence_unverified` when false)
+    // and `absence_unverified: true` round-trips faithfully.
+    let empty_hit = Data::Element { element: None, absence_unverified: false };
     let val = serde_json::to_value(&empty_hit).unwrap();
     assert_eq!(val["type"], "element");
+    assert!(val.get("absence_unverified").is_none(), "false absence_unverified must be omitted on wire: {val}");
     assert_eq!(serde_json::from_value::<Data>(val).unwrap(), empty_hit);
+
+    let legacy_empty: Data = serde_json::from_str(r#"{"type":"element","element":null}"#).unwrap();
+    assert_eq!(legacy_empty, empty_hit);
+
+    let unverified = Data::Element { element: None, absence_unverified: true };
+    let uval = serde_json::to_value(&unverified).unwrap();
+    assert_eq!(uval["type"], "element");
+    assert_eq!(uval["absence_unverified"], true);
+    assert_eq!(serde_json::from_value::<Data>(uval).unwrap(), unverified);
 }
 
 #[test]
@@ -1128,6 +1192,7 @@ async fn capture_client_wire_cases() -> Vec<GoldenWireCase> {
                 max_age_ms: 0,
                 scroll: None,
                 selector: ElementSelector::default(),
+                method: TapMethod::Auto,
             },
             t,
         ),
@@ -1316,6 +1381,7 @@ fn legacy_main_parse_request(
             expect_view: view,
             expect_app: app,
             expect_screen_gen: None,
+            control_mode: None,
             lang,
             task,
             task_step,
@@ -1434,6 +1500,7 @@ fn all_request_variants_round_trip_through_envelope_with_all_meta_fields() {
         expect_view: Some("v:430x932:0".into()),
         expect_app: Some("com.apple.Preferences".into()),
         expect_screen_gen: None,
+        control_mode: None,
         lang: Some(Lang::En),
         task: Some("tok-all".into()),
         task_step: Some(99),
@@ -1443,7 +1510,7 @@ fn all_request_variants_round_trip_through_envelope_with_all_meta_fields() {
     };
 
     let cases = all_request_variant_samples();
-    assert_eq!(cases.len(), 56);
+    assert_eq!(cases.len(), 62);
 
     for req in cases {
         let env = RequestEnvelope::new(req.clone(), full_meta.clone());
@@ -1472,7 +1539,14 @@ fn scoped_requests_refuse_legacy_daemons_and_preserve_endpoint() {
     let selector = ElementSelector { within_kind: Some("Alert".into()), ..Default::default() };
     let text = "Delete".to_owned();
     for req in [
-        Request::TapElement { text: text.clone(), index: 0, max_age_ms: 0, scroll: None, selector: selector.clone() },
+        Request::TapElement {
+            text: text.clone(),
+            index: 0,
+            max_age_ms: 0,
+            scroll: None,
+            selector: selector.clone(),
+            method: TapMethod::Auto,
+        },
         Request::WaitFor { text: text.clone(), timeout_ms: 10, selector: selector.clone() },
         Request::WaitForDisappearance { text, timeout_ms: 10, selector },
     ] {
@@ -1523,6 +1597,7 @@ fn screen_guarded_envelope_roundtrips_without_duplicate_keys_and_rejects_invalid
         max_age_ms: 0,
         scroll: None,
         selector: ElementSelector { within: Some("Row 1".into()), ..Default::default() },
+        method: TapMethod::Auto,
     };
     let scoped_env = RequestEnvelope::on_endpoint(
         scoped,
@@ -1616,4 +1691,169 @@ fn screen_gen_and_stale_screen_response_helpers_and_wire_compat() {
     assert!(!cleared_connect.is_stale_screen());
     assert_eq!(cleared_connect.screen_gen(), None);
     assert_eq!(cleared_connect.failure_stage(), Some(FailureStage::Connect));
+}
+
+#[test]
+fn query_element_wire_envelope_validation_and_classification() {
+    // 1. Minimal QueryElement omits zero/empty default fields and keeps Response < 128 bytes.
+    assert!(std::mem::size_of::<Response>() < 128, "Response grew to {}", std::mem::size_of::<Response>());
+    let plain =
+        Request::QueryElement { text: "Next".into(), index: 0, max_age_ms: 0, selector: ElementSelector::default() };
+    assert!(!plain.is_device_action());
+    assert!(!plain.reports_delivery());
+    plain.check_required_text().unwrap();
+    let plain_wire = serde_json::to_string(&plain).unwrap();
+    assert_eq!(plain_wire, r#"{"op":"query_element","text":"Next"}"#);
+    assert_eq!(serde_json::from_str::<Request>(&plain_wire).unwrap(), plain);
+
+    // 2. Empty/whitespace text without kind/id is rejected; kind or id alone is accepted.
+    for bad in [
+        Request::QueryElement { text: String::new(), index: 0, max_age_ms: 0, selector: ElementSelector::default() },
+        Request::QueryElement { text: "   ".into(), index: 0, max_age_ms: 0, selector: ElementSelector::default() },
+        Request::QueryElement {
+            text: "  ".into(),
+            index: 0,
+            max_age_ms: 0,
+            selector: ElementSelector { kind: Some("   ".into()), ..Default::default() },
+        },
+        Request::QueryElement {
+            text: "OK".into(),
+            index: 0,
+            max_age_ms: 0,
+            selector: ElementSelector { within: Some("   ".into()), ..Default::default() },
+        },
+    ] {
+        assert!(bad.check_required_text().is_err(), "must reject {bad:?}");
+    }
+    for ok in [
+        Request::QueryElement {
+            text: String::new(),
+            index: 0,
+            max_age_ms: 0,
+            selector: ElementSelector { kind: Some("TextField".into()), ..Default::default() },
+        },
+        Request::QueryElement {
+            text: String::new(),
+            index: 2,
+            max_age_ms: 10_000,
+            selector: ElementSelector { id: Some("order_id".into()), ..Default::default() },
+        },
+    ] {
+        ok.check_required_text().unwrap();
+        let w = serde_json::to_string(&ok).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&w).unwrap(), ok);
+    }
+
+    // 3. Scoped QueryElement wraps in `scoped`; adding `expect_screen_gen` wraps in `screen_guarded`.
+    let scoped = Request::QueryElement {
+        text: "Delete".into(),
+        index: 0,
+        max_age_ms: 0,
+        selector: ElementSelector { within: Some("Alice".into()), ..Default::default() },
+    };
+    let scoped_env = RequestEnvelope::on_endpoint(scoped.clone(), Some("usb:1".into()), RequestMeta::default());
+    let scoped_val = scoped_env.to_json_value().unwrap();
+    assert_eq!(scoped_val["op"], "scoped");
+    assert_eq!(scoped_val["endpoint"], "usb:1");
+    assert_eq!(scoped_val["request"]["op"], "query_element");
+    assert_eq!(scoped_val["request"]["within"], "Alice");
+    assert_eq!(serde_json::from_value::<RequestEnvelope>(scoped_val).unwrap(), scoped_env);
+
+    let guarded_env = RequestEnvelope::on_endpoint(
+        scoped,
+        Some("usb:1".into()),
+        RequestMeta { expect_screen_gen: Some(9), ..Default::default() },
+    );
+    let guarded_val = guarded_env.to_json_value().unwrap();
+    assert_eq!(guarded_val["op"], SCREEN_GUARDED);
+    assert_eq!(guarded_val["screen_gen"], 9);
+    assert_eq!(guarded_val["request"]["op"], "query_element");
+    assert_eq!(serde_json::from_value::<RequestEnvelope>(guarded_val).unwrap(), guarded_env);
+}
+
+#[test]
+fn pinch_tap_method_envelope_and_afc_wire_contracts() {
+    // 0. Response size stays strictly < 128 bytes.
+    assert!(std::mem::size_of::<Response>() < 128, "Response grew to {}", std::mem::size_of::<Response>());
+
+    // 1. TapElement(method=Auto) keeps legacy wire shape; method=Ax/Hid ALWAYS wraps in `tap_method` even when
+    //    combined with `within` scope and/or `expect_screen_gen`, so older daemons fail closed at parse time.
+    for method in [TapMethod::Ax, TapMethod::Hid] {
+        for with_scope in [false, true] {
+            for expect_sg in [None, Some(7u64)] {
+                let req = Request::TapElement {
+                    text: "Alarm".into(),
+                    index: 0,
+                    max_age_ms: 0,
+                    scroll: None,
+                    selector: ElementSelector { within: with_scope.then(|| "TabBar".into()), ..Default::default() },
+                    method,
+                };
+                let env = RequestEnvelope::on_endpoint(
+                    req,
+                    Some("usb:3".into()),
+                    RequestMeta { expect_screen_gen: expect_sg, watched: true, ..Default::default() },
+                );
+                let val = env.to_json_value().unwrap();
+                assert_eq!(val["op"], TAP_METHOD_GUARDED, "non-auto method must use tap_method envelope: {val}");
+                assert_eq!(val["endpoint"], "usb:3");
+                assert_eq!(val["request"]["op"], "tap_element");
+                assert_eq!(val["request"]["method"], if method == TapMethod::Ax { "ax" } else { "hid" });
+                assert!(val.get(EXPECT_SCREEN_GEN).is_none(), "no top-level duplicate expect_screen_gen: {val}");
+                match expect_sg {
+                    Some(sg) => assert_eq!(val["screen_gen"], sg),
+                    None => assert!(val.get("screen_gen").is_none()),
+                }
+                let wire = env.to_json_line().unwrap();
+                assert!(legacy_main_parse_request(wire.as_bytes()).is_err(), "older daemon must reject {wire}");
+                assert_eq!(RequestEnvelope::from_slice(wire.as_bytes()).unwrap(), env);
+            }
+        }
+    }
+
+    // Invalid `tap_method` envelopes are rejected at decode time.
+    for bad in [
+        r#"{"op":"tap_method","request":{"op":"status"}}"#,
+        r#"{"op":"tap_method","request":{"op":"tap_element","text":"OK","index":0,"max_age_ms":0}}"#,
+        r#"{"op":"tap_method","screen_gen":0,"request":{"op":"tap_element","text":"OK","index":0,"max_age_ms":0,"method":"ax"}}"#,
+        r#"{"op":"tap_method","screen_gen":5,"expect_screen_gen":6,"request":{"op":"tap_element","text":"OK","index":0,"max_age_ms":0,"method":"ax"}}"#,
+    ] {
+        assert!(RequestEnvelope::from_slice(bad.as_bytes()).is_err(), "must reject invalid tap_method: {bad}");
+    }
+
+    // 2. Request::Pinch classification, validation, and rotation_deg=0 wire omission.
+    let pinch_plain = Request::Pinch { x: 200.0, y: 400.0, scale: 2.0, rotation_deg: 0.0, duration_ms: 350 };
+    assert!(pinch_plain.is_device_action());
+    assert!(pinch_plain.reports_delivery());
+    pinch_plain.check_required_text().unwrap();
+    let p_wire = serde_json::to_string(&pinch_plain).unwrap();
+    assert!(!p_wire.contains("rotation_deg"), "zero rotation_deg must be omitted: {p_wire}");
+    assert_eq!(serde_json::from_str::<Request>(&p_wire).unwrap(), pinch_plain);
+
+    for bad_pinch in [
+        Request::Pinch { x: 200.0, y: 400.0, scale: 1.0, rotation_deg: 0.0, duration_ms: 350 },
+        Request::Pinch { x: f64::NAN, y: 400.0, scale: 2.0, rotation_deg: 0.0, duration_ms: 350 },
+        Request::Pinch { x: 200.0, y: 400.0, scale: 0.05, rotation_deg: 0.0, duration_ms: 350 },
+        Request::Pinch { x: 200.0, y: 400.0, scale: 2.0, rotation_deg: 400.0, duration_ms: 350 },
+        Request::Pinch { x: 200.0, y: 400.0, scale: 2.0, rotation_deg: 0.0, duration_ms: 50 },
+    ] {
+        assert!(bad_pinch.check_required_text().is_err(), "must reject invalid pinch: {bad_pinch:?}");
+    }
+
+    // 3. AFC pull/push classification, timeout, and validation.
+    let pull = Request::AfcPull { remote_path: "/Downloads/a.bin".into(), local_rel_path: None };
+    let push = Request::AfcPush { local_rel_path: "a.bin".into(), remote_path: "/Downloads/a.bin".into() };
+    assert!(!pull.is_device_action());
+    assert!(push.is_device_action());
+    assert_eq!(pull.client_timeout(std::time::Duration::from_secs(30)), std::time::Duration::from_secs(15 * 60));
+    assert_eq!(push.client_timeout(std::time::Duration::from_secs(30)), std::time::Duration::from_secs(15 * 60));
+    pull.check_required_text().unwrap();
+    push.check_required_text().unwrap();
+    assert!(Request::AfcPull { remote_path: "  ".into(), local_rel_path: None }.check_required_text().is_err());
+    assert!(Request::AfcPull { remote_path: "/a\0b".into(), local_rel_path: None }.check_required_text().is_err());
+    assert!(
+        Request::AfcPush { local_rel_path: "".into(), remote_path: "/Downloads/a".into() }
+            .check_required_text()
+            .is_err()
+    );
 }

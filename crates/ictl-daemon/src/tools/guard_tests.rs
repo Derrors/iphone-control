@@ -302,6 +302,7 @@ async fn every_kind_of_tap_is_marked_and_only_when_asked() {
         max_age_ms: 0,
         scroll: None,
         selector: crate::protocol::ElementSelector::default(),
+        method: Default::default(),
     };
     assert!(!p.done(by_name).await.tapped_nothing);
     assert_eq!(p.last_tap().await, Some((70.0, 122.0)), "where the tap by name landed");
@@ -465,6 +466,7 @@ async fn tap_element_splits_observe_and_dispatch_step_timings() {
                     max_age_ms: 0,
                     scroll: None,
                     selector: Default::default(),
+                    method: Default::default(),
                 },
                 CallCtx { task: Some(token.clone()), task_step: Some(step), ..Default::default() },
             )
@@ -533,6 +535,7 @@ async fn screen_gen_bumps_on_mutations_skips_not_sent_and_blocks_stale_requests(
                 max_age_ms: 0,
                 scroll: None,
                 selector: Default::default(),
+                method: Default::default(),
             },
             CallCtx::default(),
         )
@@ -751,6 +754,7 @@ async fn wait_for_reuses_fresh_element_cache_and_populates_cache_on_fresh_read()
                 Duration::ZERO,
                 false,
                 PrivacyCtx { active: false, approved_task: None },
+                crate::protocol::ControlMode::Drive,
                 &mut || true,
             )
             .await;
@@ -768,6 +772,7 @@ async fn wait_for_reuses_fresh_element_cache_and_populates_cache_on_fresh_read()
                 Duration::ZERO,
                 false,
                 PrivacyCtx { active: false, approved_task: None },
+                crate::protocol::ControlMode::Drive,
                 &mut || true,
             )
             .await;
@@ -845,6 +850,7 @@ async fn scroll_screen_gen_bumps_on_real_scroll_even_when_missed_and_skips_zero_
                 max_age_ms: 0,
                 scroll: Some(crate::protocol::ScrollSearch { down: true, max: 2 }),
                 selector: Default::default(),
+                method: Default::default(),
             },
             CallCtx::default(),
         )
@@ -1161,8 +1167,14 @@ async fn banner_guard_block_dismiss_swipe_from_only_tap_element_and_sensitive_sc
     assert_eq!(r4.delivery(&swipe_from_banner), Delivery::NotSent);
 
     // 5. TapElement("Go") resolving inside top banner -> BLOCKED!
-    let tap_el =
-        Request::TapElement { text: "Go".into(), index: 0, max_age_ms: 0, scroll: None, selector: Default::default() };
+    let tap_el = Request::TapElement {
+        text: "Go".into(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: None,
+        selector: Default::default(),
+        method: Default::default(),
+    };
     let r5 = p_block.ask(tap_el.clone(), CallCtx::default()).await;
     assert!(matches!(&r5, Response::Error { .. }), "TapElement hitting banner must be blocked: {r5:?}");
     assert_eq!(r5.delivery(&tap_el), Delivery::NotSent);
@@ -2064,4 +2076,1684 @@ async fn banner_guard_skips_lock_screen_rechecks_after_dismiss_and_call_guard_ca
         "only dismiss swipe should be sent; original tap must not fire into InCallService"
     );
     task.end(ictl_tasks::End::Completed, "done");
+}
+
+#[tokio::test]
+async fn query_element_warms_cache_keeps_screen_gen_redacts_secrets_and_enforces_privacy() {
+    use crate::protocol::{Data, ElementSelector, MatchMode};
+
+    let long_order = "ORD-".to_owned() + &"9".repeat(260);
+    let page = format!(
+        r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="Shop" x="0" y="0" width="430" height="932">
+            <XCUIElementTypeCell type="XCUIElementTypeCell" x="0" y="100" width="430" height="60">
+                <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Alice" x="16" y="110" width="120" height="40"/>
+                <XCUIElementTypeButton type="XCUIElementTypeButton" label="Delete" name="del_alice" x="320" y="110" width="90" height="40"/>
+            </XCUIElementTypeCell>
+            <XCUIElementTypeCell type="XCUIElementTypeCell" x="0" y="170" width="430" height="60">
+                <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Bob" x="16" y="180" width="120" height="40"/>
+                <XCUIElementTypeButton type="XCUIElementTypeButton" label="Delete" name="del_bob" x="320" y="180" width="90" height="40"/>
+            </XCUIElementTypeCell>
+            <XCUIElementTypeTextField type="XCUIElementTypeTextField" label="Order" name="order_id" value="{long_order}" x="20" y="260" width="380" height="44"/>
+            <XCUIElementTypeSecureTextField type="XCUIElementTypeSecureTextField" label="Password" name="pwd_labeled" value="••••••" x="20" y="320" width="380" height="44"/>
+            <XCUIElementTypeSecureTextField type="XCUIElementTypeSecureTextField" value="••••••••" x="20" y="380" width="380" height="44"/>
+            <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="验证码 482910" x="20" y="450" width="300" height="36"/>
+            <XCUIElementTypeButton type="XCUIElementTypeButton" label="Go" x="20" y="520" width="120" height="44"/>
+        </XCUIElementTypeApplication>"#
+    );
+
+    let p = phone("query-element").await;
+    p.screen.lock().unwrap().page = Some(page.clone());
+
+    let gen_before = p.d.inner.lock().await.screen_gen;
+    assert!(p.d.inner.lock().await.cache.elements.is_none());
+
+    // 1. Scoped QueryElement matches Bob's row only, returns full HitElementData, warms cache, and never bumps screen_gen.
+    let q_bob = p
+        .ask(
+            Request::QueryElement {
+                text: "Delete".into(),
+                index: 0,
+                max_age_ms: 0,
+                selector: ElementSelector { within: Some("Bob".into()), mode: MatchMode::Exact, ..Default::default() },
+            },
+            CallCtx::default(),
+        )
+        .await;
+    assert_eq!(q_bob.screen_gen(), Some(gen_before), "QueryElement must not bump screen_gen: {q_bob:?}");
+    let Response::Text { data: Some(Data::Element { element: Some(hit_bob), absence_unverified: false }), .. } = q_bob
+    else {
+        panic!("expected matched Bob Delete button, got {q_bob:?}");
+    };
+    assert_eq!(hit_bob.name, "del_bob");
+    assert_eq!(hit_bob.element.kind, "Button");
+    assert!(p.d.inner.lock().await.cache.elements.is_some(), "QueryElement must warm g.cache.elements");
+
+    // 2. Subsequent QueryElement(max_age_ms=10_000) and TapElement(max_age_ms=10_000) reuse the warmed cache (0 RTT).
+    p.screen.lock().unwrap().source_delay = Duration::from_millis(250);
+    let t0 = Instant::now();
+    let q_long = p
+        .ask(
+            Request::QueryElement {
+                text: String::new(),
+                index: 0,
+                max_age_ms: 10_000,
+                selector: ElementSelector { id: Some("order_id".into()), ..Default::default() },
+            },
+            CallCtx::default(),
+        )
+        .await;
+    let elapsed_q = t0.elapsed();
+    assert!(elapsed_q < Duration::from_millis(120), "cached QueryElement should skip WDA walk, took {elapsed_q:?}");
+    assert_eq!(q_long.screen_gen(), Some(gen_before));
+    let Response::Text { data: Some(Data::Element { element: Some(hit_order), absence_unverified: false }), .. } =
+        q_long
+    else {
+        panic!("expected order_id hit, got {q_long:?}");
+    };
+    assert_eq!(hit_order.value, long_order, "QueryElement must not truncate >200 char value");
+    assert_eq!(hit_order.element.label, "Order");
+
+    // 3. Index selection & miss behavior on the same warmed cache.
+    let q_idx1 = p
+        .ask(
+            Request::QueryElement {
+                text: "Delete".into(),
+                index: 1,
+                max_age_ms: 10_000,
+                selector: ElementSelector::default(),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    let Response::Text { data: Some(Data::Element { element: Some(hit_idx1), absence_unverified: false }), .. } =
+        q_idx1
+    else {
+        panic!("expected index 1 Delete, got {q_idx1:?}");
+    };
+    assert_eq!(hit_idx1.name, "del_bob");
+
+    let q_miss = p
+        .ask(
+            Request::QueryElement {
+                text: "Delete".into(),
+                index: 2,
+                max_age_ms: 10_000,
+                selector: ElementSelector::default(),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    assert!(
+        matches!(q_miss, Response::Text { data: Some(Data::Element { element: None, absence_unverified: false }), .. }),
+        "out-of-range index on complete non-empty tree must return verified None: {q_miss:?}"
+    );
+
+    // 4. SecureTextField hard redaction: value is always empty, and unlabeled SecureTextField never leaks bullets via label.
+    let q_pwd_labeled = p
+        .ask(
+            Request::QueryElement {
+                text: String::new(),
+                index: 0,
+                max_age_ms: 10_000,
+                selector: ElementSelector { kind: Some("SecureTextField".into()), ..Default::default() },
+            },
+            CallCtx::default(),
+        )
+        .await;
+    let Response::Text {
+        text: pwd_text,
+        data: Some(Data::Element { element: Some(hit_pwd), absence_unverified: false }),
+        ..
+    } = q_pwd_labeled
+    else {
+        panic!("expected labeled SecureTextField, got {q_pwd_labeled:?}");
+    };
+    assert_eq!(hit_pwd.element.kind, "SecureTextField");
+    assert_eq!(hit_pwd.element.label, "Password");
+    assert!(hit_pwd.value.is_empty(), "SecureTextField value must be cleared: {hit_pwd:?}");
+    assert!(!pwd_text.contains('•'), "summary must not leak bullets: {pwd_text}");
+
+    let q_pwd_unlabeled = p
+        .ask(
+            Request::QueryElement {
+                text: String::new(),
+                index: 1,
+                max_age_ms: 10_000,
+                selector: ElementSelector { kind: Some("SecureTextField".into()), ..Default::default() },
+            },
+            CallCtx::default(),
+        )
+        .await;
+    let Response::Text {
+        text: pwd2_text,
+        data: Some(Data::Element { element: Some(hit_pwd2), absence_unverified: false }),
+        ..
+    } = q_pwd_unlabeled
+    else {
+        panic!("expected unlabeled SecureTextField, got {q_pwd_unlabeled:?}");
+    };
+    assert!(hit_pwd2.value.is_empty(), "unlabeled SecureTextField value must be cleared: {hit_pwd2:?}");
+    assert!(
+        hit_pwd2.element.label.is_empty(),
+        "unlabeled SecureTextField label must not fall back to value: {hit_pwd2:?}"
+    );
+    assert!(!pwd2_text.contains('•'), "summary must not leak bullets: {pwd2_text}");
+
+    // 5. Immediately following `reuse_elements: true` TapElement reuses the QueryElement-warmed tree (0 RTT) and bumps screen_gen.
+    let t_tap = Instant::now();
+    let tap = p
+        .ask(
+            Request::TapElement {
+                text: "Go".into(),
+                index: 0,
+                max_age_ms: 10_000,
+                scroll: None,
+                selector: ElementSelector::default(),
+                method: Default::default(),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    let elapsed_tap = t_tap.elapsed();
+    assert!(matches!(tap, Response::Text { .. }), "cached TapElement should succeed: {tap:?}");
+    assert!(
+        elapsed_tap < Duration::from_millis(120),
+        "TapElement after QueryElement should reuse cache, took {elapsed_tap:?}"
+    );
+    assert_eq!(tap.screen_gen(), Some(gen_before + 1));
+
+    // 6. Stale `expect_screen_gen` fails closed at preflight without bumping screen_gen.
+    let stale = p
+        .ask(
+            Request::QueryElement { text: "Go".into(), index: 0, max_age_ms: 0, selector: ElementSelector::default() },
+            CallCtx { expect_screen_gen: Some(gen_before), ..Default::default() },
+        )
+        .await;
+    assert!(stale.is_stale_screen(), "stale QueryElement must be rejected: {stale:?}");
+    assert_eq!(stale.screen_gen(), Some(gen_before + 1));
+
+    // 7. `QueryElement` must NOT clear `must_look_first` after human takeover + handback (`ictl_tasks::observes() == false`),
+    //    so an uninspected `iphone_batch` cannot bypass `look_first()` with a leading `when`/`read_field` probe; a full
+    //    screen observation (`ListElements`) is still required before the subsequent `Tap` is admitted.
+    p.screen.lock().unwrap().source_delay = Duration::ZERO;
+    let (task, token) = p.d.tasks.open("Query Must Not Clear Recheck", "claude", Some(UDID), vec![], None).unwrap();
+    task_ctrl(&p.d.tasks, task.id(), "takeover", None, false, None).await;
+    task_ctrl(&p.d.tasks, task.id(), "handback", None, false, None).await;
+    let blocked_tap = p
+        .ask(Request::Tap { x: 40.0, y: 540.0, count: 1 }, CallCtx { task: Some(token.clone()), ..Default::default() })
+        .await;
+    assert!(
+        matches!(blocked_tap, Response::Error { .. }),
+        "tap before observing after handback must be blocked: {blocked_tap:?}"
+    );
+    let q_probe = p
+        .ask(
+            Request::QueryElement { text: "Go".into(), index: 0, max_age_ms: 0, selector: ElementSelector::default() },
+            CallCtx { task: Some(token.clone()), ..Default::default() },
+        )
+        .await;
+    assert!(matches!(q_probe, Response::Text { .. }), "QueryElement probe is read-only: {q_probe:?}");
+    let still_blocked_tap = p
+        .ask(Request::Tap { x: 40.0, y: 540.0, count: 1 }, CallCtx { task: Some(token.clone()), ..Default::default() })
+        .await;
+    assert!(
+        matches!(still_blocked_tap, Response::Error { .. }),
+        "QueryElement must NOT clear must_look_first before a subsequent Tap: {still_blocked_tap:?}"
+    );
+    let full_obs = p
+        .ask(
+            Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false },
+            CallCtx { task: Some(token.clone()), ..Default::default() },
+        )
+        .await;
+    assert!(matches!(full_obs, Response::Text { .. }), "ListElements observation should succeed: {full_obs:?}");
+    let allowed_tap =
+        p.ask(Request::Tap { x: 40.0, y: 540.0, count: 1 }, CallCtx { task: Some(token), ..Default::default() }).await;
+    assert!(
+        matches!(allowed_tap, Response::Text { .. }),
+        "Tap must succeed once ListElements cleared must_look_first: {allowed_tap:?}"
+    );
+    task.end(ictl_tasks::End::Completed, "done");
+
+    // 8. Privacy guard: OTP anti-oracle + protected foreground hard deny.
+    let p_priv = phone_with_cfg("query-element-privacy", |cfg| cfg.privacy_policy.enabled = true).await;
+    p_priv.screen.lock().unwrap().page = Some(page);
+
+    let q_otp_oracle = p_priv
+        .ask(
+            Request::QueryElement {
+                text: "482910".into(),
+                index: 0,
+                max_age_ms: 0,
+                selector: ElementSelector::default(),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    assert!(
+        matches!(
+            q_otp_oracle,
+            Response::Text { data: Some(Data::Element { element: None, absence_unverified: false }), .. }
+        ),
+        "OTP must not be queryable under privacy_active (anti-oracle): {q_otp_oracle:?}"
+    );
+
+    let q_otp_label = p_priv
+        .ask(
+            Request::QueryElement {
+                text: "验证码".into(),
+                index: 0,
+                max_age_ms: 0,
+                selector: ElementSelector::default(),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    let Response::Text { data: Some(Data::Element { element: Some(hit_otp), absence_unverified: false }), .. } =
+        q_otp_label
+    else {
+        panic!("expected redacted OTP element, got {q_otp_label:?}");
+    };
+    assert!(!hit_otp.element.label.contains("482910"), "OTP must be redacted in QueryElement label: {hit_otp:?}");
+
+    // Protected foreground app denies QueryElement without reading the tree.
+    p_priv.screen.lock().unwrap().front = "com.alipay.iphoneclient".into();
+    let q_protected = p_priv
+        .ask(
+            Request::QueryElement { text: "Go".into(), index: 0, max_age_ms: 0, selector: ElementSelector::default() },
+            CallCtx::default(),
+        )
+        .await;
+    assert!(matches!(q_protected, Response::Error { .. }), "protected app must deny QueryElement: {q_protected:?}");
+    assert_eq!(
+        q_protected.delivery(&Request::QueryElement {
+            text: "Go".into(),
+            index: 0,
+            max_age_ms: 0,
+            selector: ElementSelector::default(),
+        }),
+        Delivery::NotSent
+    );
+    assert_eq!(q_protected.failure_stage(), Some(FailureStage::Preflight));
+
+    // 9. `absence_unverified`: incomplete tree, empty tree, and `scope_unsure` flat rows all set `absence_unverified: true`
+    //    when `element` is `None`, while positive matches on an incomplete tree keep `absence_unverified: false`.
+    let screen = ScreenSize { width: 430.0, height: 932.0 };
+    let mut incomplete_tree = elements::parse_tree(
+        r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="Big" x="0" y="0" width="430" height="932"><XCUIElementTypeButton type="XCUIElementTypeButton" label="VisibleBtn" x="20" y="100" width="120" height="44"/></XCUIElementTypeApplication>"#,
+        screen,
+    );
+    incomplete_tree.incomplete = true;
+    p.d.inner.lock().await.cache.elements = Some((Instant::now(), incomplete_tree));
+
+    let q_inc_miss = p
+        .ask(
+            Request::QueryElement {
+                text: "CutOffItem".into(),
+                index: 0,
+                max_age_ms: 10_000,
+                selector: ElementSelector::default(),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    let Response::Text { text: inc_msg, data: Some(Data::Element { element: None, absence_unverified: true }), .. } =
+        q_inc_miss
+    else {
+        panic!("incomplete tree miss must set absence_unverified=true: {q_inc_miss:?}");
+    };
+    assert!(
+        inc_msg.contains("未读全") || inc_msg.contains("incomplete"),
+        "summary should note incomplete/empty reason: {inc_msg}"
+    );
+
+    let q_inc_hit = p
+        .ask(
+            Request::QueryElement {
+                text: "VisibleBtn".into(),
+                index: 0,
+                max_age_ms: 10_000,
+                selector: ElementSelector::default(),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    assert!(
+        matches!(
+            q_inc_hit,
+            Response::Text { data: Some(Data::Element { element: Some(_), absence_unverified: false }), .. }
+        ),
+        "positive match on incomplete tree must have absence_unverified=false: {q_inc_hit:?}"
+    );
+
+    // Empty tree sets `absence_unverified: true`.
+    p.screen.lock().unwrap().page =
+        Some(r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="" x="0" y="0" width="430" height="932"/>"#.into());
+    let q_empty = p
+        .ask(
+            Request::QueryElement {
+                text: "Anything".into(),
+                index: 0,
+                max_age_ms: 0,
+                selector: ElementSelector::default(),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    assert!(
+        matches!(q_empty, Response::Text { data: Some(Data::Element { element: None, absence_unverified: true }), .. }),
+        "empty tree miss must set absence_unverified=true: {q_empty:?}"
+    );
+
+    // Ambiguous flat-tree row (`scope_unsure`) sets `absence_unverified: true`.
+    p.screen.lock().unwrap().page = Some(
+        r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="List" x="0" y="0" width="430" height="932">
+            <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Alice" x="16" y="300" width="50" height="30"/>
+            <XCUIElementTypeButton type="XCUIElementTypeButton" label="Following" x="75" y="300" width="70" height="30"/>
+            <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Bob" x="215" y="300" width="50" height="30"/>
+            <XCUIElementTypeButton type="XCUIElementTypeButton" label="Follow" x="275" y="300" width="70" height="30"/>
+        </XCUIElementTypeApplication>"#
+            .into(),
+    );
+    let q_unsure = p
+        .ask(
+            Request::QueryElement {
+                text: "Follow".into(),
+                index: 0,
+                max_age_ms: 0,
+                selector: ElementSelector {
+                    within: Some("Alice".into()),
+                    mode: MatchMode::Exact,
+                    ..Default::default()
+                },
+            },
+            CallCtx::default(),
+        )
+        .await;
+    let Response::Text {
+        text: unsure_msg, data: Some(Data::Element { element: None, absence_unverified: true }), ..
+    } = q_unsure
+    else {
+        panic!("scope_unsure miss must set absence_unverified=true: {q_unsure:?}");
+    };
+    assert!(
+        unsure_msg.contains("作用域不明确") || unsure_msg.contains("ambiguous"),
+        "summary should note scope_unsure reason: {unsure_msg}"
+    );
+}
+
+async fn answer_next_confirm(d: &Arc<Daemon>, id: &str, sub: &mut ictl_tasks::Subscription, approve: bool) {
+    let confirm_step = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (_, ev) = sub.rx.recv().await.unwrap();
+            if ev.event == "confirm" {
+                return ev.data["step"].as_u64().unwrap();
+            }
+        }
+    })
+    .await
+    .expect("expected confirm event");
+    let _ = d
+        .handle(
+            Request::TaskControl {
+                id: id.to_owned(),
+                action: "confirm".into(),
+                step: Some(confirm_step),
+                approve,
+                by: Some("test".into()),
+                for_pid: None,
+                text: None,
+            },
+            Instant::now(),
+            CallCtx::default(),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn pinch_wda_dispatch_edge_preflight_banner_guard_and_sensitive_check() {
+    use crate::config::BannerGuardMode;
+    use crate::protocol::{Delivery, FailureStage};
+
+    let p = phone_with_cfg("pinch-guards", |cfg| {
+        cfg.banner_guard = BannerGuardMode::Block;
+        cfg.guard_sensitive = true;
+    })
+    .await;
+
+    // 1. Protocol-level invalid/no-op pinch fails at `check_request` (`NotSent`, `Preflight`) with 0 WDA requests.
+    for bad in [
+        Request::Pinch { x: 215.0, y: 466.0, scale: 1.0, rotation_deg: 0.0, duration_ms: 350 },
+        Request::Pinch { x: 215.0, y: 466.0, scale: 0.05, rotation_deg: 0.0, duration_ms: 350 },
+        Request::Pinch { x: 215.0, y: 466.0, scale: 2.0, rotation_deg: 0.0, duration_ms: 50 },
+        Request::Pinch { x: f64::NAN, y: 466.0, scale: 2.0, rotation_deg: 0.0, duration_ms: 350 },
+    ] {
+        let r = p.ask(bad.clone(), CallCtx::default()).await;
+        assert!(matches!(r, Response::Error { .. }), "must reject {bad:?}: {r:?}");
+        assert_eq!(r.delivery(&bad), Delivery::NotSent);
+        assert_eq!(r.failure_stage(), Some(FailureStage::Preflight));
+    }
+    assert!(p.screen.lock().unwrap().acted.is_empty());
+
+    // 2. Center too close to screen edge (`x = 15 < 28`) fails preflight with 0 `/actions` calls.
+    let edge_req = Request::Pinch { x: 15.0, y: 500.0, scale: 2.0, rotation_deg: 0.0, duration_ms: 350 };
+    let r_edge = p.ask(edge_req.clone(), CallCtx::default()).await;
+    assert!(matches!(r_edge, Response::Error { .. }), "edge center must fail: {r_edge:?}");
+    assert_eq!(r_edge.delivery(&edge_req), Delivery::NotSent);
+    assert_eq!(r_edge.failure_stage(), Some(FailureStage::Preflight));
+    assert!(p.screen.lock().unwrap().acted.is_empty());
+
+    // 3. Valid center pinch dispatches WDA W3C `/actions` and bumps `screen_gen`.
+    let gen_before = p.d.inner.lock().await.screen_gen;
+    let ok_req = Request::Pinch { x: 215.0, y: 500.0, scale: 2.0, rotation_deg: 30.0, duration_ms: 350 };
+    let r_ok = p.ask(ok_req, CallCtx::default()).await;
+    assert!(matches!(r_ok, Response::Text { .. }), "valid WDA pinch should succeed: {r_ok:?}");
+    assert_eq!(r_ok.screen_gen(), Some(gen_before + 1));
+    assert!(p.screen.lock().unwrap().acted.iter().any(|a| a == "actions"));
+
+    // 4. `banner_guard = Block`: pinch whose center is below the 30% line (`y = 300 > 279.6`) but rotates a finger up
+    //    into a top notification banner (`y < 279.6`) MUST be blocked at preflight (`Delivery::NotSent`).
+    let banner_xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="App" x="0" y="0" width="430" height="932">
+        <XCUIElementTypeOther type="XCUIElementTypeOther" name="NotificationShortLookView" label="Messages, now: hi" x="12" y="54" width="406" height="190"/>
+        <XCUIElementTypeButton type="XCUIElementTypeButton" label="OK" x="160" y="600" width="100" height="44"/>
+    </XCUIElementTypeApplication>"#;
+    p.screen.lock().unwrap().page = Some(banner_xml.into());
+    p.screen.lock().unwrap().acted.clear();
+    let banner_pinch = Request::Pinch { x: 215.0, y: 300.0, scale: 2.0, rotation_deg: 90.0, duration_ms: 350 };
+    let r_ban = p.ask(banner_pinch.clone(), CallCtx::default()).await;
+    assert!(matches!(r_ban, Response::Error { .. }), "pinch rotating into top banner must be blocked: {r_ban:?}");
+    assert_eq!(r_ban.delivery(&banner_pinch), Delivery::NotSent);
+    assert!(!p.screen.lock().unwrap().acted.iter().any(|a| a == "actions"), "blocked pinch must not send WDA /actions");
+
+    // 5. `sensitive_check`: in an AI task, a pinch hitting a high-risk button ("立即支付") triggers confirmation.
+    let pay_xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="Shop" x="0" y="0" width="430" height="932">
+        <XCUIElementTypeButton type="XCUIElementTypeButton" label="立即支付" x="150" y="450" width="130" height="60"/>
+    </XCUIElementTypeApplication>"#;
+    p.screen.lock().unwrap().page = Some(pay_xml.into());
+    p.screen.lock().unwrap().acted.clear();
+    let (task, token) = p.d.tasks.open("Pinch Sensitive Test", "claude", Some(UDID), vec![], None).unwrap();
+    let sens_pinch = Request::Pinch { x: 215.0, y: 480.0, scale: 2.0, rotation_deg: 0.0, duration_ms: 350 };
+    let mut sub = task.subscribe().await;
+    let (r_denied, ()) = tokio::join!(
+        p.ask(sens_pinch.clone(), CallCtx { task: Some(token.clone()), ..Default::default() }),
+        answer_next_confirm(&p.d, task.id(), &mut sub, false)
+    );
+    assert!(matches!(r_denied, Response::Error { .. }), "denied sensitive pinch must fail: {r_denied:?}");
+    assert_eq!(r_denied.delivery(&sens_pinch), Delivery::NotSent);
+    assert!(p.screen.lock().unwrap().acted.is_empty());
+
+    let (r_approved, ()) = tokio::join!(
+        p.ask(sens_pinch, CallCtx { task: Some(token.clone()), ..Default::default() }),
+        answer_next_confirm(&p.d, task.id(), &mut sub, true)
+    );
+    assert!(matches!(r_approved, Response::Text { .. }), "approved sensitive pinch must succeed: {r_approved:?}");
+    assert!(p.screen.lock().unwrap().acted.iter().any(|a| a == "actions"));
+
+    // 5b. Kills `M10`: pinch whose center `(215, 480)` is in empty space, while finger start `s1 = (292.4, 480)`
+    //     (`scale = 0.5` on 430x932 -> `r0 = 77.4`) lands inside `"立即支付"` (`x=265..355, y=455..505`), MUST still
+    //     trigger human confirmation and block WDA `/actions` when denied.
+    let endpoint_pay_xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="Shop" x="0" y="0" width="430" height="932">
+        <XCUIElementTypeButton type="XCUIElementTypeButton" label="立即支付" x="265" y="455" width="90" height="50"/>
+    </XCUIElementTypeApplication>"#;
+    p.screen.lock().unwrap().page = Some(endpoint_pay_xml.into());
+    p.screen.lock().unwrap().acted.clear();
+    p.d.inner.lock().await.cache.elements = None;
+    let endpoint_pinch = Request::Pinch { x: 215.0, y: 480.0, scale: 0.5, rotation_deg: 0.0, duration_ms: 350 };
+    let (r_ep_denied, ()) = tokio::join!(
+        p.ask(endpoint_pinch.clone(), CallCtx { task: Some(token.clone()), ..Default::default() }),
+        answer_next_confirm(&p.d, task.id(), &mut sub, false)
+    );
+    assert!(
+        matches!(r_ep_denied, Response::Error { .. }),
+        "pinch hitting sensitive button only at finger endpoint s1 must prompt & fail when denied: {r_ep_denied:?}"
+    );
+    assert_eq!(r_ep_denied.delivery(&endpoint_pinch), Delivery::NotSent);
+    assert!(
+        !p.screen.lock().unwrap().acted.iter().any(|a| a == "actions"),
+        "denied endpoint-hit pinch must not send WDA /actions"
+    );
+
+    let (r_ep_approved, ()) = tokio::join!(
+        p.ask(endpoint_pinch, CallCtx { task: Some(token), ..Default::default() }),
+        answer_next_confirm(&p.d, task.id(), &mut sub, true)
+    );
+    assert!(
+        matches!(r_ep_approved, Response::Text { .. }),
+        "approved endpoint-hit sensitive pinch must succeed: {r_ep_approved:?}"
+    );
+    assert!(p.screen.lock().unwrap().acted.iter().any(|a| a == "actions"));
+    task.end(ictl_tasks::End::Completed, "done");
+}
+
+#[tokio::test]
+async fn tap_element_method_ax_wda_preflight_refusal_and_native_sensitive_permit_enforcement() {
+    use crate::protocol::{Delivery, ElementSelector, FailureStage, TapMethod};
+    use ictl_ui::{Node, Rect, Source, Tree, View};
+
+    // 1. WDA route MUST preflight-reject explicit `method: TapMethod::Ax` (`NotSent`, `Preflight`, 0 WDA requests).
+    let p_wda = phone("ax-method-wda-refusal").await;
+    p_wda.screen.lock().unwrap().source_calls = 0;
+    let ax_req = Request::TapElement {
+        text: "Go".into(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: None,
+        selector: ElementSelector::default(),
+        method: TapMethod::Ax,
+    };
+    let r_wda = p_wda.ask(ax_req.clone(), CallCtx::default()).await;
+    assert!(matches!(r_wda, Response::Error { .. }), "WDA must reject method=ax: {r_wda:?}");
+    assert_eq!(r_wda.delivery(&ax_req), Delivery::NotSent);
+    assert_eq!(r_wda.failure_stage(), Some(FailureStage::Preflight));
+    assert_eq!(p_wda.screen.lock().unwrap().source_calls, 0, "WDA must reject method=ax before reading /source");
+    assert!(p_wda.screen.lock().unwrap().acted.is_empty());
+
+    // 2. Native iOS 27 route: seed cached tree containing `ax_object: Some(...)` for a safe button, a high-risk
+    //    button ("立即支付"), a covered button, and a partially-covered button (`TapPoint::Moved`) overlapped at its
+    //    center by `System Modal`.
+    let nd = crate::core::tests::test_daemon_with("ax-method-native", |cfg| {
+        cfg.guard_sensitive = true;
+    });
+    const NATIVE_UDID: &str = "NATIVE-AX-PRESS-TEST";
+    let pressed: Arc<std::sync::Mutex<Vec<ictl_ax::ObjectRef>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fail_code: Arc<std::sync::Mutex<Option<i64>>> = Arc::new(std::sync::Mutex::new(None));
+    {
+        let pressed_c = pressed.clone();
+        let fail_c = fail_code.clone();
+        *nd.test_ax_press.lock().unwrap() = Some(Arc::new(move |obj| {
+            pressed_c.lock().unwrap().push(obj);
+            if let Some(code) = *fail_c.lock().unwrap() {
+                return Err(ictl_device::DeviceError::AxActionFailed { action: 5, code });
+            }
+            Ok(())
+        }));
+    }
+    let make_native_tree = || {
+        let root = Node {
+            kind: "Application".into(),
+            label: "Clock".into(),
+            name: String::new(),
+            value: String::new(),
+            frame: Rect { x: 0.0, y: 0.0, w: 430.0, h: 932.0 },
+            ax_object: Some((42, 1, true)),
+            children: vec![
+                Node {
+                    kind: "Button".into(),
+                    label: "Alarm".into(),
+                    name: "tab_alarm".into(),
+                    value: String::new(),
+                    frame: Rect { x: 20.0, y: 800.0, w: 90.0, h: 50.0 },
+                    ax_object: Some((42, 1001, false)),
+                    children: vec![],
+                },
+                Node {
+                    kind: "Button".into(),
+                    label: "立即支付".into(),
+                    name: "btn_pay".into(),
+                    value: String::new(),
+                    frame: Rect { x: 140.0, y: 500.0, w: 150.0, h: 50.0 },
+                    ax_object: Some((42, 2002, false)),
+                    children: vec![],
+                },
+                Node {
+                    kind: "Button".into(),
+                    label: "HiddenBtn".into(),
+                    name: "btn_hidden".into(),
+                    value: String::new(),
+                    frame: Rect { x: 100.0, y: 300.0, w: 120.0, h: 44.0 },
+                    ax_object: Some((42, 3003, false)),
+                    children: vec![],
+                },
+                Node {
+                    kind: "Button".into(),
+                    label: "PartialBtn".into(),
+                    name: "btn_partial".into(),
+                    value: String::new(),
+                    frame: Rect { x: 10.0, y: 280.0, w: 200.0, h: 44.0 },
+                    ax_object: Some((42, 5005, false)),
+                    children: vec![],
+                },
+                Node {
+                    kind: "Alert".into(),
+                    label: "System Modal".into(),
+                    name: String::new(),
+                    value: String::new(),
+                    frame: Rect { x: 50.0, y: 260.0, w: 330.0, h: 150.0 },
+                    ax_object: Some((99, 4004, false)),
+                    children: vec![],
+                },
+            ],
+        };
+        let src = Source {
+            roots: vec![root],
+            app_bundle: Some("com.apple.mobiletimer".into()),
+            app_pid: Some(42),
+            incomplete: false,
+        };
+        Tree::of(&src, View { screen: ScreenSize { width: 430.0, height: 932.0 }, rotation: None })
+    };
+    {
+        let mut g = nd.inner.lock().await;
+        let ep = ictl_device::Endpoint {
+            udid: NATIVE_UDID.into(),
+            device_id: 1,
+            link: ictl_device::Link::Usb,
+            network_address: None,
+        };
+        g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+        g.conn.info = Some(ictl_device::DeviceInfo {
+            udid: ep.udid.clone(),
+            name: "iPhone".into(),
+            product_type: "iPhone16,2".into(),
+            product_version: "27.3".into(),
+        });
+        g.conn.state = crate::machine::DeviceState::Ready;
+        g.cache.unlocked_at = Some(Instant::now());
+        g.cache.elements = Some((Instant::now(), make_native_tree()));
+    }
+
+    // 2a. Normal button with `method: TapMethod::Ax` invokes `native_ax_press` with exact `ObjectRef(42, 1001, false)`.
+    let r_alarm = ictl_l10n::scope(
+        ictl_l10n::Lang::En,
+        nd.handle(
+            Request::TapElement {
+                text: "Alarm".into(),
+                index: 0,
+                max_age_ms: 10_000,
+                scroll: None,
+                selector: ElementSelector::default(),
+                method: TapMethod::Ax,
+            },
+            Instant::now(),
+            CallCtx::default(),
+        ),
+    )
+    .await;
+    let Response::Text { text: alarm_text, .. } = r_alarm else {
+        panic!("expected native ax press success, got {r_alarm:?}");
+    };
+    assert!(alarm_text.contains("(ax)"), "summary must indicate ax method: {alarm_text}");
+    assert_eq!(*pressed.lock().unwrap(), vec![ictl_ax::ObjectRef { pid: 42, id: 1001, is_app: false }]);
+
+    // 2a-ii. Partially covered button (`TapPoint::Moved`) with `method: TapMethod::Ax` invokes `native_ax_press`
+    //        and MUST NOT claim it "tapped an uncovered part at (x, y)" since AX activates by object ref.
+    {
+        let mut g = nd.inner.lock().await;
+        g.cache.unlocked_at = Some(Instant::now());
+        g.cache.elements = Some((Instant::now(), make_native_tree()));
+    }
+    pressed.lock().unwrap().clear();
+    let r_partial = ictl_l10n::scope(
+        ictl_l10n::Lang::En,
+        nd.handle(
+            Request::TapElement {
+                text: "PartialBtn".into(),
+                index: 0,
+                max_age_ms: 10_000,
+                scroll: None,
+                selector: ElementSelector::default(),
+                method: TapMethod::Ax,
+            },
+            Instant::now(),
+            CallCtx::default(),
+        ),
+    )
+    .await;
+    let Response::Text { text: partial_text, .. } = r_partial else {
+        panic!("expected native ax press success on PartialBtn, got {r_partial:?}");
+    };
+    assert!(partial_text.contains("(ax)"), "summary must indicate ax method: {partial_text}");
+    assert!(
+        !partial_text.contains("uncovered part") && !partial_text.contains("改点没被盖住"),
+        "method=ax reply must not claim coordinate shift to uncovered part: {partial_text}"
+    );
+    assert_eq!(*pressed.lock().unwrap(), vec![ictl_ax::ObjectRef { pid: 42, id: 5005, is_app: false }]);
+
+    // 2b. `TapPoint::Covered` button MUST still return `tapped_nothing: true` with 0 `native_ax_press` calls.
+    {
+        let mut g = nd.inner.lock().await;
+        g.cache.unlocked_at = Some(Instant::now());
+        g.cache.elements = Some((Instant::now(), make_native_tree()));
+    }
+    pressed.lock().unwrap().clear();
+    let r_cov = ictl_l10n::scope(
+        ictl_l10n::Lang::En,
+        nd.handle(
+            Request::TapElement {
+                text: "HiddenBtn".into(),
+                index: 0,
+                max_age_ms: 10_000,
+                scroll: None,
+                selector: ElementSelector::default(),
+                method: TapMethod::Ax,
+            },
+            Instant::now(),
+            CallCtx::default(),
+        ),
+    )
+    .await;
+    assert!(
+        matches!(r_cov, Response::Text { outcome: Some(ref o), .. } if o.tapped_nothing),
+        "covered element must return tapped_nothing even with method=ax: {r_cov:?}"
+    );
+    assert!(pressed.lock().unwrap().is_empty());
+
+    // 2c. D31 witness: high-risk button ("立即支付") in an AI task with `method: TapMethod::Ax` MUST ask confirmation;
+    //     denial -> 0 press calls; approval -> consumes `SensitivePermit` and presses `ObjectRef(42, 2002, false)`.
+    let (task, token) = nd.tasks.open("AX Press Sensitive", "claude", Some(NATIVE_UDID), vec![], None).unwrap();
+    {
+        let mut g = nd.inner.lock().await;
+        g.cache.unlocked_at = Some(Instant::now());
+        g.cache.elements = Some((Instant::now(), make_native_tree()));
+    }
+    let pay_ax = Request::TapElement {
+        text: "立即支付".into(),
+        index: 0,
+        max_age_ms: 10_000,
+        scroll: None,
+        selector: ElementSelector::default(),
+        method: TapMethod::Ax,
+    };
+    let mut sub = task.subscribe().await;
+    let (r_pay_no, ()) = tokio::join!(
+        ictl_l10n::scope(
+            ictl_l10n::Lang::En,
+            nd.handle(pay_ax.clone(), Instant::now(), CallCtx { task: Some(token.clone()), ..Default::default() }),
+        ),
+        answer_next_confirm(&nd, task.id(), &mut sub, false)
+    );
+    assert!(matches!(r_pay_no, Response::Error { .. }), "denied ax press must fail: {r_pay_no:?}");
+    assert!(pressed.lock().unwrap().is_empty(), "denied sensitive ax press must never fire");
+
+    {
+        let mut g = nd.inner.lock().await;
+        g.cache.unlocked_at = Some(Instant::now());
+        g.cache.elements = Some((Instant::now(), make_native_tree()));
+    }
+    let (r_pay_yes, ()) = tokio::join!(
+        ictl_l10n::scope(
+            ictl_l10n::Lang::En,
+            nd.handle(pay_ax, Instant::now(), CallCtx { task: Some(token), ..Default::default() }),
+        ),
+        async {
+            let confirm_step = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let (_, ev) = sub.rx.recv().await.unwrap();
+                    if ev.event == "confirm" {
+                        return ev.data["step"].as_u64().unwrap();
+                    }
+                }
+            })
+            .await
+            .expect("expected confirm event");
+            // Re-seed tree cache right before approval so post-confirmation anti-TOCTOU re-check verifies live target.
+            nd.inner.lock().await.cache.elements = Some((Instant::now(), make_native_tree()));
+            let _ = nd
+                .handle(
+                    Request::TaskControl {
+                        id: task.id().to_owned(),
+                        action: "confirm".into(),
+                        step: Some(confirm_step),
+                        approve: true,
+                        by: Some("test".into()),
+                        for_pid: None,
+                        text: None,
+                    },
+                    Instant::now(),
+                    CallCtx::default(),
+                )
+                .await;
+        }
+    );
+    assert!(matches!(r_pay_yes, Response::Text { .. }), "approved ax press must succeed: {r_pay_yes:?}");
+    assert_eq!(*pressed.lock().unwrap(), vec![ictl_ax::ObjectRef { pid: 42, id: 2002, is_app: false }]);
+    task.end(ictl_tasks::End::Completed, "done");
+
+    // 2d. `DeviceError::AxActionFailed` maps cleanly to `Delivery::NotSent` + `FailureStage::Send`.
+    *fail_code.lock().unwrap() = Some(-25204);
+    {
+        let mut g = nd.inner.lock().await;
+        g.cache.unlocked_at = Some(Instant::now());
+        g.cache.elements = Some((Instant::now(), make_native_tree()));
+    }
+    let fail_req = Request::TapElement {
+        text: "Alarm".into(),
+        index: 0,
+        max_age_ms: 10_000,
+        scroll: None,
+        selector: ElementSelector::default(),
+        method: TapMethod::Ax,
+    };
+    let r_ax_err =
+        ictl_l10n::scope(ictl_l10n::Lang::En, nd.handle(fail_req.clone(), Instant::now(), CallCtx::default())).await;
+    assert!(matches!(r_ax_err, Response::Error { .. }), "AxActionFailed must return Error: {r_ax_err:?}");
+    assert_eq!(r_ax_err.delivery(&fail_req), Delivery::NotSent);
+    assert_eq!(r_ax_err.failure_stage(), Some(FailureStage::Send));
+}
+
+#[tokio::test]
+async fn afc_lane_apart_pull_push_sandbox_allowlist_and_task_confirmations() {
+    use crate::protocol::{AfcDirection, Data, Delivery, FailureStage};
+    use std::collections::HashMap;
+
+    let p = phone("afc-lane-apart").await;
+    let store: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>> = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let fail_pull: Arc<std::sync::atomic::AtomicBool> = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pause_on_pull: Arc<std::sync::Mutex<Option<Arc<ictl_tasks::Task>>>> = Arc::new(std::sync::Mutex::new(None));
+    let pause_on_push: Arc<std::sync::Mutex<Option<Arc<ictl_tasks::Task>>>> = Arc::new(std::sync::Mutex::new(None));
+    let calls: Arc<std::sync::atomic::AtomicUsize> = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let s_pull = store.clone();
+        let s_push = store.clone();
+        let fp = fail_pull.clone();
+        let pp_pull = pause_on_pull.clone();
+        let pp_push = pause_on_push.clone();
+        let c_pull = calls.clone();
+        let c_push = calls.clone();
+        *p.d.test_afc.lock().unwrap() = Some(crate::afc::TestAfcBackend {
+            pull: Arc::new(move |remote, w, max_bytes, may_continue| {
+                c_pull.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(t) = pp_pull.lock().unwrap().take() {
+                    let _ = w.write_all(b"partial-chunk-before-pause");
+                    t.pause_by_system("test pause mid-pull");
+                    assert!(!may_continue(), "may_continue() must immediately turn false after mid-pull task pause");
+                    return Err(ictl_device::DeviceError::Idevice("aborted mid-stream on task pause".into()));
+                }
+                if fp.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = w.write_all(b"partial-bytes");
+                    return Err(ictl_device::DeviceError::Idevice("simulated mid-stream abort".into()));
+                }
+                let data =
+                    s_pull.lock().unwrap().get(remote).cloned().ok_or_else(|| {
+                        ictl_device::DeviceError::InvalidInput(ictl_l10n::text!("不存在", "not found"))
+                    })?;
+                if data.len() as u64 > max_bytes {
+                    return Err(ictl_device::DeviceError::InvalidInput(ictl_l10n::text!("超限", "oversize")));
+                }
+                w.write_all(&data)?;
+                Ok(data.len() as u64)
+            }),
+            push: Arc::new(move |remote, r, max_bytes, may_continue| {
+                c_push.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(t) = pp_push.lock().unwrap().take() {
+                    t.pause_by_system("test pause mid-push");
+                    assert!(!may_continue(), "may_continue() must immediately turn false after mid-push task pause");
+                    return Err(ictl_device::DeviceError::Idevice("aborted mid-stream on task pause".into()));
+                }
+                let mut buf = Vec::new();
+                r.read_to_end(&mut buf)?;
+                if buf.len() as u64 > max_bytes {
+                    return Err(ictl_device::DeviceError::InvalidInput(ictl_l10n::text!("超限", "oversize")));
+                }
+                let n = buf.len() as u64;
+                s_push.lock().unwrap().insert(remote.to_owned(), buf);
+                Ok(n)
+            }),
+        });
+    }
+
+    // 1. Disallowed push directories and traversal paths fail at `check_request` (`NotSent`, `Preflight`, 0 calls).
+    for bad in [
+        Request::AfcPush { local_rel_path: "a.bin".into(), remote_path: "/PhotoData/Photos.sqlite".into() },
+        Request::AfcPush { local_rel_path: "a.bin".into(), remote_path: "/iTunes_Control/x".into() },
+        Request::AfcPush { local_rel_path: "../etc/passwd".into(), remote_path: "/Downloads/x".into() },
+        Request::AfcPush { local_rel_path: "/etc/passwd".into(), remote_path: "/Downloads/x".into() },
+        Request::AfcPull { remote_path: "/Downloads/../PhotoData/a".into(), local_rel_path: None },
+        Request::AfcPull { remote_path: "/Downloads/a.bin".into(), local_rel_path: Some("../../escape".into()) },
+    ] {
+        let r = p.ask(bad.clone(), CallCtx::default()).await;
+        assert!(matches!(r, Response::Error { .. }), "must reject {bad:?}: {r:?}");
+        assert_eq!(r.delivery(&bad), Delivery::NotSent);
+        assert_eq!(r.failure_stage(), Some(FailureStage::Preflight));
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 2. Round-trip push -> pull through `<data_dir>/files/`: SHA-256 matches, push bumps screen_gen, pull does not.
+    let files_root = p.d.cfg.data_dir.join(crate::afc::FILES_SUBDIR);
+    ictl_fs::ensure_private_dir(&files_root).unwrap();
+    let payload = b"batch-d-pr2-afc-payload-0123456789";
+    std::fs::write(files_root.join("upload.txt"), payload).unwrap();
+
+    let gen0 = p.d.inner.lock().await.screen_gen;
+    let r_push = p
+        .ask(
+            Request::AfcPush { local_rel_path: "upload.txt".into(), remote_path: "/Downloads/hello.txt".into() },
+            CallCtx::default(),
+        )
+        .await;
+    let Response::Text { data: Some(Data::AfcTransfer(push_data)), .. } = &r_push else {
+        panic!("expected AfcTransfer push reply, got {r_push:?}");
+    };
+    assert_eq!(push_data.direction, AfcDirection::Push);
+    assert_eq!(push_data.remote_path, "/Downloads/hello.txt");
+    assert_eq!(push_data.local_rel_path, "upload.txt");
+    assert_eq!(push_data.bytes, payload.len() as u64);
+    assert_eq!(r_push.screen_gen(), Some(gen0 + 1), "AfcPush must bump screen_gen");
+
+    let r_pull = p
+        .ask(Request::AfcPull { remote_path: "/Downloads/hello.txt".into(), local_rel_path: None }, CallCtx::default())
+        .await;
+    let Response::Text { data: Some(Data::AfcTransfer(pull_data)), .. } = &r_pull else {
+        panic!("expected AfcTransfer pull reply, got {r_pull:?}");
+    };
+    assert_eq!(pull_data.direction, AfcDirection::Pull);
+    assert_eq!(pull_data.local_rel_path, "pull/hello.txt");
+    assert_eq!(pull_data.bytes, payload.len() as u64);
+    assert_eq!(pull_data.sha256, push_data.sha256, "round-trip SHA-256 must match");
+    assert_eq!(std::fs::read(&pull_data.host_path).unwrap(), payload);
+    assert_eq!(p.d.inner.lock().await.screen_gen, gen0 + 1, "AfcPull must not bump screen_gen");
+
+    // 3. Mid-pull failure leaves NO `.tmp-afc-*` partial file behind in `<data_dir>/files/pull/`.
+    fail_pull.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r_abort = p
+        .ask(
+            Request::AfcPull {
+                remote_path: "/Downloads/hello.txt".into(),
+                local_rel_path: Some("pull/aborted.bin".into()),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    assert!(matches!(r_abort, Response::Error { .. }));
+    assert!(!files_root.join("pull/aborted.bin").exists());
+    for ent in std::fs::read_dir(files_root.join("pull")).unwrap() {
+        let name = ent.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with(".tmp-afc-"), "stale temp file left behind: {name}");
+    }
+    fail_pull.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // 4. AI task (even unscoped): `/DCIM` pull AND any push MUST prompt for human confirmation!
+    store.lock().unwrap().insert("/DCIM/100APPLE/IMG_0001.JPG".into(), b"jpeg-bytes".to_vec());
+    let (task, token) = p.d.tasks.open("AFC Task Guard", "claude", Some(UDID), vec![], None).unwrap();
+    let calls_before = calls.load(std::sync::atomic::Ordering::SeqCst);
+
+    let mut sub = task.subscribe().await;
+    for req in [
+        Request::AfcPull { remote_path: "/DCIM/100APPLE/IMG_0001.JPG".into(), local_rel_path: Some("dcim.jpg".into()) },
+        Request::AfcPush { local_rel_path: "upload.txt".into(), remote_path: "/Downloads/task.txt".into() },
+    ] {
+        let answer_fut = async {
+            let confirm_step = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let (_, ev) = sub.rx.recv().await.unwrap();
+                    if ev.event == "confirm" {
+                        return ev.data["step"].as_u64().unwrap();
+                    }
+                }
+            })
+            .await
+            .expect("expected AFC confirm event");
+            let _ =
+                p.d.handle(
+                    Request::TaskControl {
+                        id: task.id().to_owned(),
+                        action: "confirm".into(),
+                        step: Some(confirm_step),
+                        approve: false,
+                        by: Some("test".into()),
+                        for_pid: None,
+                        text: None,
+                    },
+                    Instant::now(),
+                    CallCtx::default(),
+                )
+                .await;
+        };
+        let (r, ()) =
+            tokio::join!(p.ask(req.clone(), CallCtx { task: Some(token.clone()), ..Default::default() }), answer_fut);
+        assert!(matches!(r, Response::Error { .. }), "denied task AFC op must fail: {r:?}");
+        assert_eq!(r.delivery(&req), Delivery::NotSent);
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), calls_before, "denied AFC ops must not hit backend");
+    task.end(ictl_tasks::End::Completed, "done");
+
+    // 5. Must-Fix #4a: queued-on-`afc_lock` AI task pause MUST drop `afc_lock` before awaiting `wait_running` so
+    //    manual CLI `AfcPull` runs immediately without starvation, and stopping the paused task returns `NotSent`
+    //    with 0 backend calls for the AI request.
+    let (task2, token2) = p.d.tasks.open("AFC Queue Lock Test", "claude", Some(UDID), vec![], None).unwrap();
+    let calls_before_q = calls.load(std::sync::atomic::Ordering::SeqCst);
+    let held_afc = p.d.afc_lock.lock().await;
+    let ai_req_sample = Request::AfcPull {
+        remote_path: "/Downloads/hello.txt".into(),
+        local_rel_path: Some("pull/ai-queued.txt".into()),
+    };
+    let (r_ai_stopped, r_manual) =
+        tokio::join!(p.ask(ai_req_sample.clone(), CallCtx { task: Some(token2), ..Default::default() }), async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            task_ctrl(&p.d.tasks, task2.id(), "pause", None, false, None).await;
+            drop(held_afc);
+
+            // Manual non-task pull MUST succeed immediately even though `task2` is paused and waiting to resume!
+            let r_manual = tokio::time::timeout(
+                Duration::from_secs(2),
+                p.ask(
+                    Request::AfcPull {
+                        remote_path: "/Downloads/hello.txt".into(),
+                        local_rel_path: Some("pull/manual-unblocked.txt".into()),
+                    },
+                    CallCtx::default(),
+                ),
+            )
+            .await
+            .expect("manual CLI AfcPull must not be starved while paused AI task waits to resume");
+
+            task_ctrl(&p.d.tasks, task2.id(), "stop", None, false, None).await;
+            r_manual
+        });
+    assert!(matches!(r_manual, Response::Text { .. }), "manual AfcPull should succeed: {r_manual:?}");
+    assert!(matches!(r_ai_stopped, Response::Error { .. }), "stopped AI pull must fail: {r_ai_stopped:?}");
+    assert_eq!(r_ai_stopped.delivery(&ai_req_sample), Delivery::NotSent);
+    assert_eq!(r_ai_stopped.failure_stage(), Some(FailureStage::Preflight));
+    assert!(!files_root.join("pull/ai-queued.txt").exists(), "stopped AI pull must not write local file");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        calls_before_q + 1,
+        "only the manual pull may hit the AFC backend (0 calls for stopped AI pull)"
+    );
+
+    // 6. Must-Fix #4b: mid-stream task pause immediately flips `may_continue()` to `false`, aborting `AfcPull`
+    //    (cleaning up `.tmp-afc-*` with zero target file) and `AfcPush` (never committing remote write).
+    let (task3, token3) = p.d.tasks.open("AFC Midstream Pause", "claude", Some(UDID), vec![], None).unwrap();
+    *pause_on_pull.lock().unwrap() = Some(task3.clone());
+    let r_mid_pull = p
+        .ask(
+            Request::AfcPull {
+                remote_path: "/Downloads/hello.txt".into(),
+                local_rel_path: Some("pull/paused-mid.bin".into()),
+            },
+            CallCtx { task: Some(token3.clone()), ..Default::default() },
+        )
+        .await;
+    assert!(matches!(r_mid_pull, Response::Error { .. }), "mid-pull pause must abort: {r_mid_pull:?}");
+    assert!(!files_root.join("pull/paused-mid.bin").exists());
+    for ent in std::fs::read_dir(files_root.join("pull")).unwrap() {
+        let name = ent.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with(".tmp-afc-"), "mid-pull pause must clean up temp file: {name}");
+    }
+
+    task_ctrl(&p.d.tasks, task3.id(), "resume", None, false, None).await;
+    // `pause_by_system` sets `recheck = true` so the agent re-observes before acting again.
+    task3.observed();
+    let mut sub3 = task3.subscribe().await;
+    *pause_on_push.lock().unwrap() = Some(task3.clone());
+    let (r_mid_push, ()) = tokio::join!(
+        p.ask(
+            Request::AfcPush { local_rel_path: "upload.txt".into(), remote_path: "/Downloads/paused-push.txt".into() },
+            CallCtx { task: Some(token3), ..Default::default() },
+        ),
+        answer_next_confirm(&p.d, task3.id(), &mut sub3, true)
+    );
+    assert!(matches!(r_mid_push, Response::Error { .. }), "mid-push pause must abort: {r_mid_push:?}");
+    assert!(
+        !store.lock().unwrap().contains_key("/Downloads/paused-push.txt"),
+        "aborted mid-push must not commit remote file"
+    );
+    task3.end(ictl_tasks::End::Completed, "done");
+}
+
+#[tokio::test]
+async fn control_modes_dry_run_guide_read_only_banner_no_dismiss_and_monotonic_lattice() {
+    use crate::protocol::{
+        AnnotationKind, AnnotationSpec, AnnotationStyle, ControlMode, Delivery, ElementSelector, FailureStage,
+        TapMethod,
+    };
+
+    let p = phone_with_cfg("control-modes-2e", |cfg| {
+        cfg.banner_guard = crate::config::BannerGuardMode::Dismiss;
+        cfg.guard_sensitive = true;
+    })
+    .await;
+    // Prime WDA's one-time `/appium/settings` read setup, then clear `acted` so any subsequent WDA POST is a mutation.
+    let _ = p
+        .ask(
+            Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false },
+            CallCtx::default(),
+        )
+        .await;
+    p.acted();
+    let (_, mut ann_rx) = p.d.annotations.subscribe();
+    let gen0 = p.d.inner.lock().await.screen_gen;
+
+    // 1. Standalone DryRun: TapElement reads real tree, emits blue dashed preview box, ZERO WDA actions, ZERO
+    //    `screen_gen` bump, and preserves `g.cache.elements`.
+    let tap_el = Request::TapElement {
+        text: "Go".into(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: None,
+        selector: ElementSelector::default(),
+        method: TapMethod::Auto,
+    };
+    let r_dry_el =
+        p.ask(tap_el.clone(), CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() }).await;
+    assert!(matches!(r_dry_el, Response::Text { .. }), "dry_run TapElement must succeed: {r_dry_el:?}");
+    assert!(r_dry_el.is_dry_run());
+    assert_eq!(r_dry_el.delivery(&tap_el), Delivery::NotSent);
+    assert_eq!(p.d.inner.lock().await.screen_gen, gen0, "dry_run must NEVER bump screen_gen");
+    assert_eq!(p.acted(), Vec::<String>::new(), "dry_run must send ZERO WDA mutations");
+    assert!(p.d.inner.lock().await.cache.elements.is_some(), "dry_run must preserve element cache");
+    let ev = ann_rx.try_recv().expect("dry_run must publish blue dashed preview annotation");
+    assert_eq!(ev.style, AnnotationStyle::DryRun);
+    assert_eq!(ev.kind, AnnotationKind::Box);
+
+    // 2. DryRun with `BannerGuardMode::Dismiss` MUST NOT swipe the phone when a top notification banner covers the tap!
+    const BANNER_PAGE: &str = r#"<XCUIElementTypeApplication name="Settings" x="0" y="0" width="390" height="844">
+      <XCUIElementTypeOther name="NotificationShortLookView" label="通知 · 刚刚 新消息" x="10" y="20" width="370" height="84" visible="true" enabled="true"/>
+      <XCUIElementTypeButton label="TopBtn" x="140" y="40" width="110" height="44" visible="true" enabled="true"/>
+    </XCUIElementTypeApplication>"#;
+    p.screen.lock().unwrap().page = Some(BANNER_PAGE.into());
+    {
+        p.d.inner.lock().await.cache.elements = None;
+    }
+    let top_tap = Request::Tap { x: 180.0, y: 50.0, count: 1 };
+    let r_banner =
+        p.ask(top_tap.clone(), CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() }).await;
+    assert!(matches!(r_banner, Response::Error { .. }), "dry_run must block on top banner: {r_banner:?}");
+    assert_eq!(r_banner.delivery(&top_tap), Delivery::NotSent);
+    assert!(p.screen.lock().unwrap().acted.is_empty(), "BannerGuardMode::Dismiss MUST NOT swipe the phone in dry_run!");
+    assert_eq!(p.d.inner.lock().await.screen_gen, gen0, "dry_run banner block must not bump screen_gen");
+
+    // 3. DryRun still enforces `1B` blocked URL schemes fail-closed.
+    let blocked_url = Request::OpenUrl { url: "javascript:alert(1)".into() };
+    let r_url =
+        p.ask(blocked_url.clone(), CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() }).await;
+    assert!(matches!(r_url, Response::Error { .. }), "dry_run must still block javascript: URL: {r_url:?}");
+    assert_eq!(r_url.delivery(&blocked_url), Delivery::NotSent);
+
+    // 4. Guide mode task:
+    //    - Agent mutations refused (even if agent tries to send `control_mode: Some(Drive)` -> monotonic lattice!)
+    //    - `Request::Annotate` allowed and broadcasts redacted label in < 5 ms
+    //    - Human tap (no task token) passes through directly onto the device while task stays Running!
+    p.screen.lock().unwrap().page = None;
+    let (task, token) =
+        p.d.tasks.open_with_mode("Guide Task", "claude", Some(UDID), vec![], None, ControlMode::Guide).unwrap();
+    let tap_req = Request::Tap { x: 200.0, y: 400.0, count: 1 };
+    let r_escalate = p
+        .ask(
+            tap_req.clone(),
+            CallCtx { task: Some(token.clone()), control_mode: Some(ControlMode::Drive), ..Default::default() },
+        )
+        .await;
+    assert!(matches!(r_escalate, Response::Error { .. }), "agent must not escalate Guide task to Drive");
+    assert_eq!(r_escalate.delivery(&tap_req), Delivery::NotSent);
+    assert_eq!(r_escalate.failure_stage(), Some(FailureStage::Preflight));
+    assert!(p.screen.lock().unwrap().acted.is_empty());
+
+    let ann_req = Request::Annotate(AnnotationSpec {
+        kind: AnnotationKind::Point,
+        x: Some(195.0),
+        y: Some(420.0),
+        width: None,
+        height: None,
+        x2: None,
+        y2: None,
+        label: Some("请点这里（验证码 482910）".into()),
+        ttl_ms: Some(3000),
+    });
+    let r_ann = p.ask(ann_req.clone(), CallCtx { task: Some(token.clone()), ..Default::default() }).await;
+    assert!(matches!(r_ann, Response::Text { .. }), "Guide task must allow Annotate: {r_ann:?}");
+    let ev_guide = ann_rx.try_recv().expect("Annotate must broadcast immediately");
+    assert_eq!(ev_guide.style, AnnotationStyle::Guide);
+    assert!(!ev_guide.label.as_deref().unwrap_or_default().contains("482910"), "OTP must be redacted");
+
+    // Human click-through executes directly on phone while Guide task is running!
+    p.acted();
+    let r_human = p.ask(tap_req.clone(), CallCtx::default()).await;
+    assert!(matches!(r_human, Response::Text { .. }), "human tap must succeed in running Guide task: {r_human:?}");
+    assert!(p.acted().iter().any(|a| a == "actions"), "human tap must send WDA /actions");
+
+    // 5. ReadOnly mode refuses BOTH device mutations AND `Request::Annotate`, while allowing observations.
+    task.control_mode_as_user(ControlMode::ReadOnly).unwrap();
+    let r_ro_ann = p.ask(ann_req, CallCtx { task: Some(token.clone()), ..Default::default() }).await;
+    assert!(matches!(r_ro_ann, Response::Error { .. }), "ReadOnly must refuse Annotate: {r_ro_ann:?}");
+    assert_eq!(r_ro_ann.failure_stage(), Some(FailureStage::Preflight));
+    let r_ro_status = p.ask(Request::Status, CallCtx { task: Some(token.clone()), ..Default::default() }).await;
+    assert!(matches!(r_ro_status, Response::Text { .. }), "ReadOnly must allow Status: {r_ro_status:?}");
+
+    // 6. ReadOnly -> Drive transition forces `must_look_first` until agent observes the screen.
+    task.observed();
+    task.control_mode_as_user(ControlMode::Drive).unwrap();
+    let r_must_look = p.ask(tap_req.clone(), CallCtx { task: Some(token.clone()), ..Default::default() }).await;
+    assert!(matches!(r_must_look, Response::Error { .. }), "ReadOnly->Drive must require re-observation first");
+    let r_obs = p
+        .ask(
+            Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false },
+            CallCtx { task: Some(token.clone()), ..Default::default() },
+        )
+        .await;
+    assert!(matches!(r_obs, Response::Text { .. }));
+    let r_drive = p.ask(tap_req, CallCtx { task: Some(token), ..Default::default() }).await;
+    assert!(matches!(r_drive, Response::Text { .. }), "after observing, Drive tap succeeds: {r_drive:?}");
+
+    task.end(ictl_tasks::End::Completed, "done");
+}
+
+/// Kills Must-Fix 1: downgrading a task's control mode while a request is queued on `self.inner` (or paused across
+/// async resolution in `UninstallApp`) is rechecked with the execution lock held across `Lane::Device`,
+/// `Lane::Annotate`, `handle_dry_run`, and `Lane::Apart`, so zero writes/annotations escape.
+#[tokio::test]
+async fn control_mode_toctou_lock_held_recheck_blocks_downgraded_in_flight_actions() {
+    use crate::protocol::{AnnotationKind, AnnotationSpec, ControlMode, Delivery, FailureStage};
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let p = phone("control-mode-toctou").await;
+            let _ = p
+                .ask(
+                    Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false },
+                    CallCtx::default(),
+                )
+                .await;
+            p.acted();
+            let (_, mut ann_rx) = p.d.annotations.subscribe();
+
+            // 1. `Lane::Device`: Drive Tap queued on held `self.inner`, then downgraded to Guide / ReadOnly / DryRun before release.
+            for target_mode in [ControlMode::Guide, ControlMode::ReadOnly, ControlMode::DryRun] {
+                let (task, token) =
+                    p.d.tasks
+                        .open_with_mode("TOCTOU Device", "claude", Some(UDID), vec![], None, ControlMode::Drive)
+                        .unwrap();
+                let tap = Request::Tap { x: 100.0, y: 200.0, count: 1 };
+                let hold = p.d.inner.lock().await;
+                let d_clone = p.d.clone();
+                let tap_clone = tap.clone();
+                let tok_clone = token.clone();
+                let inflight = tokio::task::spawn_local(async move {
+                    d_clone
+                        .handle(tap_clone, Instant::now(), CallCtx { task: Some(tok_clone), ..Default::default() })
+                        .await
+                });
+                // Wait until the spawned request is waiting on `self.inner`.
+                for _ in 0..50 {
+                    if p.d.waiting.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                task.control_mode_as_user(target_mode).unwrap();
+                drop(hold);
+                let resp = tokio::time::timeout(Duration::from_secs(2), inflight).await.unwrap().unwrap();
+                assert!(
+                    matches!(resp, Response::Error { .. }),
+                    "downgrade to {target_mode} must refuse queued Tap: {resp:?}"
+                );
+                assert_eq!(resp.delivery(&tap), Delivery::NotSent);
+                assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));
+                assert!(p.acted().is_empty(), "downgrade to {target_mode} must emit ZERO WDA actions");
+                task.end(ictl_tasks::End::Completed, "done");
+            }
+
+            // 2. `Lane::Annotate`: Guide task Annotate queued on held `self.inner`, downgraded to ReadOnly before release.
+            {
+                let (task, token) =
+                    p.d.tasks
+                        .open_with_mode("TOCTOU Ann", "claude", Some(UDID), vec![], None, ControlMode::Guide)
+                        .unwrap();
+                let ann = Request::Annotate(AnnotationSpec {
+                    kind: AnnotationKind::Point,
+                    x: Some(120.0),
+                    y: Some(240.0),
+                    width: None,
+                    height: None,
+                    x2: None,
+                    y2: None,
+                    label: Some("queued".into()),
+                    ttl_ms: Some(2000),
+                });
+                let hold = p.d.inner.lock().await;
+                let d_clone = p.d.clone();
+                let ann_clone = ann.clone();
+                let inflight = tokio::task::spawn_local(async move {
+                    d_clone.handle(ann_clone, Instant::now(), CallCtx { task: Some(token), ..Default::default() }).await
+                });
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                task.control_mode_as_user(ControlMode::ReadOnly).unwrap();
+                drop(hold);
+                let resp = tokio::time::timeout(Duration::from_secs(2), inflight).await.unwrap().unwrap();
+                assert!(
+                    matches!(resp, Response::Error { .. }),
+                    "ReadOnly downgrade must refuse queued Annotate: {resp:?}"
+                );
+                assert_eq!(resp.delivery(&ann), Delivery::NotSent);
+                assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));
+                assert!(ann_rx.try_recv().is_err(), "refused Annotate must publish nothing");
+                task.end(ictl_tasks::End::Completed, "done");
+            }
+
+            // 3. `handle_dry_run`: DryRun Tap queued on held `self.inner`, downgraded to Guide before release.
+            {
+                let (task, token) =
+                    p.d.tasks
+                        .open_with_mode("TOCTOU Dry", "claude", Some(UDID), vec![], None, ControlMode::DryRun)
+                        .unwrap();
+                let tap = Request::Tap { x: 100.0, y: 200.0, count: 1 };
+                let hold = p.d.inner.lock().await;
+                let d_clone = p.d.clone();
+                let tap_clone = tap.clone();
+                let inflight = tokio::task::spawn_local(async move {
+                    d_clone.handle(tap_clone, Instant::now(), CallCtx { task: Some(token), ..Default::default() }).await
+                });
+                for _ in 0..50 {
+                    if p.d.waiting.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                task.control_mode_as_user(ControlMode::Guide).unwrap();
+                drop(hold);
+                let resp = tokio::time::timeout(Duration::from_secs(2), inflight).await.unwrap().unwrap();
+                assert!(matches!(resp, Response::Error { .. }), "Guide downgrade must refuse queued DryRun: {resp:?}");
+                assert_eq!(resp.delivery(&tap), Delivery::NotSent);
+                assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));
+                assert!(ann_rx.try_recv().is_err(), "refused DryRun must publish no annotation");
+                task.end(ictl_tasks::End::Completed, "done");
+            }
+
+            // 4. `Lane::Apart` `UninstallApp`: downgraded to ReadOnly while async app resolution is paused before `device.uninstall`.
+            {
+                let (task, token) =
+                    p.d.tasks
+                        .open_with_mode("TOCTOU Uninstall", "claude", Some(UDID), vec![], None, ControlMode::Drive)
+                        .unwrap();
+                let mut sub = task.subscribe().await;
+                let entered = Arc::new(tokio::sync::Notify::new());
+                let release = Arc::new(tokio::sync::Notify::new());
+                let ops = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+                *p.d.test_uninstall_resolve.lock().unwrap() = Some(crate::core::UninstallResolveHook {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                    bundle_id: "com.example.demo".into(),
+                });
+                *p.d.test_device_ops.lock().unwrap() = Some(ops.clone());
+
+                let req = Request::UninstallApp { app: "com.example.demo".into() };
+                let d_clone = p.d.clone();
+                let req_clone = req.clone();
+                let tok_clone = token.clone();
+                let inflight = tokio::task::spawn_local(async move {
+                    d_clone
+                        .handle(req_clone, Instant::now(), CallCtx { task: Some(tok_clone), ..Default::default() })
+                        .await
+                });
+                // Approve the unconditional ScopeGate::Always confirmation, then wait until `uninstall_target_of` is paused.
+                answer_next_confirm(&p.d, task.id(), &mut sub, true).await;
+                tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.unwrap();
+                task.control_mode_as_user(ControlMode::ReadOnly).unwrap();
+                release.notify_one();
+
+                let resp = tokio::time::timeout(Duration::from_secs(2), inflight).await.unwrap().unwrap();
+                assert!(matches!(resp, Response::Error { .. }), "downgrade mid-UninstallApp must refuse: {resp:?}");
+                assert_eq!(resp.delivery(&req), Delivery::NotSent);
+                assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));
+                assert!(ops.lock().unwrap().is_empty(), "uninstall must NEVER reach device after downgrade");
+
+                *p.d.test_uninstall_resolve.lock().unwrap() = None;
+                *p.d.test_device_ops.lock().unwrap() = None;
+                task.end(ictl_tasks::End::Completed, "done");
+            }
+        })
+        .await;
+}
+
+/// Kills Must-Fix 4: `dry_run` resolves display names for `LaunchApp`/`TerminateApp`/`UninstallApp` without
+/// invalidating cached app lists, enforces `1A` privacy on resolved protected bundle IDs AND `WebEval` foreground,
+/// and rejects unknown apps or WebDriverAgentRunner with `Delivery::NotSent + FailureStage::Preflight`.
+#[tokio::test]
+async fn dry_run_privacy_resolves_app_display_names_web_foreground_and_validates_targets() {
+    use crate::protocol::{ControlMode, Delivery, FailureStage};
+
+    let p = phone("dry-run-mustfix-4").await;
+    let fake_app = |name: &str, bundle_id: &str| ictl_device::AppInfo {
+        name: name.into(),
+        bundle_id: bundle_id.into(),
+        executable: name.into(),
+        path: format!("/Applications/{name}.app"),
+        hidden: false,
+        schemes: vec![],
+    };
+    {
+        let mut g = p.d.inner.lock().await;
+        g.dev.insert_apps(
+            false,
+            vec![
+                fake_app("微信", "com.tencent.xin"),
+                fake_app("WebDriverAgent", "com.example.WebDriverAgentRunner.xctrunner"),
+            ],
+        );
+        g.dev.insert_apps(
+            true,
+            vec![fake_app("密码", "com.apple.Passwords"), fake_app("设置", "com.apple.Preferences")],
+        );
+    }
+    let (_, mut ann_rx) = p.d.annotations.subscribe();
+    let dry_ctx = || CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() };
+
+    // 1. Display name resolving to protected `com.apple.Passwords` is blocked by 1A in `LaunchApp` and `UninstallApp`.
+    for req in [Request::LaunchApp { app: "密码".into() }, Request::UninstallApp { app: "密码".into() }] {
+        let r = p.ask(req.clone(), dry_ctx()).await;
+        assert!(matches!(r, Response::Error { .. }), "protected display name must be blocked in dry_run: {r:?}");
+        assert_eq!(r.delivery(&req), Delivery::NotSent);
+        assert_eq!(r.failure_stage(), Some(FailureStage::Preflight));
+        assert!(ann_rx.try_recv().is_err(), "blocked dry_run must emit no annotation");
+    }
+
+    // 2. Unknown app names fail preflight across LaunchApp / TerminateApp / UninstallApp, and WDA runner is rejected.
+    for req in [
+        Request::LaunchApp { app: "NoSuchApp".into() },
+        Request::TerminateApp { app: "NoSuchApp".into() },
+        Request::UninstallApp { app: "NoSuchApp".into() },
+        Request::UninstallApp { app: "WebDriverAgent".into() },
+    ] {
+        let r = p.ask(req.clone(), dry_ctx()).await;
+        assert!(matches!(r, Response::Error { .. }), "invalid target must fail in dry_run: {r:?}");
+        assert_eq!(r.delivery(&req), Delivery::NotSent);
+        assert_eq!(r.failure_stage(), Some(FailureStage::Preflight));
+        assert!(ann_rx.try_recv().is_err(), "failed dry_run must emit no annotation");
+    }
+
+    // 3. Unprotected display name resolves to bundle ID and preserves `g.dev` cached apps.
+    let launch_wx = Request::LaunchApp { app: "微信".into() };
+    let r_wx = p.ask(launch_wx.clone(), dry_ctx()).await;
+    let Response::Text { text, .. } = &r_wx else { panic!("expected dry_run Text, got {r_wx:?}") };
+    assert!(r_wx.is_dry_run());
+    assert_eq!(r_wx.delivery(&launch_wx), Delivery::NotSent);
+    assert!(text.contains("com.tencent.xin"), "dry_run must report resolved bundle ID: {text}");
+    assert!(ann_rx.try_recv().is_ok(), "successful dry_run LaunchApp must publish preview annotation");
+    assert!(p.d.inner.lock().await.dev.has_cached_apps(), "dry_run must not invalidate cached app lists");
+
+    // 4. `WebEval` in `dry_run` checks foreground app against 1A privacy policy.
+    let web_eval = Request::WebEval { target: "tab".into(), expression: "1+1".into(), timeout_ms: 1000 };
+    p.screen.lock().unwrap().front = "com.apple.Passbook".into();
+    let r_web_blocked = p.ask(web_eval.clone(), dry_ctx()).await;
+    assert!(
+        matches!(r_web_blocked, Response::Error { .. }),
+        "dry_run WebEval on protected foreground must be blocked: {r_web_blocked:?}"
+    );
+    assert_eq!(r_web_blocked.delivery(&web_eval), Delivery::NotSent);
+    assert_eq!(r_web_blocked.failure_stage(), Some(FailureStage::Preflight));
+
+    p.screen.lock().unwrap().front = SETTINGS.into();
+    let r_web_ok = p.ask(web_eval.clone(), dry_ctx()).await;
+    assert!(matches!(r_web_ok, Response::Text { .. }) && r_web_ok.is_dry_run(), "{r_web_ok:?}");
+}
+
+/// Kills Must-Fix 5: non-`drive` modes (`read_only`, `guide`, `dry_run`) NEVER auto-unlock a locked phone even when
+/// an auto-unlock passcode is configured, failing preflight (`Delivery::NotSent + FailureStage::Preflight`) with 0
+/// WDA actions and 0 `screen_gen` bump across all observation requests (plus `dry_run` `TapElement`).
+#[tokio::test]
+async fn non_drive_control_modes_never_auto_unlock_locked_phone() {
+    use crate::protocol::{ControlMode, Delivery, ElementSelector, FailureStage, TapMethod};
+
+    let p = phone("non-drive-no-unlock").await;
+    // Prime WDA's one-time `/appium/settings` read setup while unlocked, then lock the phone.
+    let _ = p
+        .ask(
+            Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false },
+            CallCtx::default(),
+        )
+        .await;
+    // Configure an auto-unlock passcode so `ensure_unlocked` WOULD swipe and type it if accidentally called.
+    p.d.cfg.write_passcode(UDID, "123456").unwrap();
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.locked = true;
+        s.front = SPRINGBOARD.into();
+    }
+    {
+        let mut g = p.d.inner.lock().await;
+        g.cache.unlocked_at = None;
+    }
+    p.acted();
+    let gen0 = p.d.inner.lock().await.screen_gen;
+
+    let ask_raw = |req: Request, mode: ControlMode| {
+        let d = p.d.clone();
+        async move {
+            ictl_l10n::scope(
+                ictl_l10n::Lang::En,
+                d.handle(req, Instant::now(), CallCtx { control_mode: Some(mode), ..Default::default() }),
+            )
+            .await
+        }
+    };
+
+    let observe_reqs = vec![
+        Request::Screenshot { region: None, max_age_ms: 0, grid: false, mark_last_tap: false },
+        Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false },
+        Request::ElementAt { x: 50.0, y: 120.0 },
+        Request::QueryElement { text: "Go".into(), index: 0, max_age_ms: 0, selector: ElementSelector::default() },
+        Request::WaitFor { text: "Go".into(), timeout_ms: 200, selector: ElementSelector::default() },
+        Request::WaitForDisappearance { text: "Go".into(), timeout_ms: 200, selector: ElementSelector::default() },
+        Request::ForegroundApp { keep_locked: false },
+    ];
+
+    for mode in [ControlMode::ReadOnly, ControlMode::Guide, ControlMode::DryRun] {
+        for req in &observe_reqs {
+            let r = ask_raw(req.clone(), mode).await;
+            assert!(
+                matches!(r, Response::Error { .. }),
+                "locked phone in {mode} must refuse {req:?} without auto-unlocking: {r:?}"
+            );
+            assert_eq!(r.delivery(req), Delivery::NotSent, "{mode} {req:?}");
+            assert_eq!(r.failure_stage(), Some(FailureStage::Preflight), "{mode} {req:?}");
+        }
+    }
+
+    // DryRun TapElement on a locked phone also refuses without unlocking or reading the lock screen.
+    let dry_tap_el = Request::TapElement {
+        text: "Go".into(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: None,
+        selector: ElementSelector::default(),
+        method: TapMethod::Auto,
+    };
+    let r_dry_el = ask_raw(dry_tap_el.clone(), ControlMode::DryRun).await;
+    assert!(matches!(r_dry_el, Response::Error { .. }), "dry_run TapElement on locked phone must refuse: {r_dry_el:?}");
+    assert_eq!(r_dry_el.delivery(&dry_tap_el), Delivery::NotSent);
+    assert_eq!(r_dry_el.failure_stage(), Some(FailureStage::Preflight));
+
+    assert!(p.acted().is_empty(), "non-drive modes must send ZERO unlock swipes or passcode keys");
+    assert_eq!(p.d.inner.lock().await.screen_gen, gen0, "non-drive locked refusal must never bump screen_gen");
+}
+
+/// Kills surviving mutants M14 (`forget_device` clears `AnnotationHub` + broadcasts `Clear`), M18 (`dry_run`
+/// `TapElement` hitting a top-30% element under `BannerGuardMode::Dismiss` refuses without swiping), and M20
+/// (direct `handle_dry_run` defense-in-depth blocks `javascript:` URL even when `check_request` is bypassed).
+#[tokio::test]
+async fn control_mode_forget_device_clear_banner_tap_element_and_dry_run_url_defense() {
+    use crate::protocol::{
+        AnnotationKind, AnnotationSpec, AnnotationStyle, ControlMode, Delivery, ElementSelector, FailureStage,
+        TapMethod,
+    };
+
+    let p = phone_with_cfg("control-mode-mutants", |cfg| {
+        cfg.banner_guard = crate::config::BannerGuardMode::Dismiss;
+    })
+    .await;
+    let _ = p
+        .ask(
+            Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false },
+            CallCtx::default(),
+        )
+        .await;
+    p.acted();
+    let gen0 = p.d.inner.lock().await.screen_gen;
+
+    // M18: `DryRun` `TapElement` targeting `TopBtn` (y=40, top 30%) under `NotificationShortLookView` + `Dismiss`
+    // MUST refuse with `Delivery::NotSent + FailureStage::Preflight` and emit ZERO swipes.
+    const BANNER_PAGE: &str = r#"<XCUIElementTypeApplication name="Settings" x="0" y="0" width="390" height="844">
+      <XCUIElementTypeOther name="NotificationShortLookView" label="通知 · 刚刚 新消息" x="10" y="20" width="370" height="84" visible="true" enabled="true"/>
+      <XCUIElementTypeButton label="TopBtn" x="140" y="40" width="110" height="44" visible="true" enabled="true"/>
+    </XCUIElementTypeApplication>"#;
+    p.screen.lock().unwrap().page = Some(BANNER_PAGE.into());
+    p.d.inner.lock().await.cache.elements = None;
+
+    let tap_top = Request::TapElement {
+        text: "TopBtn".into(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: None,
+        selector: ElementSelector::default(),
+        method: TapMethod::Auto,
+    };
+    let r_m18 = p.ask(tap_top.clone(), CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() }).await;
+    assert!(matches!(r_m18, Response::Error { .. }), "M18: dry_run TapElement under banner must refuse: {r_m18:?}");
+    assert_eq!(r_m18.delivery(&tap_top), Delivery::NotSent);
+    assert_eq!(r_m18.failure_stage(), Some(FailureStage::Preflight));
+    assert!(p.acted().is_empty(), "M18: BannerGuardMode::Dismiss must NOT swipe during dry_run TapElement");
+    assert_eq!(p.d.inner.lock().await.screen_gen, gen0);
+
+    // M20: Directly invoke `handle_dry_run` bypassing `Daemon::handle`'s `check_request`, proving `handle_dry_run`'s
+    // own `1B` blocked-URL defense-in-depth rejects `javascript:alert(1)` without publishing any annotation.
+    let (_, mut ann_rx) = p.d.annotations.subscribe();
+    let blocked_url = Request::OpenUrl { url: "javascript:alert(1)".into() };
+    let (pending, _) = p.d.tasks.admit(&blocked_url, None, &mut None, &mut None).await.unwrap();
+    let dry_permit = pending.into_dry_run();
+    let mut timing = ictl_tasks::StepTimingDelta::default();
+    let r_m20 =
+        p.d.handle_dry_run(
+            blocked_url.clone(),
+            Instant::now(),
+            p.d.gate.generation(),
+            CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() },
+            dry_permit,
+            &mut timing,
+        )
+        .await;
+    assert!(
+        matches!(r_m20, Response::Error { .. }),
+        "M20: handle_dry_run itself must block javascript: URL: {r_m20:?}"
+    );
+    assert_eq!(r_m20.delivery(&blocked_url), Delivery::NotSent);
+    assert_eq!(r_m20.failure_stage(), Some(FailureStage::Preflight));
+    assert!(ann_rx.try_recv().is_err(), "M20: blocked URL must publish no annotation");
+
+    // M14: `forget_device` clears active annotations in `AnnotationHub` and broadcasts `AnnotationKind::Clear`.
+    p.d.annotations.publish(
+        UDID,
+        AnnotationStyle::Guide,
+        &AnnotationSpec {
+            kind: AnnotationKind::Point,
+            x: Some(100.0),
+            y: Some(200.0),
+            width: None,
+            height: None,
+            x2: None,
+            y2: None,
+            label: Some("before-disconnect".into()),
+            ttl_ms: Some(10_000),
+        },
+    );
+    let (snap_before, mut clear_rx) = p.d.annotations.subscribe();
+    assert_eq!(snap_before.len(), 1, "annotation should be active before disconnect");
+    {
+        let mut g = p.d.inner.lock().await;
+        p.d.forget_device(&mut g).await;
+    }
+    let (snap_after, _) = p.d.annotations.subscribe();
+    assert!(snap_after.is_empty(), "M14: forget_device must clear active annotations");
+    let clear_ev = clear_rx.try_recv().expect("M14: forget_device must broadcast AnnotationKind::Clear");
+    assert_eq!(clear_ev.kind, AnnotationKind::Clear);
 }

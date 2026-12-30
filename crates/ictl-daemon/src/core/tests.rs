@@ -369,7 +369,7 @@ async fn dropping_an_unconfirmed_hid_session_keeps_its_recovery_marker() {
     close_tunnel_only(&mut g).await;
     assert!(marker.is_file());
     g.session.hid.marker = Some(marker.clone());
-    hid_closed(&mut g, true, None);
+    hid_closed(&mut g, true, Vec::new());
     assert!(!marker.exists() && !g.session.hid_orphans.contains_key("PHONE"));
 }
 
@@ -400,21 +400,21 @@ async fn a_gesture_a_lost_session_left_down_is_finished_on_that_phone_only() {
     let d = test_daemon("hid-lost-contact");
     let mut g = d.inner.lock().await;
     let dir_m = d.cfg.hid_marker_dir();
-    // lost with its connection, a finger down: kept for that phone's next session, and this daemon's leftover
+    // lost with its connection, fingers down: kept for that phone's next session, and this daemon's leftover
     g.session.hid.marker = crate::hidmark::mark(&dir_m, "PHONE");
-    hid_closed(&mut g, false, Some((100, 200)));
+    hid_closed(&mut g, false, vec![(0, 100, 200), (1, 300, 400)]);
     assert!(g.session.hid_lost_here.contains("PHONE"));
-    assert_eq!(take_lost_contact(&mut g, "other"), None);
-    assert_eq!(take_lost_contact(&mut g, "phone"), Some((100, 200)));
-    assert_eq!(take_lost_contact(&mut g, "PHONE"), None, "finished once");
+    assert!(take_lost_contacts(&mut g, "other").is_empty());
+    assert_eq!(take_lost_contacts(&mut g, "phone"), vec![(0, 100, 200), (1, 300, 400)]);
+    assert!(take_lost_contacts(&mut g, "PHONE").is_empty(), "finished once");
     // stopped properly: its release went with it, nothing to finish; no longer this daemon's leftover
     g.session.hid.marker = crate::hidmark::mark(&dir_m, "PHONE");
-    hid_closed(&mut g, true, Some((1, 2)));
+    hid_closed(&mut g, true, vec![(0, 1, 2)]);
     assert!(g.session.lost_contact.is_none());
     assert!(!g.session.hid_lost_here.contains("PHONE") && !g.session.hid_orphans.contains_key("PHONE"));
     // lost with no finger down: nothing to finish
     g.session.hid.marker = crate::hidmark::mark(&dir_m, "PHONE");
-    hid_closed(&mut g, false, None);
+    hid_closed(&mut g, false, Vec::new());
     assert!(g.session.lost_contact.is_none());
 }
 
@@ -1093,6 +1093,7 @@ fn a_tap_by_text_scrolls_within_bounds() {
         max_age_ms: 0,
         scroll: Some(crate::protocol::ScrollSearch { down: true, max }),
         selector: crate::protocol::ElementSelector::default(),
+        method: Default::default(),
     };
     for (max, ok) in
         [(0, false), (1, true), (crate::protocol::MAX_SEARCH_SCROLLS, true), (16, false), (u32::MAX, false)]
@@ -1105,6 +1106,7 @@ fn a_tap_by_text_scrolls_within_bounds() {
         max_age_ms: 0,
         scroll: None,
         selector: crate::protocol::ElementSelector::default(),
+        method: Default::default(),
     };
     assert!(check_request(&plain).is_ok());
 }
@@ -1628,7 +1630,7 @@ async fn session_caches_and_hid_state_reset_cleanly_while_preserving_recovery_le
     // Populate cross-session recovery ledger (must survive close_hid, drop_session, and forget_device)
     g.session.hid_orphans.insert("PHONE-A".into(), 1);
     g.session.hid_lost_here.insert("PHONE-A".into());
-    g.session.lost_contact = Some(("PHONE-A".into(), (12, 34)));
+    g.session.lost_contact = Some(("PHONE-A".into(), vec![(0, 12, 34)]));
 
     // Populate device-scoped PerDevice fields (must survive drop_session, cleared on forget_device)
     g.dev.last_lock = Some(now);
@@ -1662,7 +1664,7 @@ async fn session_caches_and_hid_state_reset_cleanly_while_preserving_recovery_le
     assert!(g.session.hid.used.is_none() && g.session.hid.closed_at.is_none());
     assert!(g.session.hid.touch_rotation.is_none() && g.session.hid.touch_device_id.is_none());
     assert!(g.session.hid_orphans.contains_key("PHONE-A") && g.session.hid_lost_here.contains("PHONE-A"));
-    assert_eq!(g.session.lost_contact, Some(("PHONE-A".into(), (12, 34))));
+    assert_eq!(g.session.lost_contact, Some(("PHONE-A".into(), vec![(0, 12, 34)])));
     assert!(g.dev.last_lock.is_some());
     assert_eq!(g.dev.bundles.get(42).map(String::as_str), Some("com.example.app"));
     assert_eq!(g.dev.last_rotation().map(|(_, r)| r), Some(Rotation::TopToRight));
@@ -1673,7 +1675,7 @@ async fn session_caches_and_hid_state_reset_cleanly_while_preserving_recovery_le
     assert!(g.dev.bundles.get(42).is_none());
     assert!(g.dev.last_rotation().is_none());
     assert!(g.session.hid_orphans.contains_key("PHONE-A") && g.session.hid_lost_here.contains("PHONE-A"));
-    assert_eq!(g.session.lost_contact, Some(("PHONE-A".into(), (12, 34))));
+    assert_eq!(g.session.lost_contact, Some(("PHONE-A".into(), vec![(0, 12, 34)])));
 }
 
 /// 批量执行要求的设备不是正在控制的那台（例如拔线后改控了另一台）：不执行
@@ -4422,6 +4424,7 @@ async fn sensitive_action_guard_confirms_in_task_and_respects_rejection_and_togg
                             max_age_ms: 0,
                             scroll: None,
                             selector: ElementSelector::default(),
+                            method: Default::default(),
                         },
                         Instant::now(),
                         CallCtx { task: Some(token.clone()), ..Default::default() },
@@ -4480,6 +4483,7 @@ async fn sensitive_action_guard_confirms_in_task_and_respects_rejection_and_togg
                     max_age_ms: 5000,
                     scroll: None,
                     selector: ElementSelector::default(),
+                    method: Default::default(),
                 };
                 let d2 = d.clone();
                 let req2 = req.clone();
@@ -4528,6 +4532,7 @@ async fn an_approved_partial_match_is_not_scrolled_for_again() {
                 max_age_ms: 5000,
                 scroll: Some(crate::protocol::ScrollSearch { down: true, max: 3 }),
                 selector: Default::default(),
+                method: Default::default(),
             };
             let d2 = d.clone();
             let call = tokio::task::spawn_local(async move {
@@ -4627,6 +4632,7 @@ async fn daemon_records_six_stage_step_timings_for_announced_and_auto_steps() {
                 max_age_ms: 5000,
                 scroll: None,
                 selector: Default::default(),
+                method: Default::default(),
             };
             let d2 = d.clone();
             let tok2 = token.clone();

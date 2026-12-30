@@ -50,9 +50,9 @@ pub use privacy::{
     privacy_check,
 };
 pub use scope::{
-    AlwaysGate, ApprovedPageEval, ApprovedSensitive, Check, ForegroundGate, GateStep, LaunchGate, PageEvalPermit,
-    PendingAdmission, PendingPageEvalGate, PendingSensitive, ScopeGate, SensitiveCheck, SensitiveGate, SensitivePermit,
-    StandaloneTextInputGuard, Target, TaskQueueCheck, UrlGate, scope_check, sensitive_check,
+    AlwaysGate, ApprovedPageEval, ApprovedSensitive, Check, DryRunPermit, ForegroundGate, GateStep, LaunchGate,
+    PageEvalPermit, PendingAdmission, PendingPageEvalGate, PendingSensitive, ScopeGate, SensitiveCheck, SensitiveGate,
+    SensitivePermit, StandaloneTextInputGuard, Target, TaskQueueCheck, UrlGate, scope_check, sensitive_check,
 };
 pub use sensitive::{
     SecretFieldKind, SensitiveKind, SensitiveMatch, classify_secret_input_field, classify_sensitive_text,
@@ -225,6 +225,8 @@ impl Status {
 
 struct TaskState {
     status: Status,
+    /// Progressive safety control mode (`Drive` / `DryRun` / `Guide` / `ReadOnly`), modifiable only by a human caller.
+    mode: ictl_protocol::ControlMode,
     /// The events so far (each paired with its monotonic sequence number), used only when [`Task::file`] is `None`
     /// (in-memory tasks with no disk directory). Bounded by `max_events` / `max_bytes`, with `task` and `done` always
     /// allowed through.
@@ -294,6 +296,8 @@ struct TaskState {
     step_started: HashMap<u64, Instant>,
     /// In-flight child `iphone_confirm` steps nested inside a parent tool step (excluded from nested `timings_ms`).
     nested_steps: HashSet<u64>,
+    /// In-flight tool steps that executed in `dry_run` mode (tagged `"dry_run": true` when the step closes).
+    dry_run_steps: HashSet<u64>,
 }
 
 /// Consistent snapshot of a task's stored history paired with its live event receiver, captured without holding the
@@ -441,6 +445,11 @@ impl TaskPermit {
             AdmissionKind::Actor(t) => Some(t),
             AdmissionKind::Free | AdmissionKind::Supervisor => None,
         }
+    }
+
+    /// Control mode of the active task executing this request, or `ControlMode::Drive` for non-task / supervisor calls.
+    pub fn actor_mode(&self) -> ictl_protocol::ControlMode {
+        self.actor().map_or(ictl_protocol::ControlMode::Drive, |t| t.mode())
     }
 
     /// Whether no task restricts this request (`Free`).
@@ -598,8 +607,9 @@ fn ended_message() -> &'static str {
 }
 
 /// Requests that show the agent the screen: after one, it may act again (`TaskState::recheck`).
-/// Single-point queries (`Request::ElementAt`) are intentionally excluded: probing one coordinate (which may hit
-/// nothing) does not show the current screen after a human takeover.
+/// Local single-target probes (`Request::ElementAt` and `Request::QueryElement`) are intentionally excluded:
+/// probing one coordinate or one batch selector (which may miss) does not show the current screen after a human
+/// takeover, and must not silently clear `TaskState::recheck` before a subsequent action in `iphone_batch`.
 pub fn observes(req: &Request) -> bool {
     matches!(
         req,
@@ -836,7 +846,8 @@ impl Tasks {
         self.infos_inner()
     }
 
-    /// Opens a task on `udid` (the controlled device), returning the task handle and its bearer token.
+    /// Opens a task on `udid` (the controlled device) in the default [`ictl_protocol::ControlMode::Drive`] mode,
+    /// returning the task handle and its bearer token.
     /// `apps`: bundle IDs it may act in, empty for no limit (enforced via [`PendingAdmission::next_gate`] / [`ScopeGate`])
     /// `opener`: the process opening it, which may then name its agent ([`Request::TaskAgent`])
     pub fn open(
@@ -846,6 +857,19 @@ impl Tasks {
         udid: Option<&str>,
         apps: Vec<String>,
         opener: Option<u32>,
+    ) -> Result<(Arc<Task>, String), TaskError> {
+        self.open_with_mode(title, owner, udid, apps, opener, ictl_protocol::ControlMode::Drive)
+    }
+
+    /// Like [`Self::open`], starting the task in an explicit progressive safety [`ictl_protocol::ControlMode`].
+    pub fn open_with_mode(
+        &self,
+        title: &str,
+        owner: &str,
+        udid: Option<&str>,
+        apps: Vec<String>,
+        opener: Option<u32>,
+        mode: ictl_protocol::ControlMode,
     ) -> Result<(Arc<Task>, String), TaskError> {
         let title = title.trim();
         if title.is_empty() {
@@ -883,6 +907,7 @@ impl Tasks {
             started: now_ms().max(list.iter().map(|t| t.started + 1).max().unwrap_or(0)),
             st: Arc::new(Mutex::new(TaskState {
                 status: Status::Running,
+                mode,
                 log: Vec::new(),
                 unflushed: VecDeque::new(),
                 flushed_bytes: 0,
@@ -915,6 +940,7 @@ impl Tasks {
                 step_timings: HashMap::new(),
                 step_started: HashMap::new(),
                 nested_steps: HashSet::new(),
+                dry_run_steps: HashSet::new(),
             })),
             tx: broadcast::channel(4096).0,
             changed: Notify::new(),
@@ -926,7 +952,10 @@ impl Tasks {
         });
         {
             let mut st = task.lock();
-            let info = json!({"id": task.id, "title": task.title, "owner": task.owner, "udid": task.udid, "started": task.started, "apps": st.scope});
+            let mut info = json!({"id": task.id, "title": task.title, "owner": task.owner, "udid": task.udid, "started": task.started, "apps": st.scope});
+            if !st.mode.is_drive() {
+                info["mode"] = json!(st.mode.as_str());
+            }
             task.emit(&mut st, "task", info);
         }
         if list.len() >= KEEP {
@@ -1069,8 +1098,9 @@ impl Tasks {
             return Ok(AdmissionKind::Free);
         }
         let mut st = task.lock();
-        if st.status == Status::Takeover {
-            // the agent looks again before its next action
+        if st.status == Status::Takeover || (st.status == Status::Running && !st.mode.is_drive()) {
+            // Human acted directly (either during Takeover or while the task is running in non-Drive DryRun/Guide/
+            // ReadOnly mode): mark `recheck = true` so if the task switches to Drive, the agent must look first.
             st.recheck = true;
             drop(st);
             return Ok(AdmissionKind::Supervisor);
@@ -1096,7 +1126,8 @@ impl Tasks {
         {
             obj.insert("text".into(), serde_json::Value::String("••••••".into()));
         }
-        task.begin_step(&mut st, &op.unwrap_or_default(), &args, request_gesture(req), "running", None)
+        let gesture = st.mode.is_drive().then(|| request_gesture(req)).flatten();
+        task.begin_step(&mut st, &op.unwrap_or_default(), &args, gesture, "running", None)
     }
 
     pub fn auto_step_done(&self, task: &Task, step: u64, resp: &Response, ms: u64) {
@@ -1105,6 +1136,9 @@ impl Tasks {
             Response::Image { caption, .. } => (true, caption.as_str()),
             Response::Error { message, .. } => (false, message.as_str()),
         };
+        if resp.is_dry_run() {
+            task.mark_step_dry_run(step);
+        }
         task.step_done(step, ok, ms, text, None);
     }
 
@@ -1134,8 +1168,8 @@ impl Tasks {
                 Some(t) => {
                     if action != "stop" && from_agent(&t, token, [peer, *for_pid]) {
                         return Some(refuse(ictl_l10n::tr!(
-                            "AI 任务不能自己暂停、继续、接管、交还、确认或给自己发补充指令：这些要由人在控制台或命令行（另开一个终端）里操作。要放弃任务，可以停止它",
-                            "An AI task can't pause, resume, take over, hand back, confirm or send itself messages: the user does that on the control page or from the command line (in a terminal of their own). To give up, stop the task"
+                            "AI 任务不能自己暂停、继续、接管、交还、切换控制模式、确认或给自己发补充指令：这些要由人在控制台或命令行（另开一个终端）里操作。要放弃任务，可以停止它",
+                            "An AI task can't pause, resume, take over, hand back, change control mode, confirm or send itself messages: the user does that on the control page or from the command line (in a terminal of their own). To give up, stop the task"
                         )));
                     }
                     match t.control(action, *step, *approve, by.as_deref(), text.as_deref()) {

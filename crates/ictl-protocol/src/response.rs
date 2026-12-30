@@ -35,6 +35,9 @@ pub struct TaskInfo {
     /// Bundle IDs the task may act in (empty: no limit), including those the user let it into
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub apps: Vec<String>,
+    /// Progressive safety control mode (`drive` default, omitted on the wire when `drive`).
+    #[serde(default, skip_serializing_if = "crate::ControlMode::is_drive")]
+    pub mode: crate::ControlMode,
 }
 
 impl TaskInfo {
@@ -179,6 +182,9 @@ pub struct Outcome {
     /// Daemon screen observation generation at the time this response was produced (omitted by older daemons).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_gen: Option<u64>,
+    /// True when the action was rehearsed in `dry_run` control mode without touching the device (`Delivery::NotSent`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
 }
 
 /// What [`Request::Status`], [`Request::ListElements`], [`Request::ListApps`] and [`Request::AlertCheck`] report, as
@@ -200,9 +206,13 @@ pub enum Data {
         /// Machine-readable reason when `incomplete` is true (e.g. `element_limit`, `timeout`).
         incomplete_reason: Option<String>,
     },
-    /// Single element on top at a screen point ([`Request::ElementAt`]), or `None` when nothing is there.
+    /// Single element hit-tested at a screen point ([`Request::ElementAt`]) or matched on the current accessibility
+    /// tree ([`Request::QueryElement`]), or `None` when nothing matched.
     Element {
         element: Option<Box<HitElementData>>,
+        /// True when `element` is `None` on a read that cannot prove absence (incomplete tree, empty tree, or
+        /// ambiguous flat-tree row scope). Omitted on the wire when `false`.
+        absence_unverified: bool,
     },
     ScrollCollection {
         stop_reason: ScrollStop,
@@ -221,6 +231,8 @@ pub enum Data {
     Doctor(Box<DoctorReport>),
     /// Structured unified log page with monotonic cursor metadata ([`Request::AppLogs`]); boxed to keep [`Response`] small.
     AppLogs(Box<AppLogsData>),
+    /// Structured AFC file transfer summary ([`Request::AfcPull`] / [`Request::AfcPush`]); boxed to keep [`Response`] small.
+    AfcTransfer(Box<AfcTransferData>),
     /// Nothing was read: a [`BACKGROUND`] request gave way to an action
     Busy,
     /// A future `Data` variant whose `"type"` tag is not known to this client; preserves the raw JSON object.
@@ -248,6 +260,8 @@ enum KnownData {
     Element {
         #[serde(default)]
         element: Option<Box<HitElementData>>,
+        #[serde(default)]
+        absence_unverified: bool,
     },
     ScrollCollection {
         stop_reason: ScrollStop,
@@ -263,6 +277,7 @@ enum KnownData {
     },
     Doctor(Box<DoctorReport>),
     AppLogs(Box<AppLogsData>),
+    AfcTransfer(Box<AfcTransferData>),
     Busy,
 }
 
@@ -286,6 +301,8 @@ enum KnownDataRef<'a> {
     },
     Element {
         element: &'a Option<Box<HitElementData>>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        absence_unverified: bool,
     },
     ScrollCollection {
         stop_reason: &'a ScrollStop,
@@ -301,6 +318,7 @@ enum KnownDataRef<'a> {
     },
     Doctor(&'a DoctorReport),
     AppLogs(&'a AppLogsData),
+    AfcTransfer(&'a AfcTransferData),
     Busy,
 }
 
@@ -313,7 +331,9 @@ impl Serialize for Data {
                 KnownDataRef::Elements { elements, matched_count, truncated, incomplete, incomplete_reason }
                     .serialize(serializer)
             }
-            Self::Element { element } => KnownDataRef::Element { element }.serialize(serializer),
+            Self::Element { element, absence_unverified } => {
+                KnownDataRef::Element { element, absence_unverified: *absence_unverified }.serialize(serializer)
+            }
             Self::ScrollCollection { stop_reason, scrolls, rows, matched } => {
                 KnownDataRef::ScrollCollection { stop_reason, scrolls, rows, matched }.serialize(serializer)
             }
@@ -321,6 +341,7 @@ impl Serialize for Data {
             Self::Alert { text } => KnownDataRef::Alert { text }.serialize(serializer),
             Self::Doctor(report) => KnownDataRef::Doctor(report).serialize(serializer),
             Self::AppLogs(logs) => KnownDataRef::AppLogs(logs).serialize(serializer),
+            Self::AfcTransfer(xfer) => KnownDataRef::AfcTransfer(xfer).serialize(serializer),
             Self::Busy => KnownDataRef::Busy.serialize(serializer),
             Self::Unknown(raw) => raw.serialize(serializer),
         }
@@ -335,7 +356,7 @@ impl<'de> Deserialize<'de> for Data {
         };
         match tag {
             "status" | "devices" | "elements" | "element" | "scroll_collection" | "apps" | "alert" | "doctor"
-            | "app_logs" | "busy" => {
+            | "app_logs" | "afc_transfer" | "busy" => {
                 let known = KnownData::deserialize(raw).map_err(serde::de::Error::custom)?;
                 Ok(match known {
                     KnownData::Status(s) => Self::Status(s),
@@ -343,7 +364,7 @@ impl<'de> Deserialize<'de> for Data {
                     KnownData::Elements { elements, matched_count, truncated, incomplete, incomplete_reason } => {
                         Self::Elements { elements, matched_count, truncated, incomplete, incomplete_reason }
                     }
-                    KnownData::Element { element } => Self::Element { element },
+                    KnownData::Element { element, absence_unverified } => Self::Element { element, absence_unverified },
                     KnownData::ScrollCollection { stop_reason, scrolls, rows, matched } => {
                         Self::ScrollCollection { stop_reason, scrolls, rows, matched }
                     }
@@ -351,6 +372,7 @@ impl<'de> Deserialize<'de> for Data {
                     KnownData::Alert { text } => Self::Alert { text },
                     KnownData::Doctor(report) => Self::Doctor(report),
                     KnownData::AppLogs(logs) => Self::AppLogs(logs),
+                    KnownData::AfcTransfer(xfer) => Self::AfcTransfer(xfer),
                     KnownData::Busy => Self::Busy,
                 })
             }
@@ -449,6 +471,25 @@ pub struct ScrollRow {
 pub struct AppData {
     pub name: String,
     pub bundle_id: String,
+}
+
+/// Direction of an AFC file transfer ([`Data::AfcTransfer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AfcDirection {
+    Pull,
+    Push,
+}
+
+/// Structured result metadata for [`Request::AfcPull`] and [`Request::AfcPush`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AfcTransferData {
+    pub direction: AfcDirection,
+    pub remote_path: String,
+    pub local_rel_path: String,
+    pub host_path: String,
+    pub bytes: u64,
+    pub sha256: String,
 }
 
 /// Severity of one diagnostic check inside [`DoctorReport`].
@@ -873,9 +914,15 @@ impl Response {
         matches!(self, Self::Text { outcome: Some(o), .. } if o.paste_prompt_unconfirmed)
     }
 
+    /// Returns `true` when this response came from a `dry_run` rehearsal with zero device side effects.
+    pub fn is_dry_run(&self) -> bool {
+        matches!(self, Self::Text { outcome: Some(o), .. } if o.dry_run)
+    }
+
     /// For callers reporting a device action. Older daemons have no error classification.
     pub fn delivery(&self, req: &Request) -> Delivery {
         match self {
+            Self::Text { outcome: Some(o), .. } if o.dry_run => Delivery::NotSent,
             Self::Text { outcome: Some(o), .. } if matches!(req, Request::TapElement { .. }) && o.tapped_nothing => {
                 Delivery::NotSent
             }

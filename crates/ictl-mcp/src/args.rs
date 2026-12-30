@@ -109,7 +109,7 @@ pub(crate) fn checked_scroll(dir: &str, max: usize) -> Result<protocol::ScrollSe
 
 pub(crate) fn element_selector(a: &Args) -> Result<protocol::ElementSelector, String> {
     let kind = a.s_or("kind", "")?.trim().to_owned();
-    let id = a.s_or("id", "")?;
+    let id = a.s_or("id", "")?.trim().to_owned();
     let mode = match a.s_or("match", "auto")?.as_str() {
         "auto" => protocol::MatchMode::Auto,
         "exact" => protocol::MatchMode::Exact,
@@ -182,13 +182,27 @@ pub fn to_request(name: &str, args: &Map<String, Value>) -> Result<Request, Stri
             })
         }
         "iphone_tap" => Request::Tap { x: a.f("x")?, y: a.f("y")?, count: a.count("count")? },
-        "iphone_tap_element" => Request::TapElement {
-            text: a.s("text")?,
-            index: a.u_or("index", 0)?,
-            max_age_ms: 0,
-            scroll: scroll_search(&a)?,
-            selector: element_selector(&a)?,
-        },
+        "iphone_tap_element" => {
+            let method = match a.s_or("method", "auto")?.as_str() {
+                "auto" => protocol::TapMethod::Auto,
+                "hid" => protocol::TapMethod::Hid,
+                "ax" => protocol::TapMethod::Ax,
+                other => {
+                    return Err(ictl_l10n::trf!(
+                        "参数 method 只能是 auto / hid / ax，不支持 {other:?}",
+                        "parameter method must be auto / hid / ax, got {other:?}"
+                    ));
+                }
+            };
+            Request::TapElement {
+                text: a.s("text")?,
+                index: a.u_or("index", 0)?,
+                max_age_ms: 0,
+                scroll: scroll_search(&a)?,
+                selector: element_selector(&a)?,
+                method,
+            }
+        }
         "iphone_long_press" => Request::LongPress { x: a.f("x")?, y: a.f("y")?, seconds: a.f_or("seconds", 1.0)? },
         "iphone_swipe" => Request::Swipe {
             from: (a.f("from_x")?, a.f("from_y")?),
@@ -196,6 +210,21 @@ pub fn to_request(name: &str, args: &Map<String, Value>) -> Result<Request, Stri
             seconds: a.f_or("seconds", 0.3)?,
             hold: a.f_or("hold", 0.0)?,
         },
+        "iphone_pinch" => {
+            let x = a.f("x")?;
+            let y = a.f("y")?;
+            let scale = a.f_or("scale", 1.0)?;
+            let rotation_deg = a.f_or("rotation_deg", 0.0)?;
+            let secs = a.f_or("seconds", protocol::PINCH_DEFAULT_DURATION_MS as f64 / 1000.0)?;
+            if !secs.is_finite() || secs < 0.0 {
+                return Err(
+                    ictl_l10n::tr!("seconds 要是有效的非负数", "seconds must be a valid non-negative number").into()
+                );
+            }
+            let duration_ms = (secs * 1000.0).round() as u64;
+            protocol::validate_pinch_params(x, y, scale, rotation_deg, duration_ms).map_err(|e| e.to_string())?;
+            Request::Pinch { x, y, scale, rotation_deg, duration_ms }
+        }
         "iphone_type_text" => {
             let text = a.s("text")?;
             let submit = a.b_or("submit", false)?;
@@ -210,6 +239,32 @@ pub fn to_request(name: &str, args: &Map<String, Value>) -> Result<Request, Stri
         "iphone_launch_app" => Request::LaunchApp { app: a.s("app")? },
         "iphone_terminate_app" => Request::TerminateApp { app: a.s("app")? },
         "iphone_open_url" => Request::OpenUrl { url: a.s("url")? },
+        "iphone_annotate" => {
+            let raw_kind = a.s("kind")?;
+            let Some(kind) = protocol::AnnotationKind::parse(&raw_kind) else {
+                return Err(ictl_l10n::trf!(
+                    "参数 kind 只能是 box / point / arrow / clear，不支持 {raw_kind:?}",
+                    "parameter kind must be box / point / arrow / clear, got {raw_kind:?}"
+                ));
+            };
+            let label = match a.get("label") {
+                None => None,
+                Some(_) => Some(a.s("label")?),
+            };
+            let spec = protocol::AnnotationSpec {
+                kind,
+                x: a.opt_f("x")?,
+                y: a.opt_f("y")?,
+                width: a.opt_f("width")?,
+                height: a.opt_f("height")?,
+                x2: a.opt_f("x2")?,
+                y2: a.opt_f("y2")?,
+                label,
+                ttl_ms: a.opt_u64("ttl_ms")?,
+            };
+            spec.validate().map_err(|e| e.to_string())?;
+            Request::Annotate(spec)
+        }
         "iphone_list_devices" => Request::ListDevices { links: a.b_or("links", false)? },
         "iphone_select_device" => Request::SelectDevice { device: a.s("device")?, source: Some("mcp".into()) },
         "iphone_app_logs" => {
@@ -229,6 +284,14 @@ pub fn to_request(name: &str, args: &Map<String, Value>) -> Result<Request, Stri
         "iphone_crash_reports" => Request::CrashReports { filter: a.s_or("filter", "")?, name: a.s_or("name", "")? },
         "iphone_install_app" => Request::InstallApp { path: a.s("path")? },
         "iphone_uninstall_app" => Request::UninstallApp { app: a.s("app")? },
+        "iphone_pull" => Request::AfcPull {
+            remote_path: a.s("remote_path")?,
+            local_rel_path: match a.get("local_path") {
+                None => None,
+                Some(_) => Some(a.s("local_path")?),
+            },
+        },
+        "iphone_push" => Request::AfcPush { local_rel_path: a.s("local_path")?, remote_path: a.s("remote_path")? },
         "iphone_web_targets" => Request::WebTargets,
         "iphone_web_eval" => {
             let secs = a.f_or("timeout", 10.0)?;

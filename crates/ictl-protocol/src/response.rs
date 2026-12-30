@@ -35,6 +35,9 @@ pub struct TaskInfo {
     /// Bundle IDs the task may act in (empty: no limit), including those the user let it into
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub apps: Vec<String>,
+    /// Progressive safety control mode (`drive` default, omitted on the wire when `drive`).
+    #[serde(default, skip_serializing_if = "crate::ControlMode::is_drive")]
+    pub mode: crate::ControlMode,
 }
 
 impl TaskInfo {
@@ -179,6 +182,9 @@ pub struct Outcome {
     /// Daemon screen observation generation at the time this response was produced (omitted by older daemons).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_gen: Option<u64>,
+    /// True when the action was rehearsed in `dry_run` control mode without touching the device (`Delivery::NotSent`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
 }
 
 /// What [`Request::Status`], [`Request::ListElements`], [`Request::ListApps`] and [`Request::AlertCheck`] report, as
@@ -908,9 +914,15 @@ impl Response {
         matches!(self, Self::Text { outcome: Some(o), .. } if o.paste_prompt_unconfirmed)
     }
 
+    /// Returns `true` when this response came from a `dry_run` rehearsal with zero device side effects.
+    pub fn is_dry_run(&self) -> bool {
+        matches!(self, Self::Text { outcome: Some(o), .. } if o.dry_run)
+    }
+
     /// For callers reporting a device action. Older daemons have no error classification.
     pub fn delivery(&self, req: &Request) -> Delivery {
         match self {
+            Self::Text { outcome: Some(o), .. } if o.dry_run => Delivery::NotSent,
             Self::Text { outcome: Some(o), .. } if matches!(req, Request::TapElement { .. }) && o.tapped_nothing => {
                 Delivery::NotSent
             }

@@ -102,6 +102,13 @@ fn hide_secret_text(t: &mut Map<String, Value>) {
     }
 }
 
+fn redact_annotate_label(t: &mut Map<String, Value>) {
+    if let Some(label) = t.get("label").and_then(Value::as_str) {
+        let redacted = ictl_ui::redact::redact_diagnostics(label).0;
+        t.insert("label".into(), Value::String(redacted));
+    }
+}
+
 fn redact_batch_steps(steps: &mut [Value], depth: usize) {
     if depth > 16 {
         return;
@@ -110,6 +117,7 @@ fn redact_batch_steps(steps: &mut [Value], depth: usize) {
         let Some(s) = step.as_object_mut() else { continue };
         match s.get("tool").and_then(Value::as_str) {
             Some("iphone_type_text") => hide_secret_text(s),
+            Some("iphone_annotate") => redact_annotate_label(s),
             Some("when") => {
                 for branch in ["then_steps", "else_steps"] {
                     if let Some(arr) = s.get_mut(branch).and_then(Value::as_array_mut) {
@@ -122,12 +130,13 @@ fn redact_batch_steps(steps: &mut [Value], depth: usize) {
     }
 }
 
-/// `args` as the task's log and the page keep them: text typed with `secret` replaced by [`HIDDEN`]. The tool itself
-/// still gets all of it
+/// `args` as the task's log and the page keep them: text typed with `secret` replaced by [`HIDDEN`], and
+/// `iphone_annotate` `label` scrubbed via `redact_diagnostics`. The tool itself still gets all of it
 pub fn redact(tool: &str, args: &Map<String, Value>) -> Map<String, Value> {
     let mut args = args.clone();
     match tool {
         "iphone_type_text" => hide_secret_text(&mut args),
+        "iphone_annotate" => redact_annotate_label(&mut args),
         "iphone_batch" => {
             if let Some(steps) = args.get_mut("steps").and_then(Value::as_array_mut) {
                 redact_batch_steps(steps, 1);

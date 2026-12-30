@@ -76,6 +76,8 @@ pub struct CallCtx {
     /// Expected daemon `screen_gen` (`ictl_protocol::EXPECT_SCREEN_GEN`): verified under the device lock right before
     /// dispatching (and re-verified after interactive confirmation).
     pub expect_screen_gen: Option<u64>,
+    /// Caller-requested progressive safety control mode (`ictl_protocol::CONTROL_MODE`, via `mode_guarded` envelope).
+    pub control_mode: Option<crate::protocol::ControlMode>,
     /// The token of the task this request belongs to ([`ictl_protocol::TASK`])
     pub task: Option<String>,
     /// The task's step it belongs to ([`ictl_protocol::TASK_STEP`])
@@ -683,12 +685,14 @@ pub struct Daemon {
     pub(crate) heartbeat: crate::watchdog::Heartbeat,
     /// AI tasks: who may act on the phone while one runs (see [`ictl_tasks`])
     pub(crate) tasks: ictl_tasks::Tasks,
+    /// Realtime viewer screen-annotation hub (`2E`): broadcasts validated, redacted overlay events in `< 5 ms`.
+    pub(crate) annotations: crate::annotate::AnnotationHub,
     /// A supervision round is due now, not at the next [`TICK`]: starting WDA finished, so its outcome is taken
     /// (ready seconds sooner after a restart or a hang)
     pub(crate) wake: Arc<tokio::sync::Notify>,
     /// Actions waiting for the device lock: a background check doesn't start while there are any
     /// ([`ictl_protocol::BACKGROUND`])
-    waiting: std::sync::atomic::AtomicUsize,
+    pub(crate) waiting: std::sync::atomic::AtomicUsize,
     /// An action started waiting: a background check that runs gives the phone up
     give_way: tokio::sync::Notify,
     /// When the last action was done: background checks wait for a quiet moment (`dispatch::quiet_before`)
@@ -1287,6 +1291,7 @@ impl Daemon {
             web: Mutex::new(None),
             heartbeat: Heartbeat::new(),
             tasks,
+            annotations: crate::annotate::AnnotationHub::new(),
             wake: Arc::default(),
             waiting: std::sync::atomic::AtomicUsize::new(0),
             give_way: tokio::sync::Notify::new(),
@@ -1661,6 +1666,7 @@ impl Daemon {
 
     /// 不再控制当前这台（断开、重新接入、换设备）：停掉它的会话，清掉关于它的一切
     pub(crate) async fn forget_device(&self, g: &mut Inner) {
+        self.annotations.clear_device(g.conn.device().map(|d| d.udid.as_str()));
         // 还连着就先把 HID 粘贴前的剪贴板写回去：之后就没人管它了
         if g.dev.pending_paste.is_some() && g.session.tunnel.is_some() {
             self.restore_pasteboard(g, false).await;

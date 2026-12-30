@@ -298,15 +298,18 @@ fn arg_slot(tool: &str, key: &str) -> ArgSlot {
         | ("iphone_long_press", "x" | "y" | "seconds")
         | ("iphone_swipe", "from_x" | "from_y" | "to_x" | "to_y" | "seconds" | "hold")
         | ("iphone_pinch", "x" | "y" | "scale" | "rotation_deg" | "seconds")
+        | ("iphone_annotate", "x" | "y" | "width" | "height" | "x2" | "y2")
         | ("iphone_wait_for", "timeout")
         | ("wait", "seconds")
         | ("assert", "timeout") => ArgSlot::Float,
 
         ("iphone_tap", "count")
         | ("iphone_tap_element", "index" | "max_scrolls")
+        | ("iphone_annotate", "ttl_ms")
         | ("assert" | "when" | "read_field", "index") => ArgSlot::Uint,
 
-        (
+        ("iphone_annotate", "kind")
+        | (
             _,
             "tool" | "into" | "then_steps" | "else_steps" | "state" | "field" | "match" | "scroll" | "method"
             | "submit" | "replace" | "secret" | "required",
@@ -319,6 +322,8 @@ fn arg_slot(tool: &str, key: &str) -> ArgSlot {
 fn synthetic_numeric_value(tool: &str, key: &str, obj: &Map<String, Value>) -> Value {
     match (tool, key) {
         ("iphone_tap", "count") | ("iphone_tap_element", "max_scrolls") => json!(1),
+        ("iphone_annotate", "ttl_ms") => json!(4000),
+        ("iphone_annotate", "width" | "height") => json!(40.0),
         (_, "index") => json!(0),
         ("iphone_swipe", "hold") => json!(0.0),
         ("iphone_pinch", "scale") => json!(2.0),

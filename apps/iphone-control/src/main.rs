@@ -40,6 +40,32 @@ mod status;
 mod task;
 mod viewer_cmd;
 
+/// CLI `clap::ValueEnum` wrapper for [`protocol::ControlMode`] so `--mode` validates strictly and generates shell
+/// completions (`drive`, `dry_run`, `guide`, `read_only`, plus kebab-case aliases `dry-run` and `read-only`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum CliControlMode {
+    #[default]
+    #[value(name = "drive")]
+    Drive,
+    #[value(name = "dry_run", alias = "dry-run")]
+    DryRun,
+    #[value(name = "guide")]
+    Guide,
+    #[value(name = "read_only", alias = "read-only")]
+    ReadOnly,
+}
+
+impl From<CliControlMode> for protocol::ControlMode {
+    fn from(m: CliControlMode) -> Self {
+        match m {
+            CliControlMode::Drive => Self::Drive,
+            CliControlMode::DryRun => Self::DryRun,
+            CliControlMode::Guide => Self::Guide,
+            CliControlMode::ReadOnly => Self::ReadOnly,
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "iphone-control", version, about = ictl_l10n::tr!("在 Linux、macOS 或 Windows 上控制 iPhone，并提供 MCP 工具", "Control an iPhone from Linux, macOS or Windows, with MCP tools"))]
 struct Cli {
@@ -90,6 +116,8 @@ enum Command {
         #[arg(long, conflicts_with = "url", help = ictl_l10n::tr!("只连本机的 --socket：不管设置文件和环境里的 IPHONE_CONTROL_URL、IPHONE_CONTROL_CA、IPHONE_CONTROL_INSTANCE（mcp-config 生成的命令带它）", "Only this machine's --socket: IPHONE_CONTROL_URL, IPHONE_CONTROL_CA and IPHONE_CONTROL_INSTANCE in the settings file or the environment are ignored (the command mcp-config prints has it)"))]
         #[allow(dead_code)]
         local: bool,
+        #[arg(long, value_enum, env = ictl_protocol::env::MODE, default_value_t = CliControlMode::Drive, help = ictl_l10n::tr!("渐进式安全控制模式：drive（默认自主控制）/ dry_run（预演标注不触屏）/ guide（引导标注禁止写操作）/ read_only（只读观察）", "Progressive safety control mode: drive (default), dry_run, guide, or read_only"))]
+        mode: CliControlMode,
     },
     #[command(about = ictl_l10n::tr!("打印把 MCP 注册到 Claude Code 的命令", "Print the command that registers the MCP server with Claude Code"))]
     McpConfig,
@@ -474,7 +502,7 @@ fn invocation(args: impl IntoIterator<Item = std::ffi::OsString>) -> ictl_protoc
             break;
         }
         // an option's value isn't an option (`--ca --task-token-file` is a certificate of that name)
-        if arg == "--url" || arg == "--ca" {
+        if arg == "--url" || arg == "--ca" || arg == "--mode" {
             args.next();
         }
     }
@@ -603,10 +631,13 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
             cfg.socket = cli.socket;
             ictl_daemon::run(cfg).await
         }
-        Command::Mcp { url: Some(url), ca, .. } => mcp_bridge::run(&url, ca.as_deref()).await,
-        Command::Mcp { url: None, task_token_file, .. } => {
+        Command::Mcp { url: Some(url), ca, mode, .. } => {
+            mcp_bridge::run_with_mode(&url, ca.as_deref(), mode.into()).await
+        }
+        Command::Mcp { url: None, task_token_file, mode, .. } => {
             let token = task_token_file.as_deref().map(read_task_token).transpose()?;
-            ictl_mcp::serve_stdio(cli.socket, Some(ictl_protocol::maintenance::shared), token).await
+            ictl_mcp::serve_stdio_with_mode(cli.socket, Some(ictl_protocol::maintenance::shared), token, mode.into())
+                .await
         }
         Command::McpConfig => {
             println!("{}", mcp_config(&cli.socket, named.as_deref())?);
@@ -876,6 +907,7 @@ mod tests {
         cmd.args(["--exact", test_name, "--test-threads=1"])
             .env("ICTL_TEST_CLI_ENV_CASE", "1")
             .env_remove(ictl_protocol::env::URL)
+            .env_remove(ictl_protocol::env::MODE)
             .env_remove(ictl_protocol::env::DATA_DIR)
             .env_remove(ictl_protocol::env::INSTANCE)
             .env_remove(ictl_protocol::env::INSTANCE_ID)
@@ -1394,6 +1426,63 @@ mod tests {
                 assert_eq!(command, vec!["echo", "--record"]);
             }
             _ => panic!("expected TaskAction::Run"),
+        }
+    }
+
+    #[test]
+    fn control_mode_cli_parsing_and_env_precedence() {
+        use clap::Parser;
+        use ictl_protocol::ControlMode;
+
+        if std::env::var_os("ICTL_TEST_CLI_ENV_CASE").is_none() {
+            run_isolated_cli_env_case("tests::control_mode_cli_parsing_and_env_precedence", &[]);
+            run_isolated_cli_env_case(
+                "tests::control_mode_cli_parsing_and_env_precedence",
+                &[(ictl_protocol::env::MODE, "dry_run")],
+            );
+            return;
+        }
+
+        let parse_mcp = |args: &[&str]| match super::Cli::try_parse_from(args).unwrap().command {
+            Some(super::Command::Mcp { mode, .. }) => ControlMode::from(mode),
+            _ => panic!("expected mcp"),
+        };
+        let parse_task_run = |args: &[&str]| match super::Cli::try_parse_from(args).unwrap().command {
+            Some(super::Command::Task { action: super::task::TaskAction::Run { mode, .. }, .. }) => {
+                ControlMode::from(mode)
+            }
+            _ => panic!("expected task run"),
+        };
+
+        if std::env::var_os(ictl_protocol::env::MODE).is_none() {
+            assert_eq!(parse_mcp(&["i", "mcp"]), ControlMode::Drive);
+            assert_eq!(parse_mcp(&["i", "mcp", "--mode", "dry_run"]), ControlMode::DryRun);
+            assert_eq!(parse_mcp(&["i", "mcp", "--mode", "dry-run"]), ControlMode::DryRun);
+            assert_eq!(parse_mcp(&["i", "mcp", "--mode", "guide"]), ControlMode::Guide);
+            assert_eq!(parse_mcp(&["i", "mcp", "--mode", "read_only"]), ControlMode::ReadOnly);
+            assert_eq!(parse_mcp(&["i", "mcp", "--mode", "read-only"]), ControlMode::ReadOnly);
+            assert_eq!(parse_task_run(&["i", "task", "run", "--", "true"]), ControlMode::Drive);
+            assert_eq!(parse_task_run(&["i", "task", "run", "--mode", "guide", "--", "true"]), ControlMode::Guide);
+            match super::Cli::try_parse_from(["i", "task", "mode", "read_only", "t-1"]).unwrap().command {
+                Some(super::Command::Task { action: super::task::TaskAction::Mode { mode, id }, .. }) => {
+                    assert_eq!(ControlMode::from(mode), ControlMode::ReadOnly);
+                    assert_eq!(id.as_deref(), Some("t-1"));
+                }
+                _ => panic!("expected task mode"),
+            }
+            match super::Cli::try_parse_from(["i", "task", "mode", "drive"]).unwrap().command {
+                Some(super::Command::Task { action: super::task::TaskAction::Mode { mode, id }, .. }) => {
+                    assert_eq!(ControlMode::from(mode), ControlMode::Drive);
+                    assert_eq!(id, None);
+                }
+                _ => panic!("expected task mode without id"),
+            }
+        } else {
+            // Env `IPHONE_CONTROL_MODE=dry_run` supplies the default, and explicit `--mode` overrides it.
+            assert_eq!(parse_mcp(&["i", "mcp"]), ControlMode::DryRun);
+            assert_eq!(parse_task_run(&["i", "task", "run", "--", "true"]), ControlMode::DryRun);
+            assert_eq!(parse_mcp(&["i", "mcp", "--mode", "read_only"]), ControlMode::ReadOnly);
+            assert_eq!(parse_task_run(&["i", "task", "run", "--mode", "guide", "--", "true"]), ControlMode::Guide);
         }
     }
 }

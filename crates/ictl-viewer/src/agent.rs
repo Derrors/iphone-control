@@ -145,7 +145,7 @@ impl Drop for TokenFile {
 
 /// Variables of this program's settings that the agent has no use for and shouldn't see: notification keys, the
 /// viewer's login (the agent's MCP server reads the settings file itself, so nothing it needs is lost)
-const HIDDEN_FROM_AGENT: [&str; 8] = [
+const HIDDEN_FROM_AGENT: [&str; 9] = [
     ictl_protocol::env::TG_BOT_TOKEN,
     ictl_protocol::env::BARK_KEY,
     ictl_protocol::env::VIEWER_TOKEN,
@@ -157,6 +157,8 @@ const HIDDEN_FROM_AGENT: [&str; 8] = [
     // nor to another instance's socket, nor to an HTTP endpoint (docs/dev/multi-instance-plan.md 3.1)
     ictl_protocol::env::INSTANCE,
     ictl_protocol::env::MCP_URL,
+    // control mode for viewer-launched tasks is owned dynamically by the daemon task, not inherited from host shell
+    ictl_protocol::env::MODE,
 ];
 
 /// The oldest Codex a task is given to: the first one checked to take every option of [`CODEX_ISOLATION`] and
@@ -448,6 +450,17 @@ impl Agents {
     /// Opens a task in the daemon and starts the agent on it; `Err` is a message for the page. `apps` limits the
     /// task to those apps (names or bundle IDs, resolved by the daemon); empty for no limit
     pub async fn start(self: &Arc<Self>, prompt: &str, backend: &str, apps: &[String]) -> Result<String, String> {
+        self.start_with_mode(prompt, backend, apps, protocol::ControlMode::Drive).await
+    }
+
+    /// Like [`Self::start`], opening the task in an explicit progressive safety [`protocol::ControlMode`].
+    pub async fn start_with_mode(
+        self: &Arc<Self>,
+        prompt: &str,
+        backend: &str,
+        apps: &[String],
+        mode: protocol::ControlMode,
+    ) -> Result<String, String> {
         let prompt = prompt.trim();
         if prompt.is_empty() {
             return Err(ictl_l10n::tr!("先写下要 AI 做的事", "Write what the AI should do first").into());
@@ -474,7 +487,7 @@ impl Agents {
             check_codex(&program).await?;
         }
         // the daemon resolves names and refuses an app the phone doesn't have
-        let (opened, lease) = protocol::open_task(&self.socket, prompt, backend.id(), &apps).await?;
+        let (opened, lease) = protocol::open_task_with_mode(&self.socket, prompt, backend.id(), &apps, mode).await?;
         let id = opened.id.clone();
         let me = self.clone();
         let prompt = prompt.to_owned();
@@ -492,7 +505,7 @@ impl Agents {
         Ok(id)
     }
 
-    /// pause / resume / takeover / handback / stop / confirm from the page. `by`: who, for the task's log;
+    /// pause / resume / takeover / handback / stop / confirm / mode from the page. `by`: who, for the task's log;
     /// `from`: the local process that called the page's API, when known (the daemon refuses the task's agent)
     pub async fn control(
         &self,
@@ -509,7 +522,7 @@ impl Agents {
             approve: body["approve"].as_bool().unwrap_or(false),
             by: Some(by),
             for_pid: from,
-            text: body["text"].as_str().map(str::to_owned),
+            text: body["text"].as_str().or_else(|| body["mode"].as_str()).map(str::to_owned),
         };
         match protocol::call(&self.socket, &req, Some(Duration::from_secs(10))).await {
             Ok(Response::Text { .. }) => Ok(()),

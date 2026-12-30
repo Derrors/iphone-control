@@ -94,7 +94,8 @@ function renderDevices() {
   }).join('');
   const autoOpt = S.noAuto ? '' : `<option value="auto"${cur ? '' : ' selected'}>${tr('自动选择')}</option>`;
   deviceEl.innerHTML = placeholder + options + autoOpt;
-  deviceEl.disabled = guarded() || S.switching || S.devicesFixed || S.noSwitch;
+  const deviceTaskLocked = typeof activeTask === 'function' ? !!activeTask() : guarded();
+  deviceEl.disabled = deviceTaskLocked || S.switching || S.devicesFixed || S.noSwitch;
   deviceEl.title = [deviceEl.selectedOptions[0]?.textContent, S.noSwitch ? tr('该实例已固定为登记设备，不能切换') : S.devicesFixed && tr('已用 IPHONE_UDID 固定设备，不能切换')].filter(Boolean).join(' · ');
   pickerSync.device();
 }
@@ -104,7 +105,8 @@ $('#nav-devices').addEventListener('click', ev => {
   if (row && !row.disabled && row.getAttribute('aria-current') !== 'true') selectDevice(row.dataset.device);
 });
 async function selectDevice(v) {
-  if (!v || guarded() || S.switching || S.devicesFixed || S.noSwitch) return;
+  const deviceTaskLocked = typeof activeTask === 'function' ? !!activeTask() : guarded();
+  if (!v || deviceTaskLocked || S.switching || S.devicesFixed || S.noSwitch) return;
   if (S.mode === 'demo') {
     const next = v === 'auto' ? demoDev : DEMO_DEVICES.find(d => d.udid === v);
     if (!next || next === demoDev) { show(v === 'auto' ? `${tr('已改为自动选择：继续控制')} ${demoDev.name}` : tr('已经在控制这台设备')); return; }
@@ -164,7 +166,8 @@ function renderStatusPanel() {
     const duplicate = list.some(other => other.udid !== item.udid && deviceOptionLabel(other) === deviceOptionLabel(item));
     const elsewhere = item.elsewhere?.label || '';
     const sub = [model && model !== title && model, osVersion(item), linkLabel(null, item.links), elsewhere, duplicate && item.udid].filter(Boolean).join(' · ');
-    return `<li><button type="button" class="nav-device" data-device="${esc(item.udid)}"${elsewhere ? ' data-elsewhere="1"' : ''} aria-current="${active}" ${elsewhere || S.noSwitch || S.devicesFixed || guarded() || S.switching ? 'disabled' : ''}>
+    const deviceTaskLocked = typeof activeTask === 'function' ? !!activeTask() : guarded();
+    return `<li><button type="button" class="nav-device" data-device="${esc(item.udid)}"${elsewhere ? ' data-elsewhere="1"' : ''} aria-current="${active}" ${elsewhere || S.noSwitch || S.devicesFixed || deviceTaskLocked || S.switching ? 'disabled' : ''}>
       ${icon(item.family === 'ipad' ? 'tablet' : 'phone')}<span class="nav-device-copy"><span class="device-name">${esc(title)}</span>${sub ? `<span class="device-sub">${esc(sub)}</span>` : ''}</span></button></li>`;
   });
   const empty = S.mode === 'detecting' ? tr('正在查找…') : S.devicesErr ? tr('不可用') : tr('没有设备');

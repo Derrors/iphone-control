@@ -40,8 +40,8 @@ pub const BATCH_MAX_VARS: usize = 16;
 pub const BATCH_MAX_VAR_CHARS: usize = 1024;
 /// reuse_elements 时按名字点击或只读查询复用多旧的元素树（毫秒）
 pub const BATCH_REUSE_MS: u64 = 10_000;
-/// 批量里能用的工具：改变界面的操作、等待、结构化流控与字段提取；看界面用 then
-pub const BATCH_TOOLS: [&str; 15] = [
+/// 批量里能用的工具：改变界面的操作、屏幕标注、等待、结构化流控与字段提取；看界面用 then
+pub const BATCH_TOOLS: [&str; 16] = [
     "iphone_tap",
     "iphone_tap_element",
     "iphone_long_press",
@@ -53,6 +53,7 @@ pub const BATCH_TOOLS: [&str; 15] = [
     "iphone_terminate_app",
     "iphone_open_url",
     "iphone_wait_for",
+    "iphone_annotate",
     "wait",
     "assert",
     "when",
@@ -307,7 +308,7 @@ pub(crate) fn dev_tools() -> Vec<Tool> {
     ]
 }
 
-/// 20 个工具的定义（toolkit 的 13 个 + iphone_pinch、iphone_wait_for、iphone_wait_auth、iphone_batch、iphone_list_devices、iphone_select_device、iphone_scroll_collect）。
+/// 21 个工具的定义（toolkit 的 13 个 + iphone_pinch、iphone_annotate、iphone_wait_for、iphone_wait_auth、iphone_batch、iphone_list_devices、iphone_select_device、iphone_scroll_collect）。
 /// 描述可以改写，但工具名、参数、默认返回不改（docs/decisions.md D10）
 pub(crate) fn standard_tools() -> Vec<Tool> {
     let t = |name: &'static str, desc: String, s: Map<String, Value>, a: ToolAnnotations| {
@@ -639,6 +640,32 @@ iOS 27+ 原生控制经剪贴板粘贴,守护进程自动点「允许粘贴」�
             looking(ictl_l10n::tr!("等待人工认证", "Wait for authentication")),
         ),
         t(
+            "iphone_annotate",
+            ictl_l10n::tr!(
+                "在 Web 控制台的实时画面上绘制临时视觉标注（方框 box、目标点 point、指示箭头 arrow，或 clear 清除所有标注），不向手机发送任何触屏或按键事件。\n\n\
+何时用：处于 guide（引导标注）模式、或需要向人工展示下一步点击/滑动位置时，高亮框出目标并附上简短中文/英文说明；用户可直接点击画面亲自操作手机。\n\n\
+行为：仅覆盖在控制台画面上（pointer-events: none 不挡人工点击），ttl_ms 后自动淡出（默认 4000 ms，范围 500～30000 ms），label 最多 120 字且入账/广播前自动脱敏验证码等敏感文本。read_only 模式下被拒绝。",
+                "Draw a temporary visual annotation overlay on the web viewer's live screen (box, point, arrow, or clear) without sending any touch or input to the phone.\n\nWhen to use: in guide mode or whenever you want to visually highlight where a human should tap or swipe next while they control the phone directly.\n\nBehavior: click-through overlay (pointer-events: none) that auto-fades after ttl_ms (default 4000 ms, range 500..=30000 ms); label up to 120 chars and redacted before broadcast/logging. Refused in read_only mode."
+            )
+            .into(),
+            schema(
+                json!({
+                    "kind": {"type": "string", "enum": ["box", "point", "arrow", "clear"], "description": ictl_l10n::tr!("标注类型：box（矩形框，需 x/y/width/height）、point（目标点，需 x/y）、arrow（箭头，需 x/y/x2/y2）、clear（清除当前设备所有标注）", "Annotation kind: box (requires x/y/width/height), point (requires x/y), arrow (requires x/y/x2/y2), or clear")},
+                    "x": num(ictl_l10n::tr!("起点或左上角横坐标（点 pt）", "X coordinate (top-left for box, start for arrow, center for point) in points")),
+                    "y": num(ictl_l10n::tr!("起点或左上角纵坐标（点 pt）", "Y coordinate (top-left for box, start for arrow, center for point) in points")),
+                    "width": num(ictl_l10n::tr!("矩形框宽度（点 pt，非负；kind=box 时必填）", "Box width in points (non-negative; required for kind=box)")),
+                    "height": num(ictl_l10n::tr!("矩形框高度（点 pt，非负；kind=box 时必填）", "Box height in points (non-negative; required for kind=box)")),
+                    "x2": num(ictl_l10n::tr!("箭头终点横坐标（点 pt；kind=arrow 时必填）", "Arrow end X coordinate in points (required for kind=arrow)")),
+                    "y2": num(ictl_l10n::tr!("箭头终点纵坐标（点 pt；kind=arrow 时必填）", "Arrow end Y coordinate in points (required for kind=arrow)")),
+                    "label": {"type": "string", "description": ictl_l10n::tr!("可选提示文字（最多 120 字；广播前自动脱敏验证码等敏感文本）", "Optional short callout text (max 120 chars; redacted before broadcast/logging)")},
+                    "ttl_ms": {"type": "integer", "default": 4000, "minimum": 500, "maximum": 30000, "description": ictl_l10n::tr!("显示时长（毫秒，默认 4000，范围 500～30000）", "Display duration in milliseconds (default 4000, clamped to 500..=30000)")},
+                    "expect_screen_gen": {"type": "integer", "minimum": 1, "description": ictl_l10n::tr!("期望的当前界面观测代次(来自上一次截图/读元素/动作返回的 screen_gen)。若执行前屏幕已变化则拒绝发送标注并返回 stale_screen", "Expected screen observation generation (from the previous screenshot, element list, or action's screen_gen). If the screen changed before dispatch, the annotation is not sent and returns stale_screen")}
+                }),
+                &["kind"],
+            ),
+            looking(ictl_l10n::tr!("屏幕标注", "Annotate screen")),
+        ),
+        t(
             "iphone_list_devices",
             ictl_l10n::tr!("列出经 USB 或 Wi-Fi 连接的全部 iPhone/iPad,每行一台:设备名、型号、iOS 版本、UDID,标出正在控制哪台、有没有设自动解锁密码。\n\n\
 何时用:接着多台设备、要确认操作落在哪台,或切换前查设备名和 UDID。同一时间只控制一台,其他工具都作用在正在控制的那台上。只读。", "List all iPhones/iPads connected over USB or Wi-Fi, one per line: device name, model, iOS version, UDID; marks the one being controlled and whether it has an auto-unlock passcode.\n\nWhen to use: with several devices connected, to check which one actions go to, or to look up names and UDIDs before switching. Only one device is controlled at a time; all other tools act on it. Read-only.")
@@ -670,14 +697,14 @@ auto 表示取消选定、改回自动选(正在控制的那台断开才换)。\
                 ictl_l10n::tr!("按顺序执行结构化批量步骤,一次调用完成(展开后总节点数最多 20 步,when 最大嵌套 3 层,无循环),某一步出错就停下,说明停在第几步、后面几步没执行。\n\n\
 steps 每项是 {\"tool\": 工具名, 其余是该工具的参数},可用:iphone_tap、iphone_tap_element、iphone_long_press、\
 iphone_swipe、iphone_pinch、iphone_type_text、iphone_press_button、iphone_launch_app、iphone_terminate_app、iphone_open_url、\
-iphone_wait_for,以及四种批量专用步骤:\n\
+iphone_wait_for、iphone_annotate,以及四种批量专用步骤:\n\
 - wait:{\"tool\": \"wait\", \"seconds\": 秒数}(0 到 5)\n\
 - assert:按选择器(text/kind/id/match/within/within_kind/index)断言 state(\"present\" 默认 | \"absent\"),可选 timeout(0 到 10 秒,默认 0 即时查树;>0 走等待);不成立立刻中止(assertion_failed)\n\
 - when:按选择器即时判断 state(\"present\" 默认 | \"absent\"),命中执行 then_steps(必填非空),否则执行可选 else_steps(非空),未走分支计入 skipped_steps\n\
 - read_field:按选择器提取字段 field(\"value_or_label\" 默认 | \"value\" | \"label\" | \"id\" | \"kind\" | \"x\" | \"y\" | \"width\" | \"height\" | \"center_x\" | \"center_y\")写入变量 into(最多 16 个变量,单值 ≤ 1024 字符;命中 SecureTextField 读取 value/value_or_label 硬拒防泄密;required=false 未命中时取 default),提取结果返回在 structuredContent.batch.vars,后续步骤参数可用 {{var}} 引用(数值参数仅允许精确单占位符 \"{{cx}}\")\n\n\
 iphone_tap_element 没点到也会停下。执行前先静态校验全部步骤、配额与 {{var}} 声明,有错一步都不执行。\n\n\
 何时用:多步连续操作、顺手处理偶发弹窗(when)、提取文本/坐标立即填入下一步(read_field + {{var}})或途中状态校验(assert),大幅减少往返。\
-then 在全部做完(或停下)后返回一次界面。", "Run a structured batch of steps in order in one call (up to 20 expanded nodes total, max nesting depth 3 for when, no loops); stops at the first error and reports which step stopped and how many were skipped.\n\nEach item of steps is {\"tool\": tool name, plus that tool's parameters}; allowed: iphone_tap, iphone_tap_element, iphone_long_press, iphone_swipe, iphone_pinch, iphone_type_text, iphone_press_button, iphone_launch_app, iphone_terminate_app, iphone_open_url, iphone_wait_for, plus four batch-only primitives:\n- wait: {\"tool\": \"wait\", \"seconds\": n} (0 to 5)\n- assert: selector (text/kind/id/match/within/within_kind/index) + state (\"present\" default | \"absent\") + optional timeout (0 to 10 s, default 0 instant lookup; >0 waits); stops immediately on failure (assertion_failed)\n- when: instant selector check with state (\"present\" default | \"absent\"), running then_steps (required, non-empty) or optional else_steps (non-empty); unchosen branch nodes count in skipped_steps\n- read_field: extract field (\"value_or_label\" default | \"value\" | \"label\" | \"id\" | \"kind\" | \"x\" | \"y\" | \"width\" | \"height\" | \"center_x\" | \"center_y\") into variable `into` (up to 16 vars, <= 1024 chars each; reading value/value_or_label from SecureTextField is hard-refused; required=false falls back to default). Bound variables return in structuredContent.batch.vars and can be interpolated in later steps via {{var}} (numeric fields allow only an exact single placeholder \"{{cx}}\").\n\nAn iphone_tap_element that taps nothing also stops it. All steps, quotas, and {{var}} declarations are statically validated first; if anything is invalid, no step runs.\n\nWhen to use: multi-step flows, dismissing occasional banners/dialogs (when), extracting text/coordinates for a later step (read_field + {{var}}), or asserting state mid-flow (assert). then returns the screen once after the last step (or where it stopped)."),
+then 在全部做完(或停下)后返回一次界面。", "Run a structured batch of steps in order in one call (up to 20 expanded nodes total, max nesting depth 3 for when, no loops); stops at the first error and reports which step stopped and how many were skipped.\n\nEach item of steps is {\"tool\": tool name, plus that tool's parameters}; allowed: iphone_tap, iphone_tap_element, iphone_long_press, iphone_swipe, iphone_pinch, iphone_type_text, iphone_press_button, iphone_launch_app, iphone_terminate_app, iphone_open_url, iphone_wait_for, iphone_annotate, plus four batch-only primitives:\n- wait: {\"tool\": \"wait\", \"seconds\": n} (0 to 5)\n- assert: selector (text/kind/id/match/within/within_kind/index) + state (\"present\" default | \"absent\") + optional timeout (0 to 10 s, default 0 instant lookup; >0 waits); stops immediately on failure (assertion_failed)\n- when: instant selector check with state (\"present\" default | \"absent\"), running then_steps (required, non-empty) or optional else_steps (non-empty); unchosen branch nodes count in skipped_steps\n- read_field: extract field (\"value_or_label\" default | \"value\" | \"label\" | \"id\" | \"kind\" | \"x\" | \"y\" | \"width\" | \"height\" | \"center_x\" | \"center_y\") into variable `into` (up to 16 vars, <= 1024 chars each; reading value/value_or_label from SecureTextField is hard-refused; required=false falls back to default). Bound variables return in structuredContent.batch.vars and can be interpolated in later steps via {{var}} (numeric fields allow only an exact single placeholder \"{{cx}}\").\n\nAn iphone_tap_element that taps nothing also stops it. All steps, quotas, and {{var}} declarations are statically validated first; if anything is invalid, no step runs.\n\nWhen to use: multi-step flows, dismissing occasional banners/dialogs (when), extracting text/coordinates for a later step (read_field + {{var}}), or asserting state mid-flow (assert). then returns the screen once after the last step (or where it stopped)."),
                 ictl_l10n::tr!("1. iphone_launch_app → 已启动 com.apple.Preferences(每步一行)", "1. iphone_launch_app → Launched com.apple.Preferences (one line per step)"),
                 true,
             ),

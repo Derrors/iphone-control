@@ -507,6 +507,14 @@ pub enum Request {
         local_rel_path: String,
         remote_path: String,
     },
+    /// Broadcasts a temporary visual overlay annotation (`box` / `point` / `arrow` / `clear`) to connected web viewers
+    /// without sending any touch/input to the phone (`2E`). Allowed in `drive`, `dry_run`, and `guide`; refused in
+    /// `read_only`.
+    Annotate(crate::AnnotationSpec),
+    /// Streaming subscription to realtime [`crate::AnnotationEvent`] lines broadcast by the daemon for the controlled
+    /// device (`2E`). Answers with a single `Response::Text("streaming")` line followed by newline-delimited JSON
+    /// [`crate::AnnotationEvent`] records.
+    AnnotationEvents,
     /// Tasks (docs/task-control.md): opens a task bound to the controlled device. Streaming: the daemon answers one
     /// line ([`Response::Text`] whose text is `{"id","token"}`, or [`Response::Error`]), then sends the task's
     /// events (one JSON [`TaskEvent`] per line) until it ends. The connection is the task's lease: when it closes
@@ -520,6 +528,10 @@ pub enum Request {
         /// limit
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         apps: Vec<String>,
+        /// Progressive safety control mode (`drive` default, `dry_run`, `guide`, `read_only`). Omitted when `drive`
+        /// for wire compatibility with older daemons.
+        #[serde(default, skip_serializing_if = "crate::ControlMode::is_drive")]
+        mode: crate::ControlMode,
     },
     /// Streaming like [`Request::TaskOpen`]: the task's events so far, then new ones, until it ends
     TaskEvents {
@@ -760,6 +772,7 @@ impl Request {
                 }
                 Ok(())
             }
+            Self::Annotate(spec) => spec.validate().map_err(|e| e.to_string()),
             _ => Ok(()),
         }
     }
@@ -819,6 +832,8 @@ impl Request {
             | Self::CrashReports { .. }
             | Self::WebTargets
             | Self::AfcPull { .. }
+            | Self::Annotate(_)
+            | Self::AnnotationEvents
             | Self::TaskOpen { .. }
             | Self::TaskEvents { .. }
             | Self::TaskList

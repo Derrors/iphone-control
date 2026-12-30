@@ -103,6 +103,8 @@ pub const DISPLAY: &str = "IPHONE_CONTROL_DISPLAY";
 /// Read by `ictl_l10n` (below this crate), so its name is kept there
 pub const LANG: &str = ictl_l10n::ENV;
 pub const DEV_TOOLS: &str = "IPHONE_CONTROL_DEV_TOOLS";
+/// Default progressive safety control mode for CLI `mcp` and `task run`: `drive` (default) | `dry_run` | `guide` | `read_only`
+pub const MODE: &str = "IPHONE_CONTROL_MODE";
 
 // notifications
 pub const TG_BOT_TOKEN: &str = "TG_BOT_TOKEN";
@@ -186,6 +188,7 @@ pub const ALL: &[Var] = &[
     var(DISPLAY, Kind::Setting, true),
     var(LANG, Kind::Setting, true),
     var(DEV_TOOLS, Kind::Setting, true),
+    var(MODE, Kind::Setting, true),
     var(TG_BOT_TOKEN, Kind::Notify, true),
     var(TG_CHAT_ID, Kind::Notify, true),
     var(BARK_SERVER, Kind::Notify, true),

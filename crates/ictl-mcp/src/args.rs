@@ -239,6 +239,32 @@ pub fn to_request(name: &str, args: &Map<String, Value>) -> Result<Request, Stri
         "iphone_launch_app" => Request::LaunchApp { app: a.s("app")? },
         "iphone_terminate_app" => Request::TerminateApp { app: a.s("app")? },
         "iphone_open_url" => Request::OpenUrl { url: a.s("url")? },
+        "iphone_annotate" => {
+            let raw_kind = a.s("kind")?;
+            let Some(kind) = protocol::AnnotationKind::parse(&raw_kind) else {
+                return Err(ictl_l10n::trf!(
+                    "参数 kind 只能是 box / point / arrow / clear，不支持 {raw_kind:?}",
+                    "parameter kind must be box / point / arrow / clear, got {raw_kind:?}"
+                ));
+            };
+            let label = match a.get("label") {
+                None => None,
+                Some(_) => Some(a.s("label")?),
+            };
+            let spec = protocol::AnnotationSpec {
+                kind,
+                x: a.opt_f("x")?,
+                y: a.opt_f("y")?,
+                width: a.opt_f("width")?,
+                height: a.opt_f("height")?,
+                x2: a.opt_f("x2")?,
+                y2: a.opt_f("y2")?,
+                label,
+                ttl_ms: a.opt_u64("ttl_ms")?,
+            };
+            spec.validate().map_err(|e| e.to_string())?;
+            Request::Annotate(spec)
+        }
         "iphone_list_devices" => Request::ListDevices { links: a.b_or("links", false)? },
         "iphone_select_device" => Request::SelectDevice { device: a.s("device")?, source: Some("mcp".into()) },
         "iphone_app_logs" => {

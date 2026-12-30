@@ -36,6 +36,11 @@ pub async fn serve(
     parts.headers.remove(http::header::TRANSFER_ENCODING);
     // as every answer of the viewer's
     parts.headers.insert(http::header::REFERRER_POLICY, http::HeaderValue::from_static("no-referrer"));
+    // Advertise that this viewer honors `x-ictl-mode` (`2E`), so `mcp --url --mode <non-drive>` can fail closed on old viewers.
+    parts.headers.insert(
+        http::header::HeaderName::from_static(ictl_mcp::MODE_GUARD_HEADER),
+        http::HeaderValue::from_static("1"),
+    );
     if session_guard {
         parts.headers.insert(
             http::header::HeaderName::from_static(ictl_mcp::SESSION_GUARD_HEADER),
@@ -307,6 +312,115 @@ mod tests {
         store2.retain(&active);
         let disk: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
         assert!(disk.get("fp-p1").is_none() && disk.get("fp-p2").is_some(), "{disk}");
+
+        daemon.abort();
+    }
+
+    /// M22: Streamable HTTP `/mcp` honors `X-Ictl-Mode` (`guide` / `dry_run` / `read_only`) by wrapping daemon calls
+    /// in `op: "mode_guarded"`, advertises `x-iphone-control-mode-guard: 1`, and fails closed (`isError: true`,
+    /// `delivery: "not_sent"`, `stage: "preflight"`) on invalid header values without ever hitting the daemon.
+    #[tokio::test]
+    async fn http_mcp_enforces_control_mode_header_and_rejects_invalid_mode() {
+        use ictl_protocol::{self as protocol, Response};
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+        let socket = temp.path().join("daemon.sock");
+        let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+        let seen_taps: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = seen_taps.clone();
+        let daemon = tokio::spawn(async move {
+            while let Ok((mut peer, _)) = listener.accept().await {
+                let mut line = String::new();
+                if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let raw: Value = serde_json::from_str(&line).unwrap();
+                let inner_op = if raw["op"] == protocol::MODE_GUARDED {
+                    raw["request"]["op"].as_str()
+                } else {
+                    raw["op"].as_str()
+                };
+                let reply = if inner_op == Some("daemon") {
+                    Response::text(
+                        json!({"device": {"udid": "U-HTTP-2E", "name": "iPhone"}, "endpoint_id": "usb:1"}).to_string(),
+                    )
+                } else {
+                    seen_srv.lock().unwrap().push(raw);
+                    Response::text_with(
+                        "[DRY-RUN] tap",
+                        protocol::Outcome {
+                            dry_run: true,
+                            delivery: Some(protocol::Delivery::NotSent),
+                            screen_gen: Some(3),
+                            ..Default::default()
+                        },
+                    )
+                };
+                let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+            }
+        });
+
+        let svc = ictl_mcp::http_service(socket);
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+        let (status, headers, _) = exchange(&svc, init, &[]).await;
+        assert_eq!(status, 200);
+        assert_eq!(headers.get(ictl_mcp::MODE_GUARD_HEADER).and_then(|v| v.to_str().ok()), Some("1"));
+        let sid = headers.get("mcp-session-id").unwrap().to_str().unwrap().to_owned();
+        let base = [("Mcp-Session-Id", sid.as_str()), ("Mcp-Protocol-Version", "2025-06-18")];
+        let (st_done, _, _) = exchange(&svc, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, &base).await;
+        assert_eq!(st_done, 202);
+
+        let parse_rpc = |body: &str| -> Value {
+            body.lines()
+                .filter_map(|l| l.strip_prefix("data:").map(str::trim))
+                .filter(|d| !d.is_empty())
+                .find_map(|d| serde_json::from_str::<Value>(d).ok())
+                .unwrap_or_else(|| serde_json::from_str::<Value>(body).unwrap_or(Value::Null))
+        };
+
+        // 1. Valid `X-Ictl-Mode` values forward `op: "mode_guarded"` with exact mode to daemon.
+        for (idx, mode_str) in ["dry_run", "guide", "read_only"].into_iter().enumerate() {
+            let call = json!({
+                "jsonrpc": "2.0",
+                "id": 10 + idx,
+                "method": "tools/call",
+                "params": {"name": "iphone_tap", "arguments": {"x": 10, "y": 20}}
+            })
+            .to_string();
+            let hdrs = [base[0], base[1], (protocol::CONTROL_MODE_HEADER, mode_str)];
+            let (st, resp_hdrs, _) = exchange(&svc, &call, &hdrs).await;
+            assert_eq!(st, 200);
+            assert_eq!(resp_hdrs.get(ictl_mcp::MODE_GUARD_HEADER).and_then(|v| v.to_str().ok()), Some("1"));
+        }
+        {
+            let recorded = seen_taps.lock().unwrap();
+            assert_eq!(recorded.len(), 3, "{recorded:?}");
+            for (i, want) in ["dry_run", "guide", "read_only"].into_iter().enumerate() {
+                assert_eq!(recorded[i]["op"], protocol::MODE_GUARDED, "call {i}: {}", recorded[i]);
+                assert_eq!(recorded[i]["mode"], want, "call {i}: {}", recorded[i]);
+                assert_eq!(recorded[i]["request"]["op"], "tap");
+            }
+        }
+
+        // 2. Invalid `X-Ictl-Mode: invalid` fails closed before reaching the daemon.
+        let bad_call = json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {"name": "iphone_tap", "arguments": {"x": 10, "y": 20}}
+        })
+        .to_string();
+        let bad_hdrs = [base[0], base[1], (protocol::CONTROL_MODE_HEADER, "invalid")];
+        let (st_bad, _, body_bad) = exchange(&svc, &bad_call, &bad_hdrs).await;
+        assert_eq!(st_bad, 200);
+        let parsed = parse_rpc(&body_bad);
+        assert_eq!(parsed["result"]["isError"], true, "{parsed}");
+        assert_eq!(parsed["result"]["structuredContent"]["delivery"], "not_sent");
+        assert_eq!(parsed["result"]["structuredContent"]["stage"], "preflight");
+        assert_eq!(seen_taps.lock().unwrap().len(), 3, "invalid mode header must never reach daemon");
 
         daemon.abort();
     }

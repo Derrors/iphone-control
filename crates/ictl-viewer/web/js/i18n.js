@@ -28,6 +28,17 @@ Object.assign(EN, { '正在换到 Wi-Fi':'Switching to Wi-Fi', '正在换到 USB
 Object.assign(EN, { '画面已连接 · 等待屏幕尺寸和方向，仅可观看':'Picture connected · waiting for screen dimensions and orientation (view only)', '没有收到设备画面，3 秒后自动重试。':'No picture received. Retrying in 3 seconds.' });
 Object.assign(EN, { '界面语言': 'Language', '没有可用的 AI': 'No AI available' });
 Object.assign(EN, {
+  '自主控制': 'Drive',
+  '预演模式': 'Dry-run',
+  '引导标注': 'Guide',
+  '只读观察': 'Read-only',
+  '控制模式': 'Control mode',
+  '预演': 'Dry-run',
+  '[预演]': '[DRY-RUN]',
+  '在画面上标注位置': 'Annotate screen',
+  '清除屏幕标注': 'Clear screen annotations'
+});
+Object.assign(EN, {
   '未能确认操作结果：': 'Could not confirm the result: ',
   '暂时无法确认任务状态，连接恢复后会重新同步。': 'Task status unknown. It will sync when the connection returns.',
   '正在停止…': 'Stopping…'

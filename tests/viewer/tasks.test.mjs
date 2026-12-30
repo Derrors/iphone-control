@@ -668,3 +668,119 @@ test('serializeTasks persists step timings_ms in localStorage payload', () => {
   assert.deepEqual(parsed[0].steps[0].timings_ms, { admit: 2, lock_wait: 1, observe: 0, dispatch: 110, settle: 0, total: 120 });
 });
 
+test('2E: non-Drive running task unlocks click-through dock while keeping device switcher locked, and drawAnnotation is XSS-safe', () => {
+  const mkClassList = () => {
+    const set = new Set();
+    return {
+      add: c => set.add(c),
+      remove: c => set.delete(c),
+      toggle: (c, f) => (f === undefined ? (set.has(c) ? set.delete(c) : set.add(c)) : f ? set.add(c) : set.delete(c)),
+      contains: c => set.has(c),
+    };
+  };
+  const mkEl = (tag = 'div') => ({
+    tagName: tag,
+    hidden: false,
+    disabled: false,
+    inert: false,
+    innerHTML: '',
+    textContent: '',
+    dataset: {},
+    attrs: {},
+    children: [],
+    classList: mkClassList(),
+    style: {},
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k] ?? null; },
+    removeAttribute(k) { delete this.attrs[k]; },
+    append(...nodes) { this.children.push(...nodes); },
+    remove() { this.removed = true; },
+    replaceChildren() { this.children.length = 0; },
+    addEventListener() {},
+  });
+  const dock = mkEl('div'), guard = mkEl('div'), handback = mkEl('button'), frame = mkEl('div');
+  const deviceEl = mkEl('select'), navBtn = mkEl('button'), keyBtn = mkEl('button');
+  const typeEl = mkEl('input'), typeBtn = mkEl('button'), typeSub = mkEl('button'), urlEl = mkEl('input'), urlBtn = mkEl('button');
+  const vtLabel = mkEl('span'), marks = mkEl('svg');
+  const byId = {
+    '#dock': dock, '#guard': guard, '#dock-handback': handback, '#frame': frame,
+    '#device-value': deviceEl, '#type-btn': typeBtn, '#type-submit': typeSub,
+    '#url': urlEl, '#url-btn': urlBtn, '#vt-agent-label': vtLabel, '#marks': marks,
+  };
+  const S = {
+    mode: 'live', udid: 'U1', switching: false, devices: [{ udid: 'U1' }], devicesFixed: false, noSwitch: false,
+    readOnly: false, tasks: [{ id: 't1', status: 'running', mode: 'guide', source: 'live', steps: [] }],
+  };
+  const ctx = {
+    S, ACTIVE,
+    tr: s => s, esc: s => String(s), icon: () => '', LANG: 'zh',
+    $: sel => byId[sel] || mkEl(),
+    $$: sel => (sel === '[data-key]' ? [keyBtn] : sel === '#nav-devices button' ? [navBtn] : []),
+    frame, deviceEl, typeEl, marks,
+    pickerSync: { device() {} },
+    document: { createElementNS: (_ns, tag) => mkEl(tag) },
+    dims: () => ({ W: 390, H: 844 }),
+    syncMarksBox() {},
+    setTimeout: () => 1,
+    clearTimeout() {},
+  };
+  const extract = re => {
+    const m = html.match(re);
+    assert.ok(m, String(re));
+    return m[0];
+  };
+  const apiObj = runInNewContext([
+    'const activeTask = () => S.tasks.find(t => ACTIVE.includes(t.status)) || null;',
+    extract(/^const guarded = \(\) => \{[^]*?^};/m),
+    'function taskStatus(s) { return { label: s, tone: "accent", icon: "dot" }; }',
+    'function isExternal() { return false; }',
+    extract(/^function renderGuard\([^]*?^}/m),
+    extract(/^function renderManual\([^]*?^}/m),
+    'const SVGNS = "http://www.w3.org/2000/svg";',
+    'function svgEl(tag, attrs) { const el = document.createElementNS(SVGNS, tag); for (const k in attrs) el.setAttribute(k, attrs[k]); return el; }',
+    'const activeAnnotations = new Map();',
+    extract(/^function clearAnnotations\([^]*?^}/m),
+    extract(/^function drawAnnotation\([^]*?^}/m),
+    '({ guarded, renderGuard, renderManual, drawAnnotation, clearAnnotations, activeAnnotations })',
+  ].join('\n'), ctx);
+
+  // 1. Running Guide task: guarded() === false, dock unlocked, device switcher STILL disabled!
+  assert.equal(apiObj.guarded(), false);
+  apiObj.renderGuard();
+  apiObj.renderManual();
+  assert.equal(guard.hidden, true);
+  assert.equal(dock.classList.contains('is-covered'), false);
+  assert.equal(dock.inert, false);
+  assert.equal(keyBtn.disabled, false);
+  assert.equal(deviceEl.disabled, true, 'device switcher must remain locked during active Guide task');
+  assert.equal(navBtn.disabled, true, 'nav-devices must remain locked during active Guide task');
+
+  // 2. Switching task back to Drive locks dock & screen again!
+  S.tasks[0].mode = 'drive';
+  assert.equal(apiObj.guarded(), true);
+  apiObj.renderGuard();
+  apiObj.renderManual();
+  assert.equal(guard.hidden, false);
+  assert.equal(dock.classList.contains('is-covered'), true);
+  assert.equal(dock.inert, true);
+  assert.equal(keyBtn.disabled, true);
+  assert.equal(deviceEl.disabled, true);
+
+  // 3. drawAnnotation renders mk-guide / mk-dryrun with XSS-safe textContent and clears on kind === "clear".
+  apiObj.drawAnnotation({ id: 1, udid: 'U1', style: 'guide', kind: 'box', x: 10, y: 20, width: 100, height: 40, label: '<img src=x onerror=alert(1)>', ttl_ms: 4000 });
+  assert.equal(marks.children.length, 1);
+  const g = marks.children[0];
+  assert.ok(g.attrs.class.includes('mk-guide'));
+  const txtNode = g.children.find(c => c.tagName === 'text');
+  assert.equal(txtNode.textContent, '<img src=x onerror=alert(1)>');
+  assert.equal(txtNode.innerHTML, '', 'label must be assigned via textContent, never innerHTML');
+
+  apiObj.drawAnnotation({ id: 2, udid: 'U1', style: 'dry_run', kind: 'point', x: 50, y: 60, label: '[DRY-RUN] tap', ttl_ms: 4000 });
+  assert.equal(marks.children.length, 2);
+  assert.ok(marks.children[1].attrs.class.includes('mk-dryrun'));
+
+  apiObj.drawAnnotation({ id: 3, udid: 'U1', style: 'guide', kind: 'clear', ttl_ms: 0 });
+  assert.equal(g.removed, true);
+  assert.equal(apiObj.activeAnnotations.size, 0);
+});
+

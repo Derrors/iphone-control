@@ -43,6 +43,7 @@ pub fn requires_session_device(name: &str) -> bool {
             | "iphone_launch_app"
             | "iphone_terminate_app"
             | "iphone_open_url"
+            | "iphone_annotate"
     )
 }
 

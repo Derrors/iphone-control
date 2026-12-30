@@ -106,6 +106,7 @@ pub fn render_html(report: &TaskReplayReport, redacted: bool) -> String {
     write_meta(&mut h, ictl_l10n::tr!("设备 UDID", "Device UDID"), &rep.task.udid);
     write_meta(&mut h, ictl_l10n::tr!("总墙钟耗时", "Wall Time"), &wall_str);
     write_meta(&mut h, ictl_l10n::tr!("允许范围", "App Scope"), &scope_str);
+    write_meta(&mut h, ictl_l10n::tr!("控制模式", "Control Mode"), rep.task.mode.as_str());
     let _ = writeln!(h, "</dl>");
     if rep.truncated {
         let _ = writeln!(
@@ -260,7 +261,39 @@ pub fn render_html(report: &TaskReplayReport, redacted: bool) -> String {
                     esc(state)
                 );
             }
-            TimelineItem::Control { action, by, step, approve } => {
+            TimelineItem::Mode { mode, from } => {
+                let desc = match from {
+                    Some(prev) => format!("{prev} → {mode}"),
+                    None => mode.to_string(),
+                };
+                let _ = writeln!(
+                    h,
+                    "<li class=\"ev ev-mode\"><span class=\"ev-tag\">{}</span> {}</li>",
+                    esc(ictl_l10n::tr!("控制模式", "Control Mode")),
+                    esc(&desc)
+                );
+            }
+            TimelineItem::Annotate { style, annotation_kind, label, x, y, width, height, x2, y2, .. } => {
+                let mut meta = format!("{style}/{annotation_kind}");
+                if let (Some(x), Some(y)) = (x, y) {
+                    if let (Some(w), Some(ht)) = (width, height) {
+                        let _ = write!(meta, " ({x:.0},{y:.0} {w:.0}×{ht:.0})");
+                    } else if let (Some(x2), Some(y2)) = (x2, y2) {
+                        let _ = write!(meta, " ({x:.0},{y:.0} → {x2:.0},{y2:.0})");
+                    } else {
+                        let _ = write!(meta, " ({x:.0},{y:.0})");
+                    }
+                }
+                let lbl = label.as_deref().unwrap_or("");
+                let _ = writeln!(
+                    h,
+                    "<li class=\"ev ev-ann\"><span class=\"ev-tag\">{}</span> <span class=\"ev-meta\">[{}]</span> <span class=\"ev-text\">{}</span></li>",
+                    esc(ictl_l10n::tr!("屏幕标注", "Annotation")),
+                    esc(&meta),
+                    esc(lbl)
+                );
+            }
+            TimelineItem::Control { action, by, step, approve, mode } => {
                 let who = by.as_deref().unwrap_or("user");
                 let mut desc = format!("{who}: {action}");
                 if let Some(s) = step {
@@ -268,6 +301,9 @@ pub fn render_html(report: &TaskReplayReport, redacted: bool) -> String {
                 }
                 if let Some(ok) = approve {
                     let _ = write!(desc, " (approve={ok})");
+                }
+                if let Some(m) = mode {
+                    let _ = write!(desc, " → {m}");
                 }
                 let _ = writeln!(
                     h,
@@ -355,6 +391,11 @@ fn write_step_item(h: &mut String, step: &ReplayedStep, max_step_ms: u64) {
     } else {
         String::new()
     };
+    let dry_run_badge = if step.dry_run {
+        format!("<span class=\"pill pill-dryrun\">{}</span>", esc(ictl_l10n::tr!("预演", "DRY-RUN")))
+    } else {
+        String::new()
+    };
 
     let bar_html = build_waterfall_bar(step, max_step_ms);
     let preview = step
@@ -369,10 +410,11 @@ fn write_step_item(h: &mut String, step: &ReplayedStep, max_step_ms: u64) {
     let _ = writeln!(h, "<details>");
     let _ = writeln!(
         h,
-        "<summary class=\"step-head\"><span class=\"step-id\">#{}</span><code class=\"step-tool\">{}</code><span class=\"badge badge-{st_cls}\">{}</span>{}{}<span class=\"step-preview\">{}</span><span class=\"step-dur\">{}</span><span class=\"bar-cell\">{}</span></summary>",
+        "<summary class=\"step-head\"><span class=\"step-id\">#{}</span><code class=\"step-tool\">{}</code><span class=\"badge badge-{st_cls}\">{}</span>{}{}{}<span class=\"step-preview\">{}</span><span class=\"step-dur\">{}</span><span class=\"bar-cell\">{}</span></summary>",
         step.id,
         esc(&step.tool),
         esc(&step.status),
+        dry_run_badge,
         wait_badge,
         nested_badge,
         esc(&preview_short),
@@ -541,6 +583,9 @@ h2{margin:0 0 12px;font-size:15px}
 .pill{display:inline-block;padding:1px 6px;border-radius:6px;font-size:11px;white-space:nowrap}
 .pill-wait{background:var(--warn-bg);color:var(--warn)}
 .pill-muted{background:var(--code);color:var(--muted)}
+.pill-dryrun{background:rgba(56,189,248,.16);color:#0284c7;border:1px dashed #38bdf8}
+.ev-ann{border-color:#f59e0b;background:rgba(245,158,11,.08)}
+.ev-mode{border-color:#38bdf8;background:rgba(56,189,248,.08)}
 .legend{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:10px;font-size:12px;color:var(--muted)}
 .leg-item{display:inline-flex;align-items:center;gap:6px}
 .swatch{display:inline-block;width:10px;height:10px;border-radius:3px}

@@ -179,7 +179,7 @@ pub(crate) fn ui_selector<'a>(text: &'a str, sel: &'a crate::protocol::ElementSe
 }
 
 /// Human-readable description of a selector target; matches plain `text` verbatim when no extra filters are set
-pub(super) fn describe_selector(text: &str, sel: &crate::protocol::ElementSelector) -> String {
+pub(crate) fn describe_selector(text: &str, sel: &crate::protocol::ElementSelector) -> String {
     if sel.is_empty() {
         return text.to_owned();
     }
@@ -266,6 +266,47 @@ impl Daemon {
                 Err(e.into())
             }
         }
+    }
+
+    /// Read-only lock check used in non-`drive` control modes (`dry_run`, `guide`, `read_only`) (`2E` Must-Fix 5):
+    /// never swipes the lock screen or types a passcode, and refuses with `Delivery::NotSent + FailureStage::Preflight`
+    /// whenever the phone is locked (or lock state is uncertain).
+    pub(crate) async fn check_unlocked_readonly(
+        &self,
+        g: &mut Inner,
+        mode: crate::protocol::ControlMode,
+    ) -> crate::error::Result<()> {
+        if unlock_cache_fresh(g.cache.unlocked_at, g.dev.last_lock, Instant::now()) {
+            return Ok(());
+        }
+        let device = g.conn.device().cloned();
+        let locked = match self.route(g) {
+            Route::Wda { client: w, .. } => {
+                let c = check_wda_lock(device.as_ref(), w, None, false).await?;
+                c.locked || c.uncertain
+            }
+            Route::Native => self.native_locked(g).await?,
+            Route::Hid | Route::Unavailable => return Ok(()),
+        };
+        if locked {
+            g.cache.unlocked_at = None;
+            return Err(Error::preflight(ictl_l10n::trf!(
+                "手机已锁屏；当前处于 {mode} 模式，禁止自动解锁，请先手动解锁手机",
+                "The phone is locked; automatic unlock is disabled in {mode} mode, please unlock the phone manually first"
+            )));
+        }
+        g.cache.unlocked_at = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Ensures the phone is unlocked: runs [`Self::ensure_unlocked`] only in [`crate::protocol::ControlMode::Drive`],
+    /// and uses strictly read-only [`Self::check_unlocked_readonly`] in `dry_run`, `guide`, and `read_only` modes.
+    pub(crate) async fn ensure_unlocked_for_mode(
+        &self,
+        g: &mut Inner,
+        mode: crate::protocol::ControlMode,
+    ) -> crate::error::Result<()> {
+        if mode.is_drive() { self.ensure_unlocked(g).await } else { self.check_unlocked_readonly(g, mode).await }
     }
 
     /// Native gesture preflight: verifies the phone is unlocked and measures live interface rotation in a single
@@ -726,9 +767,14 @@ impl Daemon {
     }
 
     /// [`crate::protocol::Request::ForegroundApp`]
-    pub(crate) async fn foreground_app(&self, g: &mut Inner, keep_locked: bool) -> crate::error::Result<String> {
+    pub(crate) async fn foreground_app(
+        &self,
+        g: &mut Inner,
+        keep_locked: bool,
+        control_mode: crate::protocol::ControlMode,
+    ) -> crate::error::Result<String> {
         if !keep_locked {
-            self.ensure_unlocked(g).await?;
+            self.ensure_unlocked_for_mode(g, control_mode).await?;
         }
         self.foreground_app_now(g).await
     }
@@ -753,7 +799,7 @@ impl Daemon {
         region: Option<(f64, f64, f64, f64)>,
         max_age: Duration,
     ) -> crate::error::Result<Response> {
-        self.screenshot_with(g, region, max_age, false, false, false, None).await
+        self.screenshot_with(g, region, max_age, false, false, false, None, crate::protocol::ControlMode::Drive).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -766,8 +812,9 @@ impl Daemon {
         mark_last_tap: bool,
         privacy_active: bool,
         approved_task: Option<&ictl_tasks::Task>,
+        control_mode: crate::protocol::ControlMode,
     ) -> crate::error::Result<Response> {
-        self.ensure_unlocked(g).await?;
+        self.ensure_unlocked_for_mode(g, control_mode).await?;
         Box::pin(self.check_foreground_after_unlock(g, privacy_active, approved_task)).await?;
         let masks = Box::pin(self.collect_privacy_masks(g, privacy_active, approved_task)).await;
         if let Some((shot, age)) = reusable_shot(&g.cache.screenshot, max_age, g.dev.unlocked.is_some())
@@ -1923,6 +1970,7 @@ mod tests {
                 Duration::from_secs(2),
                 true,
                 PrivacyCtx::default(),
+                crate::protocol::ControlMode::Drive,
                 &mut || true,
             ),
         )
@@ -1943,6 +1991,7 @@ mod tests {
                 Duration::from_secs(2),
                 true,
                 PrivacyCtx::default(),
+                crate::protocol::ControlMode::Drive,
                 &mut || true,
             ),
         )
@@ -1961,6 +2010,7 @@ mod tests {
                 Duration::from_secs(2),
                 true,
                 PrivacyCtx::default(),
+                crate::protocol::ControlMode::Drive,
                 &mut || true,
             ),
         )

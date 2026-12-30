@@ -683,7 +683,33 @@ impl Daemon {
         background: bool,
         probe: &mut LockProbeCache,
     ) -> Result<bool, Response> {
-        if self.cfg.banner_guard == BannerGuardMode::Off || env_guard_exempt(admission, watched, background) {
+        if env_guard_exempt(admission, watched, background) {
+            return Ok(false);
+        }
+        let actor = admission.actor().map(std::sync::Arc::as_ref);
+        self.check_banner_guard_coords_inner(g, req, actor, true, probe).await
+    }
+
+    /// Zero-side-effect `banner_guard` check for `dry_run` rehearsals: detects top banners and blocks, NEVER swiping
+    /// the phone even when `IPHONE_CONTROL_BANNER_GUARD=dismiss` (`2E`).
+    pub(crate) async fn check_banner_guard_coords_dry_run(
+        &self,
+        g: &mut Inner,
+        req: &Request,
+        probe: &mut LockProbeCache,
+    ) -> Result<(), Response> {
+        self.check_banner_guard_coords_inner(g, req, None, false, probe).await.map(|_| ())
+    }
+
+    async fn check_banner_guard_coords_inner(
+        &self,
+        g: &mut Inner,
+        req: &Request,
+        actor: Option<&Task>,
+        allow_dismiss: bool,
+        probe: &mut LockProbeCache,
+    ) -> Result<bool, Response> {
+        if self.cfg.banner_guard == BannerGuardMode::Off {
             return Ok(false);
         }
         if req_banner_points(req).is_empty() {
@@ -728,8 +754,10 @@ impl Daemon {
             BannerGuardMode::Block => {
                 Err(Response::error(banner_blocked_text()).with_failure(Delivery::NotSent, FailureStage::Preflight))
             }
+            BannerGuardMode::Dismiss if !allow_dismiss => {
+                Err(Response::error(banner_blocked_text()).with_failure(Delivery::NotSent, FailureStage::Preflight))
+            }
             BannerGuardMode::Dismiss => {
-                let actor = admission.actor().map(std::sync::Arc::as_ref);
                 self.dismiss_banner_and_recheck(g, hit_rect, &top_points, actor, probe).await?;
                 Ok(true)
             }

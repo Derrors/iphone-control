@@ -434,6 +434,28 @@ body.resizing .stage, body.resizing iframe { pointer-events: none; }
 .mk-ai .mk-ring { stroke: #3ccaa9; }
 .mk-tag { font: 700 14px var(--font-mono); fill: #3ccaa9; paint-order: stroke; stroke: #000; stroke-width: 3px; }
 .mk-hl { fill: rgba(245, 190, 80, .18); stroke: #f5be50; stroke-width: 2.5; }
+.mk-ann { pointer-events: none; }
+.mk-dryrun .mk-ann-box { fill: rgba(56, 189, 248, .12); stroke: #38bdf8; stroke-width: 2.5; stroke-dasharray: 8 5; }
+.mk-dryrun .mk-ann-dot { fill: rgba(56, 189, 248, .35); stroke: #38bdf8; stroke-width: 2.5; }
+.mk-dryrun .mk-ann-pulse { fill: none; stroke: #38bdf8; stroke-width: 2; stroke-dasharray: 5 4; }
+.mk-dryrun .mk-ann-arrow { stroke: #38bdf8; stroke-width: 4; stroke-linecap: round; stroke-dasharray: 8 6; }
+.mk-dryrun .mk-ann-head { fill: #38bdf8; }
+.mk-dryrun .mk-ann-cross { stroke: #38bdf8; stroke-width: 2; stroke-linecap: round; }
+.mk-dryrun .mk-ann-label { font: 600 13px var(--font-sans, sans-serif); fill: #e0f2fe; paint-order: stroke; stroke: #0c4a6e; stroke-width: 3.5px; }
+.mk-guide .mk-ann-box { fill: rgba(245, 158, 11, .16); stroke: #f59e0b; stroke-width: 3; animation: ann-pulse 1.4s ease-in-out infinite; }
+.mk-guide .mk-ann-dot { fill: #f59e0b; stroke: #fff; stroke-width: 2; }
+.mk-guide .mk-ann-pulse { fill: rgba(245, 158, 11, .14); stroke: #f59e0b; stroke-width: 2.5; animation: ann-pulse 1.4s ease-in-out infinite; }
+.mk-guide .mk-ann-arrow { stroke: #f59e0b; stroke-width: 4.5; stroke-linecap: round; }
+.mk-guide .mk-ann-head { fill: #f59e0b; }
+.mk-guide .mk-ann-label { font: 600 13.5px var(--font-sans, sans-serif); fill: #fef3c7; paint-order: stroke; stroke: #78350f; stroke-width: 3.5px; }
+@keyframes ann-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .55; } }
+.badge.tone-dryrun { background: rgba(56, 189, 248, .16); color: #0284c7; }
+.step-dryrun { display: inline-block; margin-right: 6px; padding: 0 5px; border-radius: 4px; font-size: 11px; font-weight: 600; background: rgba(56, 189, 248, .16); color: #0284c7; border: 1px dashed #38bdf8; }
+.runbar-mode { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: 8px; background: var(--sunken); }
+.runbar-mode button { min-height: 24px; padding: 0 7px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 11px; font-weight: 500; cursor: pointer; }
+.runbar-mode button[aria-pressed="true"] { background: var(--panel); color: var(--text); box-shadow: var(--shadow-xs), 0 0 0 1px var(--panel-edge); }
+.runbar-mode button:disabled { opacity: .45; cursor: not-allowed; }
+[data-readonly] .runbar-mode { display: none; }
 .hover-dot .ring { fill: rgba(255, 255, 255, .22); stroke: #ffffff; stroke-width: 2; paint-order: stroke; filter: drop-shadow(0 0 1.5px rgba(0, 0, 0, .7)); }
 .hover-dot .core { fill: #ffffff; filter: drop-shadow(0 0 1px rgba(0, 0, 0, .8)); }
 .hover-dot .dot-scale { transform-box: fill-box; transform-origin: center; transition: transform var(--dur-fast) var(--ease-out); }

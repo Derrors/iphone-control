@@ -30,7 +30,8 @@ iphone-control service restart
 |---|---|---|
 | `HTTP_PROXY` / `HTTPS_PROXY` | 直连 | 访问苹果、anisette、开发者镜像、推送通知用的代理 |
 | `IPHONE_CONTROL_LANG` | 跟随系统 | 界面语言：`zh` 或 `en`。未设置时按系统语言自动判断（`LC_ALL`、`LC_MESSAGES`、`LANG`，以及 `LANG` 非 `C`/`POSIX` 时的 `LANGUAGE`：`zh*` 用简体中文，其余默认英文）。工具说明和结果、命令行输出、日志、通知都按它。MCP 和命令行各自按自己的设置请求，守护进程按请求的语言回答；日志和通知按守护进程自己的设置。见下方说明 |
-| `IPHONE_CONTROL_DEV_TOOLS` | 关 | 设为 `1` 时 MCP 服务多出[开发者工具](./tools#开发者工具-显式开启)：日志、崩溃报告、安装和卸载 App、Web Inspector（在网页和 WebView 里执行 JavaScript）。风险见[安全与隐私](./security)。见下方说明 |
+| `IPHONE_CONTROL_DEV_TOOLS` | 关 | 设为 `1` 时 MCP 服务多出[开发者工具](./tools#开发者工具-显式开启)：日志、崩溃报告、安装和卸载 App、Web Inspector（在网页和 WebView 里执行 JavaScript）、受控 AFC 文件收发。风险见[安全与隐私](./security)。见下方说明 |
+| `IPHONE_CONTROL_MODE` | `drive` | 渐进式安全控制模式（`mcp` 与 `task run` 的默认模式，命令行 `--mode` 优先）：`drive`（默认，完全操作）、`dry_run`（零副作用预演，仅在控制台画面叠加蓝色虚线预览，不发任何设备写操作）、`guide`（仅观察与 `iphone_annotate` 屏幕标注解说，拒绝改设备）、`read_only`（纯只读，拒绝改设备与标注）。AI 任务中始终取任务模式与请求模式中更严格的一方（单调不可提权），可随时在控制台或通过 `iphone-control task mode` 切换 |
 | `IPHONE_CONTROL_INSTANCE` | 空 | 同 `--instance`：命令行和 MCP 服务用哪个命名实例（`instance add` 登记的，一台设备一个守护进程）；不设就是默认实例。`daemon`、`viewer` 不看它，只认命令行上的 `--instance`（默认实例的服务也会读到共用设置里的这一项） |
 
 ### 控制台与远程访问

@@ -54,7 +54,12 @@ pub(super) fn json_reply(status: u16, v: &Value) -> Reply {
 
 /// A stream: its body written as it goes ([`super::pipe::streamed`]); the connection closes after it
 pub(super) fn stream(kind: &str, body: super::pipe::Streamed) -> Reply {
-    let mut r = with_headers(200, kind, body.boxed_unsync(), &[]);
+    stream_with(kind, body, &[])
+}
+
+/// Like [`stream`], adding extra response headers before sending the streaming body.
+pub(super) fn stream_with(kind: &str, body: super::pipe::Streamed, extra: &[(&str, &str)]) -> Reply {
+    let mut r = with_headers(200, kind, body.boxed_unsync(), extra);
     r.headers_mut().insert(hyper::header::CONNECTION, hyper::header::HeaderValue::from_static("close"));
     r
 }

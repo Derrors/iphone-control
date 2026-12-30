@@ -312,6 +312,7 @@ impl Daemon {
     /// Request-dispatched re-sign (`Lane::Resign`): acquires `Inner` through [`Self::lock_admitted`] and re-checks task
     /// admission after any async profile lookup before registering/signing/installing on the phone.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn resign_admitted(
         self: &Arc<Self>,
         force: bool,
@@ -319,16 +320,18 @@ impl Daemon {
         endpoint: Option<&str>,
         req: &crate::protocol::Request,
         permit: &ictl_tasks::TaskPermit,
+        control_mode: Option<crate::protocol::ControlMode>,
         queued_at: &mut Instant,
         gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> crate::protocol::Response {
-        match self.resign_inner(force, expect, endpoint, Some((req, permit, queued_at, gone))).await {
+        match self.resign_inner(force, expect, endpoint, Some((req, permit, control_mode, queued_at, gone))).await {
             Ok(msg) => crate::protocol::Response::text(msg),
             Err(ResignFailure::Error(e)) => crate::protocol::Response::error(e),
             Err(ResignFailure::Refused(r)) => r,
         }
     }
 
+    #[allow(clippy::type_complexity)]
     async fn resign_inner(
         self: &Arc<Self>,
         force: bool,
@@ -337,6 +340,7 @@ impl Daemon {
         mut gate: Option<(
             &crate::protocol::Request,
             &ictl_tasks::TaskPermit,
+            Option<crate::protocol::ControlMode>,
             &mut Instant,
             &mut Option<tokio::sync::oneshot::Receiver<()>>,
         )>,
@@ -344,15 +348,21 @@ impl Daemon {
         let maintenance = self.cfg.maintenance_shared().map_err(|e| ResignFailure::Error(e.into()))?;
         let (device, name, pass, resign_guard) = loop {
             let mut g = match &mut gate {
-                Some((req, admission, queued_at, gone)) => {
-                    self.lock_admitted(&self.inner, req, admission.queue_check(), queued_at, gone, true).await.map_err(
-                        |r| {
+                Some((req, admission, control_mode, queued_at, gone)) => {
+                    let g = self
+                        .lock_admitted(&self.inner, req, admission.queue_check(), queued_at, gone, true)
+                        .await
+                        .map_err(|r| {
                             ResignFailure::Refused(r.with_failure(
                                 crate::protocol::Delivery::NotSent,
                                 crate::protocol::FailureStage::Preflight,
                             ))
-                        },
-                    )?
+                        })?;
+                    if let Err(r) = crate::mode::recheck_mode_for_admitted(admission.queue_check(), *control_mode, req)
+                    {
+                        return Err(ResignFailure::Refused(r));
+                    }
+                    g
                 }
                 None => self.inner.lock().await,
             };
@@ -371,9 +381,15 @@ impl Daemon {
             // 看这台手机上装的那份，不看最近一次签名：给别的手机签过之后，这台装的还是更早签的、更早到期
             if !force && g.persisted.wda_bundle.is_some() {
                 self.refresh_device_profile(&mut g).await;
-                if let Some((req, admission, queued_at, gone)) = &mut gate {
+                if let Some((req, admission, control_mode, queued_at, gone)) = &mut gate {
                     match self.preflight_task_check(req, admission.queue_check(), gone) {
-                        crate::core::TaskCheck::Admitted => {}
+                        crate::core::TaskCheck::Admitted => {
+                            if let Err(r) =
+                                crate::mode::recheck_mode_for_admitted(admission.queue_check(), *control_mode, req)
+                            {
+                                return Err(ResignFailure::Refused(r));
+                            }
+                        }
                         crate::core::TaskCheck::Refused(r) => return Err(ResignFailure::Refused(r)),
                         crate::core::TaskCheck::Retry => {
                             drop(g);

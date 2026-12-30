@@ -3042,3 +3042,154 @@ async fn pinch_and_afc_task_classifications_and_scope_gates() {
     assert!(matches!(p_scoped_pull.next_gate(), GateStep::Confirm(ScopeGate::AlwaysWhenScoped(_))));
     scoped.end(End::Completed, "done");
 }
+
+#[tokio::test]
+async fn control_mode_lifecycle_anti_escalation_human_passthrough_and_replay_report() {
+    use ictl_protocol::{AnnotationKind, AnnotationSpec, AnnotationStyle, ControlMode};
+
+    let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let ts = Arc::new(Tasks::load(Some(dir.path().to_path_buf())));
+    let (task, token) =
+        ts.open_with_mode("引导任务", "claude", Some(PHONE), Vec::new(), Some(100), ControlMode::Guide).unwrap();
+    assert_eq!(task.mode(), ControlMode::Guide);
+    assert_eq!(ts.infos()[0].mode, ControlMode::Guide);
+
+    // 1. In running non-Drive mode (Guide), human actions without a task token pass through as Supervisor (marking
+    //    `recheck = true`), while device switching (`SelectDevice`) remains blocked.
+    let tap = Request::Tap { x: 100.0, y: 200.0, count: 1 };
+    let (human_p, _) = admit(&ts, &tap, None).await.expect("human tap allowed in Guide mode");
+    let human_permit = admit_permit(human_p);
+    assert!(human_permit.is_supervisor());
+    assert!(
+        admit(&ts, &Request::SelectDevice { device: "OTHER".into(), source: None }, None).await.is_err(),
+        "device switch must stay blocked while any task is active"
+    );
+
+    // 2. Anti-escalation: task token cannot switch mode via `TaskControl(action = "mode")`.
+    let make_mode_req = |m: &str| Request::TaskControl {
+        id: task.id().to_owned(),
+        action: "mode".into(),
+        step: None,
+        approve: false,
+        by: Some("user".into()),
+        for_pid: None,
+        text: Some(m.into()),
+    };
+    let mut gone = None;
+    let resp = ts.handle(&make_mode_req("drive"), Some(&token), None, &mut gone).await.unwrap();
+    assert!(matches!(resp, Response::Error { .. }), "agent token must not change mode: {resp:?}");
+    assert_eq!(task.mode(), ControlMode::Guide);
+
+    // 3. Invalid mode value rejected even from human.
+    let resp = ts.handle(&make_mode_req("god_mode"), None, None, &mut gone).await.unwrap();
+    assert!(matches!(resp, Response::Error { .. }), "invalid mode must be rejected");
+    assert_eq!(task.mode(), ControlMode::Guide);
+
+    // 4. Record an annotation (with an OTP code + XSS tag in label), announced `iphone_annotate` + nested
+    //    `iphone_batch` `iphone_annotate` steps (Must-Fix 6 / M11), and a dry_run step.
+    let ann_step_req = Request::TaskStep {
+        tool: "iphone_annotate".into(),
+        args: serde_json::json!({"kind": "box", "x": 10, "y": 20, "width": 120, "height": 44, "label": "点这里 验证码 482910"}),
+        steer: true,
+    };
+    assert!(matches!(ts.handle(&ann_step_req, Some(&token), None, &mut gone).await.unwrap(), Response::Text { .. }));
+    let batch_ann_step_req = Request::TaskStep {
+        tool: "iphone_batch".into(),
+        args: serde_json::json!({
+            "steps": [{
+                "tool": "when",
+                "text": "Login",
+                "then_steps": [
+                    {"tool": "iphone_annotate", "kind": "point", "x": 50, "y": 60, "label": "输入验证码 482910"}
+                ]
+            }]
+        }),
+        steer: true,
+    };
+    assert!(matches!(
+        ts.handle(&batch_ann_step_req, Some(&token), None, &mut gone).await.unwrap(),
+        Response::Text { .. }
+    ));
+    task.record_annotate(
+        &AnnotationSpec {
+            kind: AnnotationKind::Box,
+            x: Some(10.0),
+            y: Some(20.0),
+            width: Some(120.0),
+            height: Some(44.0),
+            x2: None,
+            y2: None,
+            label: Some("点这里 <b>验证码 482910</b>".into()),
+            ttl_ms: Some(3000),
+        },
+        AnnotationStyle::Guide,
+    );
+    let dry_step = ts.auto_step(&task, &tap);
+    let dry_resp =
+        Response::text_with("[DRY-RUN] tap (100, 200)", ictl_protocol::Outcome { dry_run: true, ..Default::default() });
+    ts.auto_step_done(&task, dry_step, &dry_resp, 15);
+
+    // 5. Human switches Guide -> DryRun -> Drive: non-Drive -> Drive forces `recheck = true` (`look_first`).
+    task.observed(); // clear earlier human-tap recheck first so we specifically test the Guide->Drive transition
+    assert!(matches!(
+        ts.handle(&make_mode_req("dry_run"), None, None, &mut gone).await.unwrap(),
+        Response::Text { .. }
+    ));
+    assert_eq!(task.mode(), ControlMode::DryRun);
+
+    assert!(matches!(ts.handle(&make_mode_req("drive"), None, None, &mut gone).await.unwrap(), Response::Text { .. }));
+    assert_eq!(task.mode(), ControlMode::Drive);
+
+    // Agent's next action is refused with `look_first` until it observes the screen again!
+    let err = admit(&ts, &tap, Some(&token)).await.err().expect("DryRun->Drive must enforce must_look_first");
+    assert!(matches!(err, Response::Error { .. }));
+    // And human tap is now blocked again in Drive mode (must take over first).
+    assert!(admit(&ts, &tap, None).await.is_err(), "human tap must be blocked again in Drive mode");
+
+    // Once agent observes, action is admitted again.
+    task.observed();
+    let _p = admit_permit(admit(&ts, &tap, Some(&token)).await.unwrap().0);
+
+    // 6. Finish, flush, reload from disk, and verify replay + offline HTML report.
+    task.end(End::Completed, "done");
+    ts.flush();
+
+    let reloaded = Tasks::load(Some(dir.path().to_path_buf()));
+    assert_eq!(reloaded.infos()[0].mode, ControlMode::Drive);
+
+    let log_path = dir.path().join(format!("{}.jsonl", task.id()));
+    // M11 + Must-Fix 6: raw on-disk JSONL (before any replay-time secondary redaction) MUST ALREADY scrub OTP codes
+    // from BOTH `annotate` events and `step` events (`iphone_annotate` and nested `iphone_batch` `when` branches)!
+    let raw_jsonl = std::fs::read_to_string(&log_path).unwrap();
+    assert!(raw_jsonl.contains("\"event\":\"annotate\""), "{raw_jsonl}");
+    assert!(raw_jsonl.contains("\"tool\":\"iphone_annotate\""), "{raw_jsonl}");
+    assert!(
+        !raw_jsonl.contains("482910"),
+        "raw on-disk JSONL must never retain plaintext OTP in annotate or step events: {raw_jsonl}"
+    );
+
+    let rep = crate::replay::TaskReplayReport::from_jsonl_file(&log_path).unwrap();
+    assert_eq!(rep.task.mode, ControlMode::Drive);
+    assert_eq!(rep.stats.dry_run_steps, 1);
+    assert_eq!(rep.stats.annotations_count, 1);
+    assert!(rep.steps.iter().any(|s| s.id == dry_step && s.dry_run && s.gesture.is_none()));
+    assert!(
+        rep.timeline.iter().any(|i| matches!(i, crate::replay::TimelineItem::Mode { mode: ControlMode::Drive, .. }))
+    );
+
+    // Even unredacted `--raw` HTML export must not contain the OTP because it was scrubbed at ingestion time!
+    let raw_html = crate::report::render_html(&rep, false);
+    assert!(!raw_html.contains("482910"), "raw HTML must not contain OTP scrubbed at write time");
+
+    let text = rep.redacted().render_text();
+    assert!(text.contains("[DRY-RUN]"), "{text}");
+    assert!(!text.contains("482910"), "OTP must be redacted in annotation replay: {text}");
+
+    let html = crate::report::render_html(&rep, true);
+    assert!(!html.contains("<script"), "HTML report must contain zero <script>");
+    assert!(!html.contains("<b>验证码"), "HTML report must escape raw tags");
+    assert!(!html.contains("482910"), "HTML report must redact OTP from annotations");
+    assert!(html.contains("pill-dryrun"), "HTML report must render dry-run badge");
+    assert!(html.contains("ev-ann"), "HTML report must render annotation event");
+    assert!(html.contains("ev-mode"), "HTML report must render mode switch event");
+}

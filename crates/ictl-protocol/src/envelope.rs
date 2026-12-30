@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{ON_ENDPOINT, Request, SCREEN_GUARDED, TAP_METHOD_GUARDED};
+use crate::{ControlMode, MODE_GUARDED, ON_ENDPOINT, Request, SCREEN_GUARDED, TAP_METHOD_GUARDED};
 
 // An older daemon understands TapElement but would silently discard new selector fields.
 // An unknown operation is refused even if the daemon is replaced between batch steps.
@@ -66,6 +66,10 @@ pub struct RequestMeta {
     /// Encoded inside the `screen_guarded` wire envelope so older daemons reject it rather than silently ignoring it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect_screen_gen: Option<u64>,
+    /// Caller-requested progressive safety [`ControlMode`] (`dry_run` / `guide` / `read_only`).
+    /// Encoded inside the highest-priority `mode_guarded` wire envelope so older daemons fail closed at parse time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_mode: Option<ControlMode>,
     /// Wire language (`"zh"` / `"en"`). Kept as `Option<Lang>` so clients always write `Some(ictl_l10n::lang())`
     /// while older clients omitting `"lang"` (or sending an unrecognized language string) decode to `None`.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "wire_lang")]
@@ -134,6 +138,14 @@ enum WireGuardedRef<'a> {
         screen_gen: Option<u64>,
         request: &'a Request,
     },
+    ModeGuarded {
+        mode: ControlMode,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        endpoint: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        screen_gen: Option<u64>,
+        request: &'a Request,
+    },
 }
 
 #[derive(Deserialize)]
@@ -153,6 +165,13 @@ enum WireGuardedOwned {
         request: Request,
     },
     TapMethod {
+        endpoint: Option<String>,
+        #[serde(default)]
+        screen_gen: Option<u64>,
+        request: Request,
+    },
+    ModeGuarded {
+        mode: ControlMode,
         endpoint: Option<String>,
         #[serde(default)]
         screen_gen: Option<u64>,
@@ -207,6 +226,21 @@ impl RequestEnvelope {
         endpoint: Option<&str>,
         meta: &RequestMeta,
     ) -> serde_json::Result<serde_json::Value> {
+        // Highest encoding priority (`2E`): non-Drive `control_mode` (or non-Drive `TaskOpen.mode`) ALWAYS wraps in
+        // `op = "mode_guarded"` above `TapMethod` / `ScreenGuarded` / `Scoped` / `OnEndpoint` so older daemons fail
+        // closed at parse time instead of executing in `Drive` mode.
+        let guarded_mode = meta.control_mode.filter(|m| !m.is_drive()).or_else(|| match request {
+            Request::TaskOpen { mode, .. } if !mode.is_drive() => Some(*mode),
+            _ => None,
+        });
+        if let Some(mode) = guarded_mode {
+            let screen_gen = meta.expect_screen_gen;
+            let mut stripped = meta.clone();
+            stripped.control_mode = None;
+            stripped.expect_screen_gen = None;
+            let body = WireBodyRef::Guarded(WireGuardedRef::ModeGuarded { mode, endpoint, screen_gen, request });
+            return serde_json::to_value(RawWireRef { body, meta: &stripped });
+        }
         if request.uses_explicit_tap_method() {
             let screen_gen = meta.expect_screen_gen;
             let mut stripped = meta.clone();
@@ -283,7 +317,7 @@ impl<'de> Deserialize<'de> for RequestEnvelope {
         }
         let is_guarded = matches!(
             raw.body.get("op").and_then(serde_json::Value::as_str),
-            Some(ON_ENDPOINT | SCOPED | SCREEN_GUARDED | TAP_METHOD_GUARDED)
+            Some(ON_ENDPOINT | SCOPED | SCREEN_GUARDED | TAP_METHOD_GUARDED | MODE_GUARDED)
         );
         let value = serde_json::Value::Object(raw.body);
         if is_guarded {
@@ -322,10 +356,43 @@ impl<'de> Deserialize<'de> for RequestEnvelope {
                     }
                     (request, endpoint)
                 }
+                WireGuardedOwned::ModeGuarded { mode, endpoint, screen_gen, mut request } => {
+                    if mode.is_drive() {
+                        return Err(serde::de::Error::custom("mode_guarded request requires a non-drive control mode"));
+                    }
+                    if screen_gen == Some(0) {
+                        return Err(serde::de::Error::custom("mode_guarded request requires screen_gen >= 1"));
+                    }
+                    if let Some(sg) = screen_gen {
+                        if raw.meta.expect_screen_gen.is_some_and(|top| top != sg) {
+                            return Err(serde::de::Error::custom("conflicting expect_screen_gen and screen_gen"));
+                        }
+                        raw.meta.expect_screen_gen = Some(sg);
+                    }
+                    if raw.meta.control_mode.is_some_and(|top| top != mode) {
+                        return Err(serde::de::Error::custom("conflicting control_mode and mode"));
+                    }
+                    if let Request::TaskOpen { mode: task_mode, .. } = &mut request {
+                        if !task_mode.is_drive() && *task_mode != mode {
+                            return Err(serde::de::Error::custom("conflicting task_open mode and mode_guarded mode"));
+                        }
+                        *task_mode = task_mode.stricter(mode);
+                    }
+                    raw.meta.control_mode = Some(mode);
+                    (request, endpoint)
+                }
             };
             Ok(Self { request, endpoint, meta: raw.meta })
         } else {
-            let request: Request = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            let mut request: Request = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            if let Some(meta_mode) = raw.meta.control_mode
+                && let Request::TaskOpen { mode: task_mode, .. } = &mut request
+            {
+                if !task_mode.is_drive() && !meta_mode.is_drive() && *task_mode != meta_mode {
+                    return Err(serde::de::Error::custom("conflicting task_open mode and control_mode"));
+                }
+                *task_mode = task_mode.stricter(meta_mode);
+            }
             Ok(Self { request, endpoint: None, meta: raw.meta })
         }
     }
@@ -335,17 +402,18 @@ impl<'de> Deserialize<'de> for RequestEnvelope {
 mod tests {
     use super::*;
     use crate::{
-        BACKGROUND, CANCEL_ON_CLOSE, EXPECT_APP, EXPECT_SCREEN_GEN, EXPECT_UDID, EXPECT_VIEW, LANG, LOW_BANDWIDTH,
-        TASK, TASK_STEP, WATCHED,
+        BACKGROUND, CANCEL_ON_CLOSE, CONTROL_MODE, EXPECT_APP, EXPECT_SCREEN_GEN, EXPECT_UDID, EXPECT_VIEW,
+        ElementSelector, LANG, LOW_BANDWIDTH, TASK, TASK_STEP, TapMethod, WATCHED,
     };
 
     /// Kills A7: `RawEnvelope` must declare `meta` before `body` so serde's `FlatMapDeserializer` strips all
     /// metadata keys before collecting the remaining request body keys (preventing metadata from leaking into `body`).
     #[test]
     fn raw_envelope_strips_all_meta_keys_before_body() {
-        let wire = r#"{"op":"tap","x":1.0,"y":2.0,"cancel_on_close":true,"expect_udid":"U1","expect_view":"V1","expect_app":"com.apple.Preferences","expect_screen_gen":9,"lang":"en","task":"T1","task_step":7,"background":true,"watched":true,"low_bandwidth":true,"future_key":1}"#;
+        let wire = r#"{"op":"tap","x":1.0,"y":2.0,"cancel_on_close":true,"control_mode":"dry_run","expect_udid":"U1","expect_view":"V1","expect_app":"com.apple.Preferences","expect_screen_gen":9,"lang":"en","task":"T1","task_step":7,"background":true,"watched":true,"low_bandwidth":true,"future_key":1}"#;
         let raw: RawEnvelope = serde_json::from_str(wire).unwrap();
         assert!(raw.meta.cancel_on_close);
+        assert_eq!(raw.meta.control_mode, Some(ControlMode::DryRun));
         assert_eq!(raw.meta.expect_udid.as_deref(), Some("U1"));
         assert_eq!(raw.meta.expect_view.as_deref(), Some("V1"));
         assert_eq!(raw.meta.expect_app.as_deref(), Some("com.apple.Preferences"));
@@ -357,6 +425,7 @@ mod tests {
 
         for meta_key in [
             CANCEL_ON_CLOSE,
+            CONTROL_MODE,
             EXPECT_UDID,
             EXPECT_VIEW,
             EXPECT_APP,
@@ -375,5 +444,106 @@ mod tests {
         }
         assert_eq!(raw.body.get("op").and_then(serde_json::Value::as_str), Some("tap"));
         assert_eq!(raw.body.get("future_key").and_then(serde_json::Value::as_u64), Some(1));
+    }
+
+    #[test]
+    fn mode_guarded_takes_highest_priority_and_fails_closed_on_invalid_payloads() {
+        // Combine ALL guarded features at once: non-Drive mode + TapMethod::Ax + Scoped + ScreenGuarded + Endpoint.
+        // Wire op MUST be `mode_guarded` so any pre-2E daemon rejects it at parse time instead of running in Drive.
+        let req = Request::TapElement {
+            text: "Pay".into(),
+            index: 0,
+            max_age_ms: 0,
+            scroll: None,
+            selector: ElementSelector { within: Some("Checkout".into()), ..Default::default() },
+            method: TapMethod::Ax,
+        };
+        let meta = RequestMeta {
+            control_mode: Some(ControlMode::DryRun),
+            expect_screen_gen: Some(42),
+            expect_udid: Some("U1".into()),
+            ..Default::default()
+        };
+        let env = RequestEnvelope::on_endpoint(req.clone(), Some("ep-1".into()), meta);
+        let wire = env.to_json_value().unwrap();
+        assert_eq!(wire["op"], MODE_GUARDED);
+        assert_eq!(wire["mode"], "dry_run");
+        assert_eq!(wire["endpoint"], "ep-1");
+        assert_eq!(wire["screen_gen"], 42);
+        assert!(wire.get("control_mode").is_none());
+        assert!(wire.get("expect_screen_gen").is_none());
+        let decoded: RequestEnvelope = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(decoded.request, req);
+        assert_eq!(decoded.endpoint.as_deref(), Some("ep-1"));
+        assert_eq!(decoded.meta.control_mode, Some(ControlMode::DryRun));
+        assert_eq!(decoded.meta.expect_screen_gen, Some(42));
+
+        // Simulate a pre-2E daemon that only knows on_endpoint / scoped / screen_guarded / tap_method:
+        assert!(serde_json::from_value::<Request>(wire).is_err());
+
+        // Drive mode never wraps in mode_guarded (preserves legacy wire format).
+        let drive_env = RequestEnvelope::new(
+            Request::Tap { x: 1.0, y: 2.0, count: 1 },
+            RequestMeta { control_mode: Some(ControlMode::Drive), ..Default::default() },
+        );
+        let drive_wire = drive_env.to_json_value().unwrap();
+        assert_eq!(drive_wire["op"], "tap");
+
+        // Non-Drive TaskOpen also wraps in mode_guarded automatically so older daemons cannot silently open Drive.
+        let open_env = RequestEnvelope::new(
+            Request::TaskOpen {
+                title: "audit".into(),
+                owner: "cli".into(),
+                apps: Vec::new(),
+                mode: ControlMode::ReadOnly,
+            },
+            RequestMeta::default(),
+        );
+        let open_wire = open_env.to_json_value().unwrap();
+        assert_eq!(open_wire["op"], MODE_GUARDED);
+        assert_eq!(open_wire["mode"], "read_only");
+        let open_decoded: RequestEnvelope = serde_json::from_value(open_wire).unwrap();
+        assert_eq!(open_decoded.meta.control_mode, Some(ControlMode::ReadOnly));
+        assert!(matches!(open_decoded.request, Request::TaskOpen { mode: ControlMode::ReadOnly, .. }));
+
+        // Must-Fix 3: `mode_guarded` wrapping `TaskOpen` whose inner `mode` was omitted (defaults to `Drive`) MUST
+        // propagate the outer guarded mode into `TaskOpen.mode` so daemon task opening can never fall back to `Drive`.
+        let wrapped_default_open: RequestEnvelope = serde_json::from_str(
+            r#"{"op":"mode_guarded","mode":"guide","request":{"op":"task_open","title":"t","owner":"o"}}"#,
+        )
+        .unwrap();
+        assert_eq!(wrapped_default_open.meta.control_mode, Some(ControlMode::Guide));
+        assert!(
+            matches!(wrapped_default_open.request, Request::TaskOpen { mode: ControlMode::Guide, .. }),
+            "TaskOpen.mode must inherit mode_guarded mode: {:?}",
+            wrapped_default_open.request
+        );
+        let meta_wrapped_open = RequestEnvelope::new(
+            Request::TaskOpen { title: "t".into(), owner: "o".into(), apps: vec![], mode: ControlMode::Drive },
+            RequestMeta { control_mode: Some(ControlMode::DryRun), ..Default::default() },
+        );
+        let meta_open_decoded: RequestEnvelope =
+            serde_json::from_value(meta_wrapped_open.to_json_value().unwrap()).unwrap();
+        assert!(matches!(meta_open_decoded.request, Request::TaskOpen { mode: ControlMode::DryRun, .. }));
+
+        // M06: `Outcome { dry_run: true, delivery: None }` reports `Delivery::NotSent` for mutating actions, whereas
+        // `dry_run: false` reports `Delivery::Sent`.
+        let tap = Request::Tap { x: 10.0, y: 20.0, count: 1 };
+        let dry_resp =
+            crate::Response::text_with("[DRY-RUN] tap", crate::Outcome { dry_run: true, ..Default::default() });
+        assert_eq!(dry_resp.delivery(&tap), crate::Delivery::NotSent);
+        let live_resp = crate::Response::text_with("tapped", crate::Outcome { dry_run: false, ..Default::default() });
+        assert_eq!(live_resp.delivery(&tap), crate::Delivery::Sent);
+
+        // Fail-closed rejections: drive inside mode_guarded, screen_gen=0, conflicting control_mode/screen_gen.
+        for bad in [
+            r#"{"op":"mode_guarded","mode":"drive","request":{"op":"tap","x":1,"y":2}}"#,
+            r#"{"op":"mode_guarded","mode":"dry_run","screen_gen":0,"request":{"op":"tap","x":1,"y":2}}"#,
+            r#"{"op":"mode_guarded","mode":"dry_run","control_mode":"guide","request":{"op":"tap","x":1,"y":2}}"#,
+            r#"{"op":"mode_guarded","mode":"dry_run","screen_gen":2,"expect_screen_gen":3,"request":{"op":"tap","x":1,"y":2}}"#,
+            r#"{"op":"mode_guarded","mode":"dry_run","request":{"op":"task_open","title":"t","mode":"read_only"}}"#,
+        ] {
+            assert!(serde_json::from_str::<RequestEnvelope>(bad).is_err(), "expected failure for {bad}");
+        }
     }
 }

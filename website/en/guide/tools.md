@@ -1,10 +1,10 @@
 ---
-description: "Complete reference for all 20 core iphone-control MCP tools and 8 opt-in developer tools (logs, crash reports, app install/remove, Web Inspector, and sandboxed AFC file transfer)."
+description: "Complete reference for all 21 core iphone-control MCP tools and 8 opt-in developer tools (logs, crash reports, app install/remove, Web Inspector, and sandboxed AFC file transfer)."
 ---
 
 # Tools
 
-The MCP server provides 20 tools, 28 with the [developer tools](#developer-tools-opt-in). Coordinates are in **points**, matching the pixels of a full-screen screenshot (430×932 on an iPhone 15 Pro Max), so the agent can tap what it reads off a screenshot. Coordinates follow the screen orientation: after a rotation the same spot has different coordinates, so take a new screenshot. Screen sizes differ per device; an iPad mini 5 is 768×1024 in portrait.
+The MCP server provides 21 tools, 29 with the [developer tools](#developer-tools-opt-in). Coordinates are in **points**, matching the pixels of a full-screen screenshot (430×932 on an iPhone 15 Pro Max), so the agent can tap what it reads off a screenshot. Coordinates follow the screen orientation: after a rotation the same spot has different coordinates, so take a new screenshot. Screen sizes differ per device; an iPad mini 5 is 768×1024 in portrait.
 
 ## Looking at the screen
 
@@ -16,8 +16,9 @@ The MCP server provides 20 tools, 28 with the [developer tools](#developer-tools
 | `iphone_wait_for` | Wait for text to appear by default, with optional `kind` (element type), `id` (exact accessibility identifier), `match` (`auto` / `exact` / `contains`), and `within` / `within_kind` (scope matches to a row, dialog, or container); `text` may be `""` when `kind` or `id` is given. With `state: "disappeared"`, wait for a screen without a match. Edited values in input fields do not count. `timeout` defaults to 5 seconds, max 30 |
 | `iphone_wait_auth` | Pause automation and send a redacted `auth-required` notification so a person can complete Face ID / Touch ID / password / 2FA / sign-in on the phone (`reason` required ≤ 200 chars, `timeout` default 120 s in 10–600 s, optional `expect_text` completes as soon as matched); polls off-lock, releases idle native HID sessions when no viewer is open, tolerates `Takeover`/`Paused`, wakes immediately on `stop`/`say`, and returns the updated `screen_gen` |
 | `iphone_list_apps` | Installed apps; read-only, no `then` |
+| `iphone_annotate` | Draw a click-through point-coordinate overlay on the live Web Viewer screen (`box` / `point` / `arrow` / `clear`, amber dashed `guide` style, redacted `label`, `ttl_ms` 500–30000 ms defaulting to 4000 ms, capped at 8 active overlays) without touching the phone or bumping `screen_gen`; allowed in `drive` / `dry_run` / `guide`, refused in `read_only`; also usable in `iphone_batch` with `{{var}}` |
 
-With [auto-unlock](./auto-unlock) on, `iphone_screenshot`, `iphone_list_elements` and `iphone_wait_for` also unlock a locked phone first. They are marked read-only because they don't change what's on screen. `iphone_status`, `iphone_wait_auth` and `iphone_list_apps` don't unlock it.
+With [auto-unlock](./auto-unlock) on, `iphone_screenshot`, `iphone_list_elements` and `iphone_wait_for` unlock a locked phone first only in the default `drive` mode; in `dry_run`, `guide` and `read_only` modes they never touch or unlock a locked phone and fail preflight asking you to unlock it manually. They are marked read-only because they don't change what's on screen. `iphone_status`, `iphone_wait_auth` and `iphone_list_apps` never unlock it.
 
 ## Acting
 
@@ -40,8 +41,10 @@ Taps, long presses, swipes, text input and `iphone_batch` report the delivery st
 | `delivery` value | Meaning | What the agent should do |
 |---|---|---|
 | `sent` | Input was dispatched to the device | Continue, or check `readback` for the resulting screen |
-| `not_sent` | Failed before dispatch (locked, queue timeout, rejected) | Input definitely did not happen; safe to reconsider and retry |
+| `not_sent` | Failed before dispatch (locked, queue timeout, rejected), or rehearsed in `dry_run` mode (with `dry_run: true`) | Input definitely did not happen; safe to reconsider, switch to `drive`, or retry |
 | `unknown` | Connection dropped or timed out after sending | **Do not blindly retry** — inspect the screen first because it may have taken effect |
+
+In `dry_run` mode, device-mutating calls run preflight checks and draw a blue dashed preview overlay in the Web Viewer without sending any input to the phone, bumping `screen_gen`, or running settle/alert checks; structured output sets `dry_run: true` and `delivery: "not_sent"` (with `expectation.skipped: "dry_run"` when `expect_*` is passed), and `iphone_batch` marks those steps `status: "dry_run"` and continues rehearsing subsequent steps. In `guide` mode, mutations are refused at preflight while observations and `iphone_annotate` stay allowed; `read_only` refuses both mutations and `iphone_annotate`.
 
 ### Choosing a row or dialog
 

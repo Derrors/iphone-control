@@ -1556,12 +1556,34 @@ mod tests {
             foreground_bundle: None,
         });
         assert!(
-            d.screenshot_with(&mut g, None, Duration::from_secs(2), false, false, true, None).await.is_err(),
+            d.screenshot_with(
+                &mut g,
+                None,
+                Duration::from_secs(2),
+                false,
+                false,
+                true,
+                None,
+                crate::protocol::ControlMode::Drive,
+            )
+            .await
+            .is_err(),
             "restricted caller must NOT reuse CachedShot with foreground_bundle=None"
         );
         // Exempt caller (`privacy_active = false`) CAN reuse the same cached frame.
         assert!(
-            d.screenshot_with(&mut g, None, Duration::from_secs(2), false, false, false, None).await.is_ok(),
+            d.screenshot_with(
+                &mut g,
+                None,
+                Duration::from_secs(2),
+                false,
+                false,
+                false,
+                None,
+                crate::protocol::ControlMode::Drive,
+            )
+            .await
+            .is_ok(),
             "exempt caller should reuse cached frame"
         );
 
@@ -1575,7 +1597,18 @@ mod tests {
             foreground_bundle: Some("com.apple.Passbook".into()),
         });
         assert!(
-            d.screenshot_with(&mut g, None, Duration::from_secs(2), false, false, true, None).await.is_err(),
+            d.screenshot_with(
+                &mut g,
+                None,
+                Duration::from_secs(2),
+                false,
+                false,
+                true,
+                None,
+                crate::protocol::ControlMode::Drive,
+            )
+            .await
+            .is_err(),
             "restricted caller must NOT reuse CachedShot of a protected app"
         );
 
@@ -1589,7 +1622,18 @@ mod tests {
             foreground_bundle: Some("com.apple.Preferences".into()),
         });
         assert!(
-            d.screenshot_with(&mut g, None, Duration::from_secs(2), false, false, true, None).await.is_ok(),
+            d.screenshot_with(
+                &mut g,
+                None,
+                Duration::from_secs(2),
+                false,
+                false,
+                true,
+                None,
+                crate::protocol::ControlMode::Drive,
+            )
+            .await
+            .is_ok(),
             "restricted caller should reuse confirmed unprotected CachedShot"
         );
     }
@@ -1650,20 +1694,43 @@ mod tests {
 
                     arm_unlocked(&mut g);
                     assert_preflight_err(
-                        d.screenshot_with(&mut g, None, Duration::ZERO, false, false, true, None).await,
+                        d.screenshot_with(
+                            &mut g,
+                            None,
+                            Duration::ZERO,
+                            false,
+                            false,
+                            true,
+                            None,
+                            crate::protocol::ControlMode::Drive,
+                        )
+                        .await,
                         "screenshot_with",
                     );
                     arm_unlocked(&mut g);
                     assert_preflight_err(
-                        d.list_elements(&mut g, "", 50, Duration::ZERO, false, true, None).await,
+                        d.list_elements(&mut g, "", 50, Duration::ZERO, false, true, None, crate::protocol::ControlMode::Drive)
+                            .await,
                         "list_elements",
                     );
                     arm_unlocked(&mut g);
-                    assert_preflight_err(d.element_at(&mut g, 50.0, 110.0, true, None).await, "element_at");
+                    assert_preflight_err(
+                        d.element_at(&mut g, 50.0, 110.0, true, None, crate::protocol::ControlMode::Drive).await,
+                        "element_at",
+                    );
                     arm_unlocked(&mut g);
                     assert_preflight_err(
-                        d.wait_for(&mut g, "Card", &Default::default(), Duration::from_millis(50), false, pctx, &mut || true)
-                            .await,
+                        d.wait_for(
+                            &mut g,
+                            "Card",
+                            &Default::default(),
+                            Duration::from_millis(50),
+                            false,
+                            pctx,
+                            crate::protocol::ControlMode::Drive,
+                            &mut || true,
+                        )
+                        .await,
                         "wait_for",
                     );
                     arm_unlocked(&mut g);

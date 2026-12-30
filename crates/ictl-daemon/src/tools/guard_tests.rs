@@ -4073,7 +4073,8 @@ async fn list_elements_detects_sparse_tree_before_filter_and_excludes_modals_and
         assert!(!text.contains("iphone_screenshot"), "rich page must not emit sparse hint: {text}");
     }
 
-    // 4. Native 2-button action sheet (unlabeled Sheet container) & minimal 4-element login screen -> NOT sparse!
+    // 4. Native 2-button action sheet (unlabeled Sheet container), loading spinner page, & minimal 4-element login
+    //    screen -> NOT sparse!
     for (label, xml) in [
         (
             "action_sheet",
@@ -4082,6 +4083,13 @@ async fn list_elements_detects_sparse_tree_before_filter_and_excludes_modals_and
                     <XCUIElementTypeButton type="XCUIElementTypeButton" label="Delete" x="24" y="740" width="382" height="50"/>
                     <XCUIElementTypeButton type="XCUIElementTypeButton" label="Cancel" x="24" y="810" width="382" height="50"/>
                 </XCUIElementTypeSheet>
+            </XCUIElementTypeApplication>"#,
+        ),
+        (
+            "loading_spinner",
+            r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="430" height="932">
+                <XCUIElementTypeButton type="XCUIElementTypeButton" label="Back" x="16" y="60" width="44" height="44"/>
+                <XCUIElementTypeActivityIndicator type="XCUIElementTypeActivityIndicator" x="195" y="446" width="40" height="40"/>
             </XCUIElementTypeApplication>"#,
         ),
         (

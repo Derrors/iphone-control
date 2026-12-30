@@ -161,7 +161,8 @@ impl Tree {
     /// Hard exclusions (always `sparse == false`):
     /// - `self.incomplete` (or `self.incomplete_reason.is_some()`),
     /// - missing or non-positive/non-finite `self.screen`,
-    /// - lock screen or passcode keypad (`locked_cover`, `keypad`, `passcode_field`, or lock glyph markers),
+    /// - loading spinner screen (`self.loading` or an onscreen `ActivityIndicator` in `elements` or `containers`),
+    /// - lock/passcode screen (`locked_cover`, `passcode_field`, `use_passcode_button`, or lock glyph markers),
     /// - visible modal/keyboard layers (`Alert`, `Dialog`, `Sheet`, `Popover`, `Keyboard` with clipped onscreen
     ///   area `> 0.0` in `elements` or `containers`, `self.alert().is_some()`, or any `Key` in `elements`).
     ///
@@ -221,6 +222,7 @@ impl Tree {
 
         let excluded = self.incomplete
             || self.incomplete_reason.is_some()
+            || self.is_loading(screen)
             || self.is_lock_or_keypad()
             || self.has_visible_modal_or_keyboard(screen);
 
@@ -238,10 +240,19 @@ impl Tree {
         self.elements.len() < SPARSE_MAX_ELEMENTS && self.coverage().sparse
     }
 
+    fn is_loading(&self, screen: ScreenSize) -> bool {
+        self.loading
+            || self
+                .elements
+                .iter()
+                .chain(self.containers.iter())
+                .any(|e| e.kind.eq_ignore_ascii_case("ActivityIndicator") && clip_element(e, screen).is_some())
+    }
+
     fn is_lock_or_keypad(&self) -> bool {
         self.locked_cover
-            || crate::keypad(&self.elements).is_some()
             || crate::passcode_field(&self.elements).is_some()
+            || crate::use_passcode_button(&self.elements).is_some()
             || self
                 .elements
                 .iter()
@@ -287,6 +298,32 @@ mod tests {
         // Disjoint: 100x50 + 60x40 = 5000 + 2400 = 7400.
         assert!((rect_union_area(&[(0.0, 0.0, 100.0, 50.0), (200.0, 100.0, 260.0, 140.0)]) - 7400.0).abs() < 1e-9);
 
+        // Kills M09: disjoint Y-intervals within the SAME X slice must all accumulate in the `else` branch.
+        // Two 100x40 rectangles stacked vertically at x in [10, 110]: 4000 + 4000 = 8000.
+        assert!((rect_union_area(&[(10.0, 10.0, 110.0, 50.0), (10.0, 100.0, 110.0, 140.0)]) - 8000.0).abs() < 1e-9);
+        // Three disjoint Y-bands in the same X slice (middle band formed by two overlapping rects):
+        // dx = 100, dy = (20-0) + (100-50) + (170-150) = 90 -> area = 9000.
+        let three_bands = [
+            (10.0, 0.0, 110.0, 20.0),
+            (10.0, 50.0, 110.0, 80.0),
+            (10.0, 70.0, 110.0, 100.0),
+            (10.0, 150.0, 110.0, 170.0),
+        ];
+        assert!((rect_union_area(&three_bands) - 9000.0).abs() < 1e-9);
+        // Same-X vertically disjoint labels reaching exactly 12% combined coverage (2 * 200x96 = 38_400 on 400x800):
+        // dropping the first Y-band would compute 6% and falsely mark sparse!
+        let vertical_12 = tree_with(
+            Some(PHONE),
+            vec![
+                make_el("StaticText", "Top", 50.0, 100.0, 200.0, 96.0),
+                make_el("StaticText", "Bottom", 50.0, 300.0, 200.0, 96.0),
+            ],
+        );
+        let cov_v12 = vertical_12.coverage();
+        assert!((cov_v12.covered_area - 38_400.0).abs() < 1e-9);
+        assert!((cov_v12.coverage_ratio - 0.12).abs() < 1e-9);
+        assert!(!cov_v12.sparse && !vertical_12.is_sparse());
+
         // Identical overlapping rectangles: union is 10_000, NOT 40_000.
         let stacked = vec![(10.0, 10.0, 110.0, 110.0); 4];
         assert!((rect_union_area(&stacked) - 10_000.0).abs() < 1e-9);
@@ -314,6 +351,71 @@ mod tests {
         assert!((c.covered_area - 5000.0).abs() < 1e-9);
         assert!((c.screen_area - 320_000.0).abs() < 1e-9);
         assert!(c.sparse);
+
+        // Pins `element_rect`'s `Rect::default()` fallback to `(center, size)` for hand-constructed `Element`s.
+        let fallback_big = tree_with(
+            Some(PHONE),
+            vec![Element {
+                kind: "StaticText".into(),
+                label: "Banner".into(),
+                center: (200, 300),
+                size: (400, 120),
+                visible: Rect::default(),
+                ..Default::default()
+            }],
+        );
+        let cov_fb = fallback_big.coverage();
+        assert!((cov_fb.covered_area - 48_000.0).abs() < 1e-9);
+        assert!((cov_fb.coverage_ratio - 0.15).abs() < 1e-9);
+        assert!(!cov_fb.sparse && !fallback_big.is_sparse());
+
+        let fallback_btn = tree_with(
+            Some(PHONE),
+            vec![Element {
+                kind: "Button".into(),
+                label: "Play".into(),
+                center: (50, 50),
+                size: (40, 40),
+                visible: Rect::default(),
+                ..Default::default()
+            }],
+        );
+        let cov_fb_btn = fallback_btn.coverage();
+        assert!((cov_fb_btn.covered_area - 1600.0).abs() < 1e-9);
+        assert_eq!(cov_fb_btn.interactive_count, 1);
+        assert!(cov_fb_btn.sparse);
+
+        // Zero-sized or explicitly invalid `visible` (non-default) must NOT fabricate area via fallback.
+        let zero_and_bad = tree_with(
+            Some(PHONE),
+            vec![
+                Element {
+                    kind: "Button".into(),
+                    center: (50, 50),
+                    size: (0, 0),
+                    visible: Rect::default(),
+                    ..Default::default()
+                },
+                Element {
+                    kind: "Button".into(),
+                    center: (200, 200),
+                    size: (300, 120),
+                    visible: Rect { x: 10.0, y: 10.0, w: -50.0, h: 40.0 },
+                    ..Default::default()
+                },
+                Element {
+                    kind: "Button".into(),
+                    center: (200, 200),
+                    size: (300, 120),
+                    visible: Rect { x: f64::NAN, y: 10.0, w: 50.0, h: 40.0 },
+                    ..Default::default()
+                },
+            ],
+        );
+        let cov_bad = zero_and_bad.coverage();
+        assert_eq!(cov_bad.covered_area, 0.0);
+        assert_eq!(cov_bad.interactive_count, 0);
+        assert!(cov_bad.sparse);
     }
 
     #[test]
@@ -468,7 +570,50 @@ mod tests {
             assert!(!t.coverage().sparse);
         }
 
-        // 3. Lock screen (`locked_cover`) and passcode field -> NOT sparse.
+        // 3. Loading spinner screen (`tree.loading` or visible `ActivityIndicator`) -> NOT sparse.
+        let mut loading_flag = tree_with(Some(PHONE), vec![make_el("Button", "Back", 16.0, 60.0, 44.0, 44.0)]);
+        loading_flag.loading = true;
+        assert!(!loading_flag.is_sparse(), "tree.loading == true must exclude sparse");
+        assert!(!loading_flag.coverage().sparse);
+
+        let parsed_spinner = parse_tree(
+            r#"<XCUIElementTypeApplication x="0" y="0" width="400" height="800">
+                <XCUIElementTypeButton label="Back" x="16" y="60" width="44" height="44"/>
+                <XCUIElementTypeActivityIndicator x="180" y="380" width="40" height="40"/>
+            </XCUIElementTypeApplication>"#,
+            PHONE,
+        );
+        assert!(parsed_spinner.loading);
+        assert!(!parsed_spinner.is_sparse(), "parsed spinner page must not be flagged sparse");
+
+        // Visible `ActivityIndicator` in `elements` or `containers` excludes sparse even if `loading` was left false.
+        let ai_el = tree_with(
+            Some(PHONE),
+            vec![
+                make_el("Button", "Back", 16.0, 60.0, 44.0, 44.0),
+                make_el("activityindicator", "In progress", 180.0, 380.0, 40.0, 40.0),
+            ],
+        );
+        assert!(!ai_el.is_sparse(), "visible ActivityIndicator element must exclude sparse");
+
+        let ai_container = Tree {
+            elements: vec![make_el("Button", "Back", 16.0, 60.0, 44.0, 44.0)],
+            containers: vec![make_el("ActivityIndicator", "", 180.0, 380.0, 40.0, 40.0)],
+            screen: Some(PHONE),
+            ..Default::default()
+        };
+        assert!(!ai_container.is_sparse(), "visible ActivityIndicator container must exclude sparse");
+
+        let ai_offscreen = Tree {
+            elements: vec![make_el("Button", "Pause", 10.0, 10.0, 40.0, 40.0)],
+            containers: vec![make_el("ActivityIndicator", "", 500.0, 500.0, 40.0, 40.0)],
+            screen: Some(PHONE),
+            ..Default::default()
+        };
+        assert!(ai_offscreen.is_sparse(), "offscreen ActivityIndicator must not suppress sparse_tree");
+
+        // 4. Lock screen (`locked_cover`), passcode field, Touch ID `use_passcode_button` (2 buttons, `locked_cover == false`),
+        //    and lock glyph markers in `elements`/`containers`/`anchors` (`locked_cover == false`) -> NOT sparse.
         let mut locked = tree_with(Some(PHONE), vec![make_el("Button", "Cancel", 20.0, 700.0, 80.0, 44.0)]);
         locked.locked_cover = true;
         assert!(!locked.is_sparse());
@@ -486,7 +631,65 @@ mod tests {
         passcode.elements.clear();
         assert!(passcode.is_sparse());
 
-        // 4. Visible modal/keyboard in `elements` OR unlabeled `containers` (case-insensitive) + `Key` -> NOT sparse.
+        // Touch ID prompt (`locked_cover == false`): both labeled "Use Passcode" and structural 2-button stack.
+        let use_passcode_labeled = tree_with(
+            Some(PHONE),
+            vec![
+                make_el("Button", "Use Passcode", 140.0, 500.0, 120.0, 44.0),
+                make_el("Button", "Cancel", 140.0, 600.0, 120.0, 44.0),
+            ],
+        );
+        assert!(!use_passcode_labeled.locked_cover);
+        assert!(!use_passcode_labeled.is_sparse(), "Touch ID Use Passcode prompt must exclude sparse");
+
+        let use_passcode_stacked = tree_with(
+            Some(PHONE),
+            vec![
+                make_el("Button", "Code verwenden", 140.0, 500.0, 120.0, 44.0),
+                make_el("Button", "Abbrechen", 140.0, 600.0, 120.0, 44.0),
+            ],
+        );
+        assert!(!use_passcode_stacked.locked_cover);
+        assert!(!use_passcode_stacked.is_sparse(), "localized 2-button Touch ID stack must exclude sparse");
+
+        // Lock markers with `locked_cover == false` across `elements`, `containers`, and `anchors` (kills M17).
+        for marker in ["proud-lock", "passcode-view", "call-to-action-label", "systemApertureElementIdentifierLock"] {
+            let mark_el = Element {
+                kind: "Other".into(),
+                name: marker.into(),
+                visible: Rect { x: 180.0, y: 40.0, w: 30.0, h: 30.0 },
+                ..Default::default()
+            };
+            let in_els = tree_with(Some(PHONE), vec![mark_el.clone()]);
+            assert!(
+                !in_els.locked_cover && !in_els.is_sparse(),
+                "lock marker {marker} in elements must exclude sparse"
+            );
+
+            let in_containers = Tree {
+                elements: vec![make_el("Button", "Camera", 320.0, 720.0, 44.0, 44.0)],
+                containers: vec![mark_el.clone()],
+                screen: Some(PHONE),
+                ..Default::default()
+            };
+            assert!(
+                !in_containers.locked_cover && !in_containers.is_sparse(),
+                "lock marker {marker} in containers must exclude sparse"
+            );
+
+            let in_anchors = Tree {
+                elements: vec![make_el("Button", "Camera", 320.0, 720.0, 44.0, 44.0)],
+                anchors: vec![mark_el],
+                screen: Some(PHONE),
+                ..Default::default()
+            };
+            assert!(
+                !in_anchors.locked_cover && !in_anchors.is_sparse(),
+                "lock marker {marker} in anchors must exclude sparse"
+            );
+        }
+
+        // 5. Visible modal/keyboard in `elements` OR unlabeled `containers` (case-insensitive) + `Key` -> NOT sparse.
         for modal in ["Alert", "alert", "Dialog", "Sheet", "Popover", "Keyboard"] {
             let in_el = tree_with(
                 Some(PHONE),

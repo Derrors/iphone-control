@@ -4781,17 +4781,13 @@ async fn fill_secret_unknown_foreground_fails_closed_and_shutdown_scrubs_secret_
     // 2. `restore_pasteboard(&mut g, true)` ignores `due_only` for secret PendingRestore (`is_secret() == true`)
     //    and routes directly to `scrub_secret_pasteboard`, while keeping ordinary PendingRestore until due.
     let d_scrub = crate::core::tests::test_daemon("fill-secret-shutdown-scrub");
-    let absent_mux = d_scrub.path().join("absent-usbmuxd.sock");
     let ep =
         ictl_device::Endpoint { udid: UDID.into(), device_id: 11, link: ictl_device::Link::Usb, network_address: None };
-    let dev = ictl_device::Device::from_endpoint_at(
-        &ep,
-        ictl_device::UsbmuxdAddr::UnixSocket(absent_mux.to_string_lossy().into_owned()),
-    );
+    let dev = ictl_device::Device::from_endpoint(&ep);
     let (tunnel1, _peer1) = ictl_device::Tunnel::for_test_duplex();
     {
         let mut g = d_scrub.inner.lock().await;
-        g.conn.set_device_for_test(Some(dev.clone()));
+        g.conn.set_device_for_test(Some(dev));
         g.session.tunnel = Some(tunnel1);
 
         // Ordinary pasteboard restore respects `due_only = true` (45 s window).

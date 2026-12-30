@@ -30,7 +30,7 @@ async fn viewer_and_cli_share_the_unbound_report() -> Result<()> {
         cmd
     };
     let result = cli().args(["update", "check", "--json"]).output().await?;
-    assert!(result.status.success());
+    assert!(result.status.success(), "{}: {}", result.status, String::from_utf8_lossy(&result.stderr));
     let report: Value = serde_json::from_slice(&result.stdout)?;
     assert_eq!(report["availability"], "development");
     assert!(report["publisher"].is_null() && report["daemon_version"].is_null());

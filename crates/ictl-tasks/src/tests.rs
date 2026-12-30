@@ -3193,3 +3193,34 @@ async fn control_mode_lifecycle_anti_escalation_human_passthrough_and_replay_rep
     assert!(html.contains("ev-ann"), "HTML report must render annotation event");
     assert!(html.contains("ev-mode"), "HTML report must render mode switch event");
 }
+
+#[tokio::test]
+async fn fill_secret_task_classifications_and_witness_gate() {
+    let req = Request::FillSecret {
+        handle: format!("{}{}DEMO", ictl_protocol::SECRET_HANDLE_SCHEME, ictl_protocol::env::SECRET_ENV_PREFIX),
+        submit: false,
+    };
+    assert!(!observes(&req), "FillSecret must NOT clear must_look_first");
+    assert_eq!(scope_check(&req), Some(Check::Foreground));
+    assert_eq!(privacy_check(&req), Some(PrivacyCheck::Foreground));
+    assert_eq!(sensitive_check(&req), Some(SensitiveCheck::SecretFill));
+
+    let ts = Arc::new(Tasks::load(None));
+    let (task, token) = ts.open("secret-gate", "claude", Some(PHONE), Vec::new(), None).unwrap();
+
+    // AI task with privacy_guard=true MUST enter CheckSecretFill even when privacy_exempt=true.
+    let actor_permit = admit_permit(admit(&ts, &req, Some(&token)).await.unwrap().0);
+    assert!(matches!(actor_permit.sensitive_gate(&req, false, true, true), SensitiveGate::CheckSecretFill(_)));
+    assert!(matches!(actor_permit.sensitive_gate(&req, true, false, false), SensitiveGate::Exempt(_)));
+
+    // Non-task standalone MCP (`Free`) and human takeover (`Supervisor`) are exempt from task confirmation
+    // (protected apps are still blocked via PrivacyCheck::Foreground).
+    let free = TaskPermit::test_free();
+    assert!(matches!(free.sensitive_gate(&req, true, true, false), SensitiveGate::Exempt(_)));
+    assert!(matches!(
+        free.privacy_gate(&req, &PrivacyPolicy::default(), false),
+        PrivacyGate::Check { check: PrivacyCheck::Foreground, .. }
+    ));
+
+    task.end(End::Completed, "done");
+}

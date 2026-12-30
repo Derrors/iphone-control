@@ -468,6 +468,7 @@ fn summarize_tasks(list: &[TaskInfo]) -> (TasksSummary, usize) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EnvClass {
+    SecretHandle,
     SecretChars,
     SecretEntries,
     Udid,
@@ -476,6 +477,9 @@ enum EnvClass {
 }
 
 fn classify_env_key(key: &str) -> EnvClass {
+    if env::is_secret_env_key(key) {
+        return EnvClass::SecretHandle;
+    }
     if matches!(
         key,
         env::TG_BOT_TOKEN | env::TG_CHAT_ID | env::BARK_KEY | env::CODEX_API_KEY | env::VIEWER_TOKEN | env::TASK_TOKEN
@@ -496,6 +500,7 @@ fn classify_env_key(key: &str) -> EnvClass {
 
 fn sanitize_env_entry(key: &str, value: &str) -> (String, usize) {
     match classify_env_key(key) {
+        EnvClass::SecretHandle => ("<set (secret handle)>".to_owned(), 1),
         EnvClass::SecretChars => (format!("<set ({} chars)>", value.chars().count()), 1),
         EnvClass::SecretEntries => {
             let count = value.split(',').map(str::trim).filter(|s| !s.is_empty()).count();
@@ -1153,5 +1158,21 @@ mod tests {
         assert_eq!(summary.recent[0].id, "task-25", "newest task must appear first");
         assert_eq!(summary.recent[19].id, "task-06", "must keep newest 20 tasks and drop oldest 5");
         assert!(!summary.recent.iter().any(|t| t.id == "task-01" || t.id == "task-05"));
+    }
+
+    #[test]
+    fn diagnose_redacts_secret_handle_env_vars_without_leaking_value_or_length() {
+        let upper = format!("{}LOGIN_PASS", env::SECRET_ENV_PREFIX);
+        let lower = "ictl_secret_alt";
+        let secret = "SuperSecretValue!123456789";
+        for key in [upper.as_str(), lower] {
+            assert_eq!(classify_env_key(key), EnvClass::SecretHandle);
+            let (out, count) = sanitize_env_entry(key, secret);
+            assert_eq!(count, 1);
+            assert_eq!(out, "<set (secret handle)>");
+            assert!(!out.contains(secret));
+            assert!(!out.contains(&secret.chars().count().to_string()));
+        }
+        assert_eq!(classify_env_key(env::ALLOW_SECRET_HANDLES), EnvClass::RedactedValue);
     }
 }

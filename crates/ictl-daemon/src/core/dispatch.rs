@@ -159,6 +159,10 @@ impl Daemon {
         if let Some(r) = crate::mode::mode_preflight_refusal(effective_mode, &req) {
             return r;
         }
+        // `1C` opt-in gate: refuse disabled secret handles before `DryRun` or `complete_gate` prompts.
+        if matches!(req, Request::FillSecret { .. }) && !self.cfg.allow_secret_handles {
+            return crate::tools::secret::allow_secret_handles_refusal();
+        }
         if effective_mode == crate::protocol::ControlMode::DryRun && crate::mode::is_mode_mutating(&req) {
             let dry_permit = pending.into_dry_run();
             if let Some(t) = dry_permit.actor() {
@@ -786,7 +790,9 @@ fn same_app(current: &str, expected: &str) -> Result<(), Response> {
 /// marks the right spot: typing without submitting, and the volume keys
 pub(super) fn leaves_last_tap(req: &Request) -> bool {
     match req {
-        Request::TypeText { submit, .. } | Request::ReplaceText { submit, .. } => !submit,
+        Request::TypeText { submit, .. } | Request::ReplaceText { submit, .. } | Request::FillSecret { submit, .. } => {
+            !submit
+        }
         Request::PressButton { button } => {
             use ictl_device::Button;
             matches!(Button::parse(button), Some(Button::VolumeUp | Button::VolumeDown))
@@ -1982,6 +1988,9 @@ impl Daemon {
                         }
                     }
                 }
+                ictl_tasks::SensitiveGate::CheckSecretFill(pending) => {
+                    DispatchSensitive::SecretFill { pending, approved: approved_sensitive.take() }
+                }
             };
             let view = ctx.expect_view.as_deref();
             // 改变界面的操作做完后缓存的元素树就作废；只有调用方声明「不改变布局」的按名字点击（max_age_ms > 0）保留
@@ -2130,17 +2139,21 @@ impl Daemon {
                     g.cache.acted_at = saved_acted_at;
                     g.cache.elements = None;
                     drop(g_guard);
-                    let ictl_tasks::SensitiveGate::CheckNamedElement(pending) = admission.sensitive_gate(
+                    let t_wait = Instant::now();
+                    let res = match admission.sensitive_gate(
                         &req,
                         self.cfg.guard_sensitive,
                         self.cfg.privacy_policy.enabled,
                         privacy_exempt_caller,
-                    ) else {
-                        unreachable!("tap_ask is only set for guarded TapElement inside an AI task")
+                    ) {
+                        ictl_tasks::SensitiveGate::CheckNamedElement(pending) => {
+                            pending.confirm(ask.fingerprint, ask.action, ask.detail, ctx.task_step, &mut ctx.gone).await
+                        }
+                        ictl_tasks::SensitiveGate::CheckSecretFill(pending) => {
+                            pending.confirm(ask.fingerprint, ask.action, ask.detail, ctx.task_step, &mut ctx.gone).await
+                        }
+                        _ => unreachable!("tap_ask is only set for guarded TapElement or FillSecret inside an AI task"),
                     };
-                    let t_wait = Instant::now();
-                    let res =
-                        pending.confirm(ask.fingerprint, ask.action, ask.detail, ctx.task_step, &mut ctx.gone).await;
                     let dt = t_wait.elapsed();
                     timing.admit = timing.admit.saturating_add(dt);
                     timing.human_wait = timing.human_wait.saturating_add(dt);
@@ -2369,6 +2382,18 @@ impl Daemon {
                         message
                     },
                 )
+            }
+            Request::FillSecret { handle, submit } => {
+                Box::pin(self.fill_secret(
+                    g,
+                    &handle,
+                    submit,
+                    pctx,
+                    sensitive.into_fill_secret_sensitive(),
+                    &mut outcome,
+                    tap_ask,
+                ))
+                .await
             }
             Request::PressButton { button } => {
                 self.press_button(g, &button, watched).await.map(|(t, alert, unconfirmed)| {
@@ -2614,6 +2639,7 @@ pub(super) fn lane(req: &Request) -> Lane {
         | Request::Pinch { .. }
         | Request::TypeText { .. }
         | Request::ReplaceText { .. }
+        | Request::FillSecret { .. }
         | Request::PressButton { .. }
         | Request::Touch { .. }
         | Request::Keys { .. }
@@ -2852,6 +2878,10 @@ enum DispatchSensitive<'a> {
         pending: ictl_tasks::PendingSensitive<'a>,
         approved: Option<ictl_tasks::ApprovedSensitive<crate::tools::SensitiveFingerprint>>,
     },
+    SecretFill {
+        pending: ictl_tasks::PendingSecretFill<'a>,
+        approved: Option<ictl_tasks::ApprovedSensitive<crate::tools::SensitiveFingerprint>>,
+    },
 }
 
 impl<'a> DispatchSensitive<'a> {
@@ -2859,6 +2889,7 @@ impl<'a> DispatchSensitive<'a> {
         match self {
             Self::Cleared(permit) => permit,
             Self::NamedElement { .. } => unreachable!("CheckNamedElement is only emitted for Request::TapElement"),
+            Self::SecretFill { .. } => unreachable!("CheckSecretFill is only emitted for Request::FillSecret"),
         }
     }
 
@@ -2866,6 +2897,17 @@ impl<'a> DispatchSensitive<'a> {
         match self {
             Self::Cleared(permit) => crate::tools::TapSensitive::Exempt(permit),
             Self::NamedElement { pending, approved } => crate::tools::TapSensitive::Check { pending, approved },
+            Self::SecretFill { .. } => unreachable!("CheckSecretFill is only emitted for Request::FillSecret"),
+        }
+    }
+
+    fn into_fill_secret_sensitive(self) -> crate::tools::FillSecretSensitive<'a> {
+        match self {
+            Self::Cleared(permit) => crate::tools::FillSecretSensitive::Exempt(permit),
+            Self::SecretFill { pending, approved } => {
+                crate::tools::FillSecretSensitive::Check { _pending: pending, approved }
+            }
+            Self::NamedElement { .. } => unreachable!("CheckNamedElement is only emitted for Request::TapElement"),
         }
     }
 }

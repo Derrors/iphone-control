@@ -39,6 +39,7 @@ pub fn requires_session_device(name: &str) -> bool {
             | "iphone_swipe"
             | "iphone_pinch"
             | "iphone_type_text"
+            | "iphone_fill_secret"
             | "iphone_press_button"
             | "iphone_launch_app"
             | "iphone_terminate_app"

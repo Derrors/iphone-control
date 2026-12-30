@@ -815,6 +815,9 @@ pub struct Daemon {
     /// Test-only counter of [`Daemon::capture_thumb`] invocations (verifies shutdown short-circuits skip PNG capture).
     #[cfg(test)]
     pub(crate) test_capture_thumb_calls: std::sync::atomic::AtomicUsize,
+    /// Test-only environment secret resolver for `iphone_fill_secret` so concurrent tests never mutate process env.
+    #[cfg(test)]
+    pub(crate) test_secret_lookup: std::sync::Mutex<Option<crate::tools::secret::TestSecretLookup>>,
 }
 
 #[cfg(test)]
@@ -1362,6 +1365,8 @@ impl Daemon {
             test_ax_press: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_capture_thumb_calls: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            test_secret_lookup: std::sync::Mutex::new(None),
         })
     }
 

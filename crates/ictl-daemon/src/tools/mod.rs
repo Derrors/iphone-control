@@ -9,9 +9,11 @@ mod native;
 mod observe;
 pub(crate) mod privacy;
 mod scroll;
+pub(crate) mod secret;
 
 pub(crate) use input::{Stroke, TapResult, TapSensitive, TapTarget, TapTiming};
 pub(crate) use privacy::PrivacyCtx;
+pub(crate) use secret::FillSecretSensitive;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

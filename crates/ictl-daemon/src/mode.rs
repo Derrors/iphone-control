@@ -37,6 +37,7 @@ pub(crate) fn is_mode_mutating(req: &Request) -> bool {
         | Request::Pinch { .. }
         | Request::TypeText { .. }
         | Request::ReplaceText { .. }
+        | Request::FillSecret { .. }
         | Request::PressButton { .. }
         | Request::Touch { .. }
         | Request::Keys { .. }
@@ -570,6 +571,52 @@ impl Daemon {
                 }
                 Err(r) => Err(r),
             },
+            Request::FillSecret { handle, submit } => {
+                if !self.cfg.allow_secret_handles {
+                    Err(crate::tools::secret::allow_secret_handles_refusal())
+                } else {
+                    match crate::protocol::validate_secret_handle(handle)
+                        .map_err(crate::error::Error::preflight)
+                        .and_then(|var| self.lookup_secret(handle, var).map(drop))
+                    {
+                        Err(e) => Err(e.response()),
+                        Ok(()) => match self.check_unlocked_readonly(g, ControlMode::DryRun).await {
+                            Err(e) => Err(e.response().with_failure(Delivery::NotSent, FailureStage::Preflight)),
+                            Ok(()) => {
+                                let t_obs = Instant::now();
+                                let probed = Box::pin(self.probe_live_secure_field(g, true)).await;
+                                timing.observe = timing.observe.saturating_add(t_obs.elapsed());
+                                match probed {
+                                    Err(e) => Err(e.response()),
+                                    Ok(field) => {
+                                        let ret = if *submit { " + Return" } else { "" };
+                                        let summary = ictl_l10n::trf!(
+                                            "[DRY-RUN] iphone_fill_secret({handle}){ret}",
+                                            "[DRY-RUN] iphone_fill_secret({handle}){ret}"
+                                        );
+                                        let label = format_dry_label(summary.clone());
+                                        let spec = match field.rect {
+                                            Some(r) => AnnotationSpec {
+                                                kind: AnnotationKind::Box,
+                                                x: Some(r.x),
+                                                y: Some(r.y),
+                                                width: Some(r.w),
+                                                height: Some(r.h),
+                                                x2: None,
+                                                y2: None,
+                                                label: Some(label),
+                                                ttl_ms: None,
+                                            },
+                                            None => top_badge_spec(screen, label),
+                                        };
+                                        Ok((summary, spec, false))
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+            }
             other => {
                 let summary = dry_run_badge_summary(other, self.cfg.privacy_policy.enabled);
                 let label = format_dry_label(summary.clone());
@@ -935,6 +982,13 @@ fn dry_run_badge_summary(req: &Request, redact_text: bool) -> String {
             let shown = if redact_text && !text.is_empty() { "••••••" } else { text.as_str() };
             let ret = if *submit { " + Return" } else { "" };
             ictl_l10n::trf!("[DRY-RUN] 替换文本为「{shown}」{ret}", "[DRY-RUN] replace text with \"{shown}\"{ret}")
+        }
+        Request::FillSecret { handle, submit } => {
+            let ret = if *submit { " + Return" } else { "" };
+            ictl_l10n::trf!(
+                "[DRY-RUN] iphone_fill_secret({handle}){ret}",
+                "[DRY-RUN] iphone_fill_secret({handle}){ret}"
+            )
         }
         Request::PressButton { button } => {
             ictl_l10n::trf!("[DRY-RUN] 按键 {button}", "[DRY-RUN] press button {button}")

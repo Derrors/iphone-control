@@ -573,18 +573,15 @@ async fn run_command(
     // procgroup::stop kills the tree by parent instead
     #[cfg(unix)]
     cmd.process_group(0);
-    let spawned = cmd
-        .args(&command[1..])
+    // the login stays with whoever runs `task run`: the agent only works for its task (it can't approve its own
+    // confirmations with a login); strip `IPHONE_CONTROL_MODE`, `IPHONE_CONTROL_ALLOW_SECRET_HANDLES`, and every
+    // `ICTL_SECRET_*` host secret variable so the agent child can never bypass daemon gating via shell `env`.
+    cmd.args(&command[1..])
         .env(protocol::TASK_TOKEN_ENV, &opened.token)
         .env(ictl_protocol::env::TASK_ID, &opened.id)
-        .envs(backend.env())
-        // the login stays with whoever runs `task run`: the agent only works for its task (it can't approve its own
-        // confirmations with a login); strip `IPHONE_CONTROL_MODE` so dynamic human mode switches (`task mode` /
-        // viewer) take effect cleanly without being pinned by the caller's shell environment
-        .env_remove(remote::LOGIN_ENV)
-        .env_remove(ictl_protocol::env::MODE)
-        .kill_on_drop(true)
-        .spawn();
+        .envs(backend.env());
+    strip_task_child_env(&mut cmd, std::env::vars_os().map(|(k, _)| k));
+    let spawned = cmd.kill_on_drop(true).spawn();
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
@@ -912,6 +909,19 @@ fn write_export_html(dest: &Path, html: &str, raw: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Strips privileged host credentials, mode overrides, and `ICTL_SECRET_*` secret-handle variables from a `task run`
+/// child process so the spawned AI agent cannot read daemon secrets through a shell (`env` / `printenv`).
+fn strip_task_child_env(cmd: &mut tokio::process::Command, env_keys: impl IntoIterator<Item = std::ffi::OsString>) {
+    cmd.env_remove(remote::LOGIN_ENV)
+        .env_remove(ictl_protocol::env::MODE)
+        .env_remove(ictl_protocol::env::ALLOW_SECRET_HANDLES);
+    for k in env_keys {
+        if ictl_protocol::env::is_secret_env_key(&k.to_string_lossy()) {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1228,5 +1238,32 @@ mod tests {
             );
             assert_eq!(std::fs::read(&target).unwrap(), b"preserve");
         }
+    }
+
+    #[test]
+    fn strip_task_child_env_removes_secret_handles_and_opt_in_flag() {
+        let secret_upper = format!("{}DEMO", ictl_protocol::env::SECRET_ENV_PREFIX);
+        let secret_lower = "ictl_secret_lower".to_owned();
+        let mut cmd = tokio::process::Command::new("true");
+        strip_task_child_env(
+            &mut cmd,
+            [
+                std::ffi::OsString::from(&secret_upper),
+                std::ffi::OsString::from(&secret_lower),
+                std::ffi::OsString::from("PATH"),
+            ],
+        );
+        let removed: Vec<String> = cmd
+            .as_std()
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert!(removed.contains(&remote::LOGIN_ENV.to_owned()), "{removed:?}");
+        assert!(removed.contains(&ictl_protocol::env::MODE.to_owned()), "{removed:?}");
+        assert!(removed.contains(&ictl_protocol::env::ALLOW_SECRET_HANDLES.to_owned()), "{removed:?}");
+        assert!(removed.contains(&secret_upper), "{removed:?}");
+        assert!(removed.contains(&secret_lower), "{removed:?}");
+        assert!(!removed.contains(&"PATH".to_owned()), "{removed:?}");
     }
 }

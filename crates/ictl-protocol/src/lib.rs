@@ -12,6 +12,7 @@ pub mod maintenance;
 mod paths;
 mod request;
 mod response;
+mod secret;
 pub mod snapshot;
 pub mod time;
 
@@ -35,6 +36,7 @@ pub use line::{CappedLineReader, read_line_capped};
 pub use paths::*;
 pub use request::*;
 pub use response::*;
+pub use secret::*;
 pub use snapshot::*;
 
 /// What SIGTERM is elsewhere: the console window is closed, or the user signs out or shuts Windows down. Windows ends

@@ -62,6 +62,12 @@ pub const CONFIRM_TIMEOUT_SECS: &str = "IPHONE_CONTROL_CONFIRM_TIMEOUT_SECS";
 /// `0` (or false/no/off): disable the privacy guard (protected apps, screenshot privacy masking, OTP redaction, and
 /// password/OTP input gating) for AI tasks and standalone MCP calls; enabled by default
 pub const PRIVACY_GUARD: &str = "IPHONE_CONTROL_PRIVACY_GUARD";
+/// `1` (or true/yes/on): enable `iphone_fill_secret` opaque secret handles (`env://ICTL_SECRET_<NAME>`);
+/// disabled by default (fail-closed on unrecognized values)
+pub const ALLOW_SECRET_HANDLES: &str = "IPHONE_CONTROL_ALLOW_SECRET_HANDLES";
+/// Required prefix for host environment variables referenced by `iphone_fill_secret` handles (`env://ICTL_SECRET_<NAME>`).
+/// Stripped from agent child processes spawned by `task run` and the web viewer, and redacted in `diagnose` bundles.
+pub const SECRET_ENV_PREFIX: &str = "ICTL_SECRET_";
 /// Comma-separated additional protected app bundle IDs or prefix patterns (`com.mybank.*`, case-insensitive)
 pub const PROTECTED_APPS: &str = "IPHONE_CONTROL_PROTECTED_APPS";
 /// Comma-separated exact bundle IDs exempted from the default/custom protected app list (wildcards `*` are refused)
@@ -167,6 +173,7 @@ pub const ALL: &[Var] = &[
     var(GUARD_SENSITIVE, Kind::Setting, true),
     var(CONFIRM_TIMEOUT_SECS, Kind::Setting, true),
     var(PRIVACY_GUARD, Kind::Setting, true),
+    var(ALLOW_SECRET_HANDLES, Kind::Setting, true),
     var(PROTECTED_APPS, Kind::Setting, true),
     var(UNPROTECT_APPS, Kind::Setting, true),
     var(CALL_GUARD, Kind::Setting, true),
@@ -272,6 +279,13 @@ pub fn get(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
+/// Returns `true` when `key` starts with [`SECRET_ENV_PREFIX`] (`ICTL_SECRET_`, ASCII case-insensitive).
+/// Used to strip host secret variables from agent child processes and redact them in `diagnose` bundles.
+pub fn is_secret_env_key(key: &str) -> bool {
+    key.len() >= SECRET_ENV_PREFIX.len()
+        && key.as_bytes()[..SECRET_ENV_PREFIX.len()].eq_ignore_ascii_case(SECRET_ENV_PREFIX.as_bytes())
+}
+
 /// Removed variables currently set to a non-empty value in this process's environment.
 pub fn active_removed() -> Vec<&'static RemovedVar> {
     active_removed_with(get)
@@ -365,8 +379,12 @@ mod tests {
         };
         for page in ["website/guide/configuration.md", "website/en/guide/configuration.md"] {
             let on_page = check(page, &[Kind::Setting]);
-            // a mention of the task's variables, given to `task run`'s command, is fine on this page too
+            // a mention of the task's variables, given to `task run`'s command, is fine on this page too;
+            // user-defined `ICTL_SECRET_<NAME>` tokens are dynamic secret handle names, not fixed entries in `ALL`
             for name in on_page {
+                if name == "ICTL_SECRET" || name.starts_with(SECRET_ENV_PREFIX) {
+                    continue;
+                }
                 assert!(known().contains(name.as_str()), "{page} mentions {name}, which isn't in env::ALL");
             }
         }

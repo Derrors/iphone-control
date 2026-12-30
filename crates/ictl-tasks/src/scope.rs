@@ -72,6 +72,7 @@ pub fn scope_check(req: &Request) -> Option<Check> {
         | Request::Pinch { .. }
         | Request::TypeText { .. }
         | Request::ReplaceText { .. }
+        | Request::FillSecret { .. }
         // refused before this, in `Tasks::admit`: here only in case that ever changes
         | Request::Keys { .. }
         | Request::Touch { phase: TouchPhase::Down | TouchPhase::Move, .. } => Some(Check::Foreground),
@@ -525,6 +526,9 @@ pub enum SensitiveCheck {
     /// Text input (`TypeText`, `ReplaceText`): inspected against the live focused field (`SecureTextField` /
     /// `OneTimeCode` / password field) before typing when privacy guard is enabled (`1A`).
     TextInput,
+    /// Opaque secret fill (`FillSecret`): requires zero-plaintext human confirmation inside an AI task when privacy
+    /// guard is enabled (`1C`).
+    SecretFill,
 }
 
 /// Classifies whether a request requires an execution-time sensitive-button or password/OTP input check (`A6-a`, `1A`).
@@ -539,6 +543,7 @@ pub fn sensitive_check(req: &Request) -> Option<SensitiveCheck> {
         | Request::TapSequence { .. } => Some(SensitiveCheck::Coordinates),
         Request::TapElement { .. } => Some(SensitiveCheck::NamedElement),
         Request::TypeText { .. } | Request::ReplaceText { .. } => Some(SensitiveCheck::TextInput),
+        Request::FillSecret { .. } => Some(SensitiveCheck::SecretFill),
         Request::Touch { phase: TouchPhase::Prepare | TouchPhase::Move | TouchPhase::Up, .. }
         | Request::Keys { .. }
         | Request::PressButton { .. }
@@ -1161,6 +1166,51 @@ impl StandaloneTextInputGuard {
     }
 }
 
+/// Execution-time confirmation handle for `Request::FillSecret` inside an AI task (`1C`).
+///
+/// Deliberately omits `allow_clean()`: when `privacy_guard` is active inside an AI task, `iphone_fill_secret`
+/// MUST obtain explicit zero-plaintext human confirmation (bound to foreground app, handle, and live
+/// `SecureTextField` identity) before minting an [`ApprovedSensitive`] proof that round 2 verifies into a
+/// [`SensitivePermit`].
+///
+/// ```compile_fail,E0451
+/// use ictl_tasks::PendingSecretFill;
+/// let _ = PendingSecretFill { task: panic!() };
+/// ```
+///
+/// ```compile_fail,E0599
+/// use ictl_tasks::PendingSecretFill;
+/// fn duplicate(p: PendingSecretFill<'_>) {
+///     let _ = p.clone();
+/// }
+/// ```
+#[must_use]
+pub struct PendingSecretFill<'a> {
+    task: &'a Task,
+}
+
+impl<'a> PendingSecretFill<'a> {
+    pub(crate) fn new(task: &'a Task) -> Self {
+        Self { task }
+    }
+
+    /// Asks the user for zero-plaintext confirmation bound to `expected_fingerprint` and mints
+    /// [`ApprovedSensitive`] only on approval; round 2 must re-check the live screen and call
+    /// [`ApprovedSensitive::verify`] to exchange it for a single-use [`SensitivePermit`].
+    pub async fn confirm<Id: Eq>(
+        self,
+        expected_fingerprint: Id,
+        action: String,
+        detail: String,
+        step: Option<u64>,
+        gone: &mut Option<oneshot::Receiver<()>>,
+    ) -> Result<ApprovedSensitive<Id>, Response> {
+        let target = Target::Always { action, detail };
+        self.task.check_scope(&target, step, gone).await?;
+        Ok(ApprovedSensitive { expected: expected_fingerprint })
+    }
+}
+
 /// Execution-time sensitive-target gate decision for `Lane::Device` derived from a verified [`TaskPermit`] (`A6-a`, `1A`).
 #[must_use]
 pub enum SensitiveGate<'a> {
@@ -1177,4 +1227,7 @@ pub enum SensitiveGate<'a> {
     /// Text input (`TypeText` / `ReplaceText`) from a non-exempt standalone MCP client with privacy guard enabled:
     /// inspect the focused field and hard-deny if `SecretFieldKind` matches.
     BlockTextInput(StandaloneTextInputGuard),
+    /// Opaque secret fill (`FillSecret`) inside an AI task with privacy guard enabled: always requires zero-plaintext
+    /// human confirmation bound to foreground app, handle, and live `SecureTextField` before filling (`1C`).
+    CheckSecretFill(PendingSecretFill<'a>),
 }

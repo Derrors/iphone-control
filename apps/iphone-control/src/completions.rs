@@ -174,7 +174,7 @@ mod tests {
         for name in ["bash", "zsh", "fish"] {
             assert!(matches!(
                 super::super::Cli::try_parse_from(["iphone-control", "completions", name]).unwrap().command,
-                Some(super::super::Command::Completions { .. })
+                Some(super::super::Command::Completions(_))
             ));
         }
         for args in [

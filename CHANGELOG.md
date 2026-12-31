@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### Fixes
+
+- A cancelled or failed push no longer deletes the file that was already on the phone (#530).
+
 ## [0.6.3] - 2027-01-01
 
 Lists and taps the elements of sheets shown by another process, adds USB pairing without an interactive terminal, and explains refused pairing and failed auto-unlock better.

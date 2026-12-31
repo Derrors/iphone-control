@@ -131,6 +131,20 @@ pub fn load_into_process(inv: &instance::Invocation) -> anyhow::Result<Option<St
         // SAFETY: as above
         unsafe { std::env::set_var(k, v) };
     }
+    for k in [
+        ictl_protocol::env::VIEWER_PORT,
+        ictl_protocol::env::VIEWER_LAN,
+        ictl_protocol::env::VIEWER_LAN_HOSTS,
+        ictl_protocol::env::VIEWER_TLS,
+        ictl_protocol::env::VIEWER_TLS_CERT,
+        ictl_protocol::env::VIEWER_TLS_KEY,
+        ictl_protocol::env::VIEWER_MCP,
+    ] {
+        if std::env::var(k).is_ok_and(|v| v.trim().is_empty()) {
+            // SAFETY: as above
+            unsafe { std::env::remove_var(k) };
+        }
+    }
     Ok(r.name)
 }
 

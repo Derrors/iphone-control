@@ -1044,6 +1044,10 @@ mod tests {
             .env_remove(ictl_protocol::env::VIEWER_LAN)
             .env_remove(ictl_protocol::env::VIEWER_PORT)
             .env_remove(ictl_protocol::env::VIEWER_LAN_HOSTS)
+            .env_remove(ictl_protocol::env::VIEWER_TLS)
+            .env_remove(ictl_protocol::env::VIEWER_TLS_CERT)
+            .env_remove(ictl_protocol::env::VIEWER_TLS_KEY)
+            .env_remove(ictl_protocol::env::VIEWER_MCP)
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_CONFIG_HOME");
         for &(k, v) in envs {
@@ -1120,6 +1124,56 @@ mod tests {
                 assert_eq!((port, lan, lan_hosts), (8202, want_lan, vec!["nas.example".to_owned(), "nas2".to_owned()]));
             }
             other => panic!("{lan_env:?}: {:?}", other.err()),
+        }
+    }
+
+    #[test]
+    fn blank_viewer_settings_are_unset_before_cli_parse() {
+        use clap::Parser;
+        use ictl_protocol::env;
+        if std::env::var_os("ICTL_TEST_CLI_ENV_CASE").is_none() {
+            let xdg = tempfile::tempdir().unwrap();
+            let xdg_str = xdg.path().to_str().unwrap();
+            run_isolated_cli_env_case(
+                "tests::blank_viewer_settings_are_unset_before_cli_parse",
+                &[
+                    ("XDG_CONFIG_HOME", xdg_str),
+                    (env::VIEWER_PORT, ""),
+                    (env::VIEWER_LAN, "  "),
+                    (env::VIEWER_LAN_HOSTS, ""),
+                    (env::VIEWER_TLS, ""),
+                    (env::VIEWER_TLS_CERT, ""),
+                    (env::VIEWER_TLS_KEY, ""),
+                    (env::VIEWER_MCP, ""),
+                ],
+            );
+            run_isolated_cli_env_case(
+                "tests::blank_viewer_settings_are_unset_before_cli_parse",
+                &[
+                    ("XDG_CONFIG_HOME", xdg_str),
+                    (env::VIEWER_PORT, "8300"),
+                    (env::VIEWER_LAN, "  "),
+                    (env::VIEWER_LAN_HOSTS, ""),
+                    (env::VIEWER_TLS, ""),
+                    (env::VIEWER_TLS_CERT, ""),
+                    (env::VIEWER_TLS_KEY, ""),
+                    (env::VIEWER_MCP, ""),
+                ],
+            );
+            return;
+        }
+        let want_port: u16 =
+            std::env::var(env::VIEWER_PORT).ok().filter(|v| !v.trim().is_empty()).map_or(8200, |v| v.parse().unwrap());
+        super::envfile::load_into_process(&super::invocation(["viewer"].into_iter().map(std::ffi::OsString::from)))
+            .unwrap();
+        match super::Cli::try_parse_from(["iphone-control", "viewer"]).map(|c| c.command) {
+            Ok(Some(super::Command::Viewer(super::ViewerArgs { port, lan, mcp, tls_cert, .. }))) => {
+                assert_eq!(port, want_port);
+                assert!(!lan);
+                assert!(mcp);
+                assert!(tls_cert.is_none());
+            }
+            other => panic!("unexpected viewer parse result: {:?}", other.err()),
         }
     }
     use ictl_l10n::{Lang, with_lang};

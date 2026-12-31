@@ -46,6 +46,10 @@ fn run(root: &Path, args: &[&str], language: &str) -> Output {
 fn check_shell_candidates(shell: &str, script: &Path) {
     for (line, expected, present) in [
         ("iphone-control setup --rec", "--reconfigure", true),
+        ("iphone-control pa", "pair", true),
+        ("iphone-control pair --", "--device", true),
+        ("iphone-control pair --", "--wait", true),
+        ("iphone-control pair --", "--timeout", true),
         ("iphone-control update po", "policy", true),
         ("iphone-control update --", "--yes", true),
         ("iphone-control completions ", "bash", true),

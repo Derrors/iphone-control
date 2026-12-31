@@ -225,7 +225,7 @@ struct PairArgs {
     device: Option<String>,
     #[arg(long, help = ictl_l10n::tr!("等待用户在手机上点「信任」（默认 300 秒）", "Wait until “Trust” is confirmed on the phone (default: 300 s)"))]
     wait: bool,
-    #[arg(long, value_name = "SECS", requires = "wait", help = ictl_l10n::tr!("配合 --wait 的超时时间（秒，默认 300）", "Timeout in seconds when using --wait (default: 300)"))]
+    #[arg(long, value_name = "SECS", requires = "wait", value_parser = clap::value_parser!(u64).range(1..), help = ictl_l10n::tr!("配合 --wait 的超时时间（秒，默认 300）", "Timeout in seconds when using --wait (default: 300)"))]
     timeout: Option<u64>,
 }
 
@@ -1253,6 +1253,7 @@ mod tests {
             (Some("00008130-TEST".into()), true, Some(60))
         );
         assert!(Cli::try_parse_from(["iphone-control", "pair", "--timeout", "60"]).is_err());
+        assert!(Cli::try_parse_from(["iphone-control", "pair", "--wait", "--timeout", "0"]).is_err());
     }
 
     #[cfg(feature = "debug-cmds")]

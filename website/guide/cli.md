@@ -93,6 +93,8 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 |---|---|
 | `setup` | 把引导完整走一遍：语言、代理、后台服务、配对、开发者模式、Apple ID、签名安装 WDA、自动解锁、通知、注册 MCP、可选 Wi-Fi 无线控制。做过的步骤跳过；iOS 27 及以上（原生控制）跳过 Apple ID 和签名安装 WDA。手机部分只作用于正在控制的那台 |
 | `setup --reconfigure` | 重新设置其中一项，从菜单里选：全部重新走一遍、语言、代理、后台服务、Apple ID（重新登录并重签 WDA）、手机（配对、开发者模式、安装 WDA，完成后可选启用 Wi-Fi）、自动解锁密码、通知、注册 MCP（Claude Code、Codex） |
+| `pair [--device <UDID 或设备名>]` | 只做 USB 配对，不用交互终端，适合脚本和 Agent。电脑上已有这台手机的配对记录就直接成功；否则让手机弹出「要信任此电脑吗？」，还没点「信任」时以非零状态退出。不给 `--device` 时依次按 `IPHONE_UDID`、正在控制的设备、唯一接着的设备选择 |
+| `pair --wait [--timeout <秒>]` | 同上，并等到在手机上点了「信任」为止，默认最多 300 秒。等待时遇到临时错误会重试；手机拒绝配对或没有用 USB 连接时立即退出 |
 | `login [邮箱]` | 登录 Apple ID（只有用 WDA 的设备需要）。密码和验证码只在这里输入；不给邮箱就交互输入。另提供不登录的维护选项：`--reprovision-anisette`（丢弃旧的 anisette 状态并按当前配置的地址重新生成）与 `--confirm-anisette-origin`（确知现有状态由当前配置地址生成时补记来源；多实例下见[多实例](./instances)） |
 | `sign` | 立即签名并安装 WDA（只有用 WDA 的设备需要），同 `resign --force`。会把设备注册到 Apple ID |
 | `resign [--force]` | 描述文件剩余不到 `RESIGN_MIN_DAYS` 天才重签；`--force` 立即重签。不带 `--force` 时不会替没装过 WDA 的设备注册 |

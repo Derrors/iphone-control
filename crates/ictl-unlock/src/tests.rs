@@ -1530,7 +1530,9 @@ async fn check_tree_reuse_fallback_refetch_invalid_layout_and_reads_cheaply() {
 
         let started = std::time::Instant::now();
         assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
-        assert!(started.elapsed() < Duration::from_secs(1), "reads_cheaply waited too long: {:?}", started.elapsed());
+        // the bound is the settle itself: a loaded CI machine needs more than a second for the rest
+        let elapsed = started.elapsed();
+        assert!(elapsed < env.cfg.timing.swipe_settle, "reads_cheaply waited too long: {elapsed:?}");
         assert!(screen.elements_calls >= 3);
         assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4]);
     }

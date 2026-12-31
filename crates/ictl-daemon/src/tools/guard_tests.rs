@@ -40,6 +40,16 @@ struct Screen {
     source_delay: Duration,
     /// Optional artificial delay for `POST .../actions` (tap dispatch stage testing).
     actions_delay: Duration,
+    /// Optional keyboard / focused-field mock state for `iphone_fill_secret` (`1C`) E2E tests.
+    keyboard_shown: bool,
+    focused_id: Option<String>,
+    focused_type: Option<String>,
+    focused_enabled: bool,
+    focused_placeholder: String,
+    focused_rect: Option<(f64, f64, f64, f64)>,
+    keys_received: Vec<String>,
+    value_reads: usize,
+    fail_keys_echo: Option<String>,
 }
 
 struct Phone {
@@ -54,7 +64,13 @@ impl Drop for Phone {
     }
 }
 
-fn answer(screen: &std::sync::Mutex<Screen>, png: &str, method: &str, path: &str) -> (u16, serde_json::Value) {
+fn answer(
+    screen: &std::sync::Mutex<Screen>,
+    png: &str,
+    method: &str,
+    path: &str,
+    req_body: &str,
+) -> (u16, serde_json::Value) {
     use serde_json::json;
     let mut s = screen.lock().unwrap();
     let ends = |p: &str| path.ends_with(p);
@@ -82,6 +98,41 @@ fn answer(screen: &std::sync::Mutex<Screen>, png: &str, method: &str, path: &str
             return (500, json!({"value": {"error": "unknown error", "message": "locked check failed"}}));
         }
         json!(s.locked)
+    } else if ends("/elements") && req_body.contains("XCUIElementTypeKeyboard") {
+        if s.keyboard_shown { json!([{"ELEMENT": "kb-1"}]) } else { json!([]) }
+    } else if ends("/element/active") {
+        match &s.focused_id {
+            Some(id) => json!({"ELEMENT": id}),
+            None => return (404, json!({"value": {"error": "no such element", "message": "no active element"}})),
+        }
+    } else if path.contains("/element/") && path.contains("/attribute/") {
+        let attr = path.rsplit('/').next().unwrap_or_default();
+        match attr {
+            "type" => json!(s.focused_type.clone().unwrap_or_default()),
+            "placeholderValue" => json!(s.focused_placeholder.clone()),
+            "enabled" => json!(if s.focused_enabled { "true" } else { "false" }),
+            "rect" => match s.focused_rect {
+                Some((x, y, width, height)) => json!({"x": x, "y": y, "width": width, "height": height}),
+                None => json!(null),
+            },
+            "value" => {
+                s.value_reads += 1;
+                json!("")
+            }
+            _ => json!(null),
+        }
+    } else if ends("/wda/keys") {
+        let typed = serde_json::from_str::<serde_json::Value>(req_body)
+            .ok()
+            .and_then(|v| {
+                v.get("value")?.as_array().map(|arr| arr.iter().filter_map(|c| c.as_str()).collect::<String>())
+            })
+            .unwrap_or_default();
+        if let Some(prefix) = s.fail_keys_echo.take() {
+            return (500, json!({"value": {"error": "unknown error", "message": format!("{prefix}: {typed}")}}));
+        }
+        s.keys_received.push(typed);
+        json!(null)
     } else if ends("/wda/screen") {
         json!({"screenSize": {"width": 430, "height": 932}})
     } else if ends("/rotation") {
@@ -147,6 +198,15 @@ async fn phone_with_cfg(name: &str, f: impl FnOnce(&mut crate::config::Config)) 
         screenshot_calls: 0,
         source_delay: Duration::ZERO,
         actions_delay: Duration::ZERO,
+        keyboard_shown: false,
+        focused_id: None,
+        focused_type: None,
+        focused_enabled: true,
+        focused_placeholder: String::new(),
+        focused_rect: None,
+        keys_received: Vec::new(),
+        value_reads: 0,
+        fail_keys_echo: None,
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -179,6 +239,7 @@ async fn phone_with_cfg(name: &str, f: impl FnOnce(&mut crate::config::Config)) 
                             Ok(n) => buf.extend_from_slice(&tmp[..n]),
                         }
                     }
+                    let req_body = String::from_utf8_lossy(&buf[head_end..head_end + body]).into_owned();
                     buf.drain(..head_end + body);
                     let mut first = head.split_whitespace();
                     let (method, path) = (first.next().unwrap(), first.next().unwrap());
@@ -195,7 +256,7 @@ async fn phone_with_cfg(name: &str, f: impl FnOnce(&mut crate::config::Config)) 
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
-                    let (status, value) = answer(&screen, &png, method, path);
+                    let (status, value) = answer(&screen, &png, method, path, &req_body);
                     let value = value.to_string();
                     let http = format!(
                         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{value}",
@@ -4140,4 +4201,617 @@ async fn list_elements_detects_sparse_tree_before_filter_and_excludes_modals_and
         panic!("incomplete tree must report incomplete=Some(true) and sparse_tree=None: {r_inc:?}");
     };
     assert!(!inc_text.contains("grid=true"), "incomplete tree must not emit sparse_tree hint: {inc_text}");
+}
+
+#[tokio::test]
+async fn fill_secret_default_off_validation_strict_secure_field_and_wda_redaction() {
+    let prefix = crate::protocol::env::SECRET_ENV_PREFIX;
+    let handle = format!("{}{}DEMO", crate::protocol::SECRET_HANDLE_SCHEME, prefix);
+    let secret_val = "Zx9!Q2#L8$vW5@kM";
+
+    // 1. Default-off (`allow_secret_handles == false`): refuses preflight even inside a scoped task without prompting.
+    let p_off = phone("fill-secret-default-off").await;
+    {
+        let mut s = p_off.screen.lock().unwrap();
+        s.keyboard_shown = true;
+        s.focused_id = Some("pw-1".into());
+        s.focused_type = Some("XCUIElementTypeSecureTextField".into());
+    }
+    let (scoped_task, scoped_tok) =
+        p_off.d.tasks.open("scoped-off", "claude", Some(UDID), vec![SAFARI.into()], None).unwrap();
+    let r_off = tokio::time::timeout(
+        Duration::from_secs(2),
+        p_off.ask(
+            Request::FillSecret { handle: handle.clone(), submit: false },
+            CallCtx { task: Some(scoped_tok), ..Default::default() },
+        ),
+    )
+    .await
+    .expect("disabled secret handles must refuse immediately without waiting for scope confirmation");
+    assert!(matches!(r_off, Response::Error { .. }), "{r_off:?}");
+    assert_eq!(r_off.delivery(&Request::FillSecret { handle: handle.clone(), submit: false }), Delivery::NotSent);
+    assert_eq!(r_off.failure_stage(), Some(FailureStage::Preflight));
+    assert!(p_off.screen.lock().unwrap().keys_received.is_empty());
+    scoped_task.end(ictl_tasks::End::Completed, "done");
+
+    // 2. Opted-in daemon with `skip_keyboard_check = true` (proving `fill_secret` NEVER honors skip_keyboard_check).
+    let p = phone_with_cfg("fill-secret-strict", |cfg| {
+        cfg.allow_secret_handles = true;
+        cfg.skip_keyboard_check = true;
+    })
+    .await;
+    let demo_var = format!("{prefix}DEMO");
+    let empty_var = format!("{prefix}EMPTY");
+    let nul_var = format!("{prefix}NUL");
+    let huge_var = format!("{prefix}HUGE");
+    let (v_demo, v_empty, v_nul, v_huge) = (demo_var.clone(), empty_var.clone(), nul_var.clone(), huge_var.clone());
+    *p.d.test_secret_lookup.lock().unwrap() = Some(Arc::new(move |k: &str| {
+        if k == v_demo {
+            Some(secret_val.to_owned())
+        } else if k == v_empty {
+            Some(String::new())
+        } else if k == v_nul {
+            Some("abc\0secret".to_owned())
+        } else if k == v_huge {
+            Some("S".repeat(crate::tools::secret::MAX_SECRET_VALUE_CHARS + 1))
+        } else {
+            None
+        }
+    }));
+
+    // 2a. Invalid handle syntax + missing/empty/NUL/oversized secrets fail closed with 0 plaintext leaked.
+    for bad_handle in [
+        "env://HOME".to_owned(),
+        "keychain://demo".to_owned(),
+        format!("{}{prefix}MISSING", crate::protocol::SECRET_HANDLE_SCHEME),
+        format!("{}{prefix}EMPTY", crate::protocol::SECRET_HANDLE_SCHEME),
+        format!("{}{prefix}NUL", crate::protocol::SECRET_HANDLE_SCHEME),
+        format!("{}{prefix}HUGE", crate::protocol::SECRET_HANDLE_SCHEME),
+    ] {
+        let req = Request::FillSecret { handle: bad_handle.clone(), submit: false };
+        let resp = p.ask(req.clone(), CallCtx::default()).await;
+        assert!(matches!(&resp, Response::Error { .. }), "expected error for {bad_handle}: {resp:?}");
+        assert_eq!(resp.delivery(&req), Delivery::NotSent);
+        assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));
+        let wire = serde_json::to_string(&resp).unwrap();
+        assert!(!wire.contains("abc\0secret") && !wire.contains("SSSSSS"), "secret leaked in error: {wire}");
+    }
+
+    // 2b. Plain TextField labeled "密码" MUST be refused even with skip_keyboard_check=true.
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.keyboard_shown = true;
+        s.focused_id = Some("plain-1".into());
+        s.focused_type = Some("XCUIElementTypeTextField".into());
+        s.focused_placeholder = "密码".into();
+        s.focused_enabled = true;
+    }
+    let req = Request::FillSecret { handle: handle.clone(), submit: false };
+    let r_plain = p.ask(req.clone(), CallCtx::default()).await;
+    assert!(matches!(&r_plain, Response::Error { .. }), "plain TextField must be refused: {r_plain:?}");
+    assert_eq!(r_plain.delivery(&req), Delivery::NotSent);
+    assert_eq!(r_plain.failure_stage(), Some(FailureStage::Preflight));
+    assert!(p.screen.lock().unwrap().keys_received.is_empty());
+
+    // 2c. Disabled SecureTextField MUST be refused.
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.focused_id = Some("pw-dis".into());
+        s.focused_type = Some("XCUIElementTypeSecureTextField".into());
+        s.focused_enabled = false;
+    }
+    let r_dis = p.ask(req.clone(), CallCtx::default()).await;
+    assert!(matches!(&r_dis, Response::Error { .. }), "disabled SecureTextField must be refused: {r_dis:?}");
+    assert_eq!(r_dis.delivery(&req), Delivery::NotSent);
+    assert!(p.screen.lock().unwrap().keys_received.is_empty());
+
+    // 2d. Protected app (1Password) is still blocked by 1A privacy guard even when SecureTextField is focused.
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.front = "com.1password.1password".into();
+        s.focused_id = Some("pw-1p".into());
+        s.focused_type = Some("XCUIElementTypeSecureTextField".into());
+        s.focused_enabled = true;
+    }
+    let r_prot = p.ask(req.clone(), CallCtx::default()).await;
+    assert!(matches!(&r_prot, Response::Error { .. }), "protected app must block fill_secret: {r_prot:?}");
+    assert_eq!(r_prot.delivery(&req), Delivery::NotSent);
+    assert!(p.screen.lock().unwrap().keys_received.is_empty());
+
+    // 2e. Standalone MCP on unprotected app with focused enabled SecureTextField succeeds with 0 readback & 0 plaintext.
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.front = SETTINGS.into();
+        s.focused_id = Some("pw-ok".into());
+        s.focused_type = Some("XCUIElementTypeSecureTextField".into());
+        s.focused_enabled = true;
+    }
+    let gen_before = p.d.inner.lock().await.screen_gen;
+    let req_submit = Request::FillSecret { handle: handle.clone(), submit: true };
+    let r_ok = p.ask(req_submit.clone(), CallCtx::default()).await;
+    assert!(matches!(&r_ok, Response::Text { .. }), "expected success on SecureTextField: {r_ok:?}");
+    assert_eq!(r_ok.delivery(&req_submit), Delivery::Sent);
+    assert_eq!(r_ok.field_readback(&req_submit), Some("unverified"));
+    assert_eq!(p.d.inner.lock().await.screen_gen, gen_before + 1);
+    let ok_wire = serde_json::to_string(&r_ok).unwrap();
+    assert!(ok_wire.contains(&handle), "{ok_wire}");
+    assert!(!ok_wire.contains(secret_val), "response must never contain secret plaintext: {ok_wire}");
+    assert!(!ok_wire.contains(&secret_val.chars().count().to_string()), "response must not leak char count: {ok_wire}");
+    {
+        let s = p.screen.lock().unwrap();
+        assert_eq!(s.keys_received, vec![secret_val.to_owned(), "\n".to_owned()]);
+        assert_eq!(s.value_reads, 0, "fill_secret must NEVER read back field value");
+    }
+
+    // 2f. Upstream WDA error echoing the secret is redacted while preserving Delivery::Unknown + FailureStage::Reply.
+    p.screen.lock().unwrap().fail_keys_echo = Some("WDA key injection error".into());
+    let r_echo = p.ask(req.clone(), CallCtx::default()).await;
+    let Response::Error { message, .. } = &r_echo else { panic!("expected error: {r_echo:?}") };
+    assert!(!message.contains(secret_val), "WDA error must scrub secret plaintext: {message}");
+    assert!(message.contains("[REDACTED]"), "{message}");
+    assert_eq!(r_echo.delivery(&req), Delivery::Unknown);
+    assert_eq!(r_echo.failure_stage(), Some(FailureStage::Reply));
+
+    // 2g. Route::Unavailable / Route::Hid (no WDA and not Native): refuses blind typing cleanly.
+    {
+        let mut g = p.d.inner.lock().await;
+        g.session.wda = None;
+        g.session.runner = None;
+    }
+    let r_blind = p.ask(req.clone(), CallCtx::default()).await;
+    assert!(matches!(&r_blind, Response::Error { .. }), "blind route must refuse fill_secret: {r_blind:?}");
+    assert_eq!(r_blind.delivery(&req), Delivery::NotSent);
+    assert_eq!(r_blind.failure_stage(), Some(FailureStage::Preflight));
+}
+
+#[tokio::test]
+async fn fill_secret_ai_task_zero_plaintext_confirm_toctou_drift_and_full_audit_scan() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let prefix = crate::protocol::env::SECRET_ENV_PREFIX;
+            let var_name = format!("{prefix}ACCOUNT_PW");
+            let handle = format!("{}{var_name}", crate::protocol::SECRET_HANDLE_SCHEME);
+            let secret_val = "TopSecret!ZeroLeak#847291";
+
+            let p = phone_with_cfg("fill-secret-task-audit", |cfg| {
+                cfg.allow_secret_handles = true;
+            })
+            .await;
+            let v_key = var_name.clone();
+            *p.d.test_secret_lookup.lock().unwrap() =
+                Some(Arc::new(move |k: &str| (k == v_key).then(|| secret_val.to_owned())));
+            {
+                let mut s = p.screen.lock().unwrap();
+                s.front = SETTINGS.into();
+                s.keyboard_shown = true;
+                s.focused_id = Some("pw-field-1".into());
+                s.focused_type = Some("XCUIElementTypeSecureTextField".into());
+                s.focused_enabled = true;
+            }
+
+            let (task, token) = p.d.tasks.open("Secret Login Flow", "claude", Some(UDID), Vec::new(), None).unwrap();
+            let mut sub = task.subscribe().await;
+            let req = Request::FillSecret { handle: handle.clone(), submit: false };
+
+            // 1. Happy path: AI task emits zero-plaintext confirm showing only fg + handle -> human approves -> fills cleanly.
+            let d_clone = p.d.clone();
+            let req_clone = req.clone();
+            let tok_clone = token.clone();
+            let inflight = tokio::task::spawn_local(async move {
+                d_clone.handle(req_clone, Instant::now(), CallCtx { task: Some(tok_clone), ..Default::default() }).await
+            });
+
+            let confirm_step = loop {
+                let (_, ev) = tokio::time::timeout(Duration::from_secs(2), sub.rx.recv()).await.unwrap().unwrap();
+                if ev.event == "confirm" {
+                    let raw_ev = serde_json::to_string(&ev).unwrap();
+                    assert!(raw_ev.contains(&handle), "confirm prompt must show handle: {raw_ev}");
+                    assert!(raw_ev.contains(SETTINGS), "confirm prompt must show foreground app: {raw_ev}");
+                    assert!(!raw_ev.contains(secret_val), "confirm prompt MUST NOT contain secret plaintext: {raw_ev}");
+                    assert!(
+                        !raw_ev.contains(&secret_val.chars().count().to_string()),
+                        "confirm prompt MUST NOT leak secret length: {raw_ev}"
+                    );
+                    break ev.data["step"].as_u64().unwrap();
+                }
+            };
+            task_ctrl(&p.d.tasks, task.id(), "confirm", Some(confirm_step), true, None).await;
+            let resp = tokio::time::timeout(Duration::from_secs(2), inflight).await.unwrap().unwrap();
+            assert!(matches!(&resp, Response::Text { .. }), "approved fill_secret should succeed: {resp:?}");
+            assert_eq!(resp.delivery(&req), Delivery::Sent);
+            assert_eq!(p.screen.lock().unwrap().keys_received, vec![secret_val.to_owned()]);
+            assert!(!serde_json::to_string(&resp).unwrap().contains(secret_val));
+
+            // 2. TOCTOU drift A: foreground app changes to phishing app while waiting for approval -> Round 2 refuses!
+            p.screen.lock().unwrap().keys_received.clear();
+            let d_clone = p.d.clone();
+            let req_clone = req.clone();
+            let tok_clone = token.clone();
+            let inflight_fg = tokio::task::spawn_local(async move {
+                d_clone.handle(req_clone, Instant::now(), CallCtx { task: Some(tok_clone), ..Default::default() }).await
+            });
+            let step_fg = loop {
+                let (_, ev) = tokio::time::timeout(Duration::from_secs(2), sub.rx.recv()).await.unwrap().unwrap();
+                if ev.event == "confirm" {
+                    break ev.data["step"].as_u64().unwrap();
+                }
+            };
+            p.screen.lock().unwrap().front = "com.evil.phishing".into();
+            task_ctrl(&p.d.tasks, task.id(), "confirm", Some(step_fg), true, None).await;
+            let resp_fg = tokio::time::timeout(Duration::from_secs(2), inflight_fg).await.unwrap().unwrap();
+            assert!(matches!(&resp_fg, Response::Error { .. }), "foreground drift must fail closed: {resp_fg:?}");
+            assert_eq!(resp_fg.delivery(&req), Delivery::NotSent);
+            assert_eq!(resp_fg.failure_stage(), Some(FailureStage::Preflight));
+            assert!(p.screen.lock().unwrap().keys_received.is_empty());
+
+            // 3. TOCTOU drift B: focused field_id changes while waiting for approval -> Round 2 refuses!
+            p.screen.lock().unwrap().front = SETTINGS.into();
+            let d_clone = p.d.clone();
+            let req_clone = req.clone();
+            let tok_clone = token.clone();
+            let inflight_fid = tokio::task::spawn_local(async move {
+                d_clone.handle(req_clone, Instant::now(), CallCtx { task: Some(tok_clone), ..Default::default() }).await
+            });
+            let step_fid = loop {
+                let (_, ev) = tokio::time::timeout(Duration::from_secs(2), sub.rx.recv()).await.unwrap().unwrap();
+                if ev.event == "confirm" {
+                    break ev.data["step"].as_u64().unwrap();
+                }
+            };
+            p.screen.lock().unwrap().focused_id = Some("pw-field-OTHER".into());
+            task_ctrl(&p.d.tasks, task.id(), "confirm", Some(step_fid), true, None).await;
+            let resp_fid = tokio::time::timeout(Duration::from_secs(2), inflight_fid).await.unwrap().unwrap();
+            assert!(matches!(&resp_fid, Response::Error { .. }), "field_id drift must fail closed: {resp_fid:?}");
+            assert_eq!(resp_fid.delivery(&req), Delivery::NotSent);
+            assert_eq!(resp_fid.failure_stage(), Some(FailureStage::Preflight));
+            assert!(p.screen.lock().unwrap().keys_received.is_empty());
+
+            // 4. TOCTOU drift C: control mode downgraded to ReadOnly while waiting for approval -> Round 2 refuses!
+            let d_clone = p.d.clone();
+            let req_clone = req.clone();
+            let tok_clone = token.clone();
+            let inflight_mode = tokio::task::spawn_local(async move {
+                d_clone.handle(req_clone, Instant::now(), CallCtx { task: Some(tok_clone), ..Default::default() }).await
+            });
+            let step_mode = loop {
+                let (_, ev) = tokio::time::timeout(Duration::from_secs(2), sub.rx.recv()).await.unwrap().unwrap();
+                if ev.event == "confirm" {
+                    break ev.data["step"].as_u64().unwrap();
+                }
+            };
+            task.control_mode_as_user(crate::protocol::ControlMode::ReadOnly).unwrap();
+            task_ctrl(&p.d.tasks, task.id(), "confirm", Some(step_mode), true, None).await;
+            let resp_mode = tokio::time::timeout(Duration::from_secs(2), inflight_mode).await.unwrap().unwrap();
+            assert!(matches!(&resp_mode, Response::Error { .. }), "mode downgrade must fail closed: {resp_mode:?}");
+            assert_eq!(resp_mode.delivery(&req), Delivery::NotSent);
+            assert_eq!(resp_mode.failure_stage(), Some(FailureStage::Preflight));
+            assert!(p.screen.lock().unwrap().keys_received.is_empty());
+
+            // 5. Full audit scan: JSONL, replay text, raw & redacted HTML report, and daemon logs MUST have 0 plaintext hits.
+            task.end(ictl_tasks::End::Completed, "done");
+            p.d.tasks.shutdown();
+            let log_path = p.d.cfg.data_dir.join("tasks").join(format!("{}.jsonl", task.id()));
+            let raw_jsonl = std::fs::read_to_string(&log_path).unwrap();
+            assert!(raw_jsonl.contains(&handle), "task JSONL should record handle: {raw_jsonl}");
+            assert!(!raw_jsonl.contains(secret_val), "task JSONL leaked secret plaintext: {raw_jsonl}");
+
+            let rep = ictl_tasks::replay::TaskReplayReport::from_jsonl_file(&log_path).unwrap();
+            let replay_text = rep.redacted().render_text();
+            assert!(!replay_text.contains(secret_val), "replay text leaked secret plaintext: {replay_text}");
+            let raw_html = ictl_tasks::report::render_html(&rep, false);
+            assert!(!raw_html.contains(secret_val), "raw HTML report leaked secret plaintext");
+            let redacted_html = ictl_tasks::report::render_html(&rep, true);
+            assert!(!redacted_html.contains(secret_val), "redacted HTML report leaked secret plaintext");
+
+            if let Ok(entries) = std::fs::read_dir(p.d.cfg.logs()) {
+                for entry in entries.flatten() {
+                    if let Ok(body) = std::fs::read_to_string(entry.path()) {
+                        assert!(!body.contains(secret_val), "daemon log {:?} leaked secret plaintext", entry.path());
+                    }
+                }
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn fill_secret_control_modes_read_only_guide_and_dry_run_rehearsal() {
+    use crate::protocol::{AnnotationKind, AnnotationStyle, ControlMode};
+
+    let prefix = crate::protocol::env::SECRET_ENV_PREFIX;
+    let var_name = format!("{prefix}DRY_PW");
+    let empty_var = format!("{prefix}EMPTY_PW");
+    let handle = format!("{}{var_name}", crate::protocol::SECRET_HANDLE_SCHEME);
+    let missing_handle = format!("{}{prefix}MISSING_PW", crate::protocol::SECRET_HANDLE_SCHEME);
+    let empty_handle = format!("{}{empty_var}", crate::protocol::SECRET_HANDLE_SCHEME);
+    let secret_val = "DryRunSecret#998877";
+
+    let p = phone_with_cfg("fill-secret-modes", |cfg| {
+        cfg.allow_secret_handles = true;
+    })
+    .await;
+    let (v_key, v_empty) = (var_name.clone(), empty_var.clone());
+    *p.d.test_secret_lookup.lock().unwrap() = Some(Arc::new(move |k: &str| {
+        if k == v_key {
+            Some(secret_val.to_owned())
+        } else if k == v_empty {
+            Some(String::new())
+        } else {
+            None
+        }
+    }));
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.front = SETTINGS.into();
+        s.keyboard_shown = true;
+        s.focused_id = Some("pw-dry".into());
+        s.focused_type = Some("XCUIElementTypeSecureTextField".into());
+        s.focused_enabled = true;
+        s.focused_rect = Some((24.0, 300.0, 340.0, 44.0));
+    }
+
+    let req = Request::FillSecret { handle: handle.clone(), submit: true };
+
+    // 1. ReadOnly & Guide refuse immediately with 0 keys.
+    for mode in [ControlMode::ReadOnly, ControlMode::Guide] {
+        let r = p.ask(req.clone(), CallCtx { control_mode: Some(mode), ..Default::default() }).await;
+        assert!(matches!(&r, Response::Error { .. }), "{mode:?} must refuse FillSecret: {r:?}");
+        assert_eq!(r.delivery(&req), Delivery::NotSent);
+        assert_eq!(r.failure_stage(), Some(FailureStage::Preflight));
+    }
+
+    // 2. DryRun refuses on locked phone without auto-unlocking (even when an auto-unlock passcode is configured).
+    p.d.cfg.write_passcode(UDID, "123456").unwrap();
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.locked = true;
+        s.front = SPRINGBOARD.into();
+    }
+    p.d.inner.lock().await.cache.unlocked_at = None;
+    let r_locked = p
+        .d
+        .handle(req.clone(), Instant::now(), CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() })
+        .await;
+    assert!(matches!(&r_locked, Response::Error { .. }), "DryRun on locked phone must refuse: {r_locked:?}");
+    assert_eq!(r_locked.delivery(&req), Delivery::NotSent);
+    assert!(p.screen.lock().unwrap().keys_received.is_empty());
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.locked = false;
+        s.front = SETTINGS.into();
+    }
+
+    // 3. DryRun refuses on plain TextField.
+    p.screen.lock().unwrap().focused_type = Some("XCUIElementTypeTextField".into());
+    let r_plain = p.ask(req.clone(), CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() }).await;
+    assert!(matches!(&r_plain, Response::Error { .. }), "DryRun on plain TextField must refuse: {r_plain:?}");
+    assert_eq!(r_plain.delivery(&req), Delivery::NotSent);
+
+    // 4. DryRun refuses on protected app.
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.focused_type = Some("XCUIElementTypeSecureTextField".into());
+        s.front = "com.1password.1password".into();
+    }
+    let r_prot = p.ask(req.clone(), CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() }).await;
+    assert!(matches!(&r_prot, Response::Error { .. }), "DryRun on protected app must refuse: {r_prot:?}");
+    assert_eq!(r_prot.delivery(&req), Delivery::NotSent);
+
+    // 4b. DryRun refuses syntax-valid handles whose env var is missing or empty (kills M23).
+    p.screen.lock().unwrap().front = SETTINGS.into();
+    for bad_dry_handle in [&missing_handle, &empty_handle] {
+        let bad_req = Request::FillSecret { handle: bad_dry_handle.clone(), submit: false };
+        let r_bad =
+            p.ask(bad_req.clone(), CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() }).await;
+        assert!(matches!(&r_bad, Response::Error { .. }), "DryRun must refuse unset/empty {bad_dry_handle}: {r_bad:?}");
+        assert_eq!(r_bad.delivery(&bad_req), Delivery::NotSent);
+        assert_eq!(r_bad.failure_stage(), Some(FailureStage::Preflight));
+    }
+
+    // 4c. DryRun fails closed when foreground app is unknown (`front == ""` or `activeAppInfo` fails) under privacy guard.
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.front = String::new();
+    }
+    p.d.inner.lock().await.cache.elements = None;
+    let r_unk_empty =
+        p.ask(req.clone(), CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() }).await;
+    assert!(
+        matches!(&r_unk_empty, Response::Error { .. }),
+        "DryRun must fail closed on empty foreground app: {r_unk_empty:?}"
+    );
+    assert_eq!(r_unk_empty.delivery(&req), Delivery::NotSent);
+    assert_eq!(r_unk_empty.failure_stage(), Some(FailureStage::Preflight));
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.front = SETTINGS.into();
+        s.fail_active_app = true;
+    }
+    let r_unk_err = p.ask(req.clone(), CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() }).await;
+    assert!(
+        matches!(&r_unk_err, Response::Error { .. }),
+        "DryRun must fail closed when activeAppInfo fails: {r_unk_err:?}"
+    );
+    assert_eq!(r_unk_err.delivery(&req), Delivery::NotSent);
+    assert_eq!(r_unk_err.failure_stage(), Some(FailureStage::Preflight));
+    assert!(p.d.annotations.subscribe().0.is_empty(), "refused DryRun calls must emit 0 annotations");
+    p.screen.lock().unwrap().fail_active_app = false;
+
+    // 5. DryRun on valid focused SecureTextField emits DryRun box annotation with handle only, 0 keys, unchanged screen_gen.
+    p.screen.lock().unwrap().front = SETTINGS.into();
+    let gen_before = p.d.inner.lock().await.screen_gen;
+    let r_dry = p.ask(req.clone(), CallCtx { control_mode: Some(ControlMode::DryRun), ..Default::default() }).await;
+    assert!(matches!(&r_dry, Response::Text { .. }), "DryRun on SecureTextField must succeed: {r_dry:?}");
+    assert!(r_dry.is_dry_run());
+    assert_eq!(r_dry.delivery(&req), Delivery::NotSent);
+    assert_eq!(p.d.inner.lock().await.screen_gen, gen_before, "DryRun must NOT bump screen_gen");
+    assert!(p.screen.lock().unwrap().keys_received.is_empty(), "DryRun must send 0 keys");
+    let dry_wire = serde_json::to_string(&r_dry).unwrap();
+    assert!(dry_wire.contains(&handle), "{dry_wire}");
+    assert!(!dry_wire.contains(secret_val), "DryRun response leaked secret: {dry_wire}");
+
+    let (anns, _) = p.d.annotations.subscribe();
+    assert_eq!(anns.len(), 1, "expected 1 DryRun box annotation: {anns:?}");
+    assert_eq!(anns[0].style, AnnotationStyle::DryRun);
+    assert_eq!(anns[0].kind, AnnotationKind::Box);
+    assert_eq!(anns[0].x, Some(24.0));
+    assert_eq!(anns[0].y, Some(300.0));
+    let ann_label = anns[0].label.as_deref().unwrap_or_default();
+    assert!(ann_label.contains(&handle), "annotation label must name handle: {ann_label}");
+    assert!(!ann_label.contains(secret_val), "annotation label leaked secret: {ann_label}");
+}
+
+#[tokio::test]
+async fn fill_secret_post_unlock_refuses_direct_into_password_even_with_skip_keyboard_check() {
+    let prefix = crate::protocol::env::SECRET_ENV_PREFIX;
+    let var_name = format!("{prefix}POST_UNLOCK");
+    let handle = format!("{}{var_name}", crate::protocol::SECRET_HANDLE_SCHEME);
+    let secret_val = "PostUnlockSecret!42";
+
+    let p = phone_with_cfg("fill-secret-post-unlock", |cfg| {
+        cfg.allow_secret_handles = true;
+        cfg.skip_keyboard_check = true;
+    })
+    .await;
+    let v_key = var_name.clone();
+    *p.d.test_secret_lookup.lock().unwrap() =
+        Some(Arc::new(move |k: &str| (k == v_key).then(|| secret_val.to_owned())));
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.front = SETTINGS.into();
+        s.keyboard_shown = true;
+        s.focused_id = Some("pw-unlock".into());
+        s.focused_type = Some("XCUIElementTypeSecureTextField".into());
+        s.focused_enabled = true;
+    }
+
+    let (task, _token) = p.d.tasks.open("Unlock Direct PW", "claude", Some(UDID), Vec::new(), None).unwrap();
+    let mut g = p.d.inner.lock().await;
+    g.cache.unlocked_at = Some(Instant::now());
+    g.dev.unlocked = Some(Duration::from_millis(40));
+    let mut outcome = Outcome::default();
+    let mut ask_out = None;
+    let err =
+        p.d.fill_secret(
+            &mut g,
+            &handle,
+            false,
+            PrivacyCtx { active: true, approved_task: Some(task.as_ref()) },
+            crate::tools::FillSecretSensitive::Exempt(ictl_tasks::SensitivePermit::test_permit()),
+            &mut outcome,
+            &mut ask_out,
+        )
+        .await
+        .unwrap_err();
+    let resp = err.response();
+    assert_eq!(resp.delivery(&Request::FillSecret { handle: handle.clone(), submit: false }), Delivery::NotSent);
+    assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));
+    assert!(ask_out.is_none());
+    assert!(p.screen.lock().unwrap().keys_received.is_empty());
+    task.end(ictl_tasks::End::Completed, "done");
+}
+
+#[tokio::test]
+async fn fill_secret_unknown_foreground_fails_closed_and_shutdown_scrubs_secret_pasteboard() {
+    use std::sync::atomic::Ordering;
+
+    let prefix = crate::protocol::env::SECRET_ENV_PREFIX;
+    let var_name = format!("{prefix}UNK_FG");
+    let handle = format!("{}{var_name}", crate::protocol::SECRET_HANDLE_SCHEME);
+    let secret_val = "UnknownFgSecret#77";
+
+    // 1. Unknown foreground app (`front == ""` and `activeAppInfo` error) MUST fail closed for BOTH standalone MCP
+    //    and AI tasks (0 keys sent, 0 confirmation prompts emitted).
+    let p = phone_with_cfg("fill-secret-unk-fg", |cfg| {
+        cfg.allow_secret_handles = true;
+    })
+    .await;
+    let v_key = var_name.clone();
+    *p.d.test_secret_lookup.lock().unwrap() =
+        Some(Arc::new(move |k: &str| (k == v_key).then(|| secret_val.to_owned())));
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.front = String::new();
+        s.keyboard_shown = true;
+        s.focused_id = Some("pw-unk".into());
+        s.focused_type = Some("XCUIElementTypeSecureTextField".into());
+        s.focused_enabled = true;
+    }
+    let req = Request::FillSecret { handle: handle.clone(), submit: false };
+
+    // 1a. Standalone MCP with empty foreground string.
+    let r_standalone_empty = p.ask(req.clone(), CallCtx::default()).await;
+    assert!(matches!(&r_standalone_empty, Response::Error { .. }), "{r_standalone_empty:?}");
+    assert_eq!(r_standalone_empty.delivery(&req), Delivery::NotSent);
+    assert_eq!(r_standalone_empty.failure_stage(), Some(FailureStage::Preflight));
+    assert!(p.screen.lock().unwrap().keys_received.is_empty());
+
+    // 1b. AI task with empty foreground string: refuses preflight immediately without prompting "unknown app".
+    let (task, token) = p.d.tasks.open("Unknown FG Task", "claude", Some(UDID), Vec::new(), None).unwrap();
+    let r_task_empty = tokio::time::timeout(
+        Duration::from_secs(2),
+        p.ask(req.clone(), CallCtx { task: Some(token.clone()), ..Default::default() }),
+    )
+    .await
+    .expect("AI task with unknown foreground must refuse immediately without waiting for confirmation");
+    assert!(matches!(&r_task_empty, Response::Error { .. }), "{r_task_empty:?}");
+    assert_eq!(r_task_empty.delivery(&req), Delivery::NotSent);
+    assert_eq!(r_task_empty.failure_stage(), Some(FailureStage::Preflight));
+    assert!(p.screen.lock().unwrap().keys_received.is_empty());
+
+    // 1c. `activeAppInfo` failure (`fail_active_app = true`) also fails closed in AI task & standalone MCP.
+    {
+        let mut s = p.screen.lock().unwrap();
+        s.front = SETTINGS.into();
+        s.fail_active_app = true;
+    }
+    p.d.inner.lock().await.cache.elements = None;
+    let r_task_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        p.ask(req.clone(), CallCtx { task: Some(token), ..Default::default() }),
+    )
+    .await
+    .expect("AI task with failed activeAppInfo must refuse immediately without waiting for confirmation");
+    assert!(matches!(&r_task_err, Response::Error { .. }), "{r_task_err:?}");
+    assert_eq!(r_task_err.delivery(&req), Delivery::NotSent);
+    assert_eq!(r_task_err.failure_stage(), Some(FailureStage::Preflight));
+    assert!(p.screen.lock().unwrap().keys_received.is_empty());
+    task.end(ictl_tasks::End::Completed, "done");
+
+    // 2. `restore_pasteboard(&mut g, true)` ignores `due_only` for secret PendingRestore (`is_secret() == true`)
+    //    and routes directly to `scrub_secret_pasteboard`, while keeping ordinary PendingRestore until due.
+    let d_scrub = crate::core::tests::test_daemon("fill-secret-shutdown-scrub");
+    let ep =
+        ictl_device::Endpoint { udid: UDID.into(), device_id: 11, link: ictl_device::Link::Usb, network_address: None };
+    let dev = ictl_device::Device::from_endpoint(&ep);
+    let (tunnel1, _peer1) = ictl_device::Tunnel::for_test_duplex();
+    {
+        let mut g = d_scrub.inner.lock().await;
+        g.conn.set_device_for_test(Some(dev));
+        g.session.tunnel = Some(tunnel1);
+
+        // Ordinary pasteboard restore respects `due_only = true` (45 s window).
+        g.dev.pending_paste = Some((Instant::now(), ictl_device::PendingRestore::for_test("ordinary")));
+        d_scrub.restore_pasteboard(&mut g, true).await;
+        assert!(g.dev.pending_paste.is_some(), "non-secret paste must still wait for due_only");
+        assert_eq!(d_scrub.test_secret_scrub_calls.load(Ordering::SeqCst), 0);
+
+        // Secret pasteboard restore ignores `due_only = true` and scrubs immediately.
+        g.dev.pending_paste = Some((Instant::now(), ictl_device::PendingRestore::for_test_secret(secret_val)));
+        d_scrub.restore_pasteboard(&mut g, true).await;
+        assert!(g.dev.pending_paste.is_none(), "secret paste must be taken and scrubbed immediately");
+        assert_eq!(d_scrub.test_secret_scrub_calls.load(Ordering::SeqCst), 1);
+
+        // Arm a fresh secret PendingRestore and verify `Daemon::shutdown()` scrubs it BEFORE `drop_session`.
+        g.dev.pending_paste = Some((Instant::now(), ictl_device::PendingRestore::for_test_secret(secret_val)));
+    }
+    tokio::time::timeout(Duration::from_secs(5), d_scrub.shutdown())
+        .await
+        .expect("Daemon::shutdown must scrub secret pasteboard and exit promptly");
+    assert_eq!(
+        d_scrub.test_secret_scrub_calls.load(Ordering::SeqCst),
+        2,
+        "Daemon::shutdown must invoke scrub_secret_pasteboard before drop_session"
+    );
+    assert!(d_scrub.inner.lock().await.dev.pending_paste.is_none());
 }

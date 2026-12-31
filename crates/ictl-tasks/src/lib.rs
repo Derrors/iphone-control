@@ -51,8 +51,9 @@ pub use privacy::{
 };
 pub use scope::{
     AlwaysGate, ApprovedPageEval, ApprovedSensitive, Check, DryRunPermit, ForegroundGate, GateStep, LaunchGate,
-    PageEvalPermit, PendingAdmission, PendingPageEvalGate, PendingSensitive, ScopeGate, SensitiveCheck, SensitiveGate,
-    SensitivePermit, StandaloneTextInputGuard, Target, TaskQueueCheck, UrlGate, scope_check, sensitive_check,
+    PageEvalPermit, PendingAdmission, PendingPageEvalGate, PendingSecretFill, PendingSensitive, ScopeGate,
+    SensitiveCheck, SensitiveGate, SensitivePermit, StandaloneTextInputGuard, Target, TaskQueueCheck, UrlGate,
+    scope_check, sensitive_check,
 };
 pub use sensitive::{
     SecretFieldKind, SensitiveKind, SensitiveMatch, classify_secret_input_field, classify_sensitive_text,
@@ -557,6 +558,15 @@ impl TaskPermit {
                     AdmissionKind::Free if privacy_exempt => SensitiveGate::Exempt(SensitivePermit::mint()),
                     AdmissionKind::Free => SensitiveGate::BlockTextInput(StandaloneTextInputGuard::new()),
                     AdmissionKind::Actor(task) => SensitiveGate::CheckTextInput(PendingSensitive::new(task)),
+                }
+            }
+            Some(SensitiveCheck::SecretFill) => {
+                if !privacy_guard {
+                    return SensitiveGate::Exempt(SensitivePermit::mint());
+                }
+                match &self.kind {
+                    AdmissionKind::Actor(task) => SensitiveGate::CheckSecretFill(PendingSecretFill::new(task)),
+                    AdmissionKind::Free | AdmissionKind::Supervisor => SensitiveGate::Exempt(SensitivePermit::mint()),
                 }
             }
         }

@@ -332,6 +332,13 @@ pub enum Request {
         text: String,
         submit: bool,
     },
+    /// Fill a verified `SecureTextField` using an opaque secret handle (`env://ICTL_SECRET_<NAME>`) resolved locally
+    /// by the daemon; plaintext never crosses the wire, MCP, or task logs (`1C`).
+    FillSecret {
+        handle: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        submit: bool,
+    },
     PressButton {
         button: String,
     },
@@ -676,6 +683,7 @@ impl Request {
                 | Self::TapElement { .. }
                 | Self::TypeText { .. }
                 | Self::ReplaceText { .. }
+                | Self::FillSecret { .. }
                 | Self::Swipe { .. }
                 | Self::Pinch { .. }
                 | Self::LongPress { .. }
@@ -773,6 +781,9 @@ impl Request {
                 Ok(())
             }
             Self::Annotate(spec) => spec.validate().map_err(|e| e.to_string()),
+            Self::FillSecret { handle, .. } => {
+                crate::validate_secret_handle(handle).map(|_| ()).map_err(|e| e.to_string())
+            }
             _ => Ok(()),
         }
     }
@@ -792,6 +803,7 @@ impl Request {
             | Self::Pinch { .. }
             | Self::TypeText { .. }
             | Self::ReplaceText { .. }
+            | Self::FillSecret { .. }
             | Self::PressButton { .. }
             | Self::Touch { .. }
             | Self::Keys { .. }

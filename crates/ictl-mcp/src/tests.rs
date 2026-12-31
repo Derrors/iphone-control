@@ -546,17 +546,18 @@ fn alert_check_after_actions_but_not_buttons_or_reads() {
 #[test]
 fn toolkit_tools_plus_wait_for_batch_and_devices() {
     let names: Vec<_> = tools().iter().map(|t| t.name.to_string()).collect();
-    assert_eq!(names.len(), 21);
+    assert_eq!(names.len(), 22);
     // the developer tools only with IPHONE_CONTROL_DEV_TOOLS
-    let dev: Vec<_> = tools_with(true).iter().skip(21).map(|t| t.name.to_string()).collect();
+    let dev: Vec<_> = tools_with(true).iter().skip(22).map(|t| t.name.to_string()).collect();
     assert_eq!(dev, DEV_TOOLS);
-    assert_eq!(tools_with(false).len(), 21);
+    assert_eq!(tools_with(false).len(), 22);
     for n in [
         "iphone_status",
         "iphone_screenshot",
         "iphone_scroll_collect",
         "iphone_tap_element",
         "iphone_pinch",
+        "iphone_fill_secret",
         "iphone_annotate",
         "iphone_open_url",
         "iphone_wait_auth",
@@ -3847,11 +3848,11 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
 async fn pr2_pinch_ax_method_and_afc_tools_schemas_batch_and_wire_envelopes() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    // 1. Standard tools = 21 (including iphone_pinch & iphone_annotate); DEV_TOOLS = 8 (+iphone_pull, +iphone_push); total = 29.
+    // 1. Standard tools = 22 (including iphone_pinch, iphone_fill_secret & iphone_annotate); DEV_TOOLS = 8 (+iphone_pull, +iphone_push); total = 30.
     let std_tools = tools_with(false);
     let all_tools = tools_with(true);
-    assert_eq!(std_tools.len(), 21);
-    assert_eq!(all_tools.len(), 29);
+    assert_eq!(std_tools.len(), 22);
+    assert_eq!(all_tools.len(), 30);
     assert!(std_tools.iter().any(|t| t.name == "iphone_pinch"));
     assert!(!std_tools.iter().any(|t| t.name == "iphone_pull" || t.name == "iphone_push"));
     assert!(all_tools.iter().any(|t| t.name == "iphone_pull"));
@@ -4595,4 +4596,260 @@ async fn sparse_tree_propagates_through_list_elements_and_action_then_elements()
     };
 
     tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
+}
+
+#[tokio::test]
+async fn fill_secret_mcp_schema_batch_delivery_and_dry_run() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let handle = format!("{}{}DEMO", protocol::SECRET_HANDLE_SCHEME, protocol::env::SECRET_ENV_PREFIX);
+
+    // 1. Tool classification, arg validation, and batch StaticOnly enforcement.
+    assert!(BATCH_TOOLS.contains(&"iphone_fill_secret"));
+    assert!(reports_input("iphone_fill_secret"));
+    assert!(requires_session_device("iphone_fill_secret"));
+    assert!(wants_alert_check(&Request::FillSecret { handle: handle.clone(), submit: false }));
+    assert_eq!(
+        to_request("iphone_fill_secret", &args(json!({"handle": handle}))),
+        Ok(Request::FillSecret { handle: handle.clone(), submit: false })
+    );
+    assert_eq!(
+        to_request("iphone_fill_secret", &args(json!({"handle": handle, "submit": true}))),
+        Ok(Request::FillSecret { handle: handle.clone(), submit: true })
+    );
+    assert!(to_request("iphone_fill_secret", &args(json!({"handle": "env://HOME"}))).is_err());
+    assert!(to_request("iphone_fill_secret", &args(json!({"handle": "keychain://demo"}))).is_err());
+    assert!(check_args("iphone_fill_secret", &args(json!({"handle": handle, "submit": true})), &[], true).is_ok());
+    assert!(check_args("iphone_fill_secret", &args(json!({"handle": handle, "text": "no"})), &[], true).is_err());
+
+    // Batch accepts static valid handle, rejects invalid handle at preflight, and refuses `{{var}}` handle injection
+    // specifically via `ArgSlot::StaticOnly` (kills M25, even when prefixed with `env://ICTL_SECRET_`).
+    assert!(batch_steps(&args(json!({"steps": [{"tool": "iphone_fill_secret", "handle": handle}]}))).is_ok());
+    assert!(batch_steps(&args(json!({"steps": [{"tool": "iphone_fill_secret", "handle": "env://HOME"}]}))).is_err());
+    let prefixed_tpl =
+        format!("{}{}{{h}}", protocol::SECRET_HANDLE_SCHEME, protocol::env::SECRET_ENV_PREFIX).replace("{h}", "{{h}}");
+    for tpl in ["{{h}}".to_owned(), prefixed_tpl] {
+        let err = batch_steps(&args(json!({
+            "steps": [
+                {"tool": "read_field", "text": "Hint", "into": "h"},
+                {"tool": "iphone_fill_secret", "handle": tpl}
+            ]
+        })))
+        .expect_err("batch must forbid interpolating untrusted read_field variables into iphone_fill_secret handle");
+        assert!(
+            err.contains("does not support {{var}} interpolation") || err.contains("不支持 {{var}} 模板插值"),
+            "expected ArgSlot::StaticOnly interpolation refusal for {tpl:?}, got: {err}"
+        );
+    }
+
+    // 2. End-to-end socket dispatch: Drive (Sent + field unverified + expect_text), DryRun (NotSent + dry_run), and batch.
+    let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let sock = dir.path().join("fill-secret.sock");
+    let listener = protocol::ipc::Listener::bind(&sock).unwrap();
+    let expected_handle = handle.clone();
+    let daemon = async move {
+        let snap = Response::text(json!({"device": {"udid": "UDID-SECRET"}, "endpoint_id": "boot:1"}).to_string());
+        let mut replies: std::collections::VecDeque<(&str, Response)> = std::collections::VecDeque::from([
+            (
+                "fill_secret",
+                Response::text_with(
+                    format!("Filled secret handle {expected_handle} into password field"),
+                    protocol::Outcome {
+                        field_verified: Some(false),
+                        alert_checked: true,
+                        screen_gen: Some(21),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            (
+                "wait_for",
+                Response::text_with("Found Welcome", protocol::Outcome { screen_gen: Some(21), ..Default::default() }),
+            ),
+            (
+                "fill_secret",
+                Response::text_with(
+                    format!("[DRY-RUN] iphone_fill_secret({expected_handle})"),
+                    protocol::Outcome {
+                        dry_run: true,
+                        delivery: Some(Delivery::NotSent),
+                        screen_gen: Some(21),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            (
+                "fill_secret",
+                Response::text_with(
+                    format!("Filled secret handle {expected_handle} into password field and pressed Return"),
+                    protocol::Outcome {
+                        field_verified: Some(false),
+                        alert_checked: true,
+                        screen_gen: Some(22),
+                        ..Default::default()
+                    },
+                ),
+            ),
+        ]);
+        while !replies.is_empty() {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let raw: Value = serde_json::from_str(&line).unwrap();
+            let mut inner = &raw;
+            while let Some(next) = inner.get("request") {
+                inner = next;
+            }
+            let op = inner["op"].as_str().unwrap();
+            let resp = if op == "daemon" {
+                snap.clone()
+            } else {
+                let (want_op, resp) = replies.pop_front().unwrap();
+                assert_eq!(op, want_op, "raw={raw}");
+                resp
+            };
+            let mut out = serde_json::to_string(&resp).unwrap();
+            out.push('\n');
+            peer.write_all(out.as_bytes()).await.unwrap();
+        }
+    };
+
+    let srv = McpServer::new(sock, false, None);
+    let client = async {
+        // Drive fill_secret with expect_text -> Sent + field="unverified" + expectation passed.
+        let CallToolResponse::Complete(r1) = srv
+            .call_tool_inner(
+                CallToolRequestParams::new("iphone_fill_secret")
+                    .with_arguments(args(json!({"handle": handle, "expect_text": "Welcome"}))),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_ne!(r1.is_error, Some(true), "{r1:?}");
+        let sc1 = r1.structured_content.expect("fill_secret structured_content");
+        assert_eq!(sc1["delivery"], "sent");
+        assert_eq!(sc1["readback"]["field"], "unverified");
+        assert_eq!(sc1["expectation"]["passed"], true);
+        assert_eq!(sc1["screen_gen"], 21);
+
+        // DryRun fill_secret -> dry_run=true + delivery="not_sent" (no AlertCheck/Settle sent).
+        let CallToolResponse::Complete(r2) = srv
+            .call_tool_inner(
+                CallToolRequestParams::new("iphone_fill_secret").with_arguments(args(json!({"handle": handle}))),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_ne!(r2.is_error, Some(true), "{r2:?}");
+        let sc2 = r2.structured_content.expect("dry_run structured_content");
+        assert_eq!(sc2["dry_run"], true);
+        assert_eq!(sc2["delivery"], "not_sent");
+
+        // Batch step with iphone_fill_secret(submit=true).
+        let CallToolResponse::Complete(r3) = srv
+            .call_tool_inner(CallToolRequestParams::new("iphone_batch").with_arguments(args(json!({
+                "steps": [{"tool": "iphone_fill_secret", "handle": handle, "submit": true}]
+            }))))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_ne!(r3.is_error, Some(true), "{r3:?}");
+        let sc3 = r3.structured_content.expect("batch fill_secret structured_content");
+        assert_eq!(sc3["delivery"], "sent");
+        assert_eq!(sc3["batch"]["completed_steps"], 1);
+    };
+
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
+}
+
+#[tokio::test]
+async fn fill_secret_in_task_scrubs_hallucinated_plaintext_before_preflight() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let sock = dir.path().join("fill-secret-task-scrub.sock");
+    let listener = protocol::ipc::Listener::bind(&sock).unwrap();
+
+    let daemon = tokio::spawn(async move {
+        let mut seen_steps: Vec<Value> = Vec::new();
+        let mut seen_dones: Vec<Value> = Vec::new();
+        let mut next_step = 1u64;
+        while seen_dones.len() < 2 {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let raw: Value = serde_json::from_str(&line).unwrap();
+            let op = raw["op"].as_str().unwrap_or_default();
+            let reply = match op {
+                "task_step" => {
+                    seen_steps.push(raw);
+                    let id = next_step;
+                    next_step += 1;
+                    Response::text(json!({"step": id, "said": []}).to_string())
+                }
+                "task_step_done" => {
+                    seen_dones.push(raw);
+                    Response::text("ok")
+                }
+                other => panic!("hallucinated invalid fill_secret must fail preflight without sending {other}: {raw}"),
+            };
+            let mut out = serde_json::to_string(&reply).unwrap();
+            out.push('\n');
+            peer.write_all(out.as_bytes()).await.unwrap();
+        }
+        (seen_steps, seen_dones)
+    });
+
+    let server = McpServer::new(sock, false, None);
+
+    // 1. Single-step hallucinated raw password in `handle` + unknown `"password"` field.
+    let single_params = CallToolRequestParams::new("iphone_fill_secret")
+        .with_arguments(args(json!({"handle": "MyRawPassword123!", "password": "ExtraRawPassword456!"})));
+    let CallToolResponse::Complete(r1) = protocol::as_task(
+        Some("tok".into()),
+        None,
+        server.call_tool_in_task_until(single_params, std::future::pending()),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected Complete")
+    };
+    assert_eq!(r1.is_error, Some(true), "invalid call must fail preflight: {r1:?}");
+
+    // 2. Nested inside `iphone_batch` `when` branch.
+    let batch_params = CallToolRequestParams::new("iphone_batch").with_arguments(args(json!({
+        "steps": [{
+            "tool": "when",
+            "text": "Login",
+            "then_steps": [{
+                "tool": "iphone_fill_secret",
+                "handle": "env://BatchRawPassword789!",
+                "password": "BatchExtraPassword000!"
+            }]
+        }]
+    })));
+    let CallToolResponse::Complete(r2) = protocol::as_task(
+        Some("tok".into()),
+        None,
+        server.call_tool_in_task_until(batch_params, std::future::pending()),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected Complete")
+    };
+    assert_eq!(r2.is_error, Some(true), "invalid batch call must fail preflight: {r2:?}");
+
+    let (steps, dones) = tokio::time::timeout(Duration::from_secs(3), daemon).await.unwrap().unwrap();
+    let wire = format!("{}{}", serde_json::to_string(&steps).unwrap(), serde_json::to_string(&dones).unwrap());
+    for leak in ["MyRawPassword123!", "ExtraRawPassword456!", "BatchRawPassword789!", "BatchExtraPassword000!"] {
+        assert!(!wire.contains(leak), "TaskStep/TaskStepDone leaked {leak}: {wire}");
+    }
+    assert_eq!(steps[0]["args"]["handle"], protocol::INVALID_SECRET_HANDLE_PLACEHOLDER);
+    assert_eq!(steps[0]["args"]["password"], task::HIDDEN);
 }

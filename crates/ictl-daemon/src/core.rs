@@ -815,6 +815,12 @@ pub struct Daemon {
     /// Test-only counter of [`Daemon::capture_thumb`] invocations (verifies shutdown short-circuits skip PNG capture).
     #[cfg(test)]
     pub(crate) test_capture_thumb_calls: std::sync::atomic::AtomicUsize,
+    /// Test-only environment secret resolver for `iphone_fill_secret` so concurrent tests never mutate process env.
+    #[cfg(test)]
+    pub(crate) test_secret_lookup: std::sync::Mutex<Option<crate::tools::secret::TestSecretLookup>>,
+    /// Test-only counter of [`Daemon::scrub_secret_pasteboard`] invocations (verifies shutdown & due_only scrubbing).
+    #[cfg(test)]
+    pub(crate) test_secret_scrub_calls: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
@@ -1362,6 +1368,10 @@ impl Daemon {
             test_ax_press: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_capture_thumb_calls: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            test_secret_lookup: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_secret_scrub_calls: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -1833,11 +1843,16 @@ impl Daemon {
         if let Err(left) = self.gate.drain(crate::switch::EXIT_DRAIN).await {
             tracing::warn!("exiting with {left} operations on the device still under way");
         }
-        // ⑤ Tear down active device log capture and session (HID media, runner, tunnel) under `inner`.
+        // ⑤ Tear down active device log capture, scrub any pending pasteboard restore while the tunnel is still up,
+        //    and drop the session (HID media, runner, tunnel) under `inner`.
         let lease = {
             let mut g = self.inner.lock().await;
             self.log.log(ictl_l10n::log_tr!("收到停止信号,退出", "Received stop signal, exiting"));
             g.dev.log_capture = None;
+            if g.dev.pending_paste.is_some() && g.session.tunnel.is_some() {
+                self.restore_pasteboard(&mut g, false).await;
+            }
+            g.dev.pending_paste = None;
             self.drop_session(&mut g).await;
             g.conn.take_lease_for_shutdown(shutdown)
         };

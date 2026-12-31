@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use account::{login, passcode, read_line, read_secret};
 use anyhow::{Context, bail};
 use bridge::wda_bridge;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use client::print_text;
 use ictl_daemon::config::env as env_nonempty;
 use ictl_fs::procgroup;
@@ -85,111 +85,233 @@ struct Cli {
     command: Option<Command>,
 }
 
+#[derive(Args)]
+struct McpArgs {
+    #[arg(long, value_name = "URL", env = ictl_protocol::env::URL, help = ictl_l10n::tr!("手机接在另一台机器上：那台机器的控制台地址。有任务口令（IPHONE_CONTROL_TASK_TOKEN）就只带它，否则用 IPHONE_CONTROL_VIEWER_TOKEN 登录；task run --url 启动的命令会自动设好", "The phone is on another machine: that machine's viewer. With a task's token (IPHONE_CONTROL_TASK_TOKEN) only that is sent, otherwise the login from IPHONE_CONTROL_VIEWER_TOKEN; a command under task run --url has it set already"))]
+    url: Option<String>,
+    #[arg(long, value_name = "PEM", env = ictl_protocol::env::CA, help = ictl_l10n::tr!("--url 是本机生成的自签证书时，信任这张证书", "With --url and a self-signed certificate: trust it"))]
+    ca: Option<PathBuf>,
+    /// The task's token, from this file instead of IPHONE_CONTROL_TASK_TOKEN: the control page starts its agent's
+    /// MCP server this way, so the token isn't on a command line every user can read
+    #[arg(long, value_name = "FILE", hide = true, conflicts_with = "url")]
+    task_token_file: Option<PathBuf>,
+    /// Read off the raw arguments before the settings are ([`invocation`]): it changes what is read
+    #[arg(long, conflicts_with = "url", help = ictl_l10n::tr!("只连本机的 --socket：不管设置文件和环境里的 IPHONE_CONTROL_URL、IPHONE_CONTROL_CA、IPHONE_CONTROL_INSTANCE（mcp-config 生成的命令带它）", "Only this machine's --socket: IPHONE_CONTROL_URL, IPHONE_CONTROL_CA and IPHONE_CONTROL_INSTANCE in the settings file or the environment are ignored (the command mcp-config prints has it)"))]
+    #[allow(dead_code)]
+    local: bool,
+    #[arg(long, value_enum, env = ictl_protocol::env::MODE, default_value_t = CliControlMode::Drive, help = ictl_l10n::tr!("渐进式安全控制模式：drive（默认自主控制）/ dry_run（预演标注不触屏）/ guide（引导标注禁止写操作）/ read_only（只读观察）", "Progressive safety control mode: drive (default), dry_run, guide, or read_only"))]
+    mode: CliControlMode,
+}
+
+#[derive(Args)]
+struct DoctorArgs {
+    #[arg(long, help = ictl_l10n::tr!("显示未脱敏的完整设备 ID、网络地址与路径", "Show unredacted device IDs, network addresses and paths"))]
+    raw: bool,
+    #[arg(long, help = ictl_l10n::tr!("以结构化 JSON 输出诊断结果（默认已脱敏，配合 --raw 输出原始值）", "Print structured diagnostic report as JSON (redacted by default; pass --raw for unredacted output)"))]
+    json: bool,
+}
+
+#[derive(Args)]
+struct LoginArgs {
+    #[arg(help = ictl_l10n::tr!("Apple ID 邮箱；不给就交互输入", "Apple ID email; asked for interactively if not given"))]
+    email: Option<String>,
+    #[arg(long, conflicts_with_all = ["email", "confirm_anisette_origin"], help = ictl_l10n::tr!("不登录：丢掉 anisette 状态，用现在配置的地址重新生成（旧版本生成的状态没记来源，多实例下要先做这一步或 --confirm-anisette-origin）", "Don't sign in: discard the anisette state and make a new one with the address configured now (a state an older version made has no recorded origin; with several instances do this or --confirm-anisette-origin first)"))]
+    reprovision_anisette: bool,
+    #[arg(long, conflicts_with = "email", help = ictl_l10n::tr!("不登录：确认现在的 anisette 状态就是用现在配置的地址生成的，记下来（只在确知时用；拿不准就用 --reprovision-anisette）", "Don't sign in: confirm the anisette state was made with the address configured now, and record it (only if you know; otherwise use --reprovision-anisette)"))]
+    confirm_anisette_origin: bool,
+}
+
+#[derive(Args)]
+struct ElementAtArgs {
+    #[arg(help = ictl_l10n::tr!("屏幕 X 坐标（点）", "Screen X coordinate in points"))]
+    x: f64,
+    #[arg(help = ictl_l10n::tr!("屏幕 Y 坐标（点）", "Screen Y coordinate in points"))]
+    y: f64,
+    #[arg(long, help = ictl_l10n::tr!("以 JSON 输出结构化元素信息", "Print structured element metadata as JSON"))]
+    json: bool,
+}
+
+#[derive(Args)]
+struct PullArgs {
+    #[arg(value_name = "REMOTE_PATH", help = ictl_l10n::tr!("设备 /var/mobile/Media 下的 POSIX 路径（如 /Downloads/test.json 或 /DCIM/100APPLE/IMG_0001.JPG）", "POSIX path under /var/mobile/Media on the device (e.g. /Downloads/test.json or /DCIM/100APPLE/IMG_0001.JPG)"))]
+    remote_path: String,
+    #[arg(value_name = "LOCAL_DEST", help = ictl_l10n::tr!("可选：本机保存路径或目标目录；省略时保存到当前目录同名文件", "Optional: local destination file or directory; defaults to ./<remote_basename>"))]
+    local_dest: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct PushArgs {
+    #[arg(value_name = "LOCAL_SRC", help = ictl_l10n::tr!("本机源文件路径（普通文件，≤ 256 MiB，拒绝符号链接）", "Local source file path (regular file, <= 256 MiB, symlinks refused)"))]
+    local_src: PathBuf,
+    #[arg(value_name = "REMOTE_PATH", help = ictl_l10n::tr!("设备白名单目录下的目标文件路径（如 /Downloads/test.json）", "Target file path under an allowlisted device directory (e.g. /Downloads/test.json)"))]
+    remote_path: String,
+}
+
+#[derive(Args)]
+struct ViewerArgs {
+    #[arg(long, env = ictl_protocol::env::VIEWER_PORT, default_value_t = 8200)]
+    port: u16,
+    // from the settings file as 1/0, yes/no, on/off or true/false (a plain flag's parser only takes true/false)
+    #[arg(long, env = ictl_protocol::env::VIEWER_LAN, value_parser = clap::builder::BoolishValueParser::new(), help = ictl_l10n::tr!("也对局域网开放（同一个端口，局域网里用 HTTPS，要令牌登录：iphone-control viewer token），只接受局域网地址来的连接", "Also open to the local network (same port, HTTPS there, login with the token: iphone-control viewer token); only connections from local-network addresses"))]
+    lan: bool,
+    #[arg(long = "lan-host", value_name = "HOST", env = ictl_protocol::env::VIEWER_LAN_HOSTS, value_delimiter = ',', help = ictl_l10n::tr!("--lan 时还认可的主机名（可写多次）；本机主机名、<主机名>.local 和各网卡 IP 已自动认可", "With --lan, another host name the page answers to (repeatable); this machine's name, <name>.local and its addresses are already accepted"))]
+    lan_hosts: Vec<String>,
+    #[arg(long, value_enum, env = ictl_protocol::env::VIEWER_TLS, default_value = "auto", help = ictl_l10n::tr!("HTTPS（同一个端口，本机仍可用 http://127.0.0.1）：auto 在 --lan 或给了证书时开启；on、off", "HTTPS (same port; http://127.0.0.1 still works on this machine): auto turns it on with --lan or a certificate; on, off"))]
+    tls: viewer::tls::Mode,
+    #[arg(long = "tls-cert", value_name = "PEM", env = ictl_protocol::env::VIEWER_TLS_CERT, requires = "tls_key", help = ictl_l10n::tr!("自己的证书（PEM，可带证书链），比如 mkcert 或 tailscale cert 生成的；不给就用本机生成的自签证书", "Your own certificate (PEM, chain allowed), such as one from mkcert or tailscale cert; without it a self-signed one made on this machine"))]
+    tls_cert: Option<PathBuf>,
+    #[arg(long = "tls-key", value_name = "PEM", env = ictl_protocol::env::VIEWER_TLS_KEY, requires = "tls_cert", help = ictl_l10n::tr!("--tls-cert 的私钥（PEM）", "The private key of --tls-cert (PEM)"))]
+    tls_key: Option<PathBuf>,
+    #[arg(long, env = ictl_protocol::env::VIEWER_MCP, value_name = "on|off", default_value = "on", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), help = ictl_l10n::tr!("同一个端口上的 MCP（HTTP）：/mcp，本机和（--lan 时）局域网的客户端用 URL 接入；off 关掉", "MCP over HTTP on the same port: /mcp, for clients on this machine and (with --lan) the local network that connect by URL; off turns it off"))]
+    mcp: bool,
+    #[command(subcommand)]
+    action: Option<ViewerAction>,
+}
+
+#[derive(Args)]
+struct RecordArgs {
+    #[arg(short, long, alias = "output", value_name = "FILE", help = ictl_l10n::tr!("输出 .mp4 文件路径（默认 ./iphone-record-<时间>.mp4）", "Output .mp4 file path (default: ./iphone-record-<timestamp>.mp4)"))]
+    out: Option<PathBuf>,
+    #[arg(short, long, value_name = "SECS", help = ictl_l10n::tr!("录制时长（秒，正数）；不指定则持续录制直到按 Ctrl-C", "Recording duration in seconds (positive number); omit to record until Ctrl-C"))]
+    duration: Option<f64>,
+}
+
+#[derive(Args)]
+pub(crate) struct TaskArgs {
+    #[arg(long, global = true, value_name = "URL", env = ictl_protocol::env::URL, help = ictl_l10n::tr!("手机接在另一台机器上：那台机器的控制台地址，比如 https://192.168.1.5:8200；登录令牌放在 IPHONE_CONTROL_VIEWER_TOKEN 里（task finish 用任务口令）", "The phone is on another machine: that machine's viewer, such as https://192.168.1.5:8200; the login token goes in IPHONE_CONTROL_VIEWER_TOKEN (task finish uses the task's token)"))]
+    pub(crate) url: Option<String>,
+    #[arg(long, global = true, value_name = "PEM", env = ictl_protocol::env::CA, help = ictl_l10n::tr!("--url 是本机生成的自签证书时，信任这张证书（那台机器上的 viewer-tls/cert.pem）", "With --url and a self-signed certificate made there: trust it (viewer-tls/cert.pem on that machine)"))]
+    pub(crate) ca: Option<PathBuf>,
+    #[command(subcommand)]
+    pub(crate) action: task::TaskAction,
+}
+
+#[derive(Args)]
+struct CompletionsArgs {
+    #[arg(value_enum, help = ictl_l10n::tr!("要生成补全脚本的 shell", "Shell to generate completions for"))]
+    shell: completions::Shell,
+}
+
+#[derive(Args)]
+struct UpdateArgs {
+    #[arg(short, long, help = ictl_l10n::tr!("不询问，直接升级（脚本里或没有终端时用）", "Upgrade without asking (for scripts, or without a terminal)"))]
+    yes: bool,
+    #[command(subcommand)]
+    action: Option<UpdateAction>,
+}
+
+#[derive(Args)]
+struct StatusArgs {
+    #[arg(long, help = ictl_l10n::tr!("所有实例，各一行", "Every instance, one line each"))]
+    all: bool,
+}
+
+#[derive(Args)]
+struct DiagnoseArgs {
+    #[arg(short, long, value_name = "FILE", help = ictl_l10n::tr!("输出路径（默认 ./iphone-control-diagnose-YYYYMMDD-HHMMSS.tar.gz）", "Output archive path (default: ./iphone-control-diagnose-YYYYMMDD-HHMMSS.tar.gz)"))]
+    output: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct SetupArgs {
+    #[arg(help = ictl_l10n::tr!("重新设置：全部重走，或只改其中一项", "Set up again: all of it, or one part"))]
+    #[arg(long)]
+    reconfigure: bool,
+}
+
+#[derive(Args)]
+struct PairArgs {
+    #[arg(long, value_name = "DEVICE", help = ictl_l10n::tr!("目标设备的 UDID 或设备名；不给时按 IPHONE_UDID、守护进程当前设备、唯一 USB 设备的顺序选择", "Target device UDID or name; defaults to IPHONE_UDID, the daemon's current device, or the sole USB device"))]
+    device: Option<String>,
+    #[arg(long, help = ictl_l10n::tr!("等待用户在手机上点「信任」（默认 300 秒）", "Wait until “Trust” is confirmed on the phone (default: 300 s)"))]
+    wait: bool,
+    #[arg(long, value_name = "SECS", requires = "wait", help = ictl_l10n::tr!("配合 --wait 的超时时间（秒，默认 300）", "Timeout in seconds when using --wait (default: 300)"))]
+    timeout: Option<u64>,
+}
+
+#[derive(Args)]
+struct ResignArgs {
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Args)]
+struct UnlockResetArgs {
+    #[arg(help = ictl_l10n::tr!("哪台设备的 UDID（iphone-control devices 列出；只收 UDID，不收设备名：名字会变）；不给就是守护进程正在控制的那台", "The UDID of the device (listed by iphone-control devices; a UDID only, not a name: names change); defaults to the one the daemon controls"))]
+    #[arg(long, value_name = "UDID")]
+    device: Option<String>,
+}
+
+#[derive(Args)]
+struct SelectArgs {
+    #[arg(help = ictl_l10n::tr!("UDID、设备名或 auto", "UDID, device name or auto"))]
+    device: String,
+}
+
+#[derive(Args)]
+struct InstallAppArgs {
+    #[arg(value_name = "PATH", help = ictl_l10n::tr!("已签名的 .ipa 文件或 .app 目录路径（相对路径按当前目录解析）", "Path to an already-signed .ipa file or .app bundle (relative paths resolve against the current directory)"))]
+    path: PathBuf,
+}
+
+#[derive(Args)]
+struct WdaBridgeArgs {
+    #[arg(long, default_value_t = 8100)]
+    port: u16,
+}
+
+#[derive(Args)]
+struct NotifyTestArgs {
+    #[arg(help = ictl_l10n::tr!("resign / session / pin / pin-recovered / unlock / offline / online / cert / daemon / task-waiting / call-paused / auth-required；不给就全发", "resign / session / pin / pin-recovered / unlock / offline / online / cert / daemon / task-waiting / call-paused / auth-required; all if not given"))]
+    event: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum Command {
     #[command(about = ictl_l10n::tr!("生成 Bash、Zsh 或 Fish 补全脚本到标准输出（不读取设置或连接设备）", "Generate Bash, Zsh or Fish completions on stdout (without loading settings or connecting to devices)"))]
     #[command(after_help = ictl_l10n::tr!("用法示例：iphone-control completions bash > iphone-control.bash\n通过 IPHONE_CONTROL_LANG=en 或 zh 选择补全说明的语言。升级后重新生成脚本。", "Example: iphone-control completions bash > iphone-control.bash\nSet IPHONE_CONTROL_LANG=en or zh to choose completion descriptions. Regenerate after upgrading."))]
-    Completions {
-        #[arg(value_enum, help = ictl_l10n::tr!("要生成补全脚本的 shell", "Shell to generate completions for"))]
-        shell: completions::Shell,
-    },
+    Completions(CompletionsArgs),
     #[command(about = ictl_l10n::tr!("检查主机软件版本，有新版时升级", "Check for a new host software release and install it if available"))]
-    Update {
-        #[arg(short, long, help = ictl_l10n::tr!("不询问，直接升级（脚本里或没有终端时用）", "Upgrade without asking (for scripts, or without a terminal)"))]
-        yes: bool,
-        #[command(subcommand)]
-        action: Option<UpdateAction>,
-    },
+    Update(UpdateArgs),
     #[command(about = ictl_l10n::tr!("常驻守护进程（安装时装成用户服务：macOS 是 launchd，Linux 是 systemd，Windows 是任务计划程序；也可以手动启动）", "The long-running daemon (installed as a user service: launchd on macOS, systemd on Linux, Task Scheduler on Windows; can also be started by hand)"))]
     Daemon,
     #[command(about = ictl_l10n::tr!("MCP stdio 服务（由 agent 拉起）。--url（或 IPHONE_CONTROL_URL）时转接另一台机器的控制台 /mcp：给只能填命令的 MCP 客户端用", "MCP stdio server (started by the agent). With --url (or IPHONE_CONTROL_URL), a bridge to another machine's viewer /mcp, for MCP clients that only start a command"))]
-    Mcp {
-        #[arg(long, value_name = "URL", env = ictl_protocol::env::URL, help = ictl_l10n::tr!("手机接在另一台机器上：那台机器的控制台地址。有任务口令（IPHONE_CONTROL_TASK_TOKEN）就只带它，否则用 IPHONE_CONTROL_VIEWER_TOKEN 登录；task run --url 启动的命令会自动设好", "The phone is on another machine: that machine's viewer. With a task's token (IPHONE_CONTROL_TASK_TOKEN) only that is sent, otherwise the login from IPHONE_CONTROL_VIEWER_TOKEN; a command under task run --url has it set already"))]
-        url: Option<String>,
-        #[arg(long, value_name = "PEM", env = ictl_protocol::env::CA, help = ictl_l10n::tr!("--url 是本机生成的自签证书时，信任这张证书", "With --url and a self-signed certificate: trust it"))]
-        ca: Option<PathBuf>,
-        /// The task's token, from this file instead of IPHONE_CONTROL_TASK_TOKEN: the control page starts its agent's
-        /// MCP server this way, so the token isn't on a command line every user can read
-        #[arg(long, value_name = "FILE", hide = true, conflicts_with = "url")]
-        task_token_file: Option<PathBuf>,
-        /// Read off the raw arguments before the settings are ([`invocation`]): it changes what is read
-        #[arg(long, conflicts_with = "url", help = ictl_l10n::tr!("只连本机的 --socket：不管设置文件和环境里的 IPHONE_CONTROL_URL、IPHONE_CONTROL_CA、IPHONE_CONTROL_INSTANCE（mcp-config 生成的命令带它）", "Only this machine's --socket: IPHONE_CONTROL_URL, IPHONE_CONTROL_CA and IPHONE_CONTROL_INSTANCE in the settings file or the environment are ignored (the command mcp-config prints has it)"))]
-        #[allow(dead_code)]
-        local: bool,
-        #[arg(long, value_enum, env = ictl_protocol::env::MODE, default_value_t = CliControlMode::Drive, help = ictl_l10n::tr!("渐进式安全控制模式：drive（默认自主控制）/ dry_run（预演标注不触屏）/ guide（引导标注禁止写操作）/ read_only（只读观察）", "Progressive safety control mode: drive (default), dry_run, guide, or read_only"))]
-        mode: CliControlMode,
-    },
+    Mcp(McpArgs),
     #[command(about = ictl_l10n::tr!("打印把 MCP 注册到 Claude Code 的命令", "Print the command that registers the MCP server with Claude Code"))]
     McpConfig,
     #[command(about = ictl_l10n::tr!("守护进程和设备状态、最近的日志", "Daemon and device state, recent log"))]
-    Status {
-        #[arg(long, help = ictl_l10n::tr!("所有实例，各一行", "Every instance, one line each"))]
-        all: bool,
-    },
+    Status(StatusArgs),
     #[command(about = ictl_l10n::tr!("命名实例（一台设备一个守护进程）：add / list / remove", "Named instances (one daemon per device): add / list / remove"))]
     Instance {
         #[command(subcommand)]
         action: instance_cmd::InstanceAction,
     },
     #[command(about = ictl_l10n::tr!("逐层诊断，每项失败都给出修复办法（默认隐去设备 ID、网络地址等隐私信息；加 --raw 显示原文，加 --json 输出结构化 JSON）", "Layer-by-layer health check with a fix for each failure (redacts device IDs and network addresses by default; pass --raw for full output, --json for structured JSON)"))]
-    Doctor {
-        #[arg(long, help = ictl_l10n::tr!("显示未脱敏的完整设备 ID、网络地址与路径", "Show unredacted device IDs, network addresses and paths"))]
-        raw: bool,
-        #[arg(long, help = ictl_l10n::tr!("以结构化 JSON 输出诊断结果（默认已脱敏，配合 --raw 输出原始值）", "Print structured diagnostic report as JSON (redacted by default; pass --raw for unredacted output)"))]
-        json: bool,
-    },
+    Doctor(DoctorArgs),
     #[command(about = ictl_l10n::tr!("收集脱敏后的诊断包（.tar.gz），包含 doctor 报告、守护进程日志尾部和脱敏配置，可直接附在 issue 中排障；绝不含截图、密码或令牌", "Collect a redacted diagnostic bundle (.tar.gz) with doctor output, daemon log tails, and sanitized config for troubleshooting; never includes screenshots, passcodes, or tokens"))]
-    Diagnose {
-        #[arg(short, long, value_name = "FILE", help = ictl_l10n::tr!("输出路径（默认 ./iphone-control-diagnose-YYYYMMDD-HHMMSS.tar.gz）", "Output archive path (default: ./iphone-control-diagnose-YYYYMMDD-HHMMSS.tar.gz)"))]
-        output: Option<PathBuf>,
-    },
+    Diagnose(DiagnoseArgs),
     #[command(about = ictl_l10n::tr!("设置引导：语言、代理、后台服务、配对、开发者模式、Apple ID、安装 WDA、自动解锁、通知、注册 MCP（可重复运行，做过的步骤跳过）", "Guided setup: language, proxy, background service, pairing, Developer Mode, Apple ID, WDA, auto-unlock, notifications, MCP registration (safe to re-run; done steps are skipped)"))]
-    Setup {
-        #[arg(help = ictl_l10n::tr!("重新设置：全部重走，或只改其中一项", "Set up again: all of it, or one part"))]
-        #[arg(long)]
-        reconfigure: bool,
-    },
+    Setup(SetupArgs),
     #[command(about = ictl_l10n::tr!("非交互式发起 USB 配对（已配对则直接成功；配合 --wait 等待手机确认「信任」）", "Trigger USB pairing non-interactively (succeeds immediately if already paired; pass --wait to wait for “Trust” on the phone)"))]
-    Pair {
-        #[arg(long, value_name = "DEVICE", help = ictl_l10n::tr!("目标设备的 UDID 或设备名；不给时按 IPHONE_UDID、守护进程当前设备、唯一 USB 设备的顺序选择", "Target device UDID or name; defaults to IPHONE_UDID, the daemon's current device, or the sole USB device"))]
-        device: Option<String>,
-        #[arg(long, help = ictl_l10n::tr!("等待用户在手机上点「信任」（默认 300 秒）", "Wait until “Trust” is confirmed on the phone (default: 300 s)"))]
-        wait: bool,
-        #[arg(long, value_name = "SECS", requires = "wait", help = ictl_l10n::tr!("配合 --wait 的超时时间（秒，默认 300）", "Timeout in seconds when using --wait (default: 300)"))]
-        timeout: Option<u64>,
-    },
+    Pair(PairArgs),
     #[command(about = ictl_l10n::tr!("后台服务（macOS 是 launchd，Linux 是 systemd 用户服务，Windows 是任务计划程序）：install / uninstall / start / stop / restart / status", "The background service (launchd on macOS, a systemd user service on Linux, Task Scheduler on Windows): install / uninstall / start / stop / restart / status"))]
     Service {
         #[command(subcommand)]
         action: ServiceAction,
     },
     #[command(about = ictl_l10n::tr!("登录 Apple ID（密码和双重认证验证码只在这里输入）", "Sign in to the Apple ID (the password and two-factor code are only entered here)"))]
-    Login {
-        #[arg(help = ictl_l10n::tr!("Apple ID 邮箱；不给就交互输入", "Apple ID email; asked for interactively if not given"))]
-        email: Option<String>,
-        #[arg(long, conflicts_with_all = ["email", "confirm_anisette_origin"], help = ictl_l10n::tr!("不登录：丢掉 anisette 状态，用现在配置的地址重新生成（旧版本生成的状态没记来源，多实例下要先做这一步或 --confirm-anisette-origin）", "Don't sign in: discard the anisette state and make a new one with the address configured now (a state an older version made has no recorded origin; with several instances do this or --confirm-anisette-origin first)"))]
-        reprovision_anisette: bool,
-        #[arg(long, conflicts_with = "email", help = ictl_l10n::tr!("不登录：确认现在的 anisette 状态就是用现在配置的地址生成的，记下来（只在确知时用；拿不准就用 --reprovision-anisette）", "Don't sign in: confirm the anisette state was made with the address configured now, and record it (only if you know; otherwise use --reprovision-anisette)"))]
-        confirm_anisette_origin: bool,
-    },
+    Login(LoginArgs),
     #[command(about = ictl_l10n::tr!("立即签名并安装 WDA", "Sign and install WDA now"))]
     Sign,
     #[command(about = ictl_l10n::tr!("检查描述文件，快过期就重签；--force 立即重签", "Check the provisioning profile and re-sign if it expires soon; --force re-signs now"))]
-    Resign {
-        #[arg(long)]
-        force: bool,
-    },
+    Resign(ResignArgs),
     #[command(about = ictl_l10n::tr!("设置/删除锁屏密码（自动解锁，默认关闭）", "Set or remove the passcode (auto-unlock, off by default)"))]
     Passcode {
         #[command(subcommand)]
         action: PasscodeAction,
     },
     #[command(about = ictl_l10n::tr!("解除一台设备的自动解锁停用（输错或中途出错后停用，只停用出错的那台）。只删停用标记，不核对密码：先确认保存的密码对，必要时 passcode set 重设", "Re-enable auto-unlock for one device after it was disabled there (by a wrong passcode or an error midway; only that device is disabled). Only removes the flag, doesn't check the passcode: make sure the saved one is right first, or set it again with passcode set"))]
-    UnlockReset {
-        #[arg(help = ictl_l10n::tr!("哪台设备的 UDID（iphone-control devices 列出；只收 UDID，不收设备名：名字会变）；不给就是守护进程正在控制的那台", "The UDID of the device (listed by iphone-control devices; a UDID only, not a name: names change); defaults to the one the daemon controls"))]
-        #[arg(long, value_name = "UDID")]
-        device: Option<String>,
-    },
+    UnlockReset(UnlockResetArgs),
     #[command(about = ictl_l10n::tr!("列出经 USB 或 Wi-Fi 连接的设备，标出正在控制哪台", "List devices connected over USB or Wi-Fi and mark the one being controlled"))]
     Devices,
     #[command(about = ictl_l10n::tr!("查看或设置已配对设备的 Wi-Fi 控制", "List or configure Wi-Fi control for paired devices"))]
@@ -198,88 +320,29 @@ enum Command {
         action: Option<WifiAction>,
     },
     #[command(about = ictl_l10n::tr!("改为控制另一台设备，重启后还记得；auto 改回自动选（正在控制的那台断开才换）", "Control another device, remembered across restarts; auto goes back to automatic (switches only when the controlled one disconnects)"))]
-    Select {
-        #[arg(help = ictl_l10n::tr!("UDID、设备名或 auto", "UDID, device name or auto"))]
-        device: String,
-    },
+    Select(SelectArgs),
     #[command(about = ictl_l10n::tr!("查询屏幕指定坐标 (x, y) 处最上层的界面元素（原生模式走单次 hit-test，无需整树遍历）", "Query the topmost UI element at screen point (x, y) in points (single native hit-test RPC on iOS 27+, no full tree walk)"))]
-    ElementAt {
-        #[arg(help = ictl_l10n::tr!("屏幕 X 坐标（点）", "Screen X coordinate in points"))]
-        x: f64,
-        #[arg(help = ictl_l10n::tr!("屏幕 Y 坐标（点）", "Screen Y coordinate in points"))]
-        y: f64,
-        #[arg(long, help = ictl_l10n::tr!("以 JSON 输出结构化元素信息", "Print structured element metadata as JSON"))]
-        json: bool,
-    },
+    ElementAt(ElementAtArgs),
     #[command(about = ictl_l10n::tr!("安装已签名的 .ipa 或 .app 到当前控制的设备（仅安装、不负责签名，无需登录 Apple ID）", "Install an already-signed .ipa or .app onto the controlled device (installs only, does not sign; no Apple ID login needed)"))]
-    InstallApp {
-        #[arg(value_name = "PATH", help = ictl_l10n::tr!("已签名的 .ipa 文件或 .app 目录路径（相对路径按当前目录解析）", "Path to an already-signed .ipa file or .app bundle (relative paths resolve against the current directory)"))]
-        path: PathBuf,
-    },
+    InstallApp(InstallAppArgs),
     #[command(about = ictl_l10n::tr!("经 AFC 从当前控制设备的 Media 目录拉取文件到本机（单文件 ≤ 256 MiB，校验 SHA-256，支持 USB 与 Wi-Fi）", "Pull a file from the controlled device's Media directory over AFC (up to 256 MiB, SHA-256 verified, USB and Wi-Fi)"))]
-    Pull {
-        #[arg(value_name = "REMOTE_PATH", help = ictl_l10n::tr!("设备 /var/mobile/Media 下的 POSIX 路径（如 /Downloads/test.json 或 /DCIM/100APPLE/IMG_0001.JPG）", "POSIX path under /var/mobile/Media on the device (e.g. /Downloads/test.json or /DCIM/100APPLE/IMG_0001.JPG)"))]
-        remote_path: String,
-        #[arg(value_name = "LOCAL_DEST", help = ictl_l10n::tr!("可选：本机保存路径或目标目录；省略时保存到当前目录同名文件", "Optional: local destination file or directory; defaults to ./<remote_basename>"))]
-        local_dest: Option<PathBuf>,
-    },
+    Pull(PullArgs),
     #[command(about = ictl_l10n::tr!("经 AFC 将本机普通文件推送到当前控制设备的白名单 Media 目录（/Downloads/、/PublicStaging/、/DCIM/、/Books/、/Documents/、/Recordings/）", "Push a local regular file to an allowlisted Media directory on the controlled device over AFC (/Downloads/, /PublicStaging/, /DCIM/, /Books/, /Documents/, /Recordings/)"))]
-    Push {
-        #[arg(value_name = "LOCAL_SRC", help = ictl_l10n::tr!("本机源文件路径（普通文件，≤ 256 MiB，拒绝符号链接）", "Local source file path (regular file, <= 256 MiB, symlinks refused)"))]
-        local_src: PathBuf,
-        #[arg(value_name = "REMOTE_PATH", help = ictl_l10n::tr!("设备白名单目录下的目标文件路径（如 /Downloads/test.json）", "Target file path under an allowlisted device directory (e.g. /Downloads/test.json)"))]
-        remote_path: String,
-    },
+    Push(PushArgs),
     #[command(about = ictl_l10n::tr!("显式把 WDA 桥接到 127.0.0.1 供外部工具使用（默认不监听任何端口）", "Explicitly expose WDA on 127.0.0.1 for other tools (by default no port is opened)"))]
-    WdaBridge {
-        #[arg(long, default_value_t = 8100)]
-        port: u16,
-    },
+    WdaBridge(WdaBridgeArgs),
     #[command(about = ictl_l10n::tr!("浏览器里的控制台：实时画面上直接操作手机、看设备状态，把任务交给本机的 Claude Code 或 Codex 执行。默认只开在 127.0.0.1（--lan 也对局域网开放，走 HTTPS），要用令牌登录（iphone-control viewer token），操作都经守护进程（不开控制台时不监听任何端口）", "Control page in a browser: act on the live screen, see the device's state, and hand tasks to a local Claude Code or Codex. Serves 127.0.0.1 by default (--lan opens it to the local network too, over HTTPS), behind a login token (iphone-control viewer token); every action goes through the daemon (without the viewer no port is opened)"))]
-    Viewer {
-        #[arg(long, env = ictl_protocol::env::VIEWER_PORT, default_value_t = 8200)]
-        port: u16,
-        // from the settings file as 1/0, yes/no, on/off or true/false (a plain flag's parser only takes true/false)
-        #[arg(long, env = ictl_protocol::env::VIEWER_LAN, value_parser = clap::builder::BoolishValueParser::new(), help = ictl_l10n::tr!("也对局域网开放（同一个端口，局域网里用 HTTPS，要令牌登录：iphone-control viewer token），只接受局域网地址来的连接", "Also open to the local network (same port, HTTPS there, login with the token: iphone-control viewer token); only connections from local-network addresses"))]
-        lan: bool,
-        #[arg(long = "lan-host", value_name = "HOST", env = ictl_protocol::env::VIEWER_LAN_HOSTS, value_delimiter = ',', help = ictl_l10n::tr!("--lan 时还认可的主机名（可写多次）；本机主机名、<主机名>.local 和各网卡 IP 已自动认可", "With --lan, another host name the page answers to (repeatable); this machine's name, <name>.local and its addresses are already accepted"))]
-        lan_hosts: Vec<String>,
-        #[arg(long, value_enum, env = ictl_protocol::env::VIEWER_TLS, default_value = "auto", help = ictl_l10n::tr!("HTTPS（同一个端口，本机仍可用 http://127.0.0.1）：auto 在 --lan 或给了证书时开启；on、off", "HTTPS (same port; http://127.0.0.1 still works on this machine): auto turns it on with --lan or a certificate; on, off"))]
-        tls: viewer::tls::Mode,
-        #[arg(long = "tls-cert", value_name = "PEM", env = ictl_protocol::env::VIEWER_TLS_CERT, requires = "tls_key", help = ictl_l10n::tr!("自己的证书（PEM，可带证书链），比如 mkcert 或 tailscale cert 生成的；不给就用本机生成的自签证书", "Your own certificate (PEM, chain allowed), such as one from mkcert or tailscale cert; without it a self-signed one made on this machine"))]
-        tls_cert: Option<PathBuf>,
-        #[arg(long = "tls-key", value_name = "PEM", env = ictl_protocol::env::VIEWER_TLS_KEY, requires = "tls_cert", help = ictl_l10n::tr!("--tls-cert 的私钥（PEM）", "The private key of --tls-cert (PEM)"))]
-        tls_key: Option<PathBuf>,
-        #[arg(long, env = ictl_protocol::env::VIEWER_MCP, value_name = "on|off", default_value = "on", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), help = ictl_l10n::tr!("同一个端口上的 MCP（HTTP）：/mcp，本机和（--lan 时）局域网的客户端用 URL 接入；off 关掉", "MCP over HTTP on the same port: /mcp, for clients on this machine and (with --lan) the local network that connect by URL; off turns it off"))]
-        mcp: bool,
-        #[command(subcommand)]
-        action: Option<ViewerAction>,
-    },
+    Viewer(ViewerArgs),
     #[command(about = ictl_l10n::tr!("录制手机实时画面为标准 fMP4（HEVC，无需 ffmpeg；需 iOS 27 及以上原生流），按 Ctrl-C 或到达 --duration 时干净收尾保存", "Record the phone's live screen to a standard fMP4 (HEVC, no ffmpeg needed; requires iOS 27+ native stream), finishing cleanly on Ctrl-C or --duration"))]
-    Record {
-        #[arg(short, long, alias = "output", value_name = "FILE", help = ictl_l10n::tr!("输出 .mp4 文件路径（默认 ./iphone-record-<时间>.mp4）", "Output .mp4 file path (default: ./iphone-record-<timestamp>.mp4)"))]
-        out: Option<PathBuf>,
-        #[arg(short, long, value_name = "SECS", help = ictl_l10n::tr!("录制时长（秒，正数）；不指定则持续录制直到按 Ctrl-C", "Recording duration in seconds (positive number); omit to record until Ctrl-C"))]
-        duration: Option<f64>,
-    },
+    Record(RecordArgs),
     #[command(about = ictl_l10n::tr!("AI 任务：在任务里运行外部 agent（task run），查看、暂停、接管、停止、确认任务", "AI tasks: run an external agent in a task (task run); list, pause, take over, stop and confirm tasks"))]
-    Task {
-        #[arg(long, global = true, value_name = "URL", env = ictl_protocol::env::URL, help = ictl_l10n::tr!("手机接在另一台机器上：那台机器的控制台地址，比如 https://192.168.1.5:8200；登录令牌放在 IPHONE_CONTROL_VIEWER_TOKEN 里（task finish 用任务口令）", "The phone is on another machine: that machine's viewer, such as https://192.168.1.5:8200; the login token goes in IPHONE_CONTROL_VIEWER_TOKEN (task finish uses the task's token)"))]
-        url: Option<String>,
-        #[arg(long, global = true, value_name = "PEM", env = ictl_protocol::env::CA, help = ictl_l10n::tr!("--url 是本机生成的自签证书时，信任这张证书（那台机器上的 viewer-tls/cert.pem）", "With --url and a self-signed certificate made there: trust it (viewer-tls/cert.pem on that machine)"))]
-        ca: Option<PathBuf>,
-        #[command(subcommand)]
-        action: task::TaskAction,
-    },
+    Task(TaskArgs),
     #[command(about = ictl_l10n::tr!("真机诊断（开发用，要用 `--features debug-cmds` 编译）。`wda`/`e2e`/`hid` 会和守护进程抢 XCTest、HID，先停掉守护进程", "Real-device diagnostics (for development, build with `--features debug-cmds`). `wda`/`e2e`/`hid` compete with the daemon for XCTest and HID, so stop the daemon first"))]
     #[cfg(feature = "debug-cmds")]
     #[command(hide = true)]
     Debug(debug::DebugArgs),
     #[command(about = ictl_l10n::tr!("按已配置的渠道发测试通知：每类事件各一条（标题带「[测试]」），或只发指定的一类", "Send test notifications over the configured channels: one per event type (title starts with “[test]”), or only the given one"))]
-    NotifyTest {
-        #[arg(help = ictl_l10n::tr!("resign / session / pin / pin-recovered / unlock / offline / online / cert / daemon / task-waiting / call-paused / auth-required；不给就全发", "resign / session / pin / pin-recovered / unlock / offline / online / cert / daemon / task-waiting / call-paused / auth-required; all if not given"))]
-        event: Option<String>,
-    },
+    NotifyTest(NotifyTestArgs),
 }
 
 #[derive(Subcommand)]
@@ -412,11 +475,24 @@ enum PasscodeAction {
     },
 }
 
+/// Heap-allocates a subcommand future inside its own non-inlined stack frame so debug builds
+/// do not reserve stack space for every sibling subcommand's future in `main`/`run`/`debug::run`.
+#[inline(never)]
+pub(crate) fn boxed_future<'a, F, Fut>(
+    make: F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + 'a>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>> + 'a,
+{
+    Box::pin(make())
+}
+
 fn main() -> anyhow::Result<()> {
     // 静态补全必须在读含密钥的设置、创建线程和维护锁之前返回。
     if completions::requested(std::env::args_os().skip(1)) {
         let cli = Cli::parse();
-        if let Some(Command::Completions { shell }) = cli.command {
+        if let Some(Command::Completions(CompletionsArgs { shell })) = cli.command {
             return completions::write(shell, &mut std::io::stdout().lock());
         }
     }
@@ -433,13 +509,13 @@ fn main() -> anyhow::Result<()> {
     if prints_and_exits(cli.command.as_ref()) {
         restore_sigpipe();
     }
-    build_runtime(cli.command.as_ref())?.block_on(run(cli, named))
+    build_runtime(cli.command.as_ref())?.block_on(boxed_future(|| run(cli, named)))
 }
 
 /// Sizes the Tokio runtime to the subcommand instead of spawning one worker thread per CPU core on every invocation.
 fn build_runtime(command: Option<&Command>) -> std::io::Result<tokio::runtime::Runtime> {
     let mut builder = match command {
-        Some(Command::Daemon | Command::WdaBridge { .. }) => {
+        Some(Command::Daemon | Command::WdaBridge(_)) => {
             let mut b = tokio::runtime::Builder::new_multi_thread();
             b.worker_threads(2);
             b
@@ -450,7 +526,7 @@ fn build_runtime(command: Option<&Command>) -> std::io::Result<tokio::runtime::R
             b.worker_threads(2);
             b
         }
-        Some(Command::Viewer { action: None, .. }) => {
+        Some(Command::Viewer(ViewerArgs { action: None, .. })) => {
             let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
             let mut b = tokio::runtime::Builder::new_multi_thread();
             b.worker_threads(workers);
@@ -531,14 +607,14 @@ fn takes_startup_maintenance_lock(command: Option<&Command>) -> bool {
         command,
         Some(
             Command::Daemon
-                | Command::Update { .. }
+                | Command::Update(_)
                 | Command::McpConfig
-                | Command::Mcp { .. }
-                | Command::Status { .. }
-                | Command::Diagnose { .. }
-                | Command::Task { action: task::TaskAction::Replay { .. } | task::TaskAction::Export { .. }, .. }
+                | Command::Mcp(_)
+                | Command::Status(_)
+                | Command::Diagnose(_)
+                | Command::Task(TaskArgs { action: task::TaskAction::Replay(_) | task::TaskAction::Export(_), .. })
                 | Command::Instance { .. }
-                | Command::Completions { .. }
+                | Command::Completions(_)
         )
     )
 }
@@ -548,20 +624,20 @@ fn prints_and_exits(command: Option<&Command>) -> bool {
     matches!(
         command,
         Some(
-            Command::Status { .. }
-                | Command::Doctor { .. }
+            Command::Status(_)
+                | Command::Doctor(_)
                 | Command::Devices
                 | Command::Wifi { .. }
                 | Command::McpConfig
-                | Command::Select { .. }
-                | Command::ElementAt { .. }
-                | Command::InstallApp { .. }
-                | Command::UnlockReset { .. }
-                | Command::NotifyTest { .. }
-                | Command::Update { action: Some(UpdateAction::Check { .. }), .. }
-                | Command::Viewer { action: Some(ViewerAction::Token { .. }), .. }
+                | Command::Select(_)
+                | Command::ElementAt(_)
+                | Command::InstallApp(_)
+                | Command::UnlockReset(_)
+                | Command::NotifyTest(_)
+                | Command::Update(UpdateArgs { action: Some(UpdateAction::Check { .. }), .. })
+                | Command::Viewer(ViewerArgs { action: Some(ViewerAction::Token { .. }), .. })
         )
-    ) || matches!(command, Some(Command::Task { action, .. }) if task::prints_and_exits(action))
+    ) || matches!(command, Some(Command::Task(TaskArgs { action, .. })) if task::prints_and_exits(action))
 }
 
 /// Rust starts every program with SIGPIPE ignored, so once the reader of stdout has gone (`iphone-control status |
@@ -595,7 +671,7 @@ fn read_task_token(f: &std::path::Path) -> anyhow::Result<String> {
 
 /// `named`: the named instance this command is for ([`envfile::load_into_process`])
 async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
-    let quiet = matches!(cli.command, Some(Command::Mcp { .. }));
+    let quiet = matches!(cli.command, Some(Command::Mcp(_)));
     // ICTL_LOG 留空（配置文件里常见的 `ICTL_LOG=`）当作没设；原来空值会生成一个什么都不放行的过滤器
     let filter = env_nonempty(ictl_protocol::env::LOG)
         .and_then(|v| tracing_subscriber::EnvFilter::try_new(v).ok())
@@ -620,108 +696,142 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
     };
     let Some(command) = cli.command.take() else {
         refuse_for_named(named.as_deref(), "instance add")?;
-        return guide::first_run(&cli).await;
+        return boxed_future(|| guide::first_run(&cli)).await;
     };
     match command {
-        Command::Completions { shell } => completions::write(shell, &mut std::io::stdout().lock()),
+        Command::Completions(CompletionsArgs { shell }) => completions::write(shell, &mut std::io::stdout().lock()),
         // the program and the services of every instance: from the default instance only (its socket is the one
         // checked for tasks), not one named instance's
-        Command::Update { .. } if named.is_some() => anyhow::bail!(
+        Command::Update(_) if named.is_some() => anyhow::bail!(
             "{}",
             ictl_l10n::tr!(
                 "升级在默认实例上运行，会一起处理所有实例：去掉 --instance（和 IPHONE_CONTROL_INSTANCE）再运行",
                 "An update runs on the default instance and takes every instance through it: run it without --instance (and IPHONE_CONTROL_INSTANCE)"
             )
         ),
-        Command::Update { action: None, yes } => update::upgrade(&cli.socket, update::check(false).await?, yes).await,
-        Command::Update { action: Some(action), .. } => update_command(action, &cli.socket).await,
+        Command::Update(UpdateArgs { action: None, yes }) => {
+            boxed_future(|| async { update::upgrade(&cli.socket, update::check(false).await?, yes).await }).await
+        }
+        Command::Update(UpdateArgs { action: Some(action), .. }) => {
+            boxed_future(|| update_command(action, &cli.socket)).await
+        }
         Command::Daemon => {
             let mut cfg = ictl_daemon::Config::from_env(&cli.data_dir);
             cfg.socket = cli.socket;
-            ictl_daemon::run(cfg).await
+            boxed_future(|| ictl_daemon::run(cfg)).await
         }
-        Command::Mcp { url: Some(url), ca, mode, .. } => {
-            mcp_bridge::run_with_mode(&url, ca.as_deref(), mode.into()).await
+        Command::Mcp(McpArgs { url: Some(url), ca, mode, .. }) => {
+            boxed_future(|| async move { mcp_bridge::run_with_mode(&url, ca.as_deref(), mode.into()).await }).await
         }
-        Command::Mcp { url: None, task_token_file, mode, .. } => {
+        Command::Mcp(McpArgs { url: None, task_token_file, mode, .. }) => {
             let token = task_token_file.as_deref().map(read_task_token).transpose()?;
-            ictl_mcp::serve_stdio_with_mode(cli.socket, Some(ictl_protocol::maintenance::shared), token, mode.into())
-                .await
+            boxed_future(|| {
+                ictl_mcp::serve_stdio_with_mode(
+                    cli.socket,
+                    Some(ictl_protocol::maintenance::shared),
+                    token,
+                    mode.into(),
+                )
+            })
+            .await
         }
         Command::McpConfig => {
             println!("{}", mcp_config(&cli.socket, named.as_deref())?);
             Ok(())
         }
-        Command::Status { all: false } => status(&cli.socket).await,
-        Command::Status { all: true } => {
-            instance_cmd::run(&cli.socket, named.as_deref(), instance_cmd::InstanceAction::List).await
+        Command::Status(StatusArgs { all: false }) => boxed_future(|| status(&cli.socket)).await,
+        Command::Status(StatusArgs { all: true }) => {
+            boxed_future(|| instance_cmd::run(&cli.socket, named.as_deref(), instance_cmd::InstanceAction::List)).await
         }
-        Command::Instance { action } => instance_cmd::run(&cli.socket, named.as_deref(), action).await,
-        Command::Doctor { raw, json } => doctor_cmd(&cli.socket, raw, json).await,
-        Command::Diagnose { output } => diagnose::run(&cli.socket, &cli.data_dir, named.as_deref(), output).await,
+        Command::Instance { action } => boxed_future(|| instance_cmd::run(&cli.socket, named.as_deref(), action)).await,
+        Command::Doctor(DoctorArgs { raw, json }) => boxed_future(|| doctor_cmd(&cli.socket, raw, json)).await,
+        Command::Diagnose(DiagnoseArgs { output }) => {
+            boxed_future(|| diagnose::run(&cli.socket, &cli.data_dir, named.as_deref(), output)).await
+        }
         // a named instance's setup is its phone's: the guide's other parts (language, proxy, the background service,
         // MCP registration) are the default instance's, and its services are `instance add`'s
-        Command::Setup { .. } if named.is_some() => {
-            let udid = setup::device_setup(&cli).await?;
-            guide::offer_wifi(&cli, udid).await
+        Command::Setup(_) if named.is_some() => {
+            boxed_future(|| async {
+                let udid = setup::device_setup(&cli).await?;
+                guide::offer_wifi(&cli, udid).await
+            })
+            .await
         }
-        Command::Setup { reconfigure } => guide::setup(&cli, reconfigure).await,
-        Command::Pair { device, wait, timeout } => setup::pair_cmd(&cli, device.as_deref(), wait, timeout).await,
+        Command::Setup(SetupArgs { reconfigure }) => boxed_future(|| guide::setup(&cli, reconfigure)).await,
+        Command::Pair(PairArgs { device, wait, timeout }) => {
+            boxed_future(|| setup::pair_cmd(&cli, device.as_deref(), wait, timeout)).await
+        }
         #[cfg(windows)]
         Command::Service { action: ServiceAction::Run { what } } => service::run_task(named.as_deref(), &what),
         Command::Service { action } => {
             refuse_for_named(named.as_deref(), "instance")?;
-            service_cmd(&cli.socket, &cli.data_dir, action).await
+            boxed_future(|| service_cmd(&cli.socket, &cli.data_dir, action)).await
         }
-        Command::Login { reprovision_anisette: true, .. } => account::reprovision_anisette(&cli.data_dir).await,
-        Command::Login { confirm_anisette_origin: true, .. } => account::confirm_anisette_origin(&cli.data_dir).await,
-        Command::Login { email, .. } => login(&cli.data_dir, email).await,
-        Command::Sign => print_text(&cli.socket, Request::Resign { force: true }).await,
-        Command::Resign { force } => print_text(&cli.socket, Request::Resign { force }).await,
-        Command::Passcode { action } => passcode(&cli.data_dir, &cli.socket, action).await,
+        Command::Login(LoginArgs { reprovision_anisette: true, .. }) => {
+            boxed_future(|| account::reprovision_anisette(&cli.data_dir)).await
+        }
+        Command::Login(LoginArgs { confirm_anisette_origin: true, .. }) => {
+            boxed_future(|| account::confirm_anisette_origin(&cli.data_dir)).await
+        }
+        Command::Login(LoginArgs { email, .. }) => boxed_future(|| login(&cli.data_dir, email)).await,
+        Command::Sign => boxed_future(|| print_text(&cli.socket, Request::Resign { force: true })).await,
+        Command::Resign(ResignArgs { force }) => {
+            boxed_future(|| print_text(&cli.socket, Request::Resign { force })).await
+        }
+        Command::Passcode { action } => boxed_future(|| passcode(&cli.data_dir, &cli.socket, action)).await,
         // the daemon looks the device up among those connected when it gets the request, not from a snapshot here
-        Command::UnlockReset { device } => print_text(&cli.socket, Request::UnlockResetDevice { udid: device }).await,
-        Command::Devices => print_text(&cli.socket, Request::ListDevices { links: true }).await,
-        Command::Wifi { action } => print_text(&cli.socket, WifiAction::request(action)).await,
-        Command::Select { device } => {
-            print_text(&cli.socket, Request::SelectDevice { device, source: Some("cli".into()) }).await
+        Command::UnlockReset(UnlockResetArgs { device }) => {
+            boxed_future(|| print_text(&cli.socket, Request::UnlockResetDevice { udid: device })).await
         }
-        Command::ElementAt { x, y, json } => {
-            validate_element_at_coords(x, y)?;
-            let resp = client::ask(&cli.socket, Request::ElementAt { x, y }).await?;
-            match resp {
-                ictl_protocol::Response::Text { text, data, .. } => {
-                    if json {
-                        if let Some(d) = data {
-                            println!("{}", serde_json::to_string_pretty(&d)?);
+        Command::Devices => boxed_future(|| print_text(&cli.socket, Request::ListDevices { links: true })).await,
+        Command::Wifi { action } => boxed_future(|| print_text(&cli.socket, WifiAction::request(action))).await,
+        Command::Select(SelectArgs { device }) => {
+            boxed_future(|| print_text(&cli.socket, Request::SelectDevice { device, source: Some("cli".into()) })).await
+        }
+        Command::ElementAt(ElementAtArgs { x, y, json }) => {
+            boxed_future(|| async move {
+                validate_element_at_coords(x, y)?;
+                let resp = client::ask(&cli.socket, Request::ElementAt { x, y }).await?;
+                match resp {
+                    ictl_protocol::Response::Text { text, data, .. } => {
+                        if json {
+                            if let Some(d) = data {
+                                println!("{}", serde_json::to_string_pretty(&d)?);
+                            } else {
+                                println!("{}", serde_json::json!({ "type": "element", "element": null, "text": text }));
+                            }
                         } else {
-                            println!("{}", serde_json::json!({ "type": "element", "element": null, "text": text }));
+                            println!("{text}");
                         }
-                    } else {
-                        println!("{text}");
+                        Ok(())
                     }
-                    Ok(())
+                    ictl_protocol::Response::Error { message, .. } => bail!("{message}"),
+                    ictl_protocol::Response::Image { caption, .. } => {
+                        println!("{caption}");
+                        Ok(())
+                    }
                 }
-                ictl_protocol::Response::Error { message, .. } => bail!("{message}"),
-                ictl_protocol::Response::Image { caption, .. } => {
-                    println!("{caption}");
-                    Ok(())
-                }
-            }
+            })
+            .await
         }
-        Command::InstallApp { path } => {
+        Command::InstallApp(InstallAppArgs { path }) => {
             let path = resolve_install_app_path(&path)?;
-            print_text(&cli.socket, Request::InstallApp { path }).await
+            boxed_future(|| print_text(&cli.socket, Request::InstallApp { path })).await
         }
-        Command::Pull { remote_path, local_dest } => {
-            afc::pull(&cli.socket, &cli.data_dir, &remote_path, local_dest.as_deref()).await
+        Command::Pull(PullArgs { remote_path, local_dest }) => {
+            boxed_future(
+                || async move { afc::pull(&cli.socket, &cli.data_dir, &remote_path, local_dest.as_deref()).await },
+            )
+            .await
         }
-        Command::Push { local_src, remote_path } => {
-            afc::push(&cli.socket, &cli.data_dir, &local_src, &remote_path).await
+        Command::Push(PushArgs { local_src, remote_path }) => {
+            boxed_future(|| async move { afc::push(&cli.socket, &cli.data_dir, &local_src, &remote_path).await }).await
         }
-        Command::WdaBridge { port } => wda_bridge(&cli.socket, &cli.data_dir, port).await,
-        Command::Record { out, duration } => record::run(&cli.socket, out, duration).await,
-        Command::Viewer { port, lan, lan_hosts, tls, tls_cert, tls_key, mcp, action } => {
+        Command::WdaBridge(WdaBridgeArgs { port }) => {
+            boxed_future(|| wda_bridge(&cli.socket, &cli.data_dir, port)).await
+        }
+        Command::Record(RecordArgs { out, duration }) => boxed_future(|| record::run(&cli.socket, out, duration)).await,
+        Command::Viewer(ViewerArgs { port, lan, lan_hosts, tls, tls_cert, tls_key, mcp, action }) => {
             let tls = viewer::tls::Setting { mode: tls, cert: tls_cert, key: tls_key };
             match action {
                 Some(ViewerAction::Token { action, new }) => {
@@ -730,20 +840,30 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
                     viewer_token(&ictl_daemon::Config::from_env(&cli.data_dir).root, &at, action, new)
                 }
                 None => {
-                    let signed_in: viewer::SignedInCheck = std::sync::Arc::new(|dir| {
-                        let account = client::account_dir(dir);
-                        Box::pin(async move { account.selected_email().await.is_ok() })
-                    });
-                    viewer::run(&cli.socket, &cli.data_dir, port, lan, &lan_hosts, &tls, mcp, signed_in).await
+                    boxed_future(|| async move {
+                        let signed_in: viewer::SignedInCheck = std::sync::Arc::new(|dir| {
+                            let account = client::account_dir(dir);
+                            Box::pin(async move { account.selected_email().await.is_ok() })
+                        });
+                        viewer::run(&cli.socket, &cli.data_dir, port, lan, &lan_hosts, &tls, mcp, signed_in).await
+                    })
+                    .await
                 }
             }
         }
-        Command::Task { url, ca, action } => task::run(&cli.socket, &cli.data_dir, url, ca, action).await,
+        Command::Task(TaskArgs { url, ca, action }) => {
+            boxed_future(|| task::run(&cli.socket, &cli.data_dir, url, ca, action)).await
+        }
         #[cfg(feature = "debug-cmds")]
         Command::Debug(args) => {
-            debug::run(&cli.data_dir, env_nonempty(ictl_protocol::env::UDID).as_deref(), args).await
+            boxed_future(|| async move {
+                debug::run(&cli.data_dir, env_nonempty(ictl_protocol::env::UDID).as_deref(), args).await
+            })
+            .await
         }
-        Command::NotifyTest { event } => notify_test(&cli.socket, &cli.data_dir, event.as_deref()).await,
+        Command::NotifyTest(NotifyTestArgs { event }) => {
+            boxed_future(|| async move { notify_test(&cli.socket, &cli.data_dir, event.as_deref()).await }).await
+        }
     }
 }
 
@@ -943,11 +1063,11 @@ mod tests {
     fn the_remote_viewer_from_a_flag_or_the_environment() {
         use clap::Parser;
         let task = |args: &[&str]| match super::Cli::try_parse_from(args).unwrap().command {
-            Some(super::Command::Task { url, .. }) => url,
+            Some(super::Command::Task(super::TaskArgs { url, .. })) => url,
             _ => panic!("not task"),
         };
         let mcp = |args: &[&str]| match super::Cli::try_parse_from(args).unwrap().command {
-            Some(super::Command::Mcp { url, .. }) => url,
+            Some(super::Command::Mcp(super::McpArgs { url, .. })) => url,
             _ => panic!("not mcp"),
         };
         if std::env::var_os("ICTL_TEST_CLI_ENV_CASE").is_none() {
@@ -996,7 +1116,7 @@ mod tests {
         let lan_env = std::env::var(ictl_protocol::env::VIEWER_LAN).ok();
         let want_lan = matches!(lan_env.as_deref(), Some("1" | "yes" | "on" | "true"));
         match super::Cli::try_parse_from(["iphone-control", "viewer"]).map(|c| c.command) {
-            Ok(Some(super::Command::Viewer { port, lan, lan_hosts, action: None, .. })) => {
+            Ok(Some(super::Command::Viewer(super::ViewerArgs { port, lan, lan_hosts, action: None, .. }))) => {
                 assert_eq!((port, lan, lan_hosts), (8202, want_lan, vec!["nas.example".to_owned(), "nas2".to_owned()]));
             }
             other => panic!("{lan_env:?}: {:?}", other.err()),
@@ -1064,7 +1184,7 @@ mod tests {
 
         let cli = Cli::try_parse_from(["iphone-control", "install-app", "./build/MyApp.ipa"]).unwrap();
         assert!(takes_startup_maintenance_lock(cli.command.as_ref()));
-        let Some(Command::InstallApp { path }) = cli.command else {
+        let Some(Command::InstallApp(super::InstallAppArgs { path })) = cli.command else {
             panic!("expected install-app");
         };
         assert_eq!(path, Path::new("./build/MyApp.ipa"));
@@ -1115,14 +1235,14 @@ mod tests {
 
     #[test]
     fn pair_cli_parses_device_wait_and_timeout_flags() {
-        use super::{Cli, Command, takes_startup_maintenance_lock};
+        use super::{Cli, Command, PairArgs, takes_startup_maintenance_lock};
         use clap::Parser;
 
         let parse = |args: &[&str]| {
             let cli = Cli::try_parse_from(std::iter::once("iphone-control").chain(args.iter().copied())).unwrap();
             assert!(takes_startup_maintenance_lock(cli.command.as_ref()));
             match cli.command {
-                Some(Command::Pair { device, wait, timeout }) => (device, wait, timeout),
+                Some(Command::Pair(PairArgs { device, wait, timeout })) => (device, wait, timeout),
                 _ => panic!("expected pair"),
             }
         };
@@ -1152,18 +1272,21 @@ mod tests {
 
     #[test]
     fn update_accepts_no_subcommand_and_preserves_read_only_check() {
-        use super::{Cli, Command, UpdateAction};
+        use super::{Cli, Command, UpdateAction, UpdateArgs};
         use clap::Parser;
 
         let parse = |args: &[&str]| Cli::try_parse_from(args).unwrap().command;
-        assert!(matches!(parse(&["iphone-control", "update"]), Some(Command::Update { action: None, yes: false })));
+        assert!(matches!(
+            parse(&["iphone-control", "update"]),
+            Some(Command::Update(UpdateArgs { action: None, yes: false }))
+        ));
         assert!(matches!(
             parse(&["iphone-control", "update", "-y"]),
-            Some(Command::Update { action: None, yes: true })
+            Some(Command::Update(UpdateArgs { action: None, yes: true }))
         ));
         assert!(matches!(
             parse(&["iphone-control", "update", "check", "--json"]),
-            Some(Command::Update { action: Some(UpdateAction::Check { json: true }), .. })
+            Some(Command::Update(UpdateArgs { action: Some(UpdateAction::Check { json: true }), .. }))
         ));
         assert!(Cli::try_parse_from(["iphone-control", "update", "rollback"]).is_err(), "rollback was removed");
     }
@@ -1420,7 +1543,7 @@ mod tests {
             "record is a long-running stream and must keep SIGPIPE ignored"
         );
         match cli.command {
-            Some(super::Command::Record { out, duration }) => {
+            Some(super::Command::Record(super::RecordArgs { out, duration })) => {
                 assert_eq!(out.as_deref(), Some(Path::new("demo.mp4")));
                 assert_eq!(duration, Some(5.5));
             }
@@ -1430,7 +1553,7 @@ mod tests {
         // Hidden `--output` alias matches `--out` / `-o`.
         let cli_alias = super::Cli::try_parse_from(["iphone-control", "record", "--output", "alias.mp4"]).unwrap();
         match cli_alias.command {
-            Some(super::Command::Record { out, duration }) => {
+            Some(super::Command::Record(super::RecordArgs { out, duration })) => {
                 assert_eq!(out.as_deref(), Some(Path::new("alias.mp4")));
                 assert_eq!(duration, None);
             }
@@ -1450,10 +1573,10 @@ mod tests {
         ])
         .unwrap();
         match cli_task.command {
-            Some(super::Command::Task {
-                action: super::task::TaskAction::Run { record, record_out, command, .. },
+            Some(super::Command::Task(super::TaskArgs {
+                action: super::task::TaskAction::Run(super::task::TaskRunArgs { record, record_out, command, .. }),
                 ..
-            }) => {
+            })) => {
                 assert!(record);
                 assert_eq!(record_out.as_deref(), Some(Path::new("task.mp4")));
                 assert_eq!(command, vec!["echo", "--record"]);
@@ -1477,13 +1600,14 @@ mod tests {
         }
 
         let parse_mcp = |args: &[&str]| match super::Cli::try_parse_from(args).unwrap().command {
-            Some(super::Command::Mcp { mode, .. }) => ControlMode::from(mode),
+            Some(super::Command::Mcp(super::McpArgs { mode, .. })) => ControlMode::from(mode),
             _ => panic!("expected mcp"),
         };
         let parse_task_run = |args: &[&str]| match super::Cli::try_parse_from(args).unwrap().command {
-            Some(super::Command::Task { action: super::task::TaskAction::Run { mode, .. }, .. }) => {
-                ControlMode::from(mode)
-            }
+            Some(super::Command::Task(super::TaskArgs {
+                action: super::task::TaskAction::Run(super::task::TaskRunArgs { mode, .. }),
+                ..
+            })) => ControlMode::from(mode),
             _ => panic!("expected task run"),
         };
 
@@ -1497,14 +1621,20 @@ mod tests {
             assert_eq!(parse_task_run(&["i", "task", "run", "--", "true"]), ControlMode::Drive);
             assert_eq!(parse_task_run(&["i", "task", "run", "--mode", "guide", "--", "true"]), ControlMode::Guide);
             match super::Cli::try_parse_from(["i", "task", "mode", "read_only", "t-1"]).unwrap().command {
-                Some(super::Command::Task { action: super::task::TaskAction::Mode { mode, id }, .. }) => {
+                Some(super::Command::Task(super::TaskArgs {
+                    action: super::task::TaskAction::Mode(super::task::TaskModeArgs { mode, id }),
+                    ..
+                })) => {
                     assert_eq!(ControlMode::from(mode), ControlMode::ReadOnly);
                     assert_eq!(id.as_deref(), Some("t-1"));
                 }
                 _ => panic!("expected task mode"),
             }
             match super::Cli::try_parse_from(["i", "task", "mode", "drive"]).unwrap().command {
-                Some(super::Command::Task { action: super::task::TaskAction::Mode { mode, id }, .. }) => {
+                Some(super::Command::Task(super::TaskArgs {
+                    action: super::task::TaskAction::Mode(super::task::TaskModeArgs { mode, id }),
+                    ..
+                })) => {
                     assert_eq!(ControlMode::from(mode), ControlMode::Drive);
                     assert_eq!(id, None);
                 }
@@ -1517,5 +1647,35 @@ mod tests {
             assert_eq!(parse_mcp(&["i", "mcp", "--mode", "read_only"]), ControlMode::ReadOnly);
             assert_eq!(parse_task_run(&["i", "task", "run", "--mode", "guide", "--", "true"]), ControlMode::Guide);
         }
+    }
+
+    /// Guards against debug-build stack frame bloat in derived `clap` subcommands regressing Windows's 1 MiB
+    /// default main-thread stack (even before `build.rs` reserves 8 MiB).
+    #[test]
+    fn cli_command_tree_builds_and_parses_within_small_stack() {
+        use clap::{CommandFactory, Parser};
+
+        std::thread::Builder::new()
+            .name("cli-small-stack".into())
+            .stack_size(768 * 1024)
+            .spawn(|| {
+                let mut cmd = super::Cli::command();
+                cmd.build();
+                for args in [
+                    &["iphone-control", "update", "check", "--json"][..],
+                    &["iphone-control", "viewer", "token"],
+                    &["iphone-control", "mcp", "--mode", "dry_run"],
+                    &["iphone-control", "task", "run", "--", "true"],
+                    &["iphone-control", "pull", "/Downloads/a.txt"],
+                    &["iphone-control", "push", "a.txt", "/Downloads/a.txt"],
+                ] {
+                    super::Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+                }
+                #[cfg(feature = "debug-cmds")]
+                super::Cli::try_parse_from(["iphone-control", "debug", "ax-hit", "10", "20"]).unwrap();
+            })
+            .expect("spawn small-stack thread")
+            .join()
+            .expect("CLI command tree must build and parse within 768 KiB stack");
     }
 }

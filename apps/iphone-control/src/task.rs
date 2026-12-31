@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use ictl_protocol::{self as protocol, Request, Response};
 use ictl_tasks::replay::{MAX_REPLAY_EVENTS, TaskReplayReport, is_valid_task_id};
 use serde_json::json;
@@ -25,102 +25,127 @@ use crate::remote;
 
 const REPLAY_STREAM_TIMEOUT: Duration = Duration::from_secs(15);
 
+#[derive(Args)]
+pub struct TaskRunArgs {
+    #[arg(long, help = ictl_l10n::tr!("任务标题，显示在控制台上；默认是命令本身", "The task's title, shown on the control page; the command itself by default"))]
+    pub title: Option<String>,
+    #[arg(long, default_value = "external", help = ictl_l10n::tr!("谁在执行，显示在控制台上", "Who runs it, shown on the control page"))]
+    pub owner: String,
+    #[arg(long = "app", value_name = "APP", help = ictl_l10n::tr!("任务只在这些 App 里操作（App 名或 Bundle ID，可以写多次）；到了别的 App 每一步都先等你确认。不写就不限制", "Limit the task to these apps (name or bundle ID, repeatable); in any other app each step waits for you first. No limit if not given"))]
+    pub apps: Vec<String>,
+    #[arg(long, value_enum, env = ictl_protocol::env::MODE, default_value_t = crate::CliControlMode::Drive, help = ictl_l10n::tr!("渐进式安全控制模式：drive（默认自主控制）/ dry_run（预演标注不触屏）/ guide（引导标注禁止写操作）/ read_only（只读观察）", "Progressive safety control mode: drive (default), dry_run, guide, or read_only"))]
+    pub mode: crate::CliControlMode,
+    #[arg(long, help = ictl_l10n::tr!("任务期间自动录制屏幕为 fMP4（仅支持本机守护进程、iOS 27+ 原生流，默认保存至 <data_dir>/tasks/<id>.mp4）", "Record the screen to fMP4 during the task (local daemon + iOS 27+ native stream only; defaults to <data_dir>/tasks/<id>.mp4)"))]
+    pub record: bool,
+    #[arg(long = "record-out", value_name = "FILE", help = ictl_l10n::tr!("指定任务录屏输出路径（隐含 --record，仅支持本机守护进程）", "Output path for task screen recording (implies --record; local daemon only)"))]
+    pub record_out: Option<PathBuf>,
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct TaskReplayArgs {
+    #[arg(help = ictl_l10n::tr!("任务 ID（也可直接传存在的本地 .jsonl 日志文件路径）", "Task ID (or path to an existing local .jsonl task log file)"))]
+    pub id: String,
+    #[arg(long, help = ictl_l10n::tr!("输出结构化 JSON", "Output structured JSON"))]
+    pub json: bool,
+}
+
+#[derive(Args)]
+pub struct TaskExportArgs {
+    #[arg(help = ictl_l10n::tr!("任务 ID（也可直接传存在的本地 .jsonl 日志文件路径）", "Task ID (or path to an existing local .jsonl task log file)"))]
+    pub id: String,
+    #[arg(
+        short,
+        long,
+        value_name = "FILE",
+        help = ictl_l10n::tr!("输出 HTML 文件路径（默认 ./task-<id>-report.html）", "Output HTML file path (default: ./task-<id>-report.html)")
+    )]
+    pub output: Option<PathBuf>,
+    #[arg(
+        long,
+        help = ictl_l10n::tr!("跳过二次脱敏，保留原始 UDID、地址与文本（分享前请谨慎）", "Skip secondary redaction and keep raw UDIDs, addresses, and text (review carefully before sharing)")
+    )]
+    pub raw: bool,
+}
+
+#[derive(Args)]
+pub struct TaskListArgs {
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args)]
+pub struct TaskIdArgs {
+    pub id: String,
+}
+
+#[derive(Args)]
+pub struct TaskConfirmArgs {
+    pub id: String,
+    #[arg(long)]
+    pub step: Option<u64>,
+}
+
+#[derive(Args)]
+pub struct TaskSayArgs {
+    pub id: String,
+    #[arg(required = true, num_args = 1..)]
+    pub text: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct TaskFinishArgs {
+    #[arg(long)]
+    pub failed: bool,
+    pub summary: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct TaskModeArgs {
+    #[arg(value_enum, help = ictl_l10n::tr!("目标控制模式：drive / dry_run / guide / read_only", "Target control mode: drive / dry_run / guide / read_only"))]
+    pub mode: crate::CliControlMode,
+    #[arg(help = ictl_l10n::tr!("任务 ID（省略时自动作用于当前活跃任务）", "Task ID (defaults to the active task when omitted)"))]
+    pub id: Option<String>,
+}
+
 #[derive(Subcommand)]
 pub enum TaskAction {
     #[command(about = ictl_l10n::tr!("开一个任务并在其中运行命令：命令里启动的 iphone-control mcp 自动接入这个任务（控制台能看到每一步、暂停、接管、确认）。命令结束任务就结束；任务在别处被停止时命令也被停止", "Open a task and run a command in it: an iphone-control mcp started by the command takes part in the task (the control page shows every step and can pause, take over and confirm). The task ends when the command does; when the task is stopped elsewhere, so is the command"))]
-    Run {
-        #[arg(long, help = ictl_l10n::tr!("任务标题，显示在控制台上；默认是命令本身", "The task's title, shown on the control page; the command itself by default"))]
-        title: Option<String>,
-        #[arg(long, default_value = "external", help = ictl_l10n::tr!("谁在执行，显示在控制台上", "Who runs it, shown on the control page"))]
-        owner: String,
-        #[arg(long = "app", value_name = "APP", help = ictl_l10n::tr!("任务只在这些 App 里操作（App 名或 Bundle ID，可以写多次）；到了别的 App 每一步都先等你确认。不写就不限制", "Limit the task to these apps (name or bundle ID, repeatable); in any other app each step waits for you first. No limit if not given"))]
-        apps: Vec<String>,
-        #[arg(long, value_enum, env = ictl_protocol::env::MODE, default_value_t = crate::CliControlMode::Drive, help = ictl_l10n::tr!("渐进式安全控制模式：drive（默认自主控制）/ dry_run（预演标注不触屏）/ guide（引导标注禁止写操作）/ read_only（只读观察）", "Progressive safety control mode: drive (default), dry_run, guide, or read_only"))]
-        mode: crate::CliControlMode,
-        #[arg(long, help = ictl_l10n::tr!("任务期间自动录制屏幕为 fMP4（仅支持本机守护进程、iOS 27+ 原生流，默认保存至 <data_dir>/tasks/<id>.mp4）", "Record the screen to fMP4 during the task (local daemon + iOS 27+ native stream only; defaults to <data_dir>/tasks/<id>.mp4)"))]
-        record: bool,
-        #[arg(long = "record-out", value_name = "FILE", help = ictl_l10n::tr!("指定任务录屏输出路径（隐含 --record，仅支持本机守护进程）", "Output path for task screen recording (implies --record; local daemon only)"))]
-        record_out: Option<PathBuf>,
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-        command: Vec<String>,
-    },
+    Run(TaskRunArgs),
     #[command(about = ictl_l10n::tr!("最近的任务（--json 给程序读）", "Recent tasks (--json for programs)"))]
-    List {
-        #[arg(long)]
-        json: bool,
-    },
+    List(TaskListArgs),
     #[command(about = ictl_l10n::tr!("跟着一个任务的事件，每行一个 JSON，任务结束时退出", "Follow a task's events, one JSON per line, until it ends"))]
-    Events { id: String },
+    Events(TaskIdArgs),
     #[command(about = ictl_l10n::tr!("回放已完成任务的执行轨迹与各步骤 6 阶段耗时统计（支持离线读取本地 JSONL 或经 --url 拉取远端已完成任务）", "Replay a finished task's trajectory and 6-stage step latency statistics (supports local offline JSONL or remote --url)"))]
-    Replay {
-        #[arg(help = ictl_l10n::tr!("任务 ID（也可直接传存在的本地 .jsonl 日志文件路径）", "Task ID (or path to an existing local .jsonl task log file)"))]
-        id: String,
-        #[arg(long, help = ictl_l10n::tr!("输出结构化 JSON", "Output structured JSON"))]
-        json: bool,
-    },
+    Replay(TaskReplayArgs),
     #[command(about = ictl_l10n::tr!("导出已完成任务的单文件离线 HTML 审计报告（默认二次脱敏 UDID/IP/邮箱/路径/令牌/验证码）", "Export a self-contained offline HTML audit report for a finished task (secondary redaction enabled by default)"))]
-    Export {
-        #[arg(help = ictl_l10n::tr!("任务 ID（也可直接传存在的本地 .jsonl 日志文件路径）", "Task ID (or path to an existing local .jsonl task log file)"))]
-        id: String,
-        #[arg(
-            short,
-            long,
-            value_name = "FILE",
-            help = ictl_l10n::tr!("输出 HTML 文件路径（默认 ./task-<id>-report.html）", "Output HTML file path (default: ./task-<id>-report.html)")
-        )]
-        output: Option<PathBuf>,
-        #[arg(
-            long,
-            help = ictl_l10n::tr!("跳过二次脱敏，保留原始 UDID、地址与文本（分享前请谨慎）", "Skip secondary redaction and keep raw UDIDs, addresses, and text (review carefully before sharing)")
-        )]
-        raw: bool,
-    },
+    Export(TaskExportArgs),
     #[command(about = ictl_l10n::tr!("暂停：任务停在下一步之前", "Pause: the task holds before its next step"))]
-    Pause { id: String },
+    Pause(TaskIdArgs),
     #[command(about = ictl_l10n::tr!("继续暂停的任务", "Resume a paused task"))]
-    Resume { id: String },
+    Resume(TaskIdArgs),
     #[command(about = ictl_l10n::tr!("接管：任务停在下一步之前，你可以自己操作手机", "Take over: the task holds before its next step and you may act on the phone"))]
-    Takeover { id: String },
+    Takeover(TaskIdArgs),
     #[command(about = ictl_l10n::tr!("交还控制：任务先重新看界面再继续", "Hand back: the task looks at the screen again, then goes on"))]
-    Handback { id: String },
+    Handback(TaskIdArgs),
     #[command(about = ictl_l10n::tr!("停止任务（task run 的命令也会被停止）", "Stop the task (and the command of a task run)"))]
-    Stop { id: String },
+    Stop(TaskIdArgs),
     #[command(about = ictl_l10n::tr!("同意任务正在等确认的那一步", "Approve the step the task is waiting on"))]
-    Approve {
-        id: String,
-        #[arg(long)]
-        step: Option<u64>,
-    },
+    Approve(TaskConfirmArgs),
     #[command(about = ictl_l10n::tr!("拒绝任务正在等确认的那一步", "Reject the step the task is waiting on"))]
-    Reject {
-        id: String,
-        #[arg(long)]
-        step: Option<u64>,
-    },
+    Reject(TaskConfirmArgs),
     #[command(about = ictl_l10n::tr!("给正在执行的任务补充一句话（换个账号、跳过某一页之类）：AI 下一次调用工具时看到；要做的那一步会先停下、不执行", "Tell a running task something (another account, skip a page and the like): the AI sees it at its next tool call, and an action it was about to do waits, not done"))]
-    Say {
-        id: String,
-        #[arg(required = true, num_args = 1..)]
-        text: Vec<String>,
-    },
+    Say(TaskSayArgs),
     #[command(about = ictl_l10n::tr!("动态切换正在运行任务的控制模式（仅限人工操作，AI 进程无法提权）；省略任务 ID 时自动选中当前活跃任务", "Switch the control mode of an active task (human-only; agents cannot self-escalate); omits task ID to target the active task"))]
-    Mode {
-        #[arg(value_enum, help = ictl_l10n::tr!("目标控制模式：drive / dry_run / guide / read_only", "Target control mode: drive / dry_run / guide / read_only"))]
-        mode: crate::CliControlMode,
-        #[arg(help = ictl_l10n::tr!("任务 ID（省略时自动作用于当前活跃任务）", "Task ID (defaults to the active task when omitted)"))]
-        id: Option<String>,
-    },
+    Mode(TaskModeArgs),
     #[command(about = ictl_l10n::tr!("在任务里（IPHONE_CONTROL_TASK_TOKEN）给出结果并结束任务；task run 的命令可以用它写总结", "From inside a task (IPHONE_CONTROL_TASK_TOKEN): end it with a result; a command under task run can use it for its summary"))]
-    Finish {
-        #[arg(long)]
-        failed: bool,
-        summary: Vec<String>,
-    },
+    Finish(TaskFinishArgs),
 }
 
 /// Commands that print and end (see `restore_sigpipe` in main)
 pub fn prints_and_exits(a: &TaskAction) -> bool {
-    matches!(a, TaskAction::List { .. } | TaskAction::Events { .. })
+    matches!(a, TaskAction::List(_) | TaskAction::Events(_))
 }
 
 fn resolve_active_task_id(tasks: &[protocol::TaskInfo], id: Option<String>) -> anyhow::Result<String> {
@@ -156,7 +181,7 @@ pub async fn run(
         text: None,
     };
     let req = match action {
-        TaskAction::Run { title, owner, apps, mode, record, record_out, command } => {
+        TaskAction::Run(TaskRunArgs { title, owner, apps, mode, record, record_out, command }) => {
             let rec = if record || record_out.is_some() {
                 if let Some(ref dest) = record_out {
                     let _ = crate::diagnose::validate_output_path(dest)?;
@@ -167,19 +192,19 @@ pub async fn run(
             };
             return run_command(&Backend::Local(socket), title, &owner, &apps, mode.into(), rec, &command).await;
         }
-        TaskAction::List { json } => return list(socket, json).await,
-        TaskAction::Events { id } => {
+        TaskAction::List(TaskListArgs { json }) => return list(socket, json).await,
+        TaskAction::Events(TaskIdArgs { id }) => {
             let mut s = protocol::task_events(socket, &id).await.map_err(anyhow::Error::msg)?;
             while let Some(e) = s.next().await {
                 println!("{}", serde_json::to_string(&e)?);
             }
             return Ok(());
         }
-        TaskAction::Replay { id, json } => {
+        TaskAction::Replay(TaskReplayArgs { id, json }) => {
             let report = load_local_replay(socket, data_dir, &id).await?;
             return print_replay(&report, json);
         }
-        TaskAction::Export { id, output, raw } => {
+        TaskAction::Export(TaskExportArgs { id, output, raw }) => {
             if let Some(dest) = output.as_deref() {
                 let _ = crate::diagnose::validate_output_path(dest)?;
             }
@@ -188,21 +213,21 @@ pub async fn run(
             let dest = output.unwrap_or_else(|| default_export_path(&report.task.id, &id));
             return write_export_html(&dest, &html, raw);
         }
-        TaskAction::Finish { failed, summary } => {
+        TaskAction::Finish(TaskFinishArgs { failed, summary }) => {
             let token = std::env::var(protocol::TASK_TOKEN_ENV).ok().filter(|t| !t.is_empty()).with_context(|| {
                 ictl_l10n::trf!("没有设 {}：不在任务里", "{} isn't set: not inside a task", protocol::TASK_TOKEN_ENV)
             })?;
             let req = Request::TaskFinish { ok: !failed, summary: summary.join(" ") };
             return expect_ok(protocol::as_task(Some(token), None, ask(socket, &req)).await);
         }
-        TaskAction::Pause { id } => control(id, "pause", None, false),
-        TaskAction::Resume { id } => control(id, "resume", None, false),
-        TaskAction::Takeover { id } => control(id, "takeover", None, false),
-        TaskAction::Handback { id } => control(id, "handback", None, false),
-        TaskAction::Stop { id } => control(id, "stop", None, false),
-        TaskAction::Approve { id, step } => control(id, "confirm", step, true),
-        TaskAction::Reject { id, step } => control(id, "confirm", step, false),
-        TaskAction::Say { id, text } => Request::TaskControl {
+        TaskAction::Pause(TaskIdArgs { id }) => control(id, "pause", None, false),
+        TaskAction::Resume(TaskIdArgs { id }) => control(id, "resume", None, false),
+        TaskAction::Takeover(TaskIdArgs { id }) => control(id, "takeover", None, false),
+        TaskAction::Handback(TaskIdArgs { id }) => control(id, "handback", None, false),
+        TaskAction::Stop(TaskIdArgs { id }) => control(id, "stop", None, false),
+        TaskAction::Approve(TaskConfirmArgs { id, step }) => control(id, "confirm", step, true),
+        TaskAction::Reject(TaskConfirmArgs { id, step }) => control(id, "confirm", step, false),
+        TaskAction::Say(TaskSayArgs { id, text }) => Request::TaskControl {
             id,
             action: "say".into(),
             step: None,
@@ -211,7 +236,7 @@ pub async fn run(
             for_pid: None,
             text: Some(text.join(" ")),
         },
-        TaskAction::Mode { mode, id } => {
+        TaskAction::Mode(TaskModeArgs { mode, id }) => {
             let target_id = match id {
                 Some(id) => id,
                 None => {
@@ -284,7 +309,7 @@ fn print_list(tasks: Vec<protocol::TaskInfo>, json: bool) -> anyhow::Result<()> 
 /// `finish`, which is the task's own (its token). In a command `task run --url` started the login isn't there, so
 /// the agent can't pause or confirm its own task, as on this machine
 async fn run_remote(url: &str, ca: Option<&Path>, action: TaskAction) -> anyhow::Result<()> {
-    if let TaskAction::Run { record, record_out, .. } = &action
+    if let TaskAction::Run(TaskRunArgs { record, record_out, .. }) = &action
         && (*record || record_out.is_some())
     {
         bail!(
@@ -295,7 +320,7 @@ async fn run_remote(url: &str, ca: Option<&Path>, action: TaskAction) -> anyhow:
             )
         );
     }
-    if let TaskAction::Finish { failed, summary } = &action {
+    if let TaskAction::Finish(TaskFinishArgs { failed, summary }) = &action {
         let token = std::env::var(protocol::TASK_TOKEN_ENV).ok().filter(|t| !t.is_empty()).with_context(|| {
             ictl_l10n::trf!("没有设 {}：不在任务里", "{} isn't set: not inside a task", protocol::TASK_TOKEN_ENV)
         })?;
@@ -303,22 +328,22 @@ async fn run_remote(url: &str, ca: Option<&Path>, action: TaskAction) -> anyhow:
     }
     let r = remote::Remote::new(url, ca, Some(remote::Remote::login_from_env()?))?;
     let (id, action, body) = match action {
-        TaskAction::Run { title, owner, apps, mode, command, .. } => {
+        TaskAction::Run(TaskRunArgs { title, owner, apps, mode, command, .. }) => {
             return run_command(&Backend::Remote(r), title, &owner, &apps, mode.into(), None, &command).await;
         }
-        TaskAction::List { json } => return print_list(r.list().await?, json),
-        TaskAction::Events { id } => {
+        TaskAction::List(TaskListArgs { json }) => return print_list(r.list().await?, json),
+        TaskAction::Events(TaskIdArgs { id }) => {
             let mut events = r.events(&id).await?;
             while let Some(e) = events.next().await? {
                 println!("{}", serde_json::to_string(&e)?);
             }
             return Ok(());
         }
-        TaskAction::Replay { id, json } => {
+        TaskAction::Replay(TaskReplayArgs { id, json }) => {
             let report = load_remote_replay(&r, &id).await?;
             return print_replay(&report, json);
         }
-        TaskAction::Export { id, output, raw } => {
+        TaskAction::Export(TaskExportArgs { id, output, raw }) => {
             validate_task_id_arg(&id)?;
             let dest = output.unwrap_or_else(|| default_export_path(&id, &id));
             // Pre-validate the destination before making remote calls so an existing dir/symlink fails fast.
@@ -338,16 +363,16 @@ async fn run_remote(url: &str, ca: Option<&Path>, action: TaskAction) -> anyhow:
             };
             return write_export_html(&dest, &html, raw);
         }
-        TaskAction::Finish { .. } => unreachable!("handled above"),
-        TaskAction::Pause { id } => (id, "pause", json!({})),
-        TaskAction::Resume { id } => (id, "resume", json!({})),
-        TaskAction::Takeover { id } => (id, "takeover", json!({})),
-        TaskAction::Handback { id } => (id, "handback", json!({})),
-        TaskAction::Stop { id } => (id, "stop", json!({})),
-        TaskAction::Approve { id, step } => (id, "confirm", json!({"step": step, "approve": true})),
-        TaskAction::Reject { id, step } => (id, "confirm", json!({"step": step, "approve": false})),
-        TaskAction::Say { id, text } => (id, "say", json!({"text": text.join(" ")})),
-        TaskAction::Mode { mode, id } => {
+        TaskAction::Finish(_) => unreachable!("handled above"),
+        TaskAction::Pause(TaskIdArgs { id }) => (id, "pause", json!({})),
+        TaskAction::Resume(TaskIdArgs { id }) => (id, "resume", json!({})),
+        TaskAction::Takeover(TaskIdArgs { id }) => (id, "takeover", json!({})),
+        TaskAction::Handback(TaskIdArgs { id }) => (id, "handback", json!({})),
+        TaskAction::Stop(TaskIdArgs { id }) => (id, "stop", json!({})),
+        TaskAction::Approve(TaskConfirmArgs { id, step }) => (id, "confirm", json!({"step": step, "approve": true})),
+        TaskAction::Reject(TaskConfirmArgs { id, step }) => (id, "confirm", json!({"step": step, "approve": false})),
+        TaskAction::Say(TaskSayArgs { id, text }) => (id, "say", json!({"text": text.join(" ")})),
+        TaskAction::Mode(TaskModeArgs { mode, id }) => {
             let target_id = match id {
                 Some(id) => id,
                 None => {
@@ -573,18 +598,15 @@ async fn run_command(
     // procgroup::stop kills the tree by parent instead
     #[cfg(unix)]
     cmd.process_group(0);
-    let spawned = cmd
-        .args(&command[1..])
+    // the login stays with whoever runs `task run`: the agent only works for its task (it can't approve its own
+    // confirmations with a login); strip `IPHONE_CONTROL_MODE`, `IPHONE_CONTROL_ALLOW_SECRET_HANDLES`, and every
+    // `ICTL_SECRET_*` host secret variable so the agent child can never bypass daemon gating via shell `env`.
+    cmd.args(&command[1..])
         .env(protocol::TASK_TOKEN_ENV, &opened.token)
         .env(ictl_protocol::env::TASK_ID, &opened.id)
-        .envs(backend.env())
-        // the login stays with whoever runs `task run`: the agent only works for its task (it can't approve its own
-        // confirmations with a login); strip `IPHONE_CONTROL_MODE` so dynamic human mode switches (`task mode` /
-        // viewer) take effect cleanly without being pinned by the caller's shell environment
-        .env_remove(remote::LOGIN_ENV)
-        .env_remove(ictl_protocol::env::MODE)
-        .kill_on_drop(true)
-        .spawn();
+        .envs(backend.env());
+    strip_task_child_env(&mut cmd, std::env::vars_os().map(|(k, _)| k));
+    let spawned = cmd.kill_on_drop(true).spawn();
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
@@ -912,6 +934,19 @@ fn write_export_html(dest: &Path, html: &str, raw: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Strips privileged host credentials, mode overrides, and `ICTL_SECRET_*` secret-handle variables from a `task run`
+/// child process so the spawned AI agent cannot read daemon secrets through a shell (`env` / `printenv`).
+fn strip_task_child_env(cmd: &mut tokio::process::Command, env_keys: impl IntoIterator<Item = std::ffi::OsString>) {
+    cmd.env_remove(remote::LOGIN_ENV)
+        .env_remove(ictl_protocol::env::MODE)
+        .env_remove(ictl_protocol::env::ALLOW_SECRET_HANDLES);
+    for k in env_keys {
+        if ictl_protocol::env::is_secret_env_key(&k.to_string_lossy()) {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1005,7 +1040,7 @@ mod tests {
             tmp.path(),
             None,
             None,
-            TaskAction::Export { id: id.into(), output: Some(out_redacted.clone()), raw: false },
+            TaskAction::Export(TaskExportArgs { id: id.into(), output: Some(out_redacted.clone()), raw: false }),
         )
         .await
         .unwrap();
@@ -1026,7 +1061,7 @@ mod tests {
             tmp.path(),
             None,
             None,
-            TaskAction::Export { id: id.into(), output: Some(out_raw.clone()), raw: true },
+            TaskAction::Export(TaskExportArgs { id: id.into(), output: Some(out_raw.clone()), raw: true }),
         )
         .await
         .unwrap();
@@ -1040,7 +1075,11 @@ mod tests {
             tmp.path(),
             None,
             None,
-            TaskAction::Export { id: "nonexistent99".into(), output: Some(tmp.path().to_path_buf()), raw: false },
+            TaskAction::Export(TaskExportArgs {
+                id: "nonexistent99".into(),
+                output: Some(tmp.path().to_path_buf()),
+                raw: false,
+            }),
         )
         .await
         .unwrap_err()
@@ -1058,7 +1097,7 @@ mod tests {
                 tmp.path(),
                 None,
                 None,
-                TaskAction::Export { id: "nonexistent99".into(), output: Some(out_link), raw: false },
+                TaskAction::Export(TaskExportArgs { id: "nonexistent99".into(), output: Some(out_link), raw: false }),
             )
             .await
             .unwrap_err()
@@ -1107,7 +1146,11 @@ mod tests {
             &dir,
             None,
             None,
-            TaskAction::Export { id: "running00001".into(), output: Some(dir.join("out.html")), raw: false },
+            TaskAction::Export(TaskExportArgs {
+                id: "running00001".into(),
+                output: Some(dir.join("out.html")),
+                raw: false,
+            }),
         )
         .await
         .unwrap_err()
@@ -1118,20 +1161,20 @@ mod tests {
 
     #[test]
     fn replay_and_export_skip_sigpipe_and_startup_maintenance_lock() {
-        let replay = TaskAction::Replay { id: "abc123".into(), json: false };
-        let export = TaskAction::Export { id: "abc123".into(), output: None, raw: false };
+        let replay = TaskAction::Replay(TaskReplayArgs { id: "abc123".into(), json: false });
+        let export = TaskAction::Export(TaskExportArgs { id: "abc123".into(), output: None, raw: false });
         assert!(!prints_and_exits(&replay));
         assert!(!prints_and_exits(&export));
-        assert!(!crate::takes_startup_maintenance_lock(Some(&crate::Command::Task {
+        assert!(!crate::takes_startup_maintenance_lock(Some(&crate::Command::Task(crate::TaskArgs {
             url: None,
             ca: None,
             action: replay,
-        })));
-        assert!(!crate::takes_startup_maintenance_lock(Some(&crate::Command::Task {
+        }))));
+        assert!(!crate::takes_startup_maintenance_lock(Some(&crate::Command::Task(crate::TaskArgs {
             url: None,
             ca: None,
             action: export,
-        })));
+        }))));
     }
 
     #[tokio::test]
@@ -1146,7 +1189,7 @@ mod tests {
                 dir.path(),
                 Some("https://127.0.0.1:8200".into()),
                 None,
-                TaskAction::Run {
+                TaskAction::Run(TaskRunArgs {
                     title: None,
                     owner: "test".into(),
                     apps: vec![],
@@ -1154,7 +1197,7 @@ mod tests {
                     record,
                     record_out,
                     command: vec!["true".into()],
-                },
+                }),
             )
             .await
             .unwrap_err()
@@ -1170,7 +1213,7 @@ mod tests {
             dir.path(),
             None,
             None,
-            TaskAction::Run {
+            TaskAction::Run(TaskRunArgs {
                 title: None,
                 owner: "test".into(),
                 apps: vec![],
@@ -1178,7 +1221,7 @@ mod tests {
                 record: false,
                 record_out: Some(existing_dir),
                 command: vec!["true".into()],
-            },
+            }),
         )
         .await
         .unwrap_err();
@@ -1205,7 +1248,7 @@ mod tests {
                 dir.path(),
                 None,
                 None,
-                TaskAction::Run {
+                TaskAction::Run(TaskRunArgs {
                     title: None,
                     owner: "test".into(),
                     apps: vec![],
@@ -1213,7 +1256,7 @@ mod tests {
                     record: false,
                     record_out: Some(link),
                     command: vec!["true".into()],
-                },
+                }),
             )
             .await
             .unwrap_err();
@@ -1228,5 +1271,32 @@ mod tests {
             );
             assert_eq!(std::fs::read(&target).unwrap(), b"preserve");
         }
+    }
+
+    #[test]
+    fn strip_task_child_env_removes_secret_handles_and_opt_in_flag() {
+        let secret_upper = format!("{}DEMO", ictl_protocol::env::SECRET_ENV_PREFIX);
+        let secret_lower = "ictl_secret_lower".to_owned();
+        let mut cmd = tokio::process::Command::new("true");
+        strip_task_child_env(
+            &mut cmd,
+            [
+                std::ffi::OsString::from(&secret_upper),
+                std::ffi::OsString::from(&secret_lower),
+                std::ffi::OsString::from("PATH"),
+            ],
+        );
+        let removed: Vec<String> = cmd
+            .as_std()
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert!(removed.contains(&remote::LOGIN_ENV.to_owned()), "{removed:?}");
+        assert!(removed.contains(&ictl_protocol::env::MODE.to_owned()), "{removed:?}");
+        assert!(removed.contains(&ictl_protocol::env::ALLOW_SECRET_HANDLES.to_owned()), "{removed:?}");
+        assert!(removed.contains(&secret_upper), "{removed:?}");
+        assert!(removed.contains(&secret_lower), "{removed:?}");
+        assert!(!removed.contains(&"PATH".to_owned()), "{removed:?}");
     }
 }

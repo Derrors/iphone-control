@@ -404,14 +404,14 @@ pub(super) fn unconfirmed_paste_note(submit: bool) -> String {
 /// still frontmost lets `axauditd` start a fresh `treeDump` right as the app suspends (deadlocking `axauditd`).
 pub(super) const HOME_ANIMATION: Duration = Duration::from_millis(600);
 
-pub(super) enum PasteTarget<'a> {
+pub(in crate::tools) enum PasteTarget<'a> {
     Append(Option<(ictl_ax::ObjectRef, &'a str)>),
     Replace(ictl_ax::ObjectRef),
 }
 
 /// What a paste did, as far as the fields show
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Pasted {
+pub(in crate::tools) enum Pasted {
     /// A field changed and now holds the text
     Typed,
     /// The field shows the insertion with surrounding whitespace removed.
@@ -431,10 +431,10 @@ pub(super) enum Pasted {
 /// Result of one [`Daemon::paste_prompt`] check: whether "Allow Paste" is visible, whether an overlay/SpringBoard
 /// check ran at all, and whether overlays were complete enough to confirm no paste prompt is hiding.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct PastePromptCheck {
-    pub(super) allow: Option<(f64, f64)>,
-    pub(super) checked: bool,
-    pub(super) overlays_complete: bool,
+pub(in crate::tools) struct PastePromptCheck {
+    pub(in crate::tools) allow: Option<(f64, f64)>,
+    pub(in crate::tools) checked: bool,
+    pub(in crate::tools) overlays_complete: bool,
 }
 
 /// Whether `s` read SpringBoard completely enough to confirm no "Allow Paste" prompt is hiding:
@@ -508,7 +508,7 @@ pub(super) fn keyboard_up(tree: &Tree) -> bool {
 /// Typed text has somewhere to go: the keyboard is up, or a field of another process's sheet is being edited. The keys
 /// over such a sheet are at times among SpringBoard's elements only, not the app's (#502); over the app's own fields
 /// they always are the app's
-pub(super) fn takes_typing(screen: &ictl_device::ax::AxScreen, tree: &Tree) -> bool {
+pub(in crate::tools) fn takes_typing(screen: &ictl_device::ax::AxScreen, tree: &Tree) -> bool {
     use ictl_ax::node;
     let app = screen.app.first().map(ictl_ax::Element::pid);
     keyboard_up(tree)
@@ -1288,7 +1288,7 @@ pub(super) async fn run_paste_prompt<Ops: PastePromptOps>(
     Ok(PastePromptCheck { allow, checked: true, overlays_complete })
 }
 
-pub(super) trait NativePasteOps {
+pub(in crate::tools) trait NativePasteOps {
     fn restore_pasteboard(&mut self) -> impl std::future::Future<Output = ()>;
     fn send_paste(&mut self, text: &str) -> impl std::future::Future<Output = crate::error::Result<()>>;
     fn paste_prompt(
@@ -1316,6 +1316,11 @@ pub(super) trait NativePasteOps {
     fn tap_prompt(&mut self, x: f64, y: f64) -> impl std::future::Future<Output = crate::error::Result<()>>;
     fn now(&self) -> Instant;
     fn sleep(&mut self, dur: Duration) -> impl std::future::Future<Output = ()>;
+    /// Whether the daemon is shutting down; when `true`, paste wait loops abort immediately so `restore_pasteboard`
+    /// runs before the shutdown connection drain expires.
+    fn shutting_down(&self) -> bool {
+        false
+    }
 }
 
 pub(super) trait NativeTypeOps: NativePasteOps {
@@ -1487,7 +1492,7 @@ impl NativeReplaceBlindOps for DaemonNativeTypeOps<'_> {
     }
 }
 
-pub(super) async fn run_native_paste<Ops: NativePasteOps>(
+pub(in crate::tools) async fn run_native_paste<Ops: NativePasteOps>(
     text: &str,
     before: &ictl_device::ax::AxScreen,
     target: PasteTarget<'_>,
@@ -1504,7 +1509,16 @@ pub(super) async fn run_native_paste<Ops: NativePasteOps>(
         let mut seen: Option<Instant> = None;
         // axauditd was restarted meanwhile: the elements have new references, the field is the focused one
         let mut renewed = false;
+        let shutdown_err = || {
+            Error::readback(ictl_l10n::tr!(
+                "守护进程正在退出，已中止粘贴等待并清理剪贴板；请先查看屏幕再决定下一步",
+                "Daemon is shutting down; aborted paste wait and scrubbed the pasteboard — inspect the screen before continuing"
+            ))
+        };
         let typed = loop {
+            if ops.shutting_down() {
+                return Err(shutdown_err());
+            }
             let late = ops.now() >= deadline;
             // Check SpringBoard via lightweight `paste_prompt` on every iteration (even after `answered`):
             // an app pasting into a web page waits for the prompt and hangs full AX reads, and if a prompt
@@ -1513,6 +1527,9 @@ pub(super) async fn run_native_paste<Ops: NativePasteOps>(
             let prompt_check = match ops.paste_prompt(before).await {
                 Ok(p) => p,
                 Err(err) => {
+                    if ops.shutting_down() {
+                        return Err(shutdown_err());
+                    }
                     if !ops.unstick_ax(&mut renewed, &err).await && late {
                         return Err(Error::readback(err.into_read_error()));
                     }
@@ -1520,6 +1537,9 @@ pub(super) async fn run_native_paste<Ops: NativePasteOps>(
                     continue;
                 }
             };
+            if ops.shutting_down() {
+                return Err(shutdown_err());
+            }
             let mut prompt = prompt_check.allow;
             let mut overlays_ok = prompt_check.overlays_complete;
             if prompt.is_none()
@@ -1543,6 +1563,9 @@ pub(super) async fn run_native_paste<Ops: NativePasteOps>(
                     // `unstick_ax_while_pasting` restarts `axauditd` only for `AxUnanswered`/`AxEmpty`;
                     // protocol errors, disconnect, and tunnel timeouts keep polling until `deadline`.
                     Err(err) => {
+                        if ops.shutting_down() {
+                            return Err(shutdown_err());
+                        }
                         let restarted = ops.unstick_ax(&mut renewed, &err).await;
                         let read_err = err.into_read_error();
                         tracing::debug!("reading the field after pasting: {read_err}");
@@ -1553,6 +1576,9 @@ pub(super) async fn run_native_paste<Ops: NativePasteOps>(
                         continue;
                     }
                 }
+            }
+            if ops.shutting_down() {
+                return Err(shutdown_err());
             }
             if prompt.is_some() && !late {
                 let first_seen = *seen.get_or_insert_with(|| ops.now());
@@ -1567,6 +1593,9 @@ pub(super) async fn run_native_paste<Ops: NativePasteOps>(
                 }
             }
             if let Some((x, y)) = prompt {
+                if ops.shutting_down() {
+                    return Err(shutdown_err());
+                }
                 tracing::debug!(
                     "paste prompt answered {:.2} s after pasting",
                     ops.now().saturating_duration_since(pasted).as_secs_f64()
@@ -1578,6 +1607,9 @@ pub(super) async fn run_native_paste<Ops: NativePasteOps>(
                 let latest = pasted + PASTE_WAIT + PASTE_AFTER_ANSWER;
                 deadline = deadline.max((now + PASTE_AFTER_ANSWER).min(latest));
                 ops.sleep(Duration::from_millis(300)).await;
+                if ops.shutting_down() {
+                    return Err(shutdown_err());
+                }
                 if ops.now() >= deadline {
                     break Pasted::Missing;
                 }
@@ -1609,6 +1641,142 @@ pub(super) async fn run_native_paste<Ops: NativePasteOps>(
     .await;
     ops.restore_pasteboard().await;
     result
+}
+
+/// Native paste ops specialized for `iphone_fill_secret` (`1C`): uses zero-residual [`Tunnel::paste_secret`] and
+/// mandatory [`Daemon::scrub_secret_pasteboard`] so secrets never linger on the phone or in `g.dev.pending_paste`.
+struct DaemonNativeSecretPasteOps<'a> {
+    daemon: &'a Daemon,
+    g: &'a mut Inner,
+}
+
+impl NativePasteOps for DaemonNativeSecretPasteOps<'_> {
+    async fn restore_pasteboard(&mut self) {
+        self.daemon.scrub_secret_pasteboard(self.g).await;
+    }
+
+    async fn send_paste(&mut self, text: &str) -> crate::error::Result<()> {
+        self.daemon.hid(self.g).await.map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?;
+        let r = Box::pin(self.g.session.tunnel.as_mut().expect("hid() 刚建好隧道").paste_secret(text)).await;
+        self.g.session.hid.used = Some(Instant::now());
+        let pending = match r {
+            Ok(p) => p,
+            Err(e @ (DeviceError::InvalidInput(_) | DeviceError::PasteNotSent(_))) => {
+                return Err(crate::tools::secret::redact_secret_from_error(Error::preflight(e), text));
+            }
+            Err(e) => {
+                self.daemon.drop_tunnel(self.g).await;
+                let err = Error::action(
+                    Delivery::Unknown,
+                    FailureStage::Send,
+                    ictl_l10n::trf!("密钥粘贴失败：{e}", "Secret paste failed: {e}"),
+                );
+                return Err(crate::tools::secret::redact_secret_from_error(err, text));
+            }
+        };
+        self.g.dev.pending_paste = Some((Instant::now(), pending));
+        Ok(())
+    }
+
+    async fn paste_prompt(
+        &mut self,
+        before: &ictl_device::ax::AxScreen,
+    ) -> std::result::Result<PastePromptCheck, super::ax::AxRetryErr> {
+        self.daemon.paste_prompt(self.g, before).await
+    }
+
+    async fn snapshot_screen(
+        &mut self,
+        overlays: bool,
+    ) -> crate::error::Result<std::result::Result<(ictl_device::ax::AxScreen, Tree), super::ax::AxRetryErr>> {
+        match self.daemon.ax_snapshot_typed(self.g, self.daemon.ax_wait(), overlays, false).await {
+            Ok(s) => {
+                let tree = self.daemon.snapshot_tree(self.g, &s).await.map_err(Error::readback)?;
+                Ok(Ok((s, tree)))
+            }
+            Err(err) => Ok(Err(err)),
+        }
+    }
+
+    async fn unstick_ax(&mut self, renewed: &mut bool, err: &super::ax::AxRetryErr) -> bool {
+        self.daemon.unstick_ax_while_pasting(self.g, renewed, err).await
+    }
+
+    async fn tap_prompt(&mut self, x: f64, y: f64) -> crate::error::Result<()> {
+        self.daemon.native_tap(self.g, x, y).await
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    async fn sleep(&mut self, dur: Duration) {
+        self.daemon.sleep_until_shutdown(dur).await;
+    }
+
+    fn shutting_down(&self) -> bool {
+        self.daemon.shutting_down()
+    }
+}
+
+/// Core state machine for native `iphone_fill_secret`: runs controlled paste with `PasteTarget::Append(None)` (never
+/// reads back password field contents), always scrubs the pasteboard on exit, redacts any secret text from errors, and
+/// rejects unconfirmed overlay reads instead of blindly pressing Return.
+pub(in crate::tools) async fn run_native_fill_secret_paste<Ops: NativePasteOps>(
+    secret: &str,
+    before: &ictl_device::ax::AxScreen,
+    ops: &mut Ops,
+) -> crate::error::Result<()> {
+    let (seen, _) = run_native_paste(secret, before, PasteTarget::Append(None), ops)
+        .await
+        .map_err(|e| crate::tools::secret::redact_secret_from_error(e, secret))?;
+    match seen {
+        Pasted::OverlaysUnreadable => Err(Error::readback(ictl_l10n::tr!(
+            "密钥粘贴已发出，但未能完整读取系统弹窗覆盖层，无法确认“允许粘贴”是否已响应（剪贴板已清理）；请先查看屏幕再决定下一步",
+            "Secret paste was sent, but system overlays could not be read in full to confirm whether “Allow Paste” was answered (pasteboard scrubbed); inspect the screen before continuing"
+        ))),
+        Pasted::Missing => Err(Error::readback(ictl_l10n::tr!(
+            "密钥粘贴未能在时限内确认完成（剪贴板已清理）；请先查看屏幕再决定下一步",
+            "Secret paste could not be confirmed within the timeout (pasteboard scrubbed); inspect the screen before continuing"
+        ))),
+        Pasted::Unreadable | Pasted::Typed | Pasted::Trimmed | Pasted::Unchanged => Ok(()),
+    }
+}
+
+impl Daemon {
+    /// Executes controlled zero-residual secret paste on iOS 27+ Native control (`1C`):
+    /// skips `native_type_keys` and `run_native_paste_blind`, always scrubs `g.dev.pending_paste` and the device
+    /// pasteboard on every path, and presses Return only when `submit` is true and the paste succeeded.
+    pub(in crate::tools) async fn native_fill_secret_paste(
+        &self,
+        g: &mut Inner,
+        secret: &str,
+        before: &ictl_device::ax::AxScreen,
+        submit: bool,
+        _permit: ictl_tasks::SensitivePermit,
+    ) -> crate::error::Result<()> {
+        let res = {
+            let mut ops = DaemonNativeSecretPasteOps { daemon: self, g };
+            run_native_fill_secret_paste(secret, before, &mut ops).await
+        };
+        // Belt-and-suspenders guarantee: never leave a secret-bearing PendingRestore in `g.dev.pending_paste`.
+        if g.dev.pending_paste.is_some() {
+            self.scrub_secret_pasteboard(g).await;
+        }
+        res?;
+        g.cache.typing_into = None;
+        if submit {
+            self.hid_do(g, |h| Box::pin(async move { h.type_ascii("\n").await })).await.map_err(|e| {
+                let err = Error::action(
+                    Delivery::Sent,
+                    FailureStage::Send,
+                    ictl_l10n::trf!("密钥已填入，按回车失败：{e}", "Secret filled, pressing Return failed: {e}"),
+                );
+                crate::tools::secret::redact_secret_from_error(err, secret)
+            })?;
+        }
+        Ok(())
+    }
 }
 
 /// Blind HID paste path used when `IPHONE_CONTROL_SKIP_KEYBOARD_CHECK` is enabled:

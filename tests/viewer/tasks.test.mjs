@@ -595,6 +595,13 @@ test('stepHtml renders step duration and bilingual 6-stage timings tooltip', () 
   const enPinchHtml = mk('en', { '双指缩放或旋转屏幕': 'Pinch or rotate the screen' });
   const enPinch = enPinchHtml({ n: 3, id: 3, tool: 'iphone_pinch', args: { x: 200, y: 400, scale: 2 }, status: 'ok' });
   assert.ok(enPinch.includes('Pinch or rotate the screen'), enPinch);
+
+  // `iphone_fill_secret` renders handle name only in both languages.
+  const zhFill = zhStepHtml({ n: 4, id: 4, tool: 'iphone_fill_secret', args: { handle: 'env://ICTL_SECRET_DEMO' }, status: 'ok' });
+  assert.ok(zhFill.includes('填入密钥句柄「env://ICTL_SECRET_DEMO」'), zhFill);
+  const enFillHtml = mk('en', { '填入密钥句柄': 'Fill secret handle' });
+  const enFill = enFillHtml({ n: 4, id: 4, tool: 'iphone_fill_secret', args: { handle: 'env://ICTL_SECRET_DEMO' }, status: 'ok' });
+  assert.ok(enFill.includes('Fill secret handle “env://ICTL_SECRET_DEMO”'), enFill);
 });
 
 test('turnHtml shows export button only on finished live tasks (including read-only) and exportTask downloads or reports errors', async () => {

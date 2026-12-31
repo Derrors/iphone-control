@@ -41,13 +41,14 @@ pub const BATCH_MAX_VAR_CHARS: usize = 1024;
 /// reuse_elements 时按名字点击或只读查询复用多旧的元素树（毫秒）
 pub const BATCH_REUSE_MS: u64 = 10_000;
 /// 批量里能用的工具：改变界面的操作、屏幕标注、等待、结构化流控与字段提取；看界面用 then
-pub const BATCH_TOOLS: [&str; 16] = [
+pub const BATCH_TOOLS: [&str; 17] = [
     "iphone_tap",
     "iphone_tap_element",
     "iphone_long_press",
     "iphone_swipe",
     "iphone_pinch",
     "iphone_type_text",
+    "iphone_fill_secret",
     "iphone_press_button",
     "iphone_launch_app",
     "iphone_terminate_app",
@@ -140,7 +141,7 @@ pub fn dev_tools_enabled() -> bool {
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
-/// The tools this server lists: the 20 standard ones, plus the developer tools when switched on
+/// The tools this server lists: the 22 standard ones, plus the developer tools when switched on
 pub fn tools() -> Vec<Tool> {
     tools_with(dev_tools_enabled())
 }
@@ -532,6 +533,30 @@ iOS 27+ 原生控制经剪贴板粘贴,守护进程自动点「允许粘贴」�
             acting(ictl_l10n::tr!("输入文字", "Type text"), false, false),
         ),
         t(
+            "iphone_fill_secret",
+            action_desc(
+                ictl_l10n::tr!(
+                    "向当前已获焦的 iOS 系统掩码密码框（SecureTextField）填入宿主机环境变量中的不透明密钥句柄（格式 env://ICTL_SECRET_<NAME>），密钥明文全程不进入模型上下文、协议线缆或任务审计日志。\n\n\
+何时用:需要填写宿主机预先配置好的密码、口令或 API Token，且不想把明文暴露给 AI 模型时。需先由人在守护进程配置中显式开启 IPHONE_CONTROL_ALLOW_SECRET_HANDLES=1，并在宿主机守护进程环境设置对应的 ICTL_SECRET_<NAME> 变量。\n\n\
+行为:仅允许填入真实已获焦且启用的 SecureTextField（普通输入框即使写着「密码」也硬拒绝，绝不盲输）；AI 任务内默认会发起零明文人工确认（只展示前台 App 与句柄名）；iOS 27+ 原生粘贴后立即强制清理设备剪贴板与内存缓冲，绝不读回密码框内容。",
+                    "Fill a focused iOS system-masked password field (SecureTextField) using an opaque host secret handle (format env://ICTL_SECRET_<NAME>) resolved locally by the daemon so plaintext never enters LLM context, wire payloads, or task audit logs.\n\nWhen to use: entering a pre-configured host password or secret token without exposing plaintext to the model. Requires the operator to opt in with IPHONE_CONTROL_ALLOW_SECRET_HANDLES=1 and define the corresponding ICTL_SECRET_<NAME> variable in the daemon environment.\n\nBehavior: strictly requires a live, focused, enabled SecureTextField (plain text fields labeled “Password” are refused and blind typing is forbidden); inside AI tasks this asks for zero-plaintext human confirmation showing only the foreground app and handle; on iOS 27+ native control the device pasteboard and host memory are scrubbed immediately without reading back the field."
+                ),
+                ictl_l10n::tr!(
+                    "已向密码框填入密钥句柄 env://ICTL_SECRET_DEMO",
+                    "Filled secret handle env://ICTL_SECRET_DEMO into password field"
+                ),
+                true,
+            ),
+            schema(
+                with_then(json!({
+                    "handle": {"type": "string", "description": ictl_l10n::tr!("不透明密钥句柄，仅支持精确小写前缀与大写变量名格式 env://ICTL_SECRET_<NAME>（总长 ≤ 128，仅 [A-Z0-9_]）", "opaque secret handle; must use exact lowercase env://ICTL_SECRET_<NAME> format (<= 128 chars, [A-Z0-9_] only)")},
+                    "submit": {"type": "boolean", "default": false, "description": ictl_l10n::tr!("填入后按回车提交（默认 false）", "press Return after filling (default false)")}
+                })),
+                &["handle"],
+            ),
+            acting(ictl_l10n::tr!("填入密钥句柄", "Fill secret handle"), false, false),
+        ),
+        t(
             "iphone_press_button",
             action_desc(
                 ictl_l10n::tr!("按硬件键:home(回主屏幕)、volume_up、volume_down、lock(锁屏)。\n\n\
@@ -696,7 +721,7 @@ auto 表示取消选定、改回自动选(正在控制的那台断开才换)。\
             action_desc(
                 ictl_l10n::tr!("按顺序执行结构化批量步骤,一次调用完成(展开后总节点数最多 20 步,when 最大嵌套 3 层,无循环),某一步出错就停下,说明停在第几步、后面几步没执行。\n\n\
 steps 每项是 {\"tool\": 工具名, 其余是该工具的参数},可用:iphone_tap、iphone_tap_element、iphone_long_press、\
-iphone_swipe、iphone_pinch、iphone_type_text、iphone_press_button、iphone_launch_app、iphone_terminate_app、iphone_open_url、\
+iphone_swipe、iphone_pinch、iphone_type_text、iphone_fill_secret、iphone_press_button、iphone_launch_app、iphone_terminate_app、iphone_open_url、\
 iphone_wait_for、iphone_annotate,以及四种批量专用步骤:\n\
 - wait:{\"tool\": \"wait\", \"seconds\": 秒数}(0 到 5)\n\
 - assert:按选择器(text/kind/id/match/within/within_kind/index)断言 state(\"present\" 默认 | \"absent\"),可选 timeout(0 到 10 秒,默认 0 即时查树;>0 走等待);不成立立刻中止(assertion_failed)\n\
@@ -704,7 +729,7 @@ iphone_wait_for、iphone_annotate,以及四种批量专用步骤:\n\
 - read_field:按选择器提取字段 field(\"value_or_label\" 默认 | \"value\" | \"label\" | \"id\" | \"kind\" | \"x\" | \"y\" | \"width\" | \"height\" | \"center_x\" | \"center_y\")写入变量 into(最多 16 个变量,单值 ≤ 1024 字符;命中 SecureTextField 读取 value/value_or_label 硬拒防泄密;required=false 未命中时取 default),提取结果返回在 structuredContent.batch.vars,后续步骤参数可用 {{var}} 引用(数值参数仅允许精确单占位符 \"{{cx}}\")\n\n\
 iphone_tap_element 没点到也会停下。执行前先静态校验全部步骤、配额与 {{var}} 声明,有错一步都不执行。\n\n\
 何时用:多步连续操作、顺手处理偶发弹窗(when)、提取文本/坐标立即填入下一步(read_field + {{var}})或途中状态校验(assert),大幅减少往返。\
-then 在全部做完(或停下)后返回一次界面。", "Run a structured batch of steps in order in one call (up to 20 expanded nodes total, max nesting depth 3 for when, no loops); stops at the first error and reports which step stopped and how many were skipped.\n\nEach item of steps is {\"tool\": tool name, plus that tool's parameters}; allowed: iphone_tap, iphone_tap_element, iphone_long_press, iphone_swipe, iphone_pinch, iphone_type_text, iphone_press_button, iphone_launch_app, iphone_terminate_app, iphone_open_url, iphone_wait_for, iphone_annotate, plus four batch-only primitives:\n- wait: {\"tool\": \"wait\", \"seconds\": n} (0 to 5)\n- assert: selector (text/kind/id/match/within/within_kind/index) + state (\"present\" default | \"absent\") + optional timeout (0 to 10 s, default 0 instant lookup; >0 waits); stops immediately on failure (assertion_failed)\n- when: instant selector check with state (\"present\" default | \"absent\"), running then_steps (required, non-empty) or optional else_steps (non-empty); unchosen branch nodes count in skipped_steps\n- read_field: extract field (\"value_or_label\" default | \"value\" | \"label\" | \"id\" | \"kind\" | \"x\" | \"y\" | \"width\" | \"height\" | \"center_x\" | \"center_y\") into variable `into` (up to 16 vars, <= 1024 chars each; reading value/value_or_label from SecureTextField is hard-refused; required=false falls back to default). Bound variables return in structuredContent.batch.vars and can be interpolated in later steps via {{var}} (numeric fields allow only an exact single placeholder \"{{cx}}\").\n\nAn iphone_tap_element that taps nothing also stops it. All steps, quotas, and {{var}} declarations are statically validated first; if anything is invalid, no step runs.\n\nWhen to use: multi-step flows, dismissing occasional banners/dialogs (when), extracting text/coordinates for a later step (read_field + {{var}}), or asserting state mid-flow (assert). then returns the screen once after the last step (or where it stopped)."),
+then 在全部做完(或停下)后返回一次界面。", "Run a structured batch of steps in order in one call (up to 20 expanded nodes total, max nesting depth 3 for when, no loops); stops at the first error and reports which step stopped and how many were skipped.\n\nEach item of steps is {\"tool\": tool name, plus that tool's parameters}; allowed: iphone_tap, iphone_tap_element, iphone_long_press, iphone_swipe, iphone_pinch, iphone_type_text, iphone_fill_secret, iphone_press_button, iphone_launch_app, iphone_terminate_app, iphone_open_url, iphone_wait_for, iphone_annotate, plus four batch-only primitives:\n- wait: {\"tool\": \"wait\", \"seconds\": n} (0 to 5)\n- assert: selector (text/kind/id/match/within/within_kind/index) + state (\"present\" default | \"absent\") + optional timeout (0 to 10 s, default 0 instant lookup; >0 waits); stops immediately on failure (assertion_failed)\n- when: instant selector check with state (\"present\" default | \"absent\"), running then_steps (required, non-empty) or optional else_steps (non-empty); unchosen branch nodes count in skipped_steps\n- read_field: extract field (\"value_or_label\" default | \"value\" | \"label\" | \"id\" | \"kind\" | \"x\" | \"y\" | \"width\" | \"height\" | \"center_x\" | \"center_y\") into variable `into` (up to 16 vars, <= 1024 chars each; reading value/value_or_label from SecureTextField is hard-refused; required=false falls back to default). Bound variables return in structuredContent.batch.vars and can be interpolated in later steps via {{var}} (numeric fields allow only an exact single placeholder \"{{cx}}\").\n\nAn iphone_tap_element that taps nothing also stops it. All steps, quotas, and {{var}} declarations are statically validated first; if anything is invalid, no step runs.\n\nWhen to use: multi-step flows, dismissing occasional banners/dialogs (when), extracting text/coordinates for a later step (read_field + {{var}}), or asserting state mid-flow (assert). then returns the screen once after the last step (or where it stopped)."),
                 ictl_l10n::tr!("1. iphone_launch_app → 已启动 com.apple.Preferences(每步一行)", "1. iphone_launch_app → Launched com.apple.Preferences (one line per step)"),
                 true,
             ),

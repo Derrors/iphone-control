@@ -26,6 +26,7 @@ pub fn wants_alert_check(req: &Request) -> bool {
         | Request::Pinch { .. }
         | Request::TypeText { .. }
         | Request::ReplaceText { .. }
+        | Request::FillSecret { .. }
         | Request::LaunchApp { .. }
         | Request::OpenUrl { .. } => true,
         // 按键见 PressButton 自己的弹窗处理；切换设备后新设备的 WDA 还没起来，查不了弹窗；
@@ -184,6 +185,7 @@ pub fn reports_input(name: &str) -> bool {
         "iphone_tap"
             | "iphone_tap_element"
             | "iphone_type_text"
+            | "iphone_fill_secret"
             | "iphone_swipe"
             | "iphone_pinch"
             | "iphone_long_press"

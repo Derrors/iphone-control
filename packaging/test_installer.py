@@ -287,6 +287,85 @@ class InstallerTest(unittest.TestCase):
         path.chmod(0o664)
         self.assertFalse(installer.owns_service(path, binary, "systemd"))
 
+    def make_viewer_service(self, binary, kind, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if kind == "launchd":
+            script = f'set -a; f="$HOME/.config/iphone-control/env"; [ -f "$f" ] && . "$f"; set +a; exec "{binary}" viewer'
+            path.write_bytes(plistlib.dumps(dict(Label=installer.VIEWER_LABEL, ProgramArguments=["/bin/sh", "-c", script])))
+        else:
+            exe = f'"{binary}"' if any(c.isspace() for c in str(binary)) else str(binary)
+            path.write_text(
+                f"# Written by iphone-control. Settings: ~/.config/iphone-control/env (IPHONE_CONTROL_VIEWER_*)\n"
+                f"[Service]\nExecStart={exe} viewer\n")
+        path.chmod(0o644)
+
+    def test_uninstall_stops_own_viewer_and_leaves_foreign_viewer(self):
+        self.install()
+        kind, _ = installer.service_files(self.config)
+        _, viewer = installer.service_files(self.config, viewer=True)
+        self.make_viewer_service(self.binary, kind, viewer)
+        self.log.write_text("")
+        self.install("--uninstall")
+        self.assertFalse(viewer.exists())
+        self.assertFalse(self.binary.exists())
+        self.assertFalse(self.receipt.exists())
+        if kind == "systemd":
+            log = self.log.read_text()
+            self.assertIn("disable --now iphone-control-viewer", log)
+            self.assertLess(log.index("disable --now iphone-control-viewer"), log.index("disable --now iphone-control\n"))
+
+        self.install()
+        other = self.root / "other/iphone-control"
+        self.make_viewer_service(other, kind, viewer)
+        foreign = viewer.read_bytes()
+        self.log.write_text("")
+        self.install("--uninstall")
+        self.assertTrue(viewer.is_file())
+        self.assertEqual(viewer.read_bytes(), foreign)
+        self.assertNotIn("iphone-control-viewer", self.log.read_text())
+        self.assertNotIn(installer.VIEWER_LABEL, self.log.read_text())
+        self.assertFalse(self.binary.exists())
+
+    def test_uninstall_refuses_when_named_instances_exist(self):
+        self.install()
+        _, service = installer.service_files(self.config)
+        instances = self.config / "instances"
+        instances.mkdir(parents=True)
+        env = instances / "ipad.env"
+        env.write_text("IPHONE_UDID=abc\n")
+        self.log.write_text("")
+        with self.assertRaisesRegex(ValueError, "iphone-control instance remove ipad"):
+            self.install("--uninstall")
+        self.assertTrue(self.binary.is_file())
+        self.assertTrue(self.receipt.is_file())
+        self.assertTrue(service.is_file())
+        self.assertTrue(env.is_file())
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_uninstall_keeps_binary_and_receipt_when_viewer_stop_fails(self):
+        self.install()
+        kind, service = installer.service_files(self.config)
+        _, viewer = installer.service_files(self.config, viewer=True)
+        self.make_viewer_service(self.binary, kind, viewer)
+        real_run = subprocess.run
+
+        def failing_stop(args, **kwargs):
+            if kind == "launchd" and args[:2] == ["launchctl", "print"] and installer.VIEWER_LABEL in args[2]:
+                return subprocess.CompletedProcess(args, 0, stdout=f"\tpath = {viewer}\n", stderr="")
+            if (kind == "launchd" and args[:2] == ["launchctl", "bootout"] and installer.VIEWER_LABEL in args[2]) or (
+                kind == "systemd" and args == ["systemctl", "--user", "disable", "--now", "iphone-control-viewer"]
+            ):
+                raise subprocess.CalledProcessError(1, args)
+            return real_run(args, **kwargs)
+
+        with patch.object(subprocess, "run", failing_stop):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.install("--uninstall")
+        self.assertTrue(viewer.is_file())
+        self.assertTrue(service.is_file())
+        self.assertTrue(self.binary.is_file())
+        self.assertTrue(self.receipt.is_file())
+
     def test_uninstall_removes_verified_update_files(self):
         self.install()
         receipt = json.loads(self.receipt.read_bytes())

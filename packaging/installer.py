@@ -25,6 +25,7 @@ import urllib.request
 PUBLISHER = ""
 PUBLIC_KEYS = ""
 LABEL = "io.github.derrors.iphone-control"
+VIEWER_LABEL = LABEL + ".viewer"
 MIB = 1024 * 1024
 VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 
@@ -159,10 +160,12 @@ def release_target(system, machine, arm64_capable):
     return None
 
 
-def service_files(config):
+def service_files(config, viewer=False):
     if sys.platform == "darwin":
-        return "launchd", Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
-    return "systemd", config.parent / "systemd/user/iphone-control.service"
+        label = VIEWER_LABEL if viewer else LABEL
+        return "launchd", Path.home() / "Library/LaunchAgents" / (label + ".plist")
+    unit = "iphone-control-viewer.service" if viewer else "iphone-control.service"
+    return "systemd", config.parent / "systemd/user" / unit
 
 
 def service_text(binary, kind, config):
@@ -228,8 +231,29 @@ def owns_service(path, binary, kind):
             and commands == [f"ExecStart={binary} daemon"])
 
 
-def launchd_loaded(path):
-    result = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"],
+def owns_viewer_service(path, binary, kind):
+    if path.is_symlink() or not path.is_file():
+        return False
+    info = path.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o022:
+        return False
+    if kind == "launchd":
+        data = plistlib.loads(path.read_bytes())
+        script = f'set -a; f="$HOME/.config/iphone-control/env"; [ -f "$f" ] && . "$f"; set +a; exec "{binary}" viewer'
+        shell_safe = not any(c in str(binary) for c in '\\"$`\n\r')
+        return (data.get("Label") == VIEWER_LABEL and "Program" not in data
+                and shell_safe and data.get("ProgramArguments") == ["/bin/sh", "-c", script])
+    if any(c in str(binary) for c in '\\"$%') or any(ord(c) < 32 for c in str(binary)):
+        return False
+    lines = path.read_text().splitlines()
+    commands = [line.strip() for line in lines if line.strip().startswith("ExecStart=")]
+    exe = f'"{binary}"' if any(c.isspace() for c in str(binary)) else str(binary)
+    return (bool(lines) and lines[0].startswith("# Written by iphone-control. Settings: ")
+            and commands == [f"ExecStart={exe} viewer"])
+
+
+def launchd_loaded(path, label=LABEL):
+    result = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{label}"],
                             env={**os.environ, "LC_ALL": "C"}, text=True, capture_output=True)
     if result.returncode:
         if "Could not find service" in result.stderr:
@@ -392,6 +416,12 @@ def clear_update_policy(binary, config):
 def uninstall(binary, config, receipt, data):
     if data is None:
         raise ValueError("no receipted installation at this prefix")
+    instances = config / "instances"
+    if instances.is_dir():
+        found = sorted({p.stem for p in instances.iterdir() if p.suffix in (".env", ".pending")})
+        if found:
+            cmds = ", ".join(f"iphone-control instance remove {n}" for n in found)
+            raise ValueError(f"named instances still exist; remove them first ({cmds})")
     kind, path = service_files(config)
     # A first install may have been interrupted between writing the unit and recording its activation.
     owned = owns_service(path, binary, kind)
@@ -402,7 +432,19 @@ def uninstall(binary, config, receipt, data):
     loaded = owned and kind == "launchd" and launchd_loaded(path)
     if owned and kind == "systemd":
         systemd_owner(path)
+    viewer_kind, viewer_path = service_files(config, viewer=True)
+    viewer_owned = owns_viewer_service(viewer_path, binary, viewer_kind)
+    viewer_loaded = viewer_owned and viewer_kind == "launchd" and launchd_loaded(viewer_path, VIEWER_LABEL)
     with disabled_update_job(binary, config):
+        if viewer_owned:
+            if viewer_kind == "launchd":
+                if viewer_loaded:
+                    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{VIEWER_LABEL}"], check=True)
+            else:
+                subprocess.run(["systemctl", "--user", "disable", "--now", "iphone-control-viewer"], check=True)
+            viewer_path.unlink()
+            if viewer_kind == "systemd":
+                subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
         if owned:
             if kind == "launchd":
                 domain = f"gui/{os.getuid()}/{LABEL}"

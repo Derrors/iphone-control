@@ -1452,3 +1452,26 @@ fn redacted_for_output_redacts_elements_and_blocker_names_without_mutating_origi
         TapPoint::Center(_) => panic!("expected button under alert to be covered by blocker"),
     }
 }
+
+/// #471: the log of a keypad without a known passcode field shows what the field could be, not the text of other
+/// elements (a lock screen can show notifications) nor the digit keys
+#[test]
+fn passcode_field_clues_show_candidates_only() {
+    let portrait = View { screen: ScreenSize { width: 768.0, height: 1024.0 }, rotation: Some(Rotation::Portrait) };
+    let mut els = parse(IPAD_PIN_P, portrait);
+    let field = els.iter_mut().find(|e| e.kind == "SecureTextField").unwrap();
+    field.kind = "TextField".into();
+    field.label = "Поле".into();
+    field.value = "0/6".into();
+    let mut notification = field.clone();
+    notification.kind = "StaticText".into();
+    notification.label = "a private message".into();
+    notification.value = String::new();
+    els.push(notification);
+    assert_eq!(passcode_field(&els), None);
+
+    let clues = passcode_field_clues(&els);
+    assert!(clues.contains(r#"TextField(label="Поле""#) && clues.contains(r#"value="0/6""#), "{clues}");
+    assert!(clues.ends_with("StaticText") && !clues.contains("private"), "{clues}");
+    assert!(!clues.contains("Key"), "{clues}");
+}

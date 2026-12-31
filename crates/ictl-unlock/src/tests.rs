@@ -2228,3 +2228,25 @@ async fn merged_leading_digits_four_digit_passcode_covers_all_outcomes() {
         assert_eq!(screen.digit_taps(), vec![2, 4, 6]);
     }
 }
+
+/// #471: a keypad whose passcode field isn't recognized (a language not known yet) is not «couldn't bring up the
+/// keypad», whose StandBy hint sends the user the wrong way. Nothing is typed, nothing counts against the passcode
+#[tokio::test]
+async fn keypad_with_an_unrecognized_field_has_its_own_error() {
+    for cheap in [false, true] {
+        let env = TempCfg::new(Some("123456"));
+        let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
+        screen.reads_cheaply = cheap;
+        screen.with_field_in_elements = false;
+        screen.field_queue = (0..3).map(|_| Ok(None)).collect();
+        let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
+        assert!(matches!(err, UnlockError::NoPasscodeField), "cheap={cheap}: {err:?}");
+        assert_eq!(screen.home_rounds, vec![0, 1, 2]);
+        assert!(screen.taps.is_empty(), "{:?}", screen.taps);
+        assert!(!env.cfg.disabled_by_failure());
+        for lang in [ictl_l10n::Lang::Zh, ictl_l10n::Lang::En] {
+            let text = ictl_l10n::with_lang(lang, || err.to_string());
+            assert!(!text.contains("StandBy") && !text.contains("待机显示"), "{text}");
+        }
+    }
+}

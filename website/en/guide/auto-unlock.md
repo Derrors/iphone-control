@@ -42,6 +42,7 @@ Older versions kept a single passcode (`secrets/passcode`) without knowing which
 - The stop records are **per device**: a failure on one device disables auto-unlock on that one only; the others keep unlocking.
 - The first unlock after a reboot (BFU) always needs a person.
 - A phone charging on its side goes into **StandBy**, which doesn't bring up the passcode keypad, so auto-unlock fails. Turn it off under *Settings → StandBy* when you use auto-unlock.
+- If the error says the **passcode field wasn't recognized**, the keypad did come up: the phone's language may not be supported yet, or it uses a Custom Numeric Code. Add `ICTL_LOG=info,ictl_unlock=debug` to `~/.config/iphone-control/env`, run `iphone-control service restart`, reproduce it once and attach the log lines starting with `unlock round` to a GitHub issue. Then remove the setting.
 
 ## Re-enable after it was disabled
 

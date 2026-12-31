@@ -42,6 +42,7 @@ iphone-control passcode clear --all     # 所有设备
 - 停用记录**按设备分开**：一台失败，只停用这一台，其他设备照常自动解锁。
 - 手机重启后第一次解锁（BFU）必须人工完成，自动解锁不处理。
 - 手机横放充电时会进入**待机显示**，那个界面调不出密码键盘，自动解锁会失败。开启自动解锁时，在「设置 → 待机显示」里把它关掉。
+- 报错说**认不出密码栏**时，键盘其实已经调出来了：可能是手机的系统语言还没适配，或者用了「自定数字密码」。在 `~/.config/iphone-control/env` 里加一行 `ICTL_LOG=info,ictl_unlock=debug`，运行 `iphone-control service restart` 后重现一次，把日志里 `unlock round` 开头的几行附到 GitHub issue，然后删掉这行设置。
 
 ## 停用后恢复
 

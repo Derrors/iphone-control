@@ -113,6 +113,11 @@ pub enum UnlockError {
         "{}", ictl_l10n::tr!("调不出锁屏密码键盘（一位都没输进去），需要人工解锁；iPhone 横放充电时会进入待机显示，那个界面调不出键盘，可在「设置 → 待机显示」里关掉", "Couldn't bring up the passcode keypad (not a single digit was entered); unlock it by hand. An iPhone charging on its side shows StandBy, where the keypad can't be opened; turn it off in Settings → StandBy")
     )]
     NoKeypad,
+    /// The keypad is up, but none of the elements reads as the passcode field, so digits couldn't be checked (#471)
+    #[error(
+        "{}", ictl_l10n::tr!("锁屏密码键盘已调出，但认不出密码栏（一位都没输进去），需要人工解锁；可能是手机的系统语言或密码类型（如「自定数字密码」）还不支持，请设 ICTL_LOG=info,ictl_unlock=debug 重现一次，把日志附到 GitHub issue", "The passcode keypad is up, but its passcode field wasn't recognized (not a single digit was entered); unlock it by hand. The phone's language or passcode type (such as a Custom Numeric Code) may not be supported yet: reproduce it with ICTL_LOG=info,ictl_unlock=debug and attach the log to a GitHub issue")
+    )]
+    NoPasscodeField,
     /// 输入不完整，不算输错
     #[error("{}", ictl_l10n::trf!("第 {0} 位没按上，已停止（输入不完整不算输错），稍后再试", "Digit {0} didn't register, stopped (an incomplete entry is not a wrong attempt); try again later", .0))]
     Incomplete(u32),
@@ -374,6 +379,8 @@ async fn unlock_once<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8], at
     let retried = attempt > 0;
 
     let mut keys = None;
+    // the last round that read the lock screen had the keypad, but no passcode field
+    let mut field_unknown = false;
     for round in 0..FIRST_DIGIT_ROUNDS {
         let round_t0 = Instant::now();
         // Home 唤醒（键盘已打开时 iOS 27 只是把键收起，半截输入还在，下面用删除键处理）
@@ -495,12 +502,20 @@ async fn unlock_once<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8], at
                 Err(other) => return Err(other.into()),
             }
         }
-        let (Some(pad), Some((total, entered))) = (elements::keypad(&els), field) else {
+        let pad = elements::keypad(&els);
+        field_unknown = pad.is_some() && field.is_none();
+        let (Some(pad), Some((total, entered))) = (pad, field) else {
             tracing::debug!(
                 "unlock round {round}: keypad {}, passcode field {field:?} among {} elements",
-                if elements::keypad(&els).is_some() { "found" } else { "not found" },
+                if pad.is_some() { "found" } else { "not found" },
                 els.len()
             );
+            if field_unknown {
+                tracing::debug!(
+                    "unlock round {round}: elements besides the digit keys: {}",
+                    elements::passcode_field_clues(&els)
+                );
+            }
             continue;
         };
         if total != len {
@@ -523,7 +538,7 @@ async fn unlock_once<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8], at
             }
         }
     }
-    let pad = keys.ok_or(UnlockError::NoKeypad)?;
+    let pad = keys.ok_or(if field_unknown { UnlockError::NoPasscodeField } else { UnlockError::NoKeypad })?;
 
     // 从第 2 位起，任何一下都可能凑满整串让 iOS 判定一次（按键被记成两下、最后一位）。先写停用标记，
     // 确认解开或确认没凑满才撤掉；中途出错、进程被杀都会留下标记，绝不会把同一个错误密码再输一遍

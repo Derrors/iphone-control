@@ -654,7 +654,7 @@ mod tests {
             system_buid: "test".into(),
             host_id: "test".into(),
             escrow_bag: None,
-            wifi_mac_address: String::new(),
+            wifi_mac_address: None,
             udid: None,
         };
         for soon in [true, false] {

@@ -1110,7 +1110,7 @@ mod tests {
                 system_buid: "TEST-BUID".into(),
                 host_id: "TEST-HOST".into(),
                 escrow_bag: None,
-                wifi_mac_address: String::new(),
+                wifi_mac_address: None,
                 udid: None,
             }
         }

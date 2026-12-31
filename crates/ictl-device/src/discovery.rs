@@ -436,6 +436,12 @@ impl Target {
     }
 }
 
+/// The phone's Wi-Fi MAC address in `p`; empty when the record has none, which [`Advert::matches_pairing`] never
+/// matches
+fn wifi_mac(p: &PairingFile) -> &str {
+    p.wifi_mac_address.as_deref().unwrap_or_default()
+}
+
 /// Whether two pairing records carry the same host/device cryptographic identity and discovery identifiers
 /// (everything that affects `authTag`/MAC matching, lockdown `StartSession`, escrow, and paired TLS).
 fn pairing_identity_matches(a: &PairingFile, b: &PairingFile) -> bool {
@@ -447,7 +453,7 @@ fn pairing_identity_matches(a: &PairingFile, b: &PairingFile) -> bool {
         && a.root_certificate.as_ref() == b.root_certificate.as_ref()
         && a.root_private_key == b.root_private_key
         && a.escrow_bag == b.escrow_bag
-        && a.wifi_mac_address.eq_ignore_ascii_case(&b.wifi_mac_address)
+        && wifi_mac(a).eq_ignore_ascii_case(wifi_mac(b))
 }
 
 /// One phone's advertisement
@@ -494,7 +500,7 @@ impl Advert {
 
     /// Published for this host's pairing with the phone `p` is the record of
     fn matches(&self, p: &PairingFile) -> bool {
-        self.matches_pairing(&p.host_id, &p.wifi_mac_address)
+        self.matches_pairing(&p.host_id, wifi_mac(p))
     }
 
     /// By the auth tag for the pairing's `HostID`, else by the phone's Wi-Fi MAC address in the name
@@ -778,8 +784,7 @@ fn try_attach(shared: &Arc<Shared>, k: &str) {
         return;
     }
     let Some(pairing) = t.pairing.clone() else { return };
-    let raw_cands =
-        candidates(shared.lock_adverts().values(), (&pairing.host_id, &pairing.wifi_mac_address), t.reached);
+    let raw_cands = candidates(shared.lock_adverts().values(), (&pairing.host_id, wifi_mac(&pairing)), t.reached);
     let cands = happy_eyeballs_order(&raw_cands);
     let Some(&primary) = cands.first() else {
         t.retry_at = Some(Instant::now() + RETRY_MAX);
@@ -1485,7 +1490,7 @@ mod tests {
             system_buid: "BUID".into(),
             host_id: host_id.into(),
             escrow_bag: None,
-            wifi_mac_address: mac.into(),
+            wifi_mac_address: Some(mac.into()),
             udid: None,
         }
     }
@@ -1633,7 +1638,7 @@ mod tests {
 
         // MAC case-only and metadata `udid` differences keep the same identity.
         let mut same = base.clone();
-        same.wifi_mac_address = "AA:BB:CC:DD:EE:FF".into();
+        same.wifi_mac_address = Some("AA:BB:CC:DD:EE:FF".into());
         same.udid = None;
         assert!(pairing_identity_matches(&base, &same));
 
@@ -1671,7 +1676,9 @@ mod tests {
         assert!(!pairing_identity_matches(&base, &diff_escrow));
 
         let mut diff_mac = base.clone();
-        diff_mac.wifi_mac_address = "11:22:33:44:55:66".into();
+        diff_mac.wifi_mac_address = Some("11:22:33:44:55:66".into());
+        assert!(!pairing_identity_matches(&base, &diff_mac));
+        diff_mac.wifi_mac_address = None;
         assert!(!pairing_identity_matches(&base, &diff_mac));
     }
 

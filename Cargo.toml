@@ -37,7 +37,7 @@ homepage = "https://github.com/Derrors/iphone-control"
 
 # 全部锁精确版本：idevice 0.2.0 之前每个小版本都可能有破坏性变更（见 docs/decisions.md D9）
 [workspace.dependencies]
-idevice = { version = "=0.1.68", default-features = false, features = [
+idevice = { version = "=0.1.69", default-features = false, features = [
     "ring",
     "usbmuxd",
     "pair",
@@ -160,7 +160,7 @@ ictl-viewer = { path = "crates/ictl-viewer" }
 [patch.crates-io]
 apple-codesign = { path = "vendor/apple-codesign" }
 # idevice / jktcp 用我们维护的 fork（Derrors/idevice、Derrors/jktcp），按 v<上游版本>-<N> 打 tag 发版。
-idevice = { git = "https://github.com/Derrors/idevice", tag = "v0.1.68-10" }
+idevice = { git = "https://github.com/Derrors/idevice", rev = "ec651543a07f2bc00aeef3a025953a5897b8aff1" }
 jktcp = { git = "https://github.com/Derrors/jktcp", tag = "v0.1.8-4" }
 
 # 测试里现场生成 RSA 密钥（ictl-sign）：不开优化的话大数运算要十几秒（rsa 0.10 用 crypto-bigint + crypto-primes）

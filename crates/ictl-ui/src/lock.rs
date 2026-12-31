@@ -129,6 +129,26 @@ pub fn passcode_field(elements: &[Element]) -> Option<(u32, u32)> {
     elements.iter().filter(|e| e.kind == "SecureTextField").find_map(|e| parse_passcode_value(&e.value))
 }
 
+/// For the log when the keypad is up and [`passcode_field`] finds nothing: what could be the field in a language or
+/// of a type it doesn't know. Text fields and elements with a number in their value are given with their text; the
+/// rest by type only, since a lock screen can also show notifications
+pub fn passcode_field_clues(elements: &[Element]) -> String {
+    const MAX: usize = 60;
+    let cut = |t: &str| t.chars().take(MAX).collect::<String>();
+    let clues: Vec<String> = elements
+        .iter()
+        .filter(|e| e.kind != "Key" && [&e.label, &e.name].iter().all(|t| digit_key_label(t.trim()).is_none()))
+        .map(|e| {
+            if e.kind.ends_with("TextField") || e.value.chars().any(char::is_numeric) {
+                format!("{}(label={:?} name={:?} value={:?})", e.kind, cut(&e.label), cut(&e.name), cut(&e.value))
+            } else {
+                e.kind.clone()
+            }
+        })
+        .collect();
+    clues.join(", ")
+}
+
 /// 锁屏密码栏的值形如「共6位数，已输入2位」或英文「0 of 6 values entered」，返回 (总位数, 已输入位数)。
 /// 中文先说总位数，英、法、德、西语先说已输入几位（#174）；已输入位数不会超过总位数，所以大的是总位数，与语言无关
 pub fn parse_passcode_value(value: &str) -> Option<(u32, u32)> {

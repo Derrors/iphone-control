@@ -30,7 +30,8 @@ mod tests;
 pub use coverage::TreeCoverage;
 pub use ictl_types::{PINCH_HOLD_START_MS, PinchPlan, ScreenSize};
 pub use lock::{
-    CoverSheet, cover_sheet, delete_key, keypad, parse_passcode_value, passcode_field, use_passcode_button,
+    CoverSheet, cover_sheet, delete_key, keypad, parse_passcode_value, passcode_field, passcode_field_clues,
+    use_passcode_button,
 };
 pub use parse::{parse, parse_tree};
 pub use query::{

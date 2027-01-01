@@ -31,6 +31,7 @@ mod debug;
 mod diagnose;
 mod guide;
 mod instance_cmd;
+mod interrupt;
 mod mcp_bridge;
 mod record;
 mod remote;
@@ -819,13 +820,16 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
             boxed_future(|| print_text(&cli.socket, Request::InstallApp { path })).await
         }
         Command::Pull(PullArgs { remote_path, local_dest }) => {
-            boxed_future(
-                || async move { afc::pull(&cli.socket, &cli.data_dir, &remote_path, local_dest.as_deref()).await },
-            )
+            boxed_future(|| async move {
+                interrupt::cleaning_up(afc::pull(&cli.socket, &cli.data_dir, &remote_path, local_dest.as_deref())).await
+            })
             .await
         }
         Command::Push(PushArgs { local_src, remote_path }) => {
-            boxed_future(|| async move { afc::push(&cli.socket, &cli.data_dir, &local_src, &remote_path).await }).await
+            boxed_future(|| async move {
+                interrupt::cleaning_up(afc::push(&cli.socket, &cli.data_dir, &local_src, &remote_path)).await
+            })
+            .await
         }
         Command::WdaBridge(WdaBridgeArgs { port }) => {
             boxed_future(|| wda_bridge(&cli.socket, &cli.data_dir, port)).await

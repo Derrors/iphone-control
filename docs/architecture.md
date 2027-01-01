@@ -168,6 +168,7 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 | `mcp-devices.json` | HTTP MCP 令牌指纹最近观察到的设备 UDID（每个实例独立，供控制台重启或会话重建后继续启用跨设备防误点保护） | 0600 | 否 |
 | `video-encoder.json` | H.264 硬件编码器探测缓存（按 ffmpeg 路径/版本与显卡驱动键校验，失效或切换编码器时自动重建） | 默认 | 否 |
 | `tasks/` | 最近 50 个 AI 任务的 JSONL 事件记录（`<id>.jsonl`）；损坏的任务日志隔离移入 `tasks/corrupt/` 而非静默丢弃 | 默认 | 否 |
+| `cli-staging.lock` | 命令行 `push` / `pull` 使用暂存目录 `files/.cli-staging/` 时持有的共享锁（空文件）；能拿到独占锁说明没有传输在进行，才清理残留 | 0600 | 否 |
 | `hid-open/<UDID>` | HID 会话开启标记空文件：异常退出遗留时，下次启动自动开关一次 HID 清除「正在被查看」状态 | 默认 | 否 |
 
 配对记录由系统 `usbmuxd` 保管（Linux 在 `/var/lib/lockdown`，macOS 在 `/var/db/lockdown` 与 Finder 共用，Windows 在 `%ProgramData%\Apple\Lockdown` 由「Apple 设备」/ iTunes 维护），不在数据目录内（旧版容器遗留的 `lockdown/` 不再使用）。

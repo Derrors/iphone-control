@@ -14,7 +14,7 @@ pub mod mode;
 pub mod models;
 pub mod pinch;
 
-pub use afc::{AFC_PUSH_ALLOWED_DIRS, MAX_AFC_FILE_BYTES, is_sensitive_afc_pull_path};
+pub use afc::{AFC_PULL_TEMP_PREFIX, AFC_PUSH_ALLOWED_DIRS, MAX_AFC_FILE_BYTES, is_sensitive_afc_pull_path};
 pub use annotate::{
     ANNOTATION_DEFAULT_TTL_MS, ANNOTATION_MAX_LABEL_CHARS, ANNOTATION_MAX_TTL_MS, ANNOTATION_MIN_TTL_MS,
     AnnotationError, AnnotationEvent, AnnotationKind, AnnotationSpec, AnnotationStyle,

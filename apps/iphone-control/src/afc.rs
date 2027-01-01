@@ -2,18 +2,23 @@
 //!
 //! Keeps `ictl-daemon` 100% jailed inside `<data_dir>/files/` while letting CLI users pull to or push from any
 //! local path their own shell user has access to: the CLI stages transfers through `<data_dir>/files/.cli-staging/<uuid>`
-//! (`0700` dir, `0600` file, `O_NOFOLLOW`) and always removes the temporary staged copy via an RAII guard.
+//! (`0700` dir, `0600` file, `O_NOFOLLOW`) and removes the temporary staged copy via an RAII guard, also when the user
+//! stops the command ([`crate::interrupt`]). What a killed or crashed command leaves is removed by a later one
+//! ([`claim_staging`]).
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
-use ictl_protocol::{Data, MAX_AFC_FILE_BYTES, Request, Response};
+use ictl_protocol::{AFC_PULL_TEMP_PREFIX, Data, MAX_AFC_FILE_BYTES, Request, Response};
 
 use crate::client;
 
 const STAGING_SUBDIR: &str = ".cli-staging";
+/// In `data_dir`, not in `files/`, where a transfer could replace it
+const STAGING_LOCK: &str = "cli-staging.lock";
 const COPY_CHUNK_BYTES: usize = 256 * 1024;
 
 /// RAII drop guard that deletes a staged or temporary file on exit unless disarmed.
@@ -53,6 +58,42 @@ fn ensure_staging_dir(data_dir: &Path) -> anyhow::Result<PathBuf> {
         )
     })?;
     Ok(staging)
+}
+
+/// Marks the staging directory as in use until the returned lock is dropped, after removing what killed commands left.
+///
+/// Every transfer holds the lock shared, so whoever gets it exclusively knows that nothing in there is in use. The
+/// lock covers the directory, not each file, because on a pull the daemon is the one that writes the file.
+/// `None` when the file can't be locked (some network file systems): nothing is removed then.
+async fn claim_staging(data_dir: &Path, staging: &Path) -> Option<ictl_fs::FileLock> {
+    let path = data_dir.join(STAGING_LOCK);
+    match ictl_fs::FileLock::try_lock_exclusive(&path) {
+        Ok(_alone) => remove_leftovers(staging),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+        Err(_) => return None,
+    }
+    // someone else may be removing leftovers, which takes an instant
+    for _ in 0..100 {
+        match ictl_fs::FileLock::try_lock_shared(&path) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => tokio::time::sleep(Duration::from_millis(50)).await,
+            r => return r.ok(),
+        }
+    }
+    None
+}
+
+/// Removes the files transfers create in the staging directory: staged copies, and the daemon's partial pulls.
+fn remove_leftovers(staging: &Path) {
+    let Ok(entries) = std::fs::read_dir(staging) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let ours = name.to_str().is_some_and(|n| {
+            n.starts_with(AFC_PULL_TEMP_PREFIX) || (n.len() == 32 && uuid::Uuid::try_parse(n).is_ok())
+        });
+        if ours && e.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 fn create_private_file(path: &Path) -> io::Result<File> {
@@ -170,7 +211,8 @@ fn resolve_pull_dest(normalized_remote: &str, local_dest: Option<&Path>) -> anyh
     Ok(dest)
 }
 
-fn stream_copy_bounded(src: &mut File, dst: &mut File, max_bytes: u64) -> anyhow::Result<u64> {
+/// Lets other futures run between chunks, so that Ctrl-C stops a long copy.
+async fn stream_copy_bounded(src: &mut File, dst: &mut File, max_bytes: u64) -> anyhow::Result<u64> {
     let mut buf = vec![0u8; COPY_CHUNK_BYTES];
     let mut total: u64 = 0;
     loop {
@@ -189,6 +231,7 @@ fn stream_copy_bounded(src: &mut File, dst: &mut File, max_bytes: u64) -> anyhow
             );
         }
         dst.write_all(&buf[..n])?;
+        tokio::task::yield_now().await;
     }
     dst.flush()?;
     dst.sync_all()?;
@@ -197,7 +240,7 @@ fn stream_copy_bounded(src: &mut File, dst: &mut File, max_bytes: u64) -> anyhow
 
 /// Moves a staged file to `dest` (fast atomic rename on same mount; `0600` temp-copy + atomic rename across mounts),
 /// refusing to overwrite symlinks or directories.
-fn commit_staged_to_dest(staged: &Path, staged_guard: &mut FileCleanupGuard, dest: &Path) -> anyhow::Result<()> {
+async fn commit_staged_to_dest(staged: &Path, staged_guard: &mut FileCleanupGuard, dest: &Path) -> anyhow::Result<()> {
     check_dest_safe(dest)?;
     let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     match std::fs::rename(staged, dest) {
@@ -219,7 +262,7 @@ fn commit_staged_to_dest(staged: &Path, staged_guard: &mut FileCleanupGuard, des
             })?;
             let mut tmp_guard = FileCleanupGuard::new(tmp_path.clone());
             let mut src = open_regular_source(staged)?;
-            stream_copy_bounded(&mut src, &mut dst, MAX_AFC_FILE_BYTES)?;
+            stream_copy_bounded(&mut src, &mut dst, MAX_AFC_FILE_BYTES).await?;
             drop(dst);
             drop(src);
             check_dest_safe(dest)?;
@@ -238,6 +281,7 @@ pub async fn pull(socket: &Path, data_dir: &Path, remote_path: &str, local_dest:
     let remote = ictl_device::afc::normalize_remote_path(remote_path).map_err(|e| anyhow::anyhow!("{e}"))?;
     let dest = resolve_pull_dest(&remote, local_dest)?;
     let staging_dir = ensure_staging_dir(data_dir)?;
+    let _in_use = claim_staging(data_dir, &staging_dir).await;
     let id = uuid::Uuid::new_v4().simple().to_string();
     let staged_rel = format!("{STAGING_SUBDIR}/{id}");
     let staged_abs = staging_dir.join(&id);
@@ -247,7 +291,7 @@ pub async fn pull(socket: &Path, data_dir: &Path, remote_path: &str, local_dest:
         client::ask(socket, Request::AfcPull { remote_path: remote.clone(), local_rel_path: Some(staged_rel) }).await?;
     match resp {
         Response::Text { text, data, .. } => {
-            commit_staged_to_dest(&staged_abs, &mut staged_guard, &dest)?;
+            commit_staged_to_dest(&staged_abs, &mut staged_guard, &dest).await?;
             drop(staged_guard);
             if let Some(Data::AfcTransfer(info)) = data {
                 println!(
@@ -279,14 +323,15 @@ pub async fn push(socket: &Path, data_dir: &Path, local_src: &Path, remote_path:
     let remote = ictl_device::afc::validate_push_remote_path(remote_path).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut src = open_regular_source(local_src)?;
     let staging_dir = ensure_staging_dir(data_dir)?;
+    let _in_use = claim_staging(data_dir, &staging_dir).await;
     let id = uuid::Uuid::new_v4().simple().to_string();
     let staged_rel = format!("{STAGING_SUBDIR}/{id}");
     let staged_abs = staging_dir.join(&id);
+    let staged_guard = FileCleanupGuard::new(staged_abs.clone());
     let mut dst = create_private_file(&staged_abs).with_context(|| {
         ictl_l10n::trf!("创建暂存文件失败：{}", "failed to create staging file: {}", staged_abs.display())
     })?;
-    let staged_guard = FileCleanupGuard::new(staged_abs);
-    stream_copy_bounded(&mut src, &mut dst, MAX_AFC_FILE_BYTES)?;
+    stream_copy_bounded(&mut src, &mut dst, MAX_AFC_FILE_BYTES).await?;
     drop(dst);
     drop(src);
 
@@ -345,6 +390,42 @@ mod tests {
         assert_eq!(resolve_pull_dest("/Downloads/a.txt", Some(&sub)).unwrap(), sub.join("a.txt"));
         symlink(&target, sub.join("trap.txt")).unwrap();
         assert!(resolve_pull_dest("/Downloads/trap.txt", Some(&sub)).is_err());
+    }
+
+    #[tokio::test]
+    async fn leftovers_are_removed_only_when_no_transfer_is_under_way() {
+        let work = tempfile::tempdir().unwrap();
+        let data = work.path();
+        let staging = ensure_staging_dir(data).unwrap();
+        let staged = uuid::Uuid::new_v4().simple().to_string();
+        let partial = format!("{AFC_PULL_TEMP_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        let names = || {
+            let mut v: Vec<_> =
+                std::fs::read_dir(&staging).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            v.sort();
+            v
+        };
+        std::fs::write(staging.join("notes.txt"), "not a transfer's").unwrap();
+        std::fs::create_dir(staging.join(uuid::Uuid::new_v4().simple().to_string())).unwrap();
+
+        let first = claim_staging(data, &staging).await;
+        assert!(first.is_some());
+        for n in [&staged, &partial] {
+            std::fs::write(staging.join(n), "x").unwrap();
+        }
+        let second = claim_staging(data, &staging).await;
+        assert!(second.is_some(), "transfers can run side by side");
+        assert_eq!(names().len(), 4, "the first transfer's files were taken from it");
+
+        drop(first);
+        drop(claim_staging(data, &staging).await);
+        assert_eq!(names().len(), 4, "the second transfer is still under way");
+
+        drop(second);
+        drop(claim_staging(data, &staging).await);
+        let left = names();
+        assert!(!left.contains(&staged) && !left.contains(&partial), "{left:?}");
+        assert_eq!(left.len(), 2, "what no transfer made is left alone: {left:?}");
     }
 
     #[tokio::test]

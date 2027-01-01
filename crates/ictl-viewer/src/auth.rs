@@ -441,8 +441,15 @@ impl Auth {
 
     /// The tokens in `data_dir` ([`load`]), for the viewer `scope` says
     pub fn load_for(data_dir: &Path, scope: Scope) -> anyhow::Result<Self> {
-        let known = load(data_dir)?.into_iter().map(|e| Known::of(e, &scope)).collect();
-        Ok(Self::with(Some(data_dir.to_owned()), Tokens { known, modified: stamp(data_dir), generation: 1 }, scope))
+        load(data_dir)?;
+        // Entries and stamp from one open file: a concurrent save in between can't pair one file's tokens with
+        // another's stamp, which would keep the newer tokens unread until a restart.
+        let (entries, modified) = read_stamped(data_dir)?.unwrap_or_default();
+        Ok(Self::with(
+            Some(data_dir.to_owned()),
+            Tokens { known: entries.into_iter().map(|e| Known::of(e, &scope)).collect(), modified, generation: 1 },
+            scope,
+        ))
     }
 
     /// These tokens and no file
@@ -802,6 +809,47 @@ mod tests {
         assert!(!auth.knows(&who), "noticed all the same");
     }
 
+    /// A token added by another process while startup is building its cache must not get paired with the new
+    /// file's stamp over an old token list, which would keep it unread until a restart or another edit.
+    #[test]
+    fn a_token_added_while_startup_reads_the_file_is_not_lost() {
+        use std::thread;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tokens_file(tmp.path());
+        // A big existing list makes the startup window wide enough for the concurrent save to land in it.
+        let base: Vec<Entry> = (0..2000)
+            .map(|i| Entry { name: format!("t{i}"), role: Role::View, token: format!("{i:064x}"), created: 0 })
+            .collect();
+        let base_json = {
+            let mut json = serde_json::to_vec_pretty(&base).unwrap();
+            json.push(b'\n');
+            json
+        };
+        let added = Entry { name: "tv".into(), role: Role::View, token: "b".repeat(64), created: 0 };
+        let payload = {
+            let mut v = base.clone();
+            v.push(added.clone());
+            let mut json = serde_json::to_vec_pretty(&v).unwrap();
+            json.push(b'\n');
+            json
+        };
+        for _ in 0..3 {
+            std::fs::write(&file, &base_json).unwrap();
+            let dir = tmp.path().to_owned();
+            let (wfile, wpayload) = (file.clone(), payload.clone());
+            let writer = thread::spawn(move || {
+                for _ in 0..200 {
+                    ictl_fs::write_atomic_path(&wfile, &wpayload, 0o600).unwrap();
+                }
+            });
+            thread::sleep(Duration::from_millis(10));
+            let auth = Auth::load(&dir, 8200).unwrap();
+            writer.join().unwrap();
+            for e in load(&dir).unwrap() {
+                assert!(matches!(auth.try_token(&e.token), Verdict::Ok(_)), "token {e:?} must be usable");
+            }
+        }
+    }
     #[test]
     fn tokens_are_added_renewed_and_removed_by_name() {
         let tmp = tempfile::tempdir().unwrap();

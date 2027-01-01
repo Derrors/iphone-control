@@ -3712,6 +3712,89 @@ async fn viewer_task_mcp_session_survives_ordinary_churn_and_closes_when_task_en
     daemon.abort();
 }
 
+/// A single transient TaskCheck transport failure (the daemon closing without answering) must be answered
+/// retryably and must not record the task's token as a tombstone: the task's MCP sessions stay usable, and the
+/// same lease and token restore service.
+#[tokio::test]
+async fn one_transient_task_check_failure_keeps_the_task_sessions_usable() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+
+    // The first TaskCheck for `tok-1` hits a transport failure: the daemon closes the connection without answering.
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let daemon = tokio::spawn({
+        let attempts = attempts.clone();
+        async move {
+            while let Ok((mut peer, _)) = listener.accept().await {
+                let mut line = String::new();
+                if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                if req["op"] == "task_check" && req["task"] == "tok-1" && attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    drop(peer);
+                    continue;
+                }
+                let reply = match req["op"].as_str() {
+                    Some("task_check") => Response::text("task-1"),
+                    _ => Response::text("ok"),
+                };
+                let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+            }
+        }
+    });
+
+    let owner_tok = "owner-t5-tok".to_owned();
+    let (svc, store, sessions) = ictl_mcp::http_service_with_sessions(socket.clone(), None, 3);
+    let mut ctx = test_ctx(temp.path(), &socket);
+    ctx.auth = Some(auth::Auth::fixed(
+        vec![auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: owner_tok.clone(), created: 0 }],
+        8202,
+    ));
+    ctx.mcp = Some(svc);
+    ctx.mcp_principals = Some(store);
+    ctx.mcp_sessions = Some(sessions.clone());
+    let ctx = Arc::new(ctx);
+
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+    let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+    let task_req = |extra: &str, body: &str| {
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nIphone-Control-Task-Token: tok-1\r\n{extra}\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let extract_sid = |resp: &str| {
+        resp.lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("mcp-session-id").then(|| v.trim().to_owned())
+            })
+            .expect("mcp-session-id header")
+    };
+
+    // 1. The transient transport failure is answered retryably (503), not as a wrong token.
+    let first = exchange(&ctx, task_req("", init)).await;
+    assert!(first.starts_with("HTTP/1.1 503"), "a transport failure is retryable: {first}");
+
+    // 2. Same lease + token: once the daemon answers again, a session opens and stays open (a tombstone would
+    //    have closed it immediately).
+    let second = exchange(&ctx, task_req("", init)).await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    let sid = extract_sid(&second);
+    let list_resp =
+        exchange(&ctx, task_req(&format!("Mcp-Session-Id: {sid}\r\nMcp-Protocol-Version: 2025-06-18\r\n"), list)).await;
+    assert!(list_resp.starts_with("HTTP/1.1 200"), "the task's session must still be usable: {list_resp}");
+
+    daemon.abort();
+}
+
 /// Long-lived `/api/events` SSE streams authenticated by either a `v3` browser cookie or a Bearer token must close
 /// promptly when their token is renewed (`--new`) or removed, and subsequent requests with the old credentials fail.
 #[tokio::test]

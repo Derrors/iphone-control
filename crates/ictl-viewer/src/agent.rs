@@ -770,6 +770,8 @@ async fn wait_lease_done(lease: &mut protocol::TaskStream) {
 /// Drives a spawned agent child process in its own process group:
 /// - reads capped stdout lines concurrently with `child.wait()` and external `lease_done` notifications, so a
 ///   grandchild inheriting stdout can never hang the runner once the leader exits;
+/// - once stdout reaches EOF the stdout branch is disabled, but `child.wait()` and the lease keep being polled, so
+///   a stop still reaches a leader that is alive but silent;
 /// - drains buffered stdout and stderr lines after leader exit within bounded timeouts (unless externally stopped);
 /// - unconditionally tears down any surviving process-group members (`any_left` -> `stop_and_wait`) on all exit paths.
 async fn drive_agent_child<F, Fut, L>(
@@ -802,24 +804,22 @@ where
     });
 
     let mut reader = CappedLineReader::new(BufReader::new(stdout), MAX_AGENT_LINE);
-    let mut status: Option<std::process::ExitStatus> = None;
     let mut stdout_eof = false;
     let mut ended = false;
 
-    loop {
+    let status = loop {
         tokio::select! {
-            line = reader.next_line() => {
+            line = reader.next_line(), if !stdout_eof => {
                 let Some(line) = line? else {
                     stdout_eof = true;
-                    break;
+                    continue;
                 };
                 on_stdout_line(line).await;
             }
             // Watch leader exit alongside stdout so a grandchild holding stdout open cannot hang the loop.
             s = child.wait() => {
-                status = Some(s?);
                 *waited = true;
-                break;
+                break s?;
             }
             // The task ended elsewhere (stopped, interrupted) or the daemon went away: stop the agent group too.
             () = &mut lease_done, if !ended => {
@@ -828,15 +828,6 @@ where
                     ictl_fs::procgroup::stop(pid);
                 }
             }
-        }
-    }
-
-    let status = match status {
-        Some(s) => s,
-        None => {
-            let s = child.wait().await?;
-            *waited = true;
-            s
         }
     };
 
@@ -847,7 +838,13 @@ where
         let deadline = tokio::time::Instant::now() + stdout_drain_timeout;
         loop {
             match tokio::time::timeout_at(deadline, reader.next_line()).await {
-                Ok(Ok(Some(line))) => on_stdout_line(line).await,
+                Ok(Ok(Some(line))) => {
+                    // The callback (a TaskNote RPC) is bounded by the same deadline: a slow daemon can't stretch the drain.
+                    if tokio::time::timeout_at(deadline, on_stdout_line(line)).await.is_err() {
+                        stdout_timed_out = true;
+                        break;
+                    }
+                }
                 Ok(Ok(None)) | Ok(Err(_)) => break,
                 Err(_) => {
                     stdout_timed_out = true;
@@ -1786,6 +1783,90 @@ mod tests {
         }
     }
 
+    /// A leader that closes stdout and stays alive must still be stopped when its task's lease ends: the stdout
+    /// branch just disables, and `child.wait()` / the lease keep being polled until the leader is reaped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_leader_that_closes_stdout_is_stopped_when_its_lease_ends() {
+        let mut cmd = tokio::process::Command::new("sh");
+        // One line, then exec into a long sleep with stdout/stderr closed: the leader is alive but silent.
+        cmd.args(["-c", "printf 'x\\n'; exec sleep 30 >/dev/null 2>&1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+        let child = cmd.spawn().unwrap();
+        let pid = child.id();
+        let mut waited = false;
+        let run = tokio::time::timeout(
+            Duration::from_secs(5),
+            drive_agent_child(
+                child,
+                pid,
+                &mut waited,
+                Duration::from_millis(150),
+                Duration::from_millis(150),
+                std::pin::pin!(tokio::time::sleep(Duration::from_millis(300))),
+                |_| async {},
+            ),
+        )
+        .await
+        .expect("the stop must reach the leader after stdout reached EOF")
+        .unwrap();
+        assert!(waited);
+        assert!(run.ended, "the task ended elsewhere, so the run must report it");
+    }
+
+    /// The post-exit stdout drain is bounded by one shared deadline, including the line callbacks (a TaskNote RPC):
+    /// buffered lines whose forwarding is slow past the deadline are skipped, and process-group cleanup still runs.
+    #[tokio::test]
+    async fn a_slow_stdout_drain_callback_is_bounded_by_the_drain_deadline() {
+        let (prog, args): (&str, Vec<&str>) = if cfg!(windows) {
+            ("cmd", vec!["/c", "echo l1 & start /b cmd /c echo drain"])
+        } else {
+            ("sh", vec!["-c", "(sleep 0.1; echo drain) & echo l1"])
+        };
+        // The leader exits right away; a grandchild keeps the stdout pipe open and writes one more line shortly after.
+        let mut cmd = tokio::process::Command::new(prog);
+        cmd.args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let child = cmd.spawn().unwrap();
+        let pid = child.id();
+        let mut waited = false;
+        let lines = std::sync::Mutex::new(Vec::<String>::new());
+        let run = tokio::time::timeout(
+            Duration::from_millis(900),
+            drive_agent_child(
+                child,
+                pid,
+                &mut waited,
+                Duration::from_millis(150),
+                Duration::from_millis(150),
+                std::pin::pin!(std::future::pending()),
+                |line| {
+                    let l = String::from_utf8_lossy(&line).into_owned();
+                    lines.lock().unwrap().push(l.clone());
+                    async move {
+                        // Only the post-exit line simulates a slow TaskNote RPC: far longer than the drain deadline
+                        if l.contains("drain") {
+                            tokio::time::sleep(Duration::from_millis(1000)).await;
+                        }
+                    }
+                },
+            ),
+        )
+        .await
+        .expect("the drain must stay within the deadline even with slow callbacks")
+        .unwrap();
+        assert!(waited);
+        assert!(run.status.success());
+        let got = lines.lock().unwrap().clone();
+        assert!(!got.is_empty(), "buffered stdout must be read: {got:?}");
+    }
     #[test]
     fn strip_agent_env_removes_allow_secret_handles_and_secret_prefix_keys() {
         let secret_upper = format!("{}LOGIN", ictl_protocol::env::SECRET_ENV_PREFIX);

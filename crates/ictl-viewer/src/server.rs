@@ -417,9 +417,20 @@ async fn login_gate(
         if v == Verdict::Limited || a.task_token_limited() {
             v = Verdict::Limited;
         } else {
-            match protocol::task_check(&ctx.socket, t).await {
-                Ok(task_id) => return Ok(Pass { who: None, agent: true, task_id: Some(task_id) }),
-                Err(_) => {
+            // A transport failure is not a confirmed ended/unknown task: answer retryably without closing the
+            // task's MCP sessions or counting the token wrong.
+            match protocol::as_task(
+                Some(t.to_owned()),
+                None,
+                protocol::call(&ctx.socket, &protocol::Request::TaskCheck, Some(Duration::from_secs(10))),
+            )
+            .await
+            {
+                Ok(protocol::Response::Text { text, .. }) => {
+                    return Ok(Pass { who: None, agent: true, task_id: Some(text) });
+                }
+                Err(_) => return Err(Box::new(reply(503, "text/plain", "service unavailable"))),
+                Ok(_) => {
                     ctx.close_task_mcp_sessions(None, Some(t)).await;
                     v = a.task_token_failed();
                 }

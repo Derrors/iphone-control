@@ -761,6 +761,16 @@ impl Tunnel {
         sheet: &ictl_ax::node::Unplaced,
         screen: (f64, f64),
     ) -> Option<(f64, f64)> {
+        self.ax_sheet_offset_within(app_pid, sheet, screen, SHEET_BUDGET).await
+    }
+
+    async fn ax_sheet_offset_within(
+        &mut self,
+        app_pid: i64,
+        sheet: &ictl_ax::node::Unplaced,
+        screen: (f64, f64),
+        budget: Duration,
+    ) -> Option<(f64, f64)> {
         let t0 = Instant::now();
         let known = self.sheets.known(sheet.pid, app_pid, screen, t0)?;
         if !self.ax_open() {
@@ -768,8 +778,7 @@ impl Tunnel {
         }
         let display = self.target_display().await.map(|d| d.id);
         let ax = self.ax().await.ok()?;
-        let mut hits =
-            SheetHits { ax, display, sheet, unlisted: Default::default(), deadline: t0 + SHEET_BUDGET, asked: 0 };
+        let mut hits = SheetHits { ax, display, sheet, unlisted: Default::default(), deadline: t0 + budget, asked: 0 };
         let frames: Vec<_> = sheet.targets.iter().map(|(_, f)| *f).collect();
         let offset = ictl_ax::offset::measure(&frames, screen, known, &mut hits).await;
         tracing::debug!(
@@ -3410,15 +3419,20 @@ mod sheet_tests {
         srv.abort();
     }
 
-    /// Over Wi-Fi: slower hit tests are waited for, and running out of time doesn't cost the connection
-    #[tokio::test]
+    /// Over Wi-Fi: there is time for slower hit tests, and running out of it doesn't cost the connection
+    // the phone on a thread of its own: on this one, time couldn't run out while it takes its time
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn slow_hit_tests_are_waited_for() {
+        // 130 ms each there, and a first measurement takes 16 to 26
+        assert!(SHEET_BUDGET > Duration::from_millis(130) * 30);
         let (mut t, shown, srv, _peer) = phone(Some((0.0, 59.0))).await;
-        shown.lock().unwrap().2 = Duration::from_millis(700);
-        assert_eq!(t.ax_sheet_offset(10, &sheet(), SCREEN).await, None);
+        shown.lock().unwrap().2 = Duration::from_millis(40);
+        let short = Duration::from_millis(60);
+        assert_eq!(t.ax_sheet_offset_within(10, &sheet(), SCREEN, short).await, None);
+        assert!(shown.lock().unwrap().1 > 0);
         // the same session answers: this phone has no other to open
-        shown.lock().unwrap().2 = Duration::from_millis(100);
-        assert_eq!(t.ax_sheet_offset(10, &sheet(), SCREEN).await, Some((0.0, 59.0)));
+        shown.lock().unwrap().2 = Duration::ZERO;
+        assert_eq!(t.ax_sheet_offset_within(10, &sheet(), SCREEN, Duration::from_secs(60)).await, Some((0.0, 59.0)));
         srv.abort();
     }
 

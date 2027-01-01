@@ -517,7 +517,55 @@ impl Persisted {
 
     pub(crate) async fn try_save_async(&self, path: std::path::PathBuf) -> std::io::Result<()> {
         let snapshot = self.clone();
-        tokio::task::spawn_blocking(move || snapshot.try_save(&path)).await.map_err(std::io::Error::other)?
+        let turn = save_turn(&path);
+        // The turn is taken inside the blocking closure: a caller preempted while its write is under way (the handle
+        // dropped) leaves the write finishing before any later save of the same file, never after it
+        tokio::task::spawn_blocking(move || {
+            let _turn = turn.lock().unwrap_or_else(|p| p.into_inner());
+            #[cfg(test)]
+            save_stall(&path);
+            snapshot.try_save(&path)
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+}
+
+/// One turn per state file, for the whole write ([`Persisted::try_save_async`]): a save that is still running keeps
+/// it, so a later save of the same file waits rather than being overtaken
+fn save_turn(path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    type Turns = std::collections::HashMap<std::path::PathBuf, std::sync::Arc<std::sync::Mutex<()>>>;
+    static TURNS: std::sync::Mutex<Option<Turns>> = std::sync::Mutex::new(None);
+    let mut turns = TURNS.lock().unwrap_or_else(|p| p.into_inner());
+    let map = turns.get_or_insert_with(Default::default);
+    map.entry(path.to_path_buf()).or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(()))).clone()
+}
+
+/// Test-only gate: a save of `path` that reaches it tells the test and waits until it is opened, keeping its turn
+#[cfg(test)]
+pub(crate) struct SaveStall {
+    pub path: std::path::PathBuf,
+    pub entered: std::sync::mpsc::Sender<()>,
+    pub release: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+#[cfg(test)]
+pub(crate) static SAVE_STALL: std::sync::Mutex<Option<SaveStall>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn save_stall(path: &Path) {
+    let stall = {
+        let mut slot = SAVE_STALL.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.as_ref().is_some_and(|s| s.path == path) { slot.take() } else { None }
+    };
+    let Some(stall) = stall else {
+        return;
+    };
+    let _ = stall.entered.send(());
+    let (lock, cv) = &*stall.release;
+    let mut open = lock.lock().unwrap_or_else(|p| p.into_inner());
+    while !*open {
+        open = cv.wait(open).unwrap_or_else(|p| p.into_inner());
     }
 }
 

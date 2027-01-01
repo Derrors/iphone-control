@@ -186,8 +186,8 @@ impl Event {
                 (
                     ictl_l10n::trf!("{name}：AI 任务在等你确认", "{name}: an AI task is waiting for you"),
                     ictl_l10n::trf!(
-                        "任务「{title}」要做：{action}\n打开控制台同意或拒绝；不答复的话任务会一直等着。",
-                        "Task “{title}” wants to: {action}\nOpen the viewer to approve or reject it; the task waits until you answer."
+                        "任务「{title}」要做：{action}\n打开控制台同意或拒绝；若启用了超时，未答复的任务会自动拒绝。",
+                        "Task “{title}” wants to: {action}\nOpen the viewer to approve or reject it; if a timeout is enabled, unanswered tasks are automatically denied."
                     ),
                 )
             }
@@ -452,6 +452,19 @@ mod tests {
         assert!(title.starts_with("iPhone"), "{title}");
         assert!(body.contains("「给妈妈 发消息") && body.contains("…」") && body.contains("发送消息"), "{body}");
         assert!(body.chars().count() < 200, "{body}");
+    }
+
+    #[test]
+    fn unanswered_confirmation_notifications_explain_timeout_without_indefinite_claim() {
+        let e = Event::TaskWaiting { title: "发消息".into(), action: "发送消息".into() };
+        let (title, zh) = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || e.title_body(&Target::sample()));
+        assert!(title.starts_with("iPhone"), "{title}");
+        assert!(zh.contains("若启用了超时") && zh.contains("自动拒绝"), "{zh}");
+        assert!(!zh.contains("一直等"), "{zh}");
+
+        let (_, en) = ictl_l10n::with_lang(ictl_l10n::Lang::En, || e.title_body(&Target::sample()));
+        assert!(en.contains("if a timeout is enabled") && en.contains("automatically denied"), "{en}");
+        assert!(!en.contains("waits until you answer"), "{en}");
     }
 
     #[test]

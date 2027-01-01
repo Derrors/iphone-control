@@ -68,6 +68,23 @@ pub(crate) fn remove_path(path: &Path) {
     }
 }
 
+pub(crate) fn remove_matching(dir: &Path, udid: &str) {
+    let Some(key) = sanitize(udid) else { return };
+    if !is_real_dir(dir) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+        if sanitize(&name).as_deref() == Some(&key) {
+            remove_path(&entry.path());
+        }
+    }
+}
+
 /// The marker for `udid` in `dir`, if any, removed
 #[cfg(test)]
 pub(crate) fn clear(dir: &Path, udid: &str) {

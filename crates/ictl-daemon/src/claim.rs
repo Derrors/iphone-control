@@ -182,6 +182,13 @@ impl Claimer {
         drop(old_lease);
     }
 
+    /// Whether a background claim is waiting for `udid`: its retry task running, or its lease already taken
+    fn waiting_for(&self, udid: &str) -> bool {
+        let st = self.lock();
+        st.target.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(udid))
+            && (st.task.is_some() || st.lease.as_ref().is_some_and(|l| l.is_for(udid)))
+    }
+
     fn still_active(&self, expected_gen: u64, udid: &str) -> bool {
         let st = self.lock();
         st.generation == expected_gen && st.target.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(udid))
@@ -367,7 +374,7 @@ impl Daemon {
             (Some(i), false) => vec![i],
             (Some(i), true) => std::iter::once(i).chain((0..g.conn.connected.len()).filter(|&j| j != i)).collect(),
         };
-        let (mut elsewhere, mut not_now) = (None, false);
+        let (mut elsewhere, mut not_now, mut retrying) = (None, false, false);
         for i in order {
             let d = g.conn.connected[i].clone();
             if ownership.fixed().is_some_and(|u| !u.eq_ignore_ascii_case(&d.udid)) {
@@ -391,7 +398,10 @@ impl Daemon {
                     }
                     elsewhere = elsewhere.or(Some(by));
                 }
-                Leased::NotNow => not_now = true,
+                Leased::NotNow => {
+                    not_now = true;
+                    retrying |= self.claimer.waiting_for(&d.udid);
+                }
             }
         }
         match (elsewhere, &ownership, &sleep_hold) {
@@ -402,6 +412,8 @@ impl Daemon {
                 Round::Held
             }
             (None, Ownership::Fixed(_), _) | (None, Ownership::Automatic, Some(_)) if not_now => Round::Held,
+            // the only one connected is held by a probe for a moment: its retry is waited for, not cancelled
+            (None, Ownership::Automatic, None) if retrying => Round::Held,
             _ => Round::Offline,
         }
     }

@@ -761,6 +761,10 @@ impl Daemon {
                 .with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
         self.check_attachment(req, g, received_gen, ctx.expect_endpoint.as_deref())?;
+        // WaitAuth belongs to the attachment it started on: a phone switched in meanwhile must end the wait
+        if received_gen != self.gate.generation() {
+            return Err(Response::error(connection_changed()).with_failure(Delivery::NotSent, FailureStage::Preflight));
+        }
         if let Err(e) = self.gate.check_open() {
             return Err(Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight));
         }

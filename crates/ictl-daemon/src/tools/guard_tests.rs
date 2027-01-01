@@ -1543,6 +1543,113 @@ async fn wait_auth_expect_text_takeover_say_stop_cancel_privacy_and_timeout() {
     assert!(matches!(&r_stop, Response::Error { .. }), "{r_stop:?}");
 }
 
+/// A standalone WaitAuth stays bound to its initial attachment even without a task endpoint witness.
+#[tokio::test]
+async fn standalone_wait_auth_refuses_after_attachment_generation_changes() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            const LOGIN_PAGE: &str = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="App" x="0" y="0" width="430" height="932"><XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Please sign in" x="20" y="200" width="200" height="40"/></XCUIElementTypeApplication>"#;
+            const DONE_PAGE: &str = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="App" x="0" y="0" width="430" height="932"><XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Welcome Home" x="20" y="200" width="200" height="40"/></XCUIElementTypeApplication>"#;
+
+            let p = phone("wait-auth-attachment-generation").await;
+            p.screen.lock().unwrap().page = Some(LOGIN_PAGE.into());
+            let req = Request::WaitAuth { reason: "Sign in".into(), timeout_ms: 5000, expect_text: Some("Welcome Home".into()) };
+            let received_gen = p.d.gate.generation();
+            let d = p.d.clone();
+            let run = tokio::task::spawn_local(async move {
+                let free = ictl_tasks::TaskPermit::test_free();
+                let mut ctx = CallCtx::default();
+                let mut timing = ictl_tasks::StepTimingDelta::default();
+                d.run_wait_auth(
+                    &req,
+                    "Sign in",
+                    Duration::from_secs(5),
+                    Duration::from_millis(250),
+                    Some("Welcome Home"),
+                    Instant::now(),
+                    received_gen,
+                    &mut ctx,
+                    &free,
+                    false,
+                    &mut timing,
+                )
+                .await
+            });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if p.screen.lock().unwrap().source_calls > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("initial WaitAuth probe");
+            p.screen.lock().unwrap().page = Some(DONE_PAGE.into());
+            p.d.gate.advance_attachment_for_test();
+            let response = tokio::time::timeout(Duration::from_secs(2), run).await.unwrap().unwrap();
+            assert!(matches!(response, Response::Error { .. }), "must not accept the next attachment's screen: {response:?}");
+            assert_eq!(p.screen.lock().unwrap().source_calls, 1, "the changed attachment must be rejected before another probe");
+        })
+        .await;
+}
+
+/// Stopping a task while WaitAuth waits on a busy `Inner` is prompt and cannot let a matching phase-two probe succeed.
+#[tokio::test]
+async fn wait_auth_stop_during_phase_two_lock_wait_refuses_without_probing() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            const LOGIN_PAGE: &str = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="App" x="0" y="0" width="430" height="932"><XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Please sign in" x="20" y="200" width="200" height="40"/></XCUIElementTypeApplication>"#;
+
+            let p = phone("wait-auth-stop-lock-wait").await;
+            p.screen.lock().unwrap().page = Some(LOGIN_PAGE.into());
+            let (task, token) = p.d.tasks.open("Stop during WaitAuth", "claude", Some(UDID), vec![], None).unwrap();
+            let d = p.d.clone();
+            let owner = task.clone();
+            let run = tokio::task::spawn_local(async move {
+                let req = Request::WaitAuth { reason: "Sign in".into(), timeout_ms: 5000, expect_text: Some("Welcome Home".into()) };
+                let admission = ictl_tasks::TaskPermit::test_actor(owner);
+                let mut ctx = CallCtx { task: Some(token), ..Default::default() };
+                let mut timing = ictl_tasks::StepTimingDelta::default();
+                d.run_wait_auth(
+                    &req,
+                    "Sign in",
+                    Duration::from_secs(5),
+                    Duration::from_millis(80),
+                    Some("Welcome Home"),
+                    Instant::now(),
+                    d.gate.generation(),
+                    &mut ctx,
+                    &admission,
+                    false,
+                    &mut timing,
+                )
+                .await
+            });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if p.screen.lock().unwrap().source_calls > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("initial WaitAuth probe");
+            let inner = p.d.inner.lock().await;
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            task_ctrl(&p.d.tasks, task.id(), "stop", None, false, None).await;
+            let response = tokio::time::timeout(Duration::from_millis(500), run)
+                .await
+                .expect("stop must wake WaitAuth while the lock is still busy")
+                .unwrap();
+            assert!(matches!(response, Response::Error { .. }), "stopped task must not succeed: {response:?}");
+            assert_eq!(p.screen.lock().unwrap().source_calls, 1, "no phase-two probe may run after stop");
+            drop(inner);
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn wait_auth_fails_closed_on_errors_unknown_fg_disconnected_phase1_states_and_releases_native_hid() {
     use std::sync::atomic::Ordering;

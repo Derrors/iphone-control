@@ -549,7 +549,7 @@ async fn prepare_detached_with<O: PrepareOps>(
 ) -> Result<(Detached, Proof, Option<O::Log>), DeviceError> {
     if let Some(r) = known.filter(|r| listens_on(r, address)) {
         let procs = ops.processes().await?;
-        let executable = detached::executable_of(&procs, r.pid);
+        let executable = detached::executable_of(&procs, r.pid).filter(|e| !e.is_empty());
         if executable.is_some() && executable == r.executable {
             let started = ops.process_start(r.pid).await;
             if r.proves(r.pid, executable.as_deref(), started.as_deref()) {
@@ -563,7 +563,8 @@ async fn prepare_detached_with<O: PrepareOps>(
     let addr = address.to_string();
     let (pid, started) = ops.launch_with_start(bundle, &ictl_wda::runner::launch_env(&addr)).await?;
     let procs = ops.processes().await.unwrap_or_default();
-    let executable = detached::executable_of(&procs, pid);
+    // a path the phone doesn't give is no proof of which process it is: recorded as none
+    let executable = detached::executable_of(&procs, pid).filter(|e| !e.is_empty());
     Ok((Detached::Launched(pid), Proof { executable, started }, log))
 }
 
@@ -868,6 +869,21 @@ mod tests {
             assert_eq!(proof, Proof { executable: None, started: Some("904.0".into()) });
             assert_eq!(log, Some("log-stream"));
             assert_eq!(ops.events, vec!["open_log", "launch_with_start", "processes"]);
+        }
+
+        // 9. Launch succeeds, then the phone lists the new pid without its path: an empty path proves nothing, so
+        //    it is not recorded as the process's creation identity.
+        {
+            let mut ops = MockPrepareOps {
+                events: Vec::new(),
+                procs_queue: [Ok(vec![(105, String::new())])].into(),
+                start_time: None,
+                launch_result: Some(Ok((105, Some("905.0".into())))),
+                launched_use_ip: None,
+            };
+            let (det, proof, _) = prepare_detached_with(&mut ops, None, lo, "example.wda").await.unwrap();
+            assert_eq!(det, Detached::Launched(105));
+            assert_eq!(proof, Proof { executable: None, started: Some("905.0".into()) });
         }
     }
 }

@@ -155,16 +155,29 @@ impl AccountDir {
         Ok(())
     }
 
-    /// Atomically persists an Apple-accepted candidate Anisette state to `state.plist` under `state.lock`,
-    /// restores private permissions, and returns its new [`StateIdentity`].
+    /// Atomically persists an Apple-accepted candidate Anisette state to `state.plist` under `state.lock`, but only
+    /// while the state and the Apple ID's credentials on disk are still the ones this login started from
+    /// ([`SignError::LoginSuperseded`] otherwise, nothing written); returns its new [`StateIdentity`]. The account
+    /// lock and then the state's are held while they are compared and written, and released before the 2FA prompt.
     pub(crate) async fn commit_candidate_state(
         &self,
         state: &omnisette::remote_anisette_v3::AnisetteState,
+        email: &str,
+        credentials: &Option<(String, String)>,
+        state_used: &StateIdentity,
     ) -> Result<StateIdentity> {
         crate::restrict_dir(&self.dir)?;
-        let bytes = omnisette::state_file::commit_state(&self.dir, state)
-            .await
-            .map_err(|e| SignError::Transient(e.to_string()))?;
+        // the account lock, then the state's (the order everything takes them in): another login can't commit its own
+        // candidate or credentials between this comparison and the write
+        let _lock = self.lock().await?;
+        let _state = omnisette::state_file::hold(&self.dir).await.map_err(|e| SignError::Transient(e.to_string()))?;
+        if self.credentials_of(email)? != *credentials || self.anisette_identity()? != *state_used {
+            return Err(SignError::LoginSuperseded);
+        }
+        // the same bytes `omnisette::state_file::commit_state` writes, but under the lock already held above
+        let mut bytes = Vec::new();
+        plist::to_writer_xml(&mut bytes, state).map_err(|e| SignError::Transient(e.to_string()))?;
+        ictl_fs::write_atomic(&self.dir, omnisette::state_file::STATE_FILE, &bytes, 0o600)?;
         crate::restrict_tree(&self.dir)?;
         Ok(StateIdentity { origin: OriginCheck::Known, digest: Some(hex(&Sha256::digest(&bytes))) })
     }
@@ -418,6 +431,44 @@ mod tests {
         assert!(matches!(a.commit_login(gsa("x@y.z", "t3"), &now, &used).await, Err(SignError::LoginSuperseded)));
         std::fs::write(dir.join("state.plist"), state("AQID")).unwrap();
         a.commit_login(gsa("x@y.z", "t3"), &now, &used).await.unwrap();
+    }
+
+    /// A login whose accepted candidate arrives after another login committed theirs doesn't replace that state: the
+    /// comparison and the write are one step under the account lock and the state's lock, and the newer state stays
+    #[tokio::test]
+    async fn a_superseded_login_does_not_replace_an_accepted_candidate_state() {
+        use plume_store::{AccountStore, GsaAccount};
+        let (a, tmp) = acct(false);
+        let dir = tmp.path();
+        let state = |pb: &str| {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
+                 <key>keychain_identifier</key><data>AAAAAAAAAAAAAAAAAAAAAA==</data>\
+                 <key>adi_pb</key><data>{pb}</data>\
+                 <key>provisioned_by</key><string>https://ani.example.com</string></dict></plist>"
+            )
+        };
+        let candidate =
+            |pb: &str| plist::from_bytes::<omnisette::remote_anisette_v3::AnisetteState>(state(pb).as_bytes()).unwrap();
+        std::fs::write(dir.join("state.plist"), state("AQID")).unwrap();
+        // A and B start from the same state and the same credentials
+        let used = a.anisette_identity().unwrap();
+        let before = a.credentials_of("a@b.c").unwrap();
+        // B commits its accepted candidate first
+        let b_state = a.commit_candidate_state(&candidate("BAUG"), "a@b.c", &before, &used).await.unwrap();
+        assert_eq!(a.anisette_identity().unwrap(), b_state);
+        // A's candidate is refused: B's accepted state stays
+        let e = a.commit_candidate_state(&candidate("BwgN"), "a@b.c", &before, &used).await.unwrap_err();
+        assert!(matches!(e, SignError::LoginSuperseded), "{e}");
+        assert_eq!(a.anisette_identity().unwrap(), b_state);
+        // the Apple ID's credentials moved on meanwhile: refused too, B's state untouched
+        let mut store = AccountStore::load_sync(&Some(dir.join("accounts.json"))).unwrap();
+        store
+            .accounts_add_sync(GsaAccount::new("a@b.c".into(), "A".into(), "id".into(), "tok".into(), "T".into()))
+            .unwrap();
+        let e = a.commit_candidate_state(&candidate("BwgN"), "a@b.c", &before, &used).await.unwrap_err();
+        assert!(matches!(e, SignError::LoginSuperseded), "{e}");
+        assert_eq!(a.anisette_identity().unwrap(), b_state);
     }
 
     /// The state recorded for a login is the one its request used: one provisioned in between (the same address) makes

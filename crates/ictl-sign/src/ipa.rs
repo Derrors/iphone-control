@@ -52,17 +52,36 @@ pub fn unpack(ipa: &Path, dest: &Path) -> io::Result<PathBuf> {
     find_app(&dest.join("Payload"))
 }
 
+/// `Payload/` 下那个唯一的 .app 目录：签哪个只由一个包决定，两个 App 的包装出来的包说不清是哪个的
 pub fn find_app(payload: &Path) -> io::Result<PathBuf> {
-    std::fs::read_dir(payload)?
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.extension().is_some_and(|e| e == "app"))
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                ictl_l10n::text!("ipa 里没有 Payload/*.app", "no Payload/*.app in the ipa"),
-            )
-        })
+    let mut apps = Vec::new();
+    for entry in std::fs::read_dir(payload)? {
+        let path = entry?.path();
+        if !path.extension().is_some_and(|e| e == "app") {
+            continue;
+        }
+        if !std::fs::symlink_metadata(&path)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                ictl_l10n::textf!("ipa 里的 {} 不是目录", "{} in the ipa is not a directory", path.display()),
+            ));
+        }
+        apps.push(path);
+    }
+    match apps.len() {
+        1 => Ok(apps.remove(0)),
+        0 => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            ictl_l10n::text!("ipa 里没有 Payload/*.app", "no Payload/*.app in the ipa"),
+        )),
+        n => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            ictl_l10n::textf!(
+                "ipa 的 Payload 里有 {n} 个 .app，只能签一个",
+                "the ipa has {n} .app bundles in Payload; only one can be signed"
+            ),
+        )),
+    }
 }
 
 /// 把 `root` 下的 `Payload/` 打成 ipa。写在旁边的临时文件里，写完才换上去：`out` 要么是原来的，要么是完整的新包
@@ -230,5 +249,34 @@ mod tests {
         w.start_file("README", SimpleFileOptions::default()).unwrap();
         w.finish().unwrap();
         assert!(from_app_zip(&bad, &root.join("bad.ipa")).is_err());
+    }
+
+    /// A package with more than one top-level .app, or whose .app entry isn't a real directory, is refused instead of
+    /// signing whichever entry the filesystem happens to list first
+    #[test]
+    fn payload_must_hold_exactly_one_real_app_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let payload = tmp.path().join("Payload");
+        std::fs::create_dir_all(payload.join("Runner.app")).unwrap();
+        std::fs::write(payload.join("README.txt"), b"x").unwrap();
+        assert_eq!(find_app(&payload).unwrap(), payload.join("Runner.app"), "other entries are ignored");
+
+        // a second top-level app: which one to sign is ambiguous
+        std::fs::create_dir_all(payload.join("OldRunner.app")).unwrap();
+        let e = find_app(&payload).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert!(e.to_string().contains('2'), "{e}");
+        std::fs::remove_dir(payload.join("OldRunner.app")).unwrap();
+
+        // an .app entry that isn't a real directory
+        std::fs::remove_dir(payload.join("Runner.app")).unwrap();
+        std::fs::write(payload.join("Runner.app"), b"plain file").unwrap();
+        let e = find_app(&payload).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert!(e.to_string().contains("Runner.app"), "{e}");
+
+        // nothing to sign at all
+        std::fs::remove_file(payload.join("Runner.app")).unwrap();
+        assert_eq!(find_app(&payload).unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 }

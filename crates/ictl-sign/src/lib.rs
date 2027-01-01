@@ -427,8 +427,10 @@ impl AccountDir {
         .await?;
         if let Some(cand_state) = accepted_candidate {
             // Persist the Apple-accepted candidate atomically before interactive 2FA so mid-2FA
-            // `AnisetteData::refresh()` (>60 s) and subsequent `DeveloperSession` reuse the same machine.
-            origin = self.commit_candidate_state(&cand_state).await?;
+            // `AnisetteData::refresh()` (>60 s) and subsequent `DeveloperSession` reuse the same machine. A login
+            // superseded meanwhile (another one accepted a candidate, or the credentials moved on) is refused here
+            // instead of replacing that newer state, which would leave it paired with the newer tokens.
+            origin = self.commit_candidate_state(&cand_state, email, &before, &origin).await?;
         }
         account.finish_login_from_state(email, password, initial_state, two_factor).await?;
         let gsa = plume_store::account_from_session(email.to_owned(), account).await?;
@@ -2292,8 +2294,10 @@ mod tests {
         let cand_state = cand_state.expect("retry recovery must return accepted candidate state");
         // Disk still holds the original state until explicit commit.
         assert_eq!(std::fs::read(dir.join("state.plist")).unwrap(), original_bytes);
-
-        let committed_identity = acct_dir.commit_candidate_state(&cand_state).await.unwrap();
+        let started = acct_dir.anisette_identity().unwrap();
+        let credentials = acct_dir.credentials_of("x@y.z").unwrap();
+        let committed_identity =
+            acct_dir.commit_candidate_state(&cand_state, "x@y.z", &credentials, &started).await.unwrap();
         assert_eq!(committed_identity.origin, account::OriginCheck::Known);
         assert_eq!(acct_dir.anisette_identity().unwrap(), committed_identity);
         assert_ne!(std::fs::read(dir.join("state.plist")).unwrap(), original_bytes);

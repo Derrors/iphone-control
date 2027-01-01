@@ -4,8 +4,9 @@
 //!
 //! Elements of other processes (a keyboard, an extension, a remote view) come with frames relative to the view
 //! hosting them, which carries [`trait_bit::REMOTE_HOST`] and comes right before them; they are moved to screen
-//! points by that host. Those without a host (home screen widgets) can't be placed and are left out. A process
-//! whose elements are mostly single characters is the on-screen keyboard: it becomes one `Keyboard` element.
+//! points by that host. Those without a host (home screen widgets) can't be placed and are left out, unless they are
+//! moved to where hit tests found them first (a sheet: [`unplaced`], [`moved`]). A process whose elements are mostly
+//! single characters is the on-screen keyboard: it becomes one `Keyboard` element.
 
 use std::collections::{HashMap, HashSet};
 
@@ -430,10 +431,101 @@ pub fn element_refs(app: &[Element]) -> Vec<ElementRef> {
         .collect()
 }
 
+/// The processes in `app` that show the on-screen keyboard
+fn keyboards(app: &[Element], web: &HashSet<i64>) -> HashSet<i64> {
+    let app_pid = app.first().map_or(0, Element::pid);
+    let mut keys: HashMap<i64, usize> = HashMap::new();
+    // a page's own one-letter links are no keys
+    for e in app.iter().filter(|e| e.pid() != app_pid && !web.contains(&e.pid()) && is_key_char(&e.label)) {
+        *keys.entry(e.pid()).or_default() += 1;
+    }
+    keys.into_iter().filter(|(_, n)| *n >= KEYBOARD_KEYS).map(|(p, _)| p).collect()
+}
+
+/// Where `pid`'s elements in `app` stop being its sheet's: from the first with [`trait_bit::KEYBOARD_KEY`] on they are
+/// the keyboard's (suggestions, keys), in screen points already. At times a sheet's process lists them after the
+/// sheet (seen after `axauditd` was restarted with the keyboard up; iPhone16,2, iOS 27.3)
+fn keyboard_start(app: &[Element], pid: i64) -> usize {
+    app.iter().position(|e| e.pid() == pid && e.traits & trait_bit::KEYBOARD_KEY != 0).unwrap_or(app.len())
+}
+
+/// A process none of whose elements can be placed: a sheet it shows over the app, without a host in the app's tree
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Unplaced {
+    pub pid: i64,
+    /// Its elements with something to read on them and none under them, as a hit test names them, with their frames
+    /// relative to the sheet
+    pub targets: Vec<(crate::ObjectRef, Frame)>,
+    /// Objects of the same process that are the keyboard's: they tell nothing about where the sheet is
+    pub keyboard: HashSet<u64>,
+}
+
+/// The processes in `app` whose elements [`to_node`] would leave out. Where their sheets are can be asked by hit tests
+/// ([`crate::offset`]), and [`moved`] then places them. Not a process whose keys can't be told from its sheet
+/// ([`trait_bit::KEYBOARD_KEY`])
+pub fn unplaced(app: &[Element], web: &HashSet<i64>) -> Vec<Unplaced> {
+    let app_pid = app.first().map_or(0, Element::pid);
+    // the usual screen: everything is the app's own
+    if app.iter().all(|e| e.pid() == app_pid || web.contains(&e.pid())) {
+        return Vec::new();
+    }
+    let keyboard = keyboards(app, web);
+    let placed = place(app, &HashSet::new(), web);
+    let parents: HashSet<usize> = app.iter().filter_map(|e| e.parent).collect();
+    let mut pids: Vec<i64> = Vec::new();
+    for e in app {
+        if e.pid() != app_pid && !web.contains(&e.pid()) && !pids.contains(&e.pid()) {
+            pids.push(e.pid());
+        }
+    }
+    let sheet = |pid: i64| {
+        let keys = keyboard_start(app, pid);
+        if keys == app.len() && keyboard.contains(&pid) {
+            return None;
+        }
+        let mut out = Unplaced { pid, ..Default::default() };
+        for (i, e) in app.iter().enumerate().filter(|(_, e)| e.pid() == pid) {
+            let Some(o) = e.object else { continue };
+            if i >= keys {
+                out.keyboard.insert(o.id);
+                continue;
+            }
+            let Some(f) = e.frame else { continue };
+            if placed[i].is_some() {
+                return None;
+            }
+            let shows = !text(&e.label).is_empty() || !shown_value(e).is_empty() || is_text_input(kind(e));
+            if shows && !parents.contains(&i) {
+                out.targets.push((o, f));
+            }
+        }
+        (!out.targets.is_empty()).then_some(out)
+    };
+    pids.into_iter().filter_map(sheet).collect()
+}
+
+/// `app` with the sheet of each process in `offsets` moved by its offset: in screen points then, like a web page. Its
+/// elements go by the process number -pid here, which is added to `web` for [`to_node`]; the keyboard's keys of the
+/// same process stay as they were
+pub fn moved(app: &[Element], offsets: &HashMap<i64, (f64, f64)>, web: &mut HashSet<i64>) -> Vec<Element> {
+    let mut out = app.to_vec();
+    for (pid, (dx, dy)) in offsets {
+        web.insert(-pid);
+        let keys = keyboard_start(app, *pid);
+        for e in out[..keys].iter_mut().filter(|e| e.pid() == *pid) {
+            e.frame = e.frame.map(|(x, y, w, h)| (x + dx, y + dy, w, h));
+            e.activation = e.activation.map(|(x, y)| (x + dx, y + dy));
+            e.object = e.object.map(|o| crate::ObjectRef { pid: -o.pid, ..o });
+        }
+    }
+    out
+}
+
 /// The tree for `app` (the frontmost application's tree, its element first) with `overlays` (what SpringBoard
 /// draws over it: alerts, banners; in screen points) after it, on a `width`×`height` screen. `web`: the processes
-/// that are WebKit's web content (a page's elements), placed as they come. `springboard_front`: SpringBoard is the
-/// app in front, as when it asks something over an app (see `looks_like_dialog`)
+/// that are WebKit's web content (a page's elements), placed as they come, as are those [`moved`].
+/// `springboard_front`: SpringBoard is the app in front, as when it asks something over an app (see
+/// `looks_like_dialog`)
 pub fn to_node(
     app: &[Element],
     overlays: &[Element],
@@ -442,13 +534,7 @@ pub fn to_node(
     web: &HashSet<i64>,
     springboard_front: bool,
 ) -> Source {
-    let app_pid = app.first().map_or(0, Element::pid);
-    let mut keys: HashMap<i64, usize> = HashMap::new();
-    // a page's own one-letter links are no keys
-    for e in app.iter().filter(|e| e.pid() != app_pid && !web.contains(&e.pid()) && is_key_char(&e.label)) {
-        *keys.entry(e.pid()).or_default() += 1;
-    }
-    let keyboard: HashSet<i64> = keys.into_iter().filter(|(_, n)| *n >= KEYBOARD_KEYS).map(|(p, _)| p).collect();
+    let keyboard = keyboards(app, web);
     let placed = place(app, &keyboard, web);
 
     let root = app.first().cloned().unwrap_or_default();
@@ -659,6 +745,94 @@ mod tests {
 
     fn frame(n: &Node) -> (f64, f64, f64, f64) {
         (n.frame.x, n.frame.y, n.frame.w, n.frame.h)
+    }
+
+    /// The App Store's "Write a Review" (iPhone16,2, iOS 27.3, #523): another process's sheet, listed without a host
+    fn review_sheet() -> Vec<Element> {
+        vec![
+            el(10, 1, None, "App Store", 2, (0.0, 0.0, 430.0, 932.0)),
+            el(20, 2, Some(0), "关闭", 9, (16.0, 16.0, 44.0, 44.0)),
+            el(20, 3, Some(0), "撰写评论", 48, (38.0, 74.0, 107.0, 34.0)),
+            el(20, 4, Some(0), "", 52, (54.0, 333.0, 318.0, 23.0)),
+        ]
+    }
+
+    #[test]
+    fn a_sheet_without_a_host_is_placed_once_measured() {
+        let none = HashSet::new();
+        let app = review_sheet();
+        assert!(find(&tree(&app), "关闭").is_none());
+        let u = unplaced(&app, &none);
+        assert_eq!(u.len(), 1);
+        assert_eq!((u[0].pid, u[0].targets.len()), (20, 3));
+        assert_eq!(u[0].targets[1], (ObjectRef { pid: 20, id: 3, is_app: false }, (38.0, 74.0, 107.0, 34.0)));
+
+        let mut web = HashSet::new();
+        let at = moved(&app, &HashMap::from([(20, (0.0, 59.0))]), &mut web);
+        let t = to_node(&at, &[], 430.0, 932.0, &web, false);
+        assert_eq!(frame(find(&t, "关闭").unwrap()), (16.0, 75.0, 44.0, 44.0));
+        assert_eq!(frame(find(&t, "撰写评论").unwrap()), (38.0, 133.0, 107.0, 34.0));
+        assert_eq!(at[0].frame, app[0].frame);
+    }
+
+    /// The same process lists the keyboard after its sheet, as it does once `axauditd` was restarted: suggestions, keys,
+    /// then a host and the key under it. Those are in screen points already
+    #[test]
+    fn a_sheet_is_told_from_the_keyboard_of_its_process() {
+        let key = |id: u64, label: &str, xc: i64, f: Frame, traits: u64| {
+            let mut e = el(20, id, Some(0), label, xc, f);
+            e.traits = traits;
+            e
+        };
+        let mut app = review_sheet();
+        app.push(key(50, "我, 我们的我", 75, (1.0, 584.0, 41.0, 45.0), 0x22_2000_0021));
+        app.push(key(51, "更多建议", 9, (385.0, 588.0, 45.0, 45.0), 0x2_0000_0001));
+        for (i, c) in "qwertyuiop".chars().enumerate() {
+            let f = (4.7 + i as f64 * 42.3, 636.0, 42.3, 56.0);
+            app.push(key(60 + i as u64, &c.to_string(), 20, f, 0x2_0000_0030));
+        }
+        app.push(key(80, "", 1, (0.0, 629.0, 430.0, 303.0), trait_bit::REMOTE_HOST));
+        app.push(key(81, "下一个键盘", 9, (2.5, 863.7, 80.1, 68.7), 0x2_0000_0021));
+
+        let u = unplaced(&app, &HashSet::new());
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].targets.iter().map(|(o, _)| o.id).collect::<Vec<_>>(), [2, 3, 4]);
+        assert!(u[0].keyboard.contains(&51) && u[0].keyboard.contains(&60) && !u[0].keyboard.contains(&4));
+
+        let mut web = HashSet::new();
+        let at = moved(&app, &HashMap::from([(20, (0.0, 59.0))]), &mut web);
+        let t = to_node(&at, &[], 430.0, 932.0, &web, false);
+        assert_eq!(frame(find(&t, "撰写评论").unwrap()), (38.0, 133.0, 107.0, 34.0));
+        // the keyboard shows as it did without the sheet's place
+        assert!(find(&t, "更多建议").is_none() && find(&tree(&app), "更多建议").is_none());
+        let boards = |s: &Source| s.nodes().filter(|n| n.kind == "Keyboard").count();
+        assert_eq!((boards(&t), boards(&tree(&app))), (1, 1));
+    }
+
+    #[test]
+    fn only_what_has_no_place_is_measured() {
+        let none = HashSet::new();
+        // the app alone; a web page
+        assert!(unplaced(&review_sheet()[..1], &none).is_empty());
+        assert!(unplaced(&review_sheet(), &HashSet::from([20])).is_empty());
+        // hosted
+        let mut hosted = review_sheet();
+        let mut host = el(20, 9, Some(0), "", 0, (0.0, 59.0, 430.0, 873.0));
+        host.traits |= trait_bit::REMOTE_HOST;
+        hosted.insert(1, host);
+        assert!(find(&tree(&hosted), "关闭").is_some());
+        assert!(unplaced(&hosted, &none).is_empty());
+        // with a keyboard's keys among them that can't be told from it
+        let mut typing = review_sheet();
+        for (i, c) in "qwertyuiop".chars().enumerate() {
+            typing.push(el(20, 10 + i as u64, Some(0), &c.to_string(), 20, (4.0 + i as f64 * 42.0, 636.0, 42.0, 56.0)));
+        }
+        assert!(unplaced(&typing, &none).is_empty());
+        // containers and elements that show nothing are no targets
+        let mut boxes = review_sheet();
+        boxes[1].label = String::new();
+        boxes[3].parent = Some(2);
+        assert_eq!(unplaced(&boxes, &none)[0].targets.iter().map(|(o, _)| o.id).collect::<Vec<_>>(), [4]);
     }
 
     #[test]

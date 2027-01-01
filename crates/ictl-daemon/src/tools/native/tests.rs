@@ -4329,3 +4329,77 @@ async fn native_launch_wait_stops_at_once_when_the_daemon_is_shutting_down() {
     assert_eq!(ops.polls, 0, "no foreground poll after shutdown: the wait stops at the top of the loop");
     assert!(ops.elapsed < Duration::from_secs(8), "stopped well before the 8 s launch wait: {:?}", ops.elapsed);
 }
+
+/// #523: the elements of another process's sheet are listed where they are on the screen, and a screen without one
+/// costs no hit test
+#[tokio::test]
+async fn a_sheet_of_another_process_is_listed_where_it_is() {
+    use ictl_ax::ObjectRef;
+    use ictl_device::ax::{TestAxFrontmost, TestAxNode};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const SHEET: [(u64, &str, ictl_ax::offset::Frame); 3] = [
+        (2, "关闭", (16.0, 16.0, 44.0, 44.0)),
+        (3, "撰写评论", (38.0, 74.0, 107.0, 34.0)),
+        (4, "昵称", (38.0, 400.0, 354.0, 44.0)),
+    ];
+    let d = crate::core::tests::test_daemon("sheet-of-another-process");
+    let (mut tunnel, _peer) = ictl_device::Tunnel::for_test_duplex();
+    let hits = Arc::new(AtomicU32::new(0));
+    let counted = hits.clone();
+    let srv = tunnel
+        .attach_test_ax_hits(
+            Some(39),
+            || TestAxFrontmost::Close,
+            |_| -> Option<TestAxNode> { None },
+            move |x, y| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let y = y - 59.0;
+                let on = SHEET.iter().find(|(_, _, f)| f.0 <= x && x < f.0 + f.2 && f.1 <= y && y < f.1 + f.3);
+                on.map(|(id, _, _)| ObjectRef { pid: 20, id: *id, is_app: false })
+            },
+        )
+        .await;
+    let el = |pid, id, label: &str, xc_type, frame| ictl_ax::Element {
+        object: Some(ObjectRef { pid, id, is_app: id == 1 }),
+        parent: (id != 1).then_some(0),
+        xc_type,
+        label: label.into(),
+        frame: Some(frame),
+        enabled: true,
+        visible: true,
+        ..Default::default()
+    };
+    let screen = |app: Vec<ictl_ax::Element>, springboard_front| ictl_device::ax::AxScreen {
+        app,
+        app_complete: true,
+        app_cutoff: None,
+        overlays: Vec::new(),
+        overlays_complete: true,
+        overlays_cutoff: None,
+        app_pid: 10,
+        springboard_front,
+        at: Instant::now(),
+    };
+    let app = el(10, 1, "App Store", 2, (0.0, 0.0, 430.0, 932.0));
+    let own = el(10, 5, "搜索", 9, (20.0, 100.0, 100.0, 44.0));
+    let mut with_sheet = vec![app.clone()];
+    with_sheet.extend(SHEET.iter().map(|(id, label, f)| el(20, *id, label, 9, *f)));
+
+    let mut g = d.inner.lock().await;
+    g.session.tunnel = Some(tunnel);
+
+    d.snapshot_tree(&mut g, &screen(vec![app, own], false)).await.unwrap();
+    // widgets on the home screen
+    let home = d.snapshot_tree(&mut g, &screen(with_sheet.clone(), true)).await.unwrap();
+    assert!(home.elements.iter().all(|e| e.label != "关闭"));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let tree = d.snapshot_tree(&mut g, &screen(with_sheet, false)).await.unwrap();
+    let at = |label: &str| tree.elements.iter().find(|e| e.label == label).map(|e| (e.center, e.size));
+    assert_eq!(at("关闭"), Some(((38, 97), (44, 44))));
+    assert_eq!(at("昵称"), Some(((215, 481), (354, 44))));
+    assert!(hits.load(Ordering::SeqCst) > 0);
+    srv.abort();
+}

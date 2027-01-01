@@ -655,7 +655,10 @@ impl Daemon {
             size.width,
             size.height
         );
-        let web = self.web_processes(g, &s.app).await;
+        let mut web = self.web_processes(g, &s.app).await;
+        let sheets = self.sheet_offsets(g, s, &web, size).await;
+        let moved = (!sheets.is_empty()).then(|| ictl_ax::node::moved(&s.app, &sheets, &mut web));
+        let app = moved.as_deref().unwrap_or(&s.app);
         // When another app is in front on a turned iPad, `s.app` is already in screen coordinates while SpringBoard's
         // `s.overlays` (alerts, banners, paste prompts) are still in the panel's portrait coordinates.
         let turned_overlays = match springboard_turn {
@@ -665,13 +668,36 @@ impl Daemon {
             _ => None,
         };
         let overlays = turned_overlays.as_deref().unwrap_or(&s.overlays);
-        let mut source = ictl_ax::node::to_node(&s.app, overlays, size.width, size.height, &web, s.springboard_front);
+        let mut source = ictl_ax::node::to_node(app, overlays, size.width, size.height, &web, s.springboard_front);
         if s.springboard_front
             && let Some(rot) = springboard_turn
         {
             turn_springboard(&mut source, rot, size);
         }
         Ok((source, size, s.app_pid))
+    }
+
+    /// What the elements of the sheets other processes show over the app have to be moved by, by process (#523). Asks
+    /// the phone only when the read has such a sheet. Not over SpringBoard: its widgets come without a host too
+    async fn sheet_offsets(
+        &self,
+        g: &mut Inner,
+        s: &ictl_device::ax::AxScreen,
+        web: &std::collections::HashSet<i64>,
+        size: ScreenSize,
+    ) -> std::collections::HashMap<i64, (f64, f64)> {
+        let mut out = std::collections::HashMap::new();
+        if s.springboard_front {
+            return out;
+        }
+        for sheet in ictl_ax::node::unplaced(&s.app, web) {
+            let Some(t) = g.session.tunnel.as_mut() else { break };
+            if let Some(o) = t.ax_sheet_offset(s.app_pid, &sheet, (size.width, size.height)).await {
+                out.insert(sheet.pid, o);
+            }
+            g.session.ax_used = Some(Instant::now());
+        }
+        out
     }
 
     /// Which of the processes in a read are WebKit's web content (a page's elements, listed without a host): from

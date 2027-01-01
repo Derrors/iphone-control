@@ -605,6 +605,30 @@ fn passcode_value_variants() {
     assert_eq!(parse_passcode_value("0 0"), None);
     assert_eq!(parse_passcode_value("共4位数"), None);
     assert_eq!(parse_passcode_value(""), None);
+    // iOS 26 的希伯来语、阿拉伯语把 1 位、2 位写成单词（iOS 27 的在下面的样本里）
+    assert_eq!(parse_passcode_value("הוקש ערך אחד מתוך 6 ערכים"), Some((6, 1)));
+    assert_eq!(parse_passcode_value("הוקשו שניים מתוך 6 ערכים"), Some((6, 2)));
+    assert_eq!(parse_passcode_value("تم إدخال قيمة واحدة من 6"), Some((6, 1)));
+    assert_eq!(parse_passcode_value("تم إدخال قيمتين من 6"), Some((6, 2)));
+    assert_eq!(parse_passcode_value("הוקשו שניים מתוך 1 ערכים"), None);
+}
+
+/// iOS 27 的每种语言，4 位和 6 位密码，从一位没输到输满，都读得出位数（#471）
+#[test]
+fn passcode_value_in_every_language() {
+    let mut read = 0;
+    for line in include_str!("../tests/fixtures/passcode-fields-ios27.tsv").lines().filter(|l| !l.starts_with('#')) {
+        let [language, _label, total, values @ ..] = &line.split('\t').collect::<Vec<_>>()[..] else {
+            panic!("{line}")
+        };
+        let total: u32 = total.parse().unwrap();
+        assert_eq!(values.len() as u32, total + 1, "{language}");
+        for (entered, value) in (0..).zip(values) {
+            assert_eq!(parse_passcode_value(value), Some((total, entered)), "{language}: {value}");
+            read += 1;
+        }
+    }
+    assert_eq!(read, 58 * (5 + 7));
 }
 
 #[test]

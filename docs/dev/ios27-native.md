@@ -29,7 +29,7 @@
 |---|---|---|
 | 截图 | `/screenshot`，约 0.4 秒 | CoreDevice `screencaptureservice`（仅接受 `"png"` 格式，实测 iOS 27.2.1 拒绝 `jpeg`/`heic`/`webp` 等），约 0.5 秒；使用流式 PNG 解码与快速整数盒滤缩放（`ictl-imaging`），判稳复用解码后的 RGB8 帧，省去二次 PNG 解码与重复缩略图 |
 | 读元素（`list_elements`、`then=elements`、按名点击） | `/source` XML | `remoteAXService` **12 并发滑动窗口流水线**走树：类型 4 取前台 App，再以最多 12 个在途请求持续流水线拉取类型 5 批量属性（`CHILDREN`/`FRAME`/`IDENTIFIER`/`LABEL`/`PLACEHOLDER`/`RAW_VALUE`/`AUTOMATION_TYPE`/`TRAITS`，由 `TRAITS` 派生状态与标签栏选中值，仅在根/`REMOTE_HOST`/`WebView`/`Keyboard` 的 `CHILDREN` 为空时按需回退查 `NAVIGATION_ORDER`；默认单请求超时 4 秒，可经 `IPHONE_CONTROL_AX_TIMEOUT_MS` 调节；上限 400 元素 / 6 秒并随超时联动）。直接拼成 `ictl_ui::Source`（零 XML，#211）交给 `ictl_ui::Tree::of`，复用全部查找、遮挡、弹窗与密码栏逻辑 |
-| 跨进程元素（小组件、网页） | `ictl_ui::Tree::of` 换算相对坐标 | traits 标出宿主视图并叠加宿主位置；WebKit WebContent 网页元素已为屏幕坐标，原样放置 |
+| 跨进程元素（小组件、网页） | `ictl_ui::Tree::of` 换算相对坐标 | traits 标出宿主视图并叠加宿主位置；WebKit WebContent 网页元素已为屏幕坐标，原样放置；另一个进程的弹窗没有宿主（如 App Store「撰写评论」），用命中测试量出偏移（`ictl-ax/src/offset.rs`，#523），量不准就不列 |
 | 系统弹窗、通知横幅、权限请求 | `/alert/text`、SpringBoard 树 | 另读 SpringBoard 应用元素（类型 1，带其 PID）：除状态栏外即为遮盖层，上限 80 元素 / 2 秒（滚动收集与常规浮层合并过滤仅状态栏层，避免多余整树重读）；只需查系统弹窗时（`ax_system_alert`）前台为普通 App 则跳过 App 树遍历（App 自有 `UIAlertController` 仍由判稳后的完整树报告） |
 | 点击、长按、滑动 | W3C actions | CoreDevice HID（0..65535 归一化坐标）；按名点击使用无障碍提供的点击点；每次触摸经 120 秒热连接向 SpringBoard 实时确认四向屏幕方向 |
 | 等界面稳定、界面变化判定 | 轮询 `/source` | 同机制轮询（连续两次树一致且无加载圈）；操作后首次读取前等 **0.3 秒**（`REACT`，已知少元素 App 点击降为 0.1 秒、滑动复用已有读取）。进入画面判稳且 HID 媒体流已开、本机装有 `ffmpeg` 时，优先经**常驻热 `FeedDecoder`**（空闲 8 秒自动回收，帧带 epoch 标记消除冷启延迟）订阅 60 fps 硬件 HEVC 流（`ScreenFeed`，`flags=neighbor:out_range=pc` 对齐 PNG 路径阈值）做滑动窗口判稳，不可用时透明回退 CoreDevice PNG 轮询 |

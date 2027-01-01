@@ -147,6 +147,8 @@ pub struct Tunnel {
     pub(crate) ax: Option<ax::AxSession>,
     /// 本隧道上的 SpringBoard 进程号、应用元素及空树抑制缓存（[`ax::SpringBoardCache`]）
     pub(crate) ax_cache: ax::SpringBoardCache,
+    /// Where the sheets other processes show were at the last read ([`Tunnel::ax_sheet_offset`])
+    pub(crate) sheets: ax::Sheets,
     /// 截屏服务的连接，留着复用（[`Tunnel::screenshot_png`]）；每次调用前 `take()` 保证取消安全
     pub(crate) screenshots: Option<kept::Held<ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite>>>>,
     /// AppService 的复用连接（[`Tunnel::processes`]、[`Tunnel::launch_foreground`]、[`Tunnel::signal`]）；
@@ -192,6 +194,7 @@ impl Tunnel {
             hid: None,
             ax: None,
             ax_cache: ax::SpringBoardCache::default(),
+            sheets: ax::Sheets::default(),
             screenshots: None,
             app_service: None,
             pasteboard: pasteboard::PasteboardPool::default(),

@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### Improvements
+
+- Native control (iOS 27+): the elements of a sheet another process shows, such as the App Store's "Write a Review", are now listed and can be tapped by name (#523). The phone doesn't say where such a sheet is, so it is measured with a few accessibility hit tests; while it moves or is covered it stays left out as before. Screens without such a sheet are read as before.
+
 ## [0.6.2] - 2026-12-31
 
 Adds a default-on privacy and call/banner guard, progressive safety control modes with live viewer annotations, opaque secret filling, structured `iphone_batch` flow control, two-finger pinch, native accessibility press, sandboxed AFC file transfer, zero-ffmpeg HEVC screen recording, and task replay/HTML audit reports.

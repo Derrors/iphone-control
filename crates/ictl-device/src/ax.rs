@@ -121,6 +121,104 @@ impl SpringBoardCache {
     }
 }
 
+/// No more hit tests are made for a sheet after this long, per read. A hit test takes about 10 ms over USB and 130 ms
+/// over Wi-Fi (iPhone16,2, iOS 27.3), and about 16 are needed the first time
+const SHEET_BUDGET: Duration = Duration::from_secs(4);
+/// How long one of them is waited for. Not cut short when [`SHEET_BUDGET`] ends: a hit test given up on makes the
+/// session unusable for the next one (its late answer couldn't be told from that one's)
+const SHEET_HIT_WAIT: Duration = Duration::from_millis(1500);
+
+/// Where the sheets of other processes are, by process, as found at the last read
+#[derive(Debug, Default)]
+pub(crate) struct Sheets(std::collections::HashMap<i64, Sheet>);
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Sheet {
+    app_pid: i64,
+    screen: (f64, f64),
+    offset: Option<(f64, f64)>,
+    /// How often in a row it couldn't be told, and when last
+    failed: Option<(u32, Instant)>,
+}
+
+impl Sheets {
+    /// What is known of `pid`'s sheet over `app_pid` on this screen: Some(where it was, if known), or None while it is
+    /// too soon to ask again after it couldn't be told
+    fn known(&self, pid: i64, app_pid: i64, screen: (f64, f64), now: Instant) -> Option<Option<(f64, f64)>> {
+        let Some(s) = self.0.get(&pid).filter(|s| s.app_pid == app_pid && s.screen == screen) else {
+            return Some(None);
+        };
+        let too_soon = s.failed.is_some_and(|(n, at)| now.saturating_duration_since(at) < sheet_retry(n));
+        (!too_soon).then_some(s.offset)
+    }
+
+    /// Remembers what a read found out. Only one app is in front: the others' sheets are forgotten
+    fn found(&mut self, pid: i64, app_pid: i64, screen: (f64, f64), offset: Option<(f64, f64)>, now: Instant) {
+        self.0.retain(|_, s| s.app_pid == app_pid && s.screen == screen);
+        let s = self.0.entry(pid).or_insert(Sheet { app_pid, screen, ..Default::default() });
+        s.failed = offset.is_none().then(|| (s.failed.map_or(1, |(n, _)| n.saturating_add(1)), now));
+        s.offset = offset;
+    }
+}
+
+/// How long after the `n`th failure in a row a sheet is left alone. The first is retried at once: a sheet sliding in
+/// can't be measured, and what waits for it to settle reads the screen again right away
+fn sheet_retry(n: u32) -> Duration {
+    match n {
+        0 | 1 => Duration::ZERO,
+        2..=4 => Duration::from_millis(250),
+        5..=7 => Duration::from_secs(2),
+        _ => Duration::from_secs(30),
+    }
+}
+
+/// Hit tests against one sheet's elements ([`ictl_ax::offset::Hits`])
+struct SheetHits<'a> {
+    ax: &'a AxSession,
+    display: Option<i64>,
+    sheet: &'a ictl_ax::node::Unplaced,
+    /// Elements the read didn't list, asked before
+    unlisted: std::collections::HashMap<u64, ictl_ax::offset::Hit>,
+    deadline: Instant,
+    asked: u32,
+}
+
+impl SheetHits<'_> {
+    fn wait(&self) -> std::result::Result<Duration, ()> {
+        remaining_budget(self.deadline, Instant::now()).map(|_| SHEET_HIT_WAIT).ok_or(())
+    }
+}
+
+impl ictl_ax::offset::Hits for SheetHits<'_> {
+    async fn at(&mut self, x: f64, y: f64) -> std::result::Result<ictl_ax::offset::Hit, ()> {
+        use ictl_ax::offset::{Hit, same_frame};
+        self.asked += 1;
+        let top = self.ax.element_at_within(x, y, self.display, self.wait()?).await.map_err(|_| ())?;
+        let Some(o) = top.filter(|o| o.pid == self.sheet.pid) else { return Ok(Hit::Other) };
+        if self.sheet.keyboard.contains(&o.id) {
+            return Ok(Hit::Other);
+        }
+        if let Some((_, f)) = self.sheet.targets.iter().find(|(t, _)| t.id == o.id) {
+            return Ok(Hit::Element(*f));
+        }
+        if let Some(hit) = self.unlisted.get(&o.id) {
+            return Ok(*hit);
+        }
+        let attrs = [ictl_ax::tree::attr::FRAME as i64];
+        let e = self.ax.element_attrs_within(o, &attrs, self.wait()?).await.map_err(|_| ())?;
+        let hit = match e.and_then(|e| e.frame) {
+            // a text view answers with a view inside it of the same frame
+            Some(f) => match self.sheet.targets.iter().find(|(_, t)| same_frame(*t, f)) {
+                Some((_, t)) => Hit::Element(*t),
+                None => Hit::Unlisted(f),
+            },
+            None => Hit::Other,
+        };
+        self.unlisted.insert(o.id, hit);
+        Ok(hit)
+    }
+}
+
 /// What SpringBoard draws over an app (alerts, banners, its status bar), together with any early cutoff and
 /// SpringBoard's current cached PID (which may have been refreshed or cleared while reading overlays).
 #[derive(Debug, Clone, Default)]
@@ -654,6 +752,36 @@ impl Tunnel {
         Ok((!elements.is_empty()).then(|| elements.swap_remove(0)))
     }
 
+    /// Where on the `screen` (its size, as turned now) a sheet another process shows over the app is: what its elements'
+    /// frames have to be moved by ([`ictl_ax::offset`]). About 16 hit tests the first time, 3 while it stays where it
+    /// was. None: can't be told for sure (it is moving, or covered)
+    pub async fn ax_sheet_offset(
+        &mut self,
+        app_pid: i64,
+        sheet: &ictl_ax::node::Unplaced,
+        screen: (f64, f64),
+    ) -> Option<(f64, f64)> {
+        let t0 = Instant::now();
+        let known = self.sheets.known(sheet.pid, app_pid, screen, t0)?;
+        if !self.ax_open() {
+            return None;
+        }
+        let display = self.target_display().await.map(|d| d.id);
+        let ax = self.ax().await.ok()?;
+        let mut hits =
+            SheetHits { ax, display, sheet, unlisted: Default::default(), deadline: t0 + SHEET_BUDGET, asked: 0 };
+        let frames: Vec<_> = sheet.targets.iter().map(|(_, f)| *f).collect();
+        let offset = ictl_ax::offset::measure(&frames, screen, known, &mut hits).await;
+        tracing::debug!(
+            "the sheet of process {}: {known:?} before, {offset:?} now, {} hit tests in {:.0} ms",
+            sheet.pid,
+            hits.asked,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        self.sheets.found(sheet.pid, app_pid, screen, offset, Instant::now());
+        offset
+    }
+
     /// Performs an accessibility press (`AXPTranslatorRequest` type 7 / action 5) on `object`.
     ///
     /// A non-zero device error maps to [`DeviceError::AxActionFailed`] and keeps the AX session open and healthy.
@@ -1114,12 +1242,29 @@ impl Tunnel {
     pub async fn attach_test_ax<F, A>(
         &mut self,
         springboard_pid: Option<i64>,
-        mut frontmost: F,
-        mut attrs: A,
+        frontmost: F,
+        attrs: A,
     ) -> tokio::task::JoinHandle<()>
     where
         F: FnMut() -> TestAxFrontmost + Send + 'static,
         A: FnMut(ObjectRef) -> Option<TestAxNode> + Send + 'static,
+    {
+        self.attach_test_ax_hits(springboard_pid, frontmost, attrs, |_, _| None).await
+    }
+
+    /// [`Self::attach_test_ax`] that answers `HIT_TEST` too: `hits` names the element on top at a point.
+    #[doc(hidden)]
+    pub async fn attach_test_ax_hits<F, A, H>(
+        &mut self,
+        springboard_pid: Option<i64>,
+        mut frontmost: F,
+        mut attrs: A,
+        mut hits: H,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: FnMut() -> TestAxFrontmost + Send + 'static,
+        A: FnMut(ObjectRef) -> Option<TestAxNode> + Send + 'static,
+        H: FnMut(f64, f64) -> Option<ObjectRef> + Send + 'static,
     {
         use ictl_ax::{Obj, archive, dtx, session::request, tree::attr};
         use plist::{Dictionary, Uid, Value};
@@ -1169,16 +1314,17 @@ impl Tunnel {
             }
         }
 
-        fn encode_obj_reply(req_type: i64, obj: ObjectRef) -> Vec<u8> {
+        fn encode_obj_reply(req_type: i64, obj: Option<ObjectRef>) -> Vec<u8> {
             let mut w = PlWriter::new();
             let root = w.add(Value::Boolean(false));
-            let res = w.obj_ref(obj);
+            let error = if obj.is_some() { 0i64 } else { -25204 };
+            let res = obj.map_or(Uid::new(0), |o| w.obj_ref(o));
             let cls = w.class("AXPTranslatorResponse");
             let mut resp = Dictionary::new();
             resp.insert("$class".into(), Value::Uid(cls));
             resp.insert("associatedRequestType".into(), Value::Integer(req_type.into()));
             resp.insert("notification".into(), Value::Integer(0i64.into()));
-            resp.insert("error".into(), Value::Integer(0i64.into()));
+            resp.insert("error".into(), Value::Integer(error.into()));
             resp.insert("resultData".into(), Value::Uid(res));
             w.objects[root.get() as usize] = Value::Dictionary(resp);
             w.finish(root)
@@ -1272,7 +1418,7 @@ impl Tunnel {
                         let req_type = req.field("requestType").and_then(Obj::as_int).unwrap_or(0) as i64;
                         let body = match req_type {
                             request::FRONTMOST_APP => match frontmost() {
-                                TestAxFrontmost::Ok(obj) => encode_obj_reply(request::FRONTMOST_APP, obj),
+                                TestAxFrontmost::Ok(obj) => encode_obj_reply(request::FRONTMOST_APP, Some(obj)),
                                 TestAxFrontmost::Close => return,
                             },
                             request::APP_OBJECT => {
@@ -1281,7 +1427,7 @@ impl Tunnel {
                                     .and_then(|p| p.field("pid"))
                                     .and_then(Obj::as_int)
                                     .unwrap_or(0) as i64;
-                                encode_obj_reply(request::APP_OBJECT, ObjectRef { pid, id: 1, is_app: true })
+                                encode_obj_reply(request::APP_OBJECT, Some(ObjectRef { pid, id: 1, is_app: true }))
                             }
                             request::ATTRIBUTES => {
                                 let Some(tr) = req.field("translation") else { continue };
@@ -1291,6 +1437,13 @@ impl Tunnel {
                                     is_app: tr.field("isApplicationElement").and_then(Obj::as_bool).unwrap_or(false),
                                 };
                                 encode_attrs_reply(obj, attrs(obj))
+                            }
+                            request::HIT_TEST => {
+                                let Some(Obj::Point(x, y)) = req.field("parameters").and_then(|p| p.field("point"))
+                                else {
+                                    continue;
+                                };
+                                encode_obj_reply(request::HIT_TEST, hits(*x, *y))
                             }
                             _ => continue,
                         };
@@ -2677,6 +2830,7 @@ mod wedge_tests {
             hid: None,
             ax: None,
             ax_cache: SpringBoardCache::default(),
+            sheets: Sheets::default(),
             screenshots: None,
             app_service: None,
             pasteboard: Default::default(),
@@ -3162,5 +3316,132 @@ mod wedge_tests {
             .unwrap_err();
         assert!(matches!(err, DeviceError::AxUnanswered { handshake: false, .. }), "expected AxUnanswered: {err:?}");
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod sheet_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    const SCREEN: (f64, f64) = (430.0, 932.0);
+    /// Object 4 is a text view: hit tests answer with object 40 in it, which the read doesn't list
+    const SHEET: [(u64, (f64, f64, f64, f64)); 3] =
+        [(2, (16.0, 16.0, 44.0, 44.0)), (3, (38.0, 74.0, 107.0, 34.0)), (4, (54.0, 333.0, 318.0, 23.0))];
+
+    fn obj(id: u64) -> ObjectRef {
+        ObjectRef { pid: 20, id, is_app: false }
+    }
+
+    fn sheet() -> ictl_ax::node::Unplaced {
+        let targets = SHEET.iter().map(|(id, f)| (obj(*id), *f)).collect();
+        ictl_ax::node::Unplaced { pid: 20, targets, ..Default::default() }
+    }
+
+    /// Where the sheet is (None: something else covers it), how many hit tests were made, and how long each takes
+    type Shown = Arc<Mutex<(Option<(f64, f64)>, u32, Duration)>>;
+
+    async fn phone(at: Option<(f64, f64)>) -> (Tunnel, Shown, tokio::task::JoinHandle<()>, impl Sized) {
+        let shown: Shown = Arc::new(Mutex::new((at, 0, Duration::ZERO)));
+        let s = shown.clone();
+        let (mut tunnel, peer) = Tunnel::for_test_duplex();
+        let srv = tunnel
+            .attach_test_ax_hits(
+                Some(39),
+                || TestAxFrontmost::Close,
+                |o| {
+                    let id = if o.id == 40 { 4 } else { o.id };
+                    let frame = SHEET.iter().find(|(i, _)| *i == id).map(|(_, f)| *f);
+                    Some(TestAxNode {
+                        object: o,
+                        label: String::new(),
+                        identifier: String::new(),
+                        value: String::new(),
+                        xc_type: 1,
+                        frame,
+                        children: Vec::new(),
+                    })
+                },
+                move |x, y| {
+                    let mut s = s.lock().unwrap();
+                    s.1 += 1;
+                    std::thread::sleep(s.2);
+                    let Some((dx, dy)) = s.0 else { return Some(ObjectRef { pid: 39, id: 7, is_app: false }) };
+                    let (x, y) = (x - dx, y - dy);
+                    let on = SHEET.iter().find(|(_, f)| f.0 <= x && x < f.0 + f.2 && f.1 <= y && y < f.1 + f.3);
+                    // its background, not listed either
+                    Some(obj(on.map_or(99, |(id, _)| if *id == 4 { 40 } else { *id })))
+                },
+            )
+            .await;
+        (tunnel, shown, srv, peer)
+    }
+
+    #[tokio::test]
+    async fn a_sheet_s_place_is_measured_kept_and_measured_again() {
+        let (mut t, shown, srv, _peer) = phone(Some((0.0, 59.0))).await;
+        let asked = || std::mem::take(&mut shown.lock().unwrap().1);
+        assert_eq!(t.ax_sheet_offset(10, &sheet(), SCREEN).await, Some((0.0, 59.0)));
+        assert!(asked() > 3);
+        assert_eq!(t.ax_sheet_offset(10, &sheet(), SCREEN).await, Some((0.0, 59.0)));
+        assert_eq!(asked(), 3);
+        shown.lock().unwrap().0 = Some((0.0, 300.0));
+        assert_eq!(t.ax_sheet_offset(10, &sheet(), SCREEN).await, Some((0.0, 300.0)));
+        // another app's: nothing is known of it
+        asked();
+        assert_eq!(t.ax_sheet_offset(11, &sheet(), SCREEN).await, Some((0.0, 300.0)));
+        assert!(asked() > 3);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn one_that_can_t_be_measured_is_soon_left_alone() {
+        let (mut t, shown, srv, _peer) = phone(None).await;
+        for _ in 0..2 {
+            assert_eq!(t.ax_sheet_offset(10, &sheet(), SCREEN).await, None);
+            assert!(std::mem::take(&mut shown.lock().unwrap().1) > 0);
+        }
+        // too soon after the second failure
+        shown.lock().unwrap().0 = Some((0.0, 59.0));
+        assert_eq!(t.ax_sheet_offset(10, &sheet(), SCREEN).await, None);
+        assert_eq!(shown.lock().unwrap().1, 0);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(t.ax_sheet_offset(10, &sheet(), SCREEN).await, Some((0.0, 59.0)));
+        srv.abort();
+    }
+
+    /// Over Wi-Fi: slower hit tests are waited for, and running out of time doesn't cost the connection
+    #[tokio::test]
+    async fn slow_hit_tests_are_waited_for() {
+        let (mut t, shown, srv, _peer) = phone(Some((0.0, 59.0))).await;
+        shown.lock().unwrap().2 = Duration::from_millis(700);
+        assert_eq!(t.ax_sheet_offset(10, &sheet(), SCREEN).await, None);
+        // the same session answers: this phone has no other to open
+        shown.lock().unwrap().2 = Duration::from_millis(100);
+        assert_eq!(t.ax_sheet_offset(10, &sheet(), SCREEN).await, Some((0.0, 59.0)));
+        srv.abort();
+    }
+
+    #[test]
+    fn what_is_known_of_a_sheet_goes_with_its_app_and_screen() {
+        let (t0, o) = (Instant::now(), Some((0.0, 59.0)));
+        let mut s = Sheets::default();
+        assert_eq!(s.known(20, 10, SCREEN, t0), Some(None));
+        s.found(20, 10, SCREEN, o, t0);
+        assert_eq!(s.known(20, 10, SCREEN, t0), Some(o));
+        assert_eq!(s.known(20, 10, (932.0, 430.0), t0), Some(None));
+        assert_eq!(s.known(20, 11, SCREEN, t0), Some(None));
+        for _ in 0..10 {
+            s.found(20, 10, SCREEN, None, t0);
+        }
+        assert_eq!(s.known(20, 10, SCREEN, t0 + Duration::from_secs(29)), None);
+        assert_eq!(s.known(20, 10, SCREEN, t0 + Duration::from_secs(30)), Some(None));
+        // one success and it is as before
+        s.found(20, 10, SCREEN, o, t0);
+        s.found(20, 10, SCREEN, None, t0);
+        assert_eq!(s.known(20, 10, SCREEN, t0), Some(None));
+        // another app's sheet: this one is forgotten
+        s.found(21, 11, SCREEN, o, t0);
+        assert_eq!(s.0.len(), 1);
     }
 }

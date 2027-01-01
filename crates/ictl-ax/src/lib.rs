@@ -5,6 +5,7 @@
 //! - [`dtx`]: the DTX messages the service speaks
 //! - [`session`]: the handshake, the trees the phone pushes after every change, requests
 //! - [`tree`]: elements and their attributes
+//! - [`offset`]: where a sheet of another process is, asked by hit tests
 //! - [`node`]: a read as the element tree WebDriverAgent's `/source` gives (`ictl_ui::Source`), so `ictl_ui::Tree::of`
 //!   reads it as it reads WDA's
 //!
@@ -14,6 +15,7 @@
 pub mod archive;
 pub mod dtx;
 pub mod node;
+pub mod offset;
 pub mod session;
 pub mod tree;
 

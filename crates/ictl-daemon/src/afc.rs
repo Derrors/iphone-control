@@ -34,7 +34,7 @@ pub const FILES_SUBDIR: &str = "files";
 /// Default subdirectory under `<data_dir>/files/` when `AfcPull.local_rel_path` is omitted.
 const DEFAULT_PULL_SUBDIR: &str = "pull";
 /// Reserved temp-file prefix inside sandbox directories for atomic pull writes.
-const TMP_PREFIX: &str = ".tmp-afc-";
+const TMP_PREFIX: &str = ictl_protocol::AFC_PULL_TEMP_PREFIX;
 
 /// Validates and splits a sandbox-relative host path (`a/b/c.bin` -> `["a", "b", "c.bin"]`).
 ///

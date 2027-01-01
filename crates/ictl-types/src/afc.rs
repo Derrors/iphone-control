@@ -2,6 +2,8 @@
 
 /// Hard cap on any single AFC pull or push transfer (256 MiB).
 pub const MAX_AFC_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Name prefix of the temporary file the daemon writes a pull to, next to its destination on the host.
+pub const AFC_PULL_TEMP_PREFIX: &str = ".tmp-afc-";
 
 /// Allowlisted top-level device Media directories that `AfcPush` may write into.
 pub const AFC_PUSH_ALLOWED_DIRS: [&str; 6] =

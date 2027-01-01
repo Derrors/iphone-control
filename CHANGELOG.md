@@ -12,6 +12,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - A cancelled or failed push no longer deletes the file that was already on the phone (#530).
 - The control page starts again when its settings are left blank in `~/.config/iphone-control/env` (#530).
 - `install.sh --uninstall` also stops and removes the control page's service, and refuses while named instances it runs exist (#530).
+- Stopping `iphone-control push` or `pull` with Ctrl-C no longer leaves a copy of the file in the data directory; copies left by a killed or crashed command are removed by a later `push` or `pull` (#533).
 
 ## [0.6.3] - 2027-01-01
 

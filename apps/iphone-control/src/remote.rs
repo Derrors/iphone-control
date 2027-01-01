@@ -364,7 +364,9 @@ impl EventBuffer {
                 }
                 continue;
             }
-            if self.buf.len() > self.max_event {
+            // the bytes at the end of an unfinished frame may be the start of its separator (`\n\n`, `\r\n\r\n`), not
+            // payload: the same event must not be refused just because the transport split the separator off
+            if self.buf.len() - pending_separator(&self.buf) > self.max_event {
                 self.buf.clear();
                 self.scanned = 0;
                 return Err(EventError::TooLarge { limit: self.max_event });
@@ -430,6 +432,13 @@ fn event_end(buf: &[u8]) -> Option<(usize, usize)> {
         (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
         (a, b) => a.or(b),
     }
+}
+
+/// How many bytes at the end of `buf` may still be the start of an event's separator (`\n\n` or `\r\n\r\n`, of which
+/// the longest is 4 bytes): at most 3 bytes, which belong to the separator rather than to the event's payload
+fn pending_separator(buf: &[u8]) -> usize {
+    const STARTS: [&[u8]; 4] = [b"\r\n\r", b"\r\n", b"\r", b"\n"];
+    STARTS.iter().find(|start| buf.ends_with(start)).map_or(0, |start| start.len())
 }
 
 /// One server-sent event: its `event:` name and `data:` lines; `None` for one without data (comments such as
@@ -547,6 +556,45 @@ mod tests {
         let mut tiny = EventBuffer::new(32);
         tiny.push(b"data: 0123456789012345678901234567890123456789\n\n");
         assert_eq!(tiny.next_block(), Err(EventError::TooLarge { limit: 32 }));
+    }
+
+    /// g4.3: an event exactly at the byte limit is accepted however the transport splits it, so the separator's own
+    /// bytes crossing a chunk boundary never make the same event TooLarge
+    #[test]
+    fn an_event_at_the_limit_is_accepted_whatever_chunk_splits_its_separator() {
+        for (event, limit) in [(&b"data: one\n\n"[..], 9usize), (&b"data: one\r\n\r\n"[..], 9)] {
+            let mut whole = EventBuffer::new(limit);
+            whole.push(event);
+            assert_eq!(whole.next_block().unwrap(), Some((None, "one".into())), "one chunk: {:?}", event);
+
+            // every split across two chunks
+            for cut in 1..event.len() {
+                let mut p = EventBuffer::new(limit);
+                p.push(&event[..cut]);
+                if let Some(ev) = p.next_block().unwrap() {
+                    assert_eq!(ev, (None, "one".into()), "cut {cut}");
+                    continue;
+                }
+                p.push(&event[cut..]);
+                assert_eq!(p.next_block().unwrap(), Some((None, "one".into())), "cut {cut}: {:?}", event);
+            }
+
+            // and one byte at a time
+            let mut p = EventBuffer::new(limit);
+            let mut got = None;
+            for b in event {
+                p.push(&[*b]);
+                if let Some(ev) = p.next_block().unwrap() {
+                    got = Some(ev);
+                }
+            }
+            assert_eq!(got, Some((None, "one".into())), "byte by byte: {:?}", event);
+
+            // one byte more than the limit is still refused, split or not
+            let mut over = EventBuffer::new(limit - 1);
+            over.push(&event[..event.len() - 2]);
+            assert_eq!(over.next_block(), Err(EventError::TooLarge { limit: limit - 1 }));
+        }
     }
 
     #[test]

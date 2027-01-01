@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
-use ictl_protocol::instance::{self, Managed, Pending, Registered};
+use ictl_protocol::instance::{self, Managed, Pending, Registered, Scan};
 use ictl_protocol::{FileLock, Request, Response};
 
 use crate::client::{ask, snapshot};
@@ -227,9 +227,92 @@ fn port_free(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
-/// The default instance's control page port, as its settings say
+/// Default control page port of the default instance
+const DEFAULT_PORT: u16 = 8200;
+
+/// The default instance's control page port, as its own settings give it. Never the process environment's: under
+/// `--instance ipad status --all` that one is ipad's registered port, so the default row would point at ipad
 fn default_port() -> u16 {
-    std::env::var(ictl_protocol::env::VIEWER_PORT).ok().and_then(|p| p.parse().ok()).unwrap_or(8200)
+    default_port_in(&std::fs::read_to_string(crate::envfile::path()).unwrap_or_default())
+}
+
+/// [`default_port`] from the shared settings file's text (what the default instance's services load)
+fn default_port_in(shared: &str) -> u16 {
+    ictl_protocol::envfmt::last_values(ictl_protocol::envfmt::parse(shared))
+        .into_iter()
+        .rev()
+        .find(|(k, _)| k == ictl_protocol::env::VIEWER_PORT)
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(DEFAULT_PORT)
+}
+
+/// The new instance's control page port: the one asked for (or resumed), or the first free one from [`FIRST_PORT`].
+/// Port 0 never works: a managed instance is looked up on its registered port, an ephemeral one never is
+fn pick_port(requested: Option<u16>, taken: &[u16]) -> anyhow::Result<u16> {
+    match requested {
+        Some(p) => {
+            ensure!(
+                p != 0,
+                "{}",
+                ictl_l10n::tr!(
+                    "端口 0 是独立控制台自己的临时端口：命名实例用固定端口（1 到 65535），用 --port 指定",
+                    "Port 0 is a standalone viewer's temporary port; a named instance takes a fixed port (1 to 65535) — give one with --port"
+                )
+            );
+            ensure!(
+                !taken.contains(&p),
+                "{}",
+                ictl_l10n::trf!("端口 {p} 已经有实例在用", "The port {p} is another instance's")
+            );
+            ensure!(port_free(p), "{}", ictl_l10n::trf!("端口 {p} 被占着", "The port {p} is in use"));
+            Ok(p)
+        }
+        None => Ok((FIRST_PORT..FIRST_PORT + 100)
+            .find(|p| !taken.contains(p) && port_free(*p))
+            .context(ictl_l10n::tr!("找不到空的端口：用 --port 指定", "No free port found: give one with --port"))?),
+    }
+}
+
+/// `--resume` under the lock: the reservation must be the one read before the confirmation prompt: a concurrent
+/// `instance remove` unlinks it (without touching the default daemon), and another interrupted add may have left a
+/// different one with the same name
+fn resume_still_reserved(scan: &Scan, pending_before: &Pending) -> bool {
+    scan.pending.iter().any(|p| p == pending_before)
+}
+
+/// The device a new instance takes: `--device` (trimmed), or the one its reservation holds. An empty UDID, or one the
+/// settings format can't hold, is refused here: before anything is reserved or the default instance pinned, and also
+/// with `--force` and for a resumed reservation. A registration with such a UDID can't be read back, which would
+/// leave `instance list`, `scan` and even `instance remove` failing on it
+fn target_udid(name: &str, device: Option<&str>, pending: Option<&Pending>) -> anyhow::Result<String> {
+    let udid = match (device.map(str::trim), pending) {
+        (Some(d), Some(p)) if !d.eq_ignore_ascii_case(p.udid.trim()) => {
+            bail!(
+                "{}",
+                ictl_l10n::trf!("{name}.pending 预约的是 {}，不是 {d}", "{name}.pending reserved {}, not {d}", p.udid)
+            )
+        }
+        (Some(d), _) => d.to_owned(),
+        (None, Some(p)) => p.udid.trim().to_owned(),
+        (None, None) => bail!("--device"),
+    };
+    ensure!(
+        !udid.is_empty(),
+        "{}",
+        ictl_l10n::tr!(
+            "设备的 UDID 是空的：用 --device 给出设备 ID（iphone-control devices 列出）",
+            "The device's UDID is empty: give the device ID with --device (iphone-control devices lists them)"
+        )
+    );
+    ensure!(
+        ictl_protocol::envfmt::quote(&udid).is_some(),
+        "{}",
+        ictl_l10n::trf!(
+            "设备 ID {udid:?} 里有设置文件存不下的字符（单引号、反斜杠或换行）",
+            "The device ID {udid:?} has characters the settings format can't hold (a single quote, a backslash or a newline)"
+        )
+    );
+    Ok(udid)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -252,17 +335,7 @@ async fn add(
     );
     let registry = instance::registry_dir()?;
     let pending_before = if resume { Some(read_pending(&registry, name)?) } else { None };
-    let udid = match (device, &pending_before) {
-        (Some(d), Some(p)) if !d.eq_ignore_ascii_case(&p.udid) => {
-            bail!(
-                "{}",
-                ictl_l10n::trf!("{name}.pending 预约的是 {}，不是 {d}", "{name}.pending reserved {}, not {d}", p.udid)
-            )
-        }
-        (Some(d), _) => d.trim().to_owned(),
-        (None, Some(p)) => p.udid.clone(),
-        (None, None) => bail!("--device"),
-    };
+    let udid = target_udid(name, device, pending_before.as_ref())?;
     // 1. outside the locks: what the default instance does now, confirmed
     let seen = default_state(socket).await?;
     let current = match &seen.current {
@@ -337,7 +410,16 @@ async fn add(
         bail!("{}", ictl_l10n::trf!("已经有实例 {name}", "There is an instance {name} already"));
     }
     let others_pending: Vec<&Pending> = scan.pending.iter().filter(|p| p.name != name).collect();
-    if !resume && scan.pending.iter().any(|p| p.name == name) {
+    if let Some(before) = &pending_before {
+        ensure!(
+            resume_still_reserved(&scan, before),
+            "{}",
+            ictl_l10n::trf!(
+                "{name} 的预约在确认期间被清掉或换掉了（比如另一个终端的 instance remove）：没有继续，重新运行",
+                "{name}'s reservation was cleared or replaced while it was confirmed (say, an instance remove in another terminal): not continued. Run it again"
+            )
+        );
+    } else if scan.pending.iter().any(|p| p.name == name) {
         bail!(
             "{}",
             ictl_l10n::trf!(
@@ -356,20 +438,7 @@ async fn add(
         .chain(others_pending.iter().map(|p| p.port))
         .chain([default_port()])
         .collect();
-    let port = match port.or(pending_before.as_ref().map(|p| p.port)) {
-        Some(p) => {
-            ensure!(
-                !taken.contains(&p),
-                "{}",
-                ictl_l10n::trf!("端口 {p} 已经有实例在用", "The port {p} is another instance's")
-            );
-            ensure!(port_free(p), "{}", ictl_l10n::trf!("端口 {p} 被占着", "The port {p} is in use"));
-            p
-        }
-        None => (FIRST_PORT..FIRST_PORT + 100)
-            .find(|p| !taken.contains(p) && port_free(*p))
-            .context(ictl_l10n::tr!("找不到空的端口：用 --port 指定", "No free port found: give one with --port"))?,
-    };
+    let port = pick_port(port.or(pending_before.as_ref().map(|p| p.port)), &taken)?;
     if !force {
         let connected = ictl_device::list_devices().await.unwrap_or_default();
         ensure!(
@@ -381,6 +450,21 @@ async fn add(
             )
         );
     }
+    // the registration as it will be written, rendered here: a value the format can't hold is refused before
+    // anything is reserved or the default instance is pinned
+    let (data_dir, inst_socket) = instance::paths_for(&root, name);
+    let reg = Registered {
+        name: name.into(),
+        managed: Managed {
+            socket: inst_socket,
+            data_dir,
+            udid: udid.clone(),
+            port,
+            id: uuid::Uuid::new_v4().simple().to_string(),
+        },
+        settings: Vec::new(),
+    };
+    let text = instance::render(&reg).context("a path this format can't hold")?;
     // 4. the reservation (from here on the default instance keeps clear of the device), and the anchor the first time
     let pending = Pending { name: name.into(), udid: udid.clone(), port, started: unix_now() };
     write_file(&registry, &format!("{name}.pending"), &serde_json::to_vec_pretty(&pending)?)?;
@@ -409,19 +493,6 @@ async fn add(
             )
         );
     }
-    let (data_dir, inst_socket) = instance::paths_for(&root, name);
-    let reg = Registered {
-        name: name.into(),
-        managed: Managed {
-            socket: inst_socket.clone(),
-            data_dir,
-            udid: udid.clone(),
-            port,
-            id: uuid::Uuid::new_v4().simple().to_string(),
-        },
-        settings: Vec::new(),
-    };
-    let text = instance::render(&reg).context("a path this format can't hold")?;
     write_file(&registry, &format!("{name}.env"), text.as_bytes())?;
     std::fs::remove_file(registry.join(format!("{name}.pending")))?;
     println!(
@@ -706,5 +777,69 @@ mod tests {
         assert!(held_lifecycle(tmp.path(), "tablet", &socket).await.unwrap().is_some());
         let never = tmp.path().join("other/ctl.sock");
         assert!(ictl_daemon::try_lifecycle_lock(&never).unwrap().is_some(), "never started: free");
+    }
+    /// g5.1: a resume under the lock needs the exact reservation read before the confirmation prompt; a concurrent
+    /// `instance remove` (gone) or a new interrupted add (replaced) must abort it before anything is written
+    #[test]
+    fn a_resume_needs_the_exact_reservation_it_read_before_the_prompt() {
+        let original =
+            Pending { name: "tablet".into(), udid: "00008130-00000000000000AA".into(), port: 8201, started: 123 };
+        assert!(resume_still_reserved(&Scan { pending: vec![original.clone()], ..Default::default() }, &original));
+        assert!(!resume_still_reserved(&Scan::default(), &original), "instance remove deleted it");
+        let replaced = Pending { started: 124, ..original.clone() };
+        assert!(!resume_still_reserved(&Scan { pending: vec![replaced], ..Default::default() }, &original), "replaced");
+    }
+
+    /// g5.21: a managed instance's viewer port is a fixed one: 0 (the standalone viewer's ephemeral port) and
+    /// ports another instance has are refused
+    #[test]
+    fn a_managed_instance_never_takes_port_zero_or_a_taken_one() {
+        assert!(pick_port(Some(0), &[]).is_err(), "port 0 is the standalone viewer's ephemeral port");
+        assert!(pick_port(Some(8201), &[8201]).is_err(), "another instance has it");
+        let held = std::net::TcpListener::bind(("127.0.0.1", 8202)).unwrap();
+        assert!(pick_port(Some(8202), &[]).is_err(), "occupied");
+        drop(held);
+    }
+
+    /// 10.3: an empty or unrepresentable UDID is refused before anything is reserved or pinned, also with `--force`
+    /// and for a resumed reservation: the registration could not be read back otherwise
+    #[test]
+    fn an_empty_or_unrepresentable_udid_is_refused_before_pinning() {
+        assert!(target_udid("spare", Some(" "), None).is_err(), "empty after trimming");
+        assert!(target_udid("spare", Some(""), None).is_err(), "empty");
+        assert!(
+            target_udid(
+                "spare",
+                None,
+                Some(&Pending { name: "spare".into(), udid: "  ".into(), port: 8201, started: 1 })
+            )
+            .is_err(),
+            "an empty one in the reservation"
+        );
+        for bad in ["a'b", "line\nbreak"] {
+            assert!(target_udid("spare", Some(bad), None).is_err(), "{bad:?} can't be stored in the registration");
+        }
+        assert_eq!(target_udid("spare", Some(" 00008130-AA "), None).unwrap(), "00008130-AA");
+        let reserved = Pending { name: "spare".into(), udid: "00008130-AA".into(), port: 8201, started: 1 };
+        assert_eq!(target_udid("spare", None, Some(&reserved)).unwrap(), "00008130-AA");
+        assert_eq!(target_udid("spare", Some("00008130-aa"), Some(&reserved)).unwrap(), "00008130-aa");
+        assert!(target_udid("spare", Some("00008130-BB"), Some(&reserved)).is_err(), "another device");
+        assert!(target_udid("spare", None, None).is_err(), "--device is required");
+        if cfg!(unix) {
+            assert!(target_udid("spare", Some("odd\\id"), None).is_err(), "a backslash can't be stored on unix");
+        }
+    }
+
+    /// 10.4: the default row keeps the default instance's own control page port (from the shared settings file, the
+    /// environment under `--instance ipad status --all` being ipad's registered port)
+    #[test]
+    fn the_default_row_keeps_the_default_viewer_port_under_a_named_instance() {
+        assert_eq!(default_port_in(""), DEFAULT_PORT, "nothing set: 8200");
+        assert_eq!(default_port_in("IPHONE_CONTROL_VIEWER_PORT=8200\n"), 8200);
+        assert_eq!(default_port_in("IPHONE_CONTROL_VIEWER_PORT=8205\nIPHONE_CONTROL_VIEWER_PORT=8206\n"), 8206);
+        assert_eq!(default_port_in("IPHONE_CONTROL_VIEWER_PORT=\n"), DEFAULT_PORT, "empty or junk: 8200");
+        assert_eq!(default_port_in("IPHONE_CONTROL_VIEWER_PORT=port\n"), DEFAULT_PORT);
+        // the row's port comes from the settings text only, so the named instance's port in the environment under
+        // `--instance ipad status --all` can't reach it (the default instance's services load just this file)
     }
 }

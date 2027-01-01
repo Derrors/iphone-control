@@ -195,7 +195,13 @@ pub async fn run(
         TaskAction::List(TaskListArgs { json }) => return list(socket, json).await,
         TaskAction::Events(TaskIdArgs { id }) => {
             let mut s = protocol::task_events(socket, &id).await.map_err(anyhow::Error::msg)?;
-            while let Some(e) = s.next().await {
+            // a stream that breaks is an error, not the end: exiting 0 here would look like the whole task
+            while let Some(e) = s.next_event().await.with_context(|| {
+                ictl_l10n::trf!(
+                    "读取任务 {id} 的事件流出错（连接断了或数据不完整）",
+                    "Reading the event stream of task {id} failed (the connection broke, or the data is incomplete)"
+                )
+            })? {
                 println!("{}", serde_json::to_string(&e)?);
             }
             return Ok(());
@@ -449,7 +455,11 @@ impl Backend<'_> {
     /// The command's environment, besides the task's token and id
     fn env(&self) -> Vec<(&'static str, String)> {
         match self {
-            Self::Local(_) => Vec::new(),
+            Self::Local(socket) => {
+                // the child must talk to the same daemon this task was opened on; the parent's instance selection
+                // must not change under it (an explicit --socket wins over an instance named in the settings file)
+                local_child_env(socket, std::env::var(ictl_protocol::env::INSTANCE).ok().as_deref())
+            }
             Self::Remote(r) => r.env(),
         }
     }
@@ -824,8 +834,14 @@ async fn load_local_replay(socket: &Path, data_dir: &Path, id: &str) -> anyhow::
 async fn drain_local_events(socket: &Path, id: &str) -> anyhow::Result<Vec<protocol::TaskEvent>> {
     let mut stream = protocol::task_events(socket, id).await.map_err(anyhow::Error::msg)?;
     let mut events = Vec::new();
+    let mut finished = false;
     tokio::time::timeout(REPLAY_STREAM_TIMEOUT, async {
-        while let Some(ev) = stream.next().await {
+        while let Some(ev) = stream.next_event().await.map_err(|e| {
+            anyhow::anyhow!(
+                "{}",
+                ictl_l10n::trf!("读取任务事件流失败：{e}", "Reading the task event stream failed: {e}")
+            )
+        })? {
             if events.len() >= MAX_REPLAY_EVENTS {
                 bail!(
                     "{}",
@@ -835,9 +851,9 @@ async fn drain_local_events(socket: &Path, id: &str) -> anyhow::Result<Vec<proto
                     )
                 );
             }
-            let done = ev.event == "done";
+            finished = ev.event == "done";
             events.push(ev);
-            if done {
+            if finished {
                 break;
             }
         }
@@ -847,6 +863,18 @@ async fn drain_local_events(socket: &Path, id: &str) -> anyhow::Result<Vec<proto
     .map_err(|_| {
         anyhow::anyhow!("{}", ictl_l10n::tr!("读取任务事件流超时", "Timed out reading task event stream"))
     })??;
+    // a stream that ends without `done` is not the whole task: the report built from it would look complete and
+    // silently miss everything after the break (the caller falls back to the task's log on disk instead)
+    if !finished {
+        bail!(
+            "{}",
+            ictl_l10n::trf!(
+                "任务 {id} 的事件流在结束事件之前断了（只收到 {} 条）",
+                "The event stream of task {id} broke before its end event (only {} events)",
+                events.len()
+            )
+        );
+    }
     Ok(events)
 }
 
@@ -863,6 +891,7 @@ async fn load_remote_replay(r: &remote::Remote, id: &str) -> anyhow::Result<Task
     };
     let mut stream = r.events(id).await?;
     let mut events = Vec::new();
+    let mut finished = false;
     tokio::time::timeout(REPLAY_STREAM_TIMEOUT, async {
         while let Some(ev) = stream.next().await? {
             if events.len() >= MAX_REPLAY_EVENTS {
@@ -874,9 +903,9 @@ async fn load_remote_replay(r: &remote::Remote, id: &str) -> anyhow::Result<Task
                     )
                 );
             }
-            let done = ev.event == "done";
+            finished = ev.event == "done";
             events.push(ev);
-            if done {
+            if finished {
                 break;
             }
         }
@@ -886,6 +915,17 @@ async fn load_remote_replay(r: &remote::Remote, id: &str) -> anyhow::Result<Task
     .map_err(|_| {
         anyhow::anyhow!("{}", ictl_l10n::tr!("读取远端任务事件流超时", "Timed out reading remote task event stream"))
     })??;
+    // as locally: a stream that ends without `done` is not the whole task, and a report from it would look complete
+    if !finished {
+        bail!(
+            "{}",
+            ictl_l10n::trf!(
+                "远端任务 {id} 的事件流在结束事件之前断了（只收到 {} 条）",
+                "The remote event stream of task {id} broke before its end event (only {} events)",
+                events.len()
+            )
+        );
+    }
     Ok(TaskReplayReport::from_events(&events, ended_hint)?)
 }
 
@@ -945,6 +985,18 @@ fn strip_task_child_env(cmd: &mut tokio::process::Command, env_keys: impl IntoIt
             cmd.env_remove(&k);
         }
     }
+}
+
+/// What a local task child's environment gets besides its token: the socket the task was opened on (so `task
+/// finish`, the agent's MCP server and everything else below the command reach that daemon), and — when the parent
+/// isn't a named instance (whose registration the child keeps as it is) — `default`, so an instance named in the
+/// settings file can't change what the child resolves to: an explicit `--socket` wins over it, as for the parent
+fn local_child_env(socket: &Path, parent_instance: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut env = vec![(ictl_protocol::env::SOCKET, socket.to_string_lossy().into_owned())];
+    if parent_instance.map(str::is_empty).unwrap_or(true) {
+        env.push((ictl_protocol::env::INSTANCE, ictl_protocol::instance::DEFAULT.to_owned()));
+    }
+    env
 }
 
 #[cfg(test)]
@@ -1298,5 +1350,77 @@ mod tests {
         assert!(removed.contains(&secret_upper), "{removed:?}");
         assert!(removed.contains(&secret_lower), "{removed:?}");
         assert!(!removed.contains(&"PATH".to_owned()), "{removed:?}");
+    }
+    /// g5.5: a local task child keeps the socket its task was opened on, so `task finish` and the agent's MCP
+    /// server reach the same daemon; and the instance selection doesn't change under it
+    #[test]
+    fn a_local_task_child_keeps_the_socket_and_the_instance_selection() {
+        let sock = Path::new("/home/u/other/ctl.sock");
+        let env = local_child_env(sock, None);
+        assert!(env.iter().any(|(k, v)| *k == ictl_protocol::env::SOCKET && v == "/home/u/other/ctl.sock"), "{env:?}");
+        assert!(
+            env.iter().any(|(k, v)| *k == ictl_protocol::env::INSTANCE && v == ictl_protocol::instance::DEFAULT),
+            "an explicit socket wins over an instance named in the settings file: {env:?}"
+        );
+        let named = local_child_env(sock, Some("ipad"));
+        assert!(
+            named.iter().any(|(k, v)| *k == ictl_protocol::env::SOCKET && v == "/home/u/other/ctl.sock"),
+            "{named:?}"
+        );
+        assert!(
+            !named.iter().any(|(k, _)| *k == ictl_protocol::env::INSTANCE),
+            "a named parent's registration stays in force: {named:?}"
+        );
+    }
+
+    /// g5.16: a task event stream that breaks partway (or ends without `done`) is an error, not the end of the task:
+    /// `task events` exits non-zero, and replay/export don't take the half stream for a complete report
+    #[tokio::test]
+    async fn a_broken_event_stream_is_an_error_not_the_end_of_the_task() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let tmp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+        let socket = tmp.path().join("daemon.sock");
+        let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+        let header = serde_json::json!({"t": 1, "seq": 1, "event": "task", "data": {"id": "t1"}}).to_string();
+        let done = serde_json::json!(
+            {"t": 3, "seq": 2, "event": "done", "data": {"ok": true, "stopped": false, "outcome": "completed"}}
+        )
+        .to_string();
+        let hello = serde_json::to_string(&protocol::Response::text("streaming")).unwrap() + "\n";
+
+        let server = tokio::spawn(async move {
+            // 1. header, then half a line and a closed connection
+            // 2. header, then a clean close at a line boundary (no `done`)
+            // 3. header and `done`: the whole task
+            // 4. `task events`: header, then half a line and a closed connection
+            let tails = [
+                format!("{header}\n{{\"t\":2,\"ev"),
+                format!("{header}\n"),
+                format!("{header}\n{done}\n"),
+                format!("{header}\n{{\"t\":2,\"ev"),
+            ];
+            for tail in tails {
+                let Ok((mut peer, _)) = listener.accept().await else { break };
+                let mut line = String::new();
+                if tokio::io::BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let _ = peer.write_all(format!("{hello}{tail}").as_bytes()).await;
+                drop(peer);
+            }
+        });
+
+        let err = drain_local_events(&socket, "t1").await.unwrap_err().to_string();
+        assert!(err.contains("失败") || err.contains("failed"), "a half line: {err}");
+        let err = drain_local_events(&socket, "t1").await.unwrap_err().to_string();
+        assert!(err.contains("结束事件") || err.contains("end event"), "no done event: {err}");
+        let events = drain_local_events(&socket, "t1").await.unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].event, "done");
+        let err =
+            run(&socket, tmp.path(), None, None, TaskAction::Events(TaskIdArgs { id: "t1".into() })).await.unwrap_err();
+        assert!(format!("{err:#}").contains("t1"), "{err:#}");
+        server.await.unwrap();
     }
 }

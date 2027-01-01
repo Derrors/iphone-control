@@ -443,9 +443,13 @@ pub fn resolve(
             ));
         }
     }
-    // the settings file, then the instance's own keys over it (empty: cleared)
+    // the settings file, then the instance's own keys over it (empty: cleared); what `--local` never takes is left
+    // out here too: a named instance's own URL or CA would send it elsewhere (or clash with `--local`)
     let mut files = shared;
     for (k, v) in &reg.settings {
+        if skip.contains(&k.as_str()) {
+            continue;
+        }
         files.retain(|(n, _)| n != k);
         files.push((k.clone(), v.clone()));
     }
@@ -727,6 +731,39 @@ mod tests {
         let r = run(&local_named, &shared, &[(env::URL, "https://x:1")], dir.path()).unwrap();
         assert_eq!(get(&r, env::URL), None);
         assert!(r.unset.contains(&env::URL.to_string()));
+    }
+
+    /// 10.2: `mcp --local` takes neither URL nor CA from a named instance's own settings either; its other
+    /// settings still apply
+    #[test]
+    fn local_mcp_ignores_the_url_and_ca_of_a_named_instance_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = ictl_fs::normalize_path(tmp.path());
+        let r = Registered {
+            name: "ipad".into(),
+            managed: Managed {
+                socket: base.join("ctl.sock"),
+                data_dir: base.join("data"),
+                udid: "00008020-00BB00BB00BB00BB".into(),
+                port: 8203,
+                id: "3f2a".into(),
+            },
+            settings: vec![
+                (env::URL.into(), "https://example.org:8200".into()),
+                (env::CA.into(), base.join("ca.pem").to_string_lossy().into_owned()),
+                (env::BARK_KEY.into(), "k".into()),
+            ],
+        };
+        std::fs::write(tmp.path().join("ipad.env"), render(&r).unwrap()).unwrap();
+        let local = Invocation { instance: Some("ipad".into()), local: true, ..Default::default() };
+        let got = run(&local, &[], &[(env::URL, "https://example.org:8200")], tmp.path()).unwrap();
+        let value = |k: &str| got.set.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(value(env::URL), None, "the instance's own URL must not reach `mcp --local`");
+        assert_eq!(value(env::CA), None, "nor its CA");
+        assert_eq!(value(env::BARK_KEY), Some("k"), "other settings of the instance still apply");
+        for k in NOT_LOCAL {
+            assert!(got.unset.contains(&k.to_string()), "{k}");
+        }
     }
 
     #[test]

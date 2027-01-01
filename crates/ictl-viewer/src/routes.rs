@@ -235,18 +235,21 @@ async fn export_task(ctx: &Arc<Ctx>, raw_id: &str) -> Reply {
         }
         if let Ok(mut stream) = protocol::task_events(&ctx.socket, &id).await {
             let mut events = Vec::new();
+            let mut done = false;
             let drained = tokio::time::timeout(EXPORT_STREAM_TIMEOUT, async {
-                while let Some(ev) = stream.next().await {
+                while let Some(ev) = stream.next_event().await.map_err(|_| 502u16)? {
                     if events.len() >= ictl_tasks::replay::MAX_REPLAY_EVENTS {
                         return Err(413u16);
                     }
-                    let done = ev.event == "done";
+                    done = ev.event == "done";
                     events.push(ev);
                     if done {
                         break;
                     }
                 }
-                Ok(())
+                // A stream that broke, or ended without the task's `done` event, isn't the whole task: the report is
+                // not built from it (the log on disk is read instead, below)
+                if done { Ok(()) } else { Err(502u16) }
             })
             .await;
             match drained {
@@ -268,7 +271,8 @@ async fn export_task(ctx: &Arc<Ctx>, raw_id: &str) -> Reply {
                         &json!({"ok": false, "message": ictl_l10n::tr!("任务日志超出导出上限", "Task log exceeded export size limit")}),
                     );
                 }
-                Ok(Err(_)) | Err(_) => {
+                Ok(Err(_)) => {}
+                Err(_) => {
                     return json_reply(
                         504,
                         &json!({"ok": false, "message": ictl_l10n::tr!("读取任务事件流超时", "Timed out reading task event stream")}),

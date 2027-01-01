@@ -75,6 +75,13 @@ fn need_terminal() -> anyhow::Result<()> {
     // Keep setup's existing safety boundary: piped answers must not start
     // services or change a device. TERM=dumb still works with line prompts.
     if !std::io::stdin().is_terminal() {
+        need_terminal_if(true)?;
+    }
+    Ok(())
+}
+
+fn need_terminal_if(not_a_terminal: bool) -> anyhow::Result<()> {
+    if not_a_terminal {
         bail!(
             "{}",
             ictl_l10n::tr!(
@@ -84,6 +91,18 @@ fn need_terminal() -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// `setup` for a named instance: the phone's part only (pairing, Developer Mode, WDA, the Wi-Fi offer). The guide's
+/// other steps (language, proxy, the background service, MCP registration) belong to the default instance
+pub async fn named_setup(cli: &Cli) -> anyhow::Result<()> {
+    finish(named_setup_inner(cli).await)
+}
+
+async fn named_setup_inner(cli: &Cli) -> anyhow::Result<()> {
+    need_terminal()?;
+    let udid = crate::device_setup(cli).await?;
+    offer_wifi(cli, udid).await
 }
 
 /// `iphone-control` with no arguments
@@ -437,6 +456,15 @@ async fn reinstall_service(cli: &Cli) -> anyhow::Result<()> {
     }
 }
 
+/// The choice as an action: it names the device resolved at the start of the setup by UDID. It must not be
+/// re-selected: a `select` in another terminal must not move the target while the prompt is open
+fn passcode_action(what: usize, udid: &str) -> Option<crate::PasscodeAction> {
+    match what {
+        1 => Some(crate::PasscodeAction::Set { device: Some(udid.to_owned()) }),
+        2 => Some(crate::PasscodeAction::Clear { device: Some(udid.to_owned()), all: false }),
+        _ => None,
+    }
+}
 async fn passcode(cli: &Cli, force: bool) -> anyhow::Result<()> {
     let cfg = ictl_daemon::Config::from_env(&cli.data_dir);
     let device = crate::client::target_device(&cli.socket, &cli.data_dir, None).await?;
@@ -467,12 +495,10 @@ async fn passcode(cli: &Cli, force: bool) -> anyhow::Result<()> {
     } else {
         0
     };
-    match what {
-        1 => crate::passcode(&cli.data_dir, &cli.socket, crate::PasscodeAction::Set { device: None }).await,
-        2 => {
-            crate::passcode(&cli.data_dir, &cli.socket, crate::PasscodeAction::Clear { device: None, all: false }).await
-        }
-        _ => Ok(()),
+    if let Some(action) = passcode_action(what, &device.udid) {
+        crate::passcode(&cli.data_dir, &cli.socket, action).await
+    } else {
+        Ok(())
     }
 }
 
@@ -793,5 +819,30 @@ mod tests {
         assert!(ictl_fs::win_acl::only_mine_to_write(&f).unwrap());
         drop(f);
         assert!(!ictl_fs::win_acl::make_private(&cfg).unwrap());
+    }
+    /// g5.12: the passcode choice names the device resolved at the start of the setup, so a `select` in another
+    /// terminal can't move the target while the prompt is open
+    #[test]
+    fn the_passcode_choice_names_the_resolved_device() {
+        let udid = "00008130-00000000000000AA";
+        for (what, want_clear) in [(1, false), (2, true)] {
+            match passcode_action(what, udid).expect("set/clear") {
+                crate::PasscodeAction::Set { device } => {
+                    assert_eq!((want_clear, device), (false, Some(udid.to_owned())))
+                }
+                crate::PasscodeAction::Clear { device, all } => {
+                    assert_eq!((want_clear, device, all), (true, Some(udid.to_owned()), false))
+                }
+            }
+        }
+        assert!(passcode_action(0, udid).is_none(), "keeping it changes nothing");
+    }
+
+    /// g5.22: a terminal is required before setup touches a device: piped input must not change devices
+    #[test]
+    fn the_terminal_guard_refuses_piped_input() {
+        assert!(need_terminal_if(false).is_ok());
+        let err = need_terminal_if(true).unwrap_err();
+        assert!(err.to_string().contains("终端") || err.to_string().to_lowercase().contains("terminal"), "{err}");
     }
 }

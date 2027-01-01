@@ -476,14 +476,22 @@ pub struct TaskStream {
 }
 
 impl TaskStream {
-    /// The next event; `None` when the task ended (after its `done`) or the daemon went away
+    /// The next event; `None` when the task ended (after its `done`), the daemon went away, or the stream broke
     pub async fn next(&mut self) -> Option<TaskEvent> {
-        loop {
-            let line = read_line_bounded(&mut self.reader, MAX_REPLY_LINE).await.ok()??;
-            if let Ok(e) = serde_json::from_str(&line) {
-                return Some(e);
-            }
-        }
+        self.next_event().await.ok().flatten()
+    }
+
+    /// The next event as framed by the daemon: `Ok(None)` only when the daemon closed the stream at a line boundary.
+    /// A line that isn't an event, one over [`MAX_REPLY_LINE`], a partial trailing line and any transport error are
+    /// errors, so a broken stream is never taken for its end (a report made of what arrived would be incomplete
+    /// without saying so)
+    pub async fn next_event(&mut self) -> std::io::Result<Option<TaskEvent>> {
+        let Some(line) = read_line_bounded(&mut self.reader, MAX_REPLY_LINE).await? else {
+            return Ok(None);
+        };
+        serde_json::from_str(&line)
+            .map(Some)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("not a task event: {e}")))
     }
 }
 
@@ -818,5 +826,70 @@ mod tests {
 
         let bad_json = decode_snapshot(Response::text("{not json")).unwrap_err();
         assert_eq!(bad_json.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    /// g5.16: `TaskStream::next_event` keeps the stream's framing after the handshake: a partial trailing line and an
+    /// oversized line are errors rather than the end, and only a clean close at a line boundary is `Ok(None)`
+    #[tokio::test]
+    async fn task_stream_next_event_reports_a_broken_stream_instead_of_its_end() {
+        let dir = ictl_fs::short_temp_dir("ts");
+        let sock = dir.join("s.sock");
+        let listener = crate::ipc::Listener::bind(&sock).unwrap();
+        let header = serde_json::json!({"t": 1, "seq": 1, "event": "task", "data": {"id": "t1"}}).to_string();
+        let step = serde_json::json!({"t": 2, "seq": 2, "event": "step", "data": {"id": 1, "tool": "iphone_status"}})
+            .to_string();
+
+        let server = tokio::spawn(async move {
+            let hello = serde_json::to_string(&Response::text("streaming")).unwrap() + "\n";
+            // 1. The header and one step, then half a line and a closed connection.
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut req_line = String::new();
+            BufReader::new(&mut conn).read_line(&mut req_line).await.unwrap();
+            conn.write_all(format!("{hello}{header}\n").as_bytes()).await.unwrap();
+            conn.write_all(format!("{step}\n{{\"t\":3,\"seq\":3,\"ev").as_bytes()).await.unwrap();
+            drop(conn);
+
+            // 2. The same, closed cleanly at a line boundary (still no `done` event).
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut req_line = String::new();
+            BufReader::new(&mut conn).read_line(&mut req_line).await.unwrap();
+            conn.write_all(format!("{hello}{header}\n{step}\n").as_bytes()).await.unwrap();
+            drop(conn);
+
+            // 3. The header, then a line over the reply line limit.
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut req_line = String::new();
+            BufReader::new(&mut conn).read_line(&mut req_line).await.unwrap();
+            conn.write_all(format!("{hello}{header}\n").as_bytes()).await.unwrap();
+            let chunk = vec![b'x'; 256 * 1024];
+            let _ = conn.write_all(b"{\"t\":3,\"seq\":3,\"event\":\"step\",\"data\":\"").await;
+            for _ in 0..65 {
+                if conn.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+            let _ = conn.write_all(b"\"}\n").await;
+            drop(conn);
+        });
+
+        let mut stream = task_events(&sock, "t1").await.unwrap();
+        assert_eq!(stream.next_event().await.unwrap().unwrap().event, "task");
+        assert_eq!(stream.next_event().await.unwrap().unwrap().event, "step");
+        let err = stream.next_event().await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "a partial trailing line: {err}");
+
+        let mut stream = task_events(&sock, "t1").await.unwrap();
+        assert_eq!(stream.next_event().await.unwrap().unwrap().event, "task");
+        assert_eq!(stream.next_event().await.unwrap().unwrap().event, "step");
+        assert!(stream.next_event().await.unwrap().is_none(), "a clean close at a line boundary ends the stream");
+
+        let mut stream = task_events(&sock, "t1").await.unwrap();
+        assert_eq!(stream.next_event().await.unwrap().unwrap().event, "task");
+        let err = stream.next_event().await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "an oversized line: {err}");
+        // close the stream so the mock daemon's oversized write ends
+        drop(stream);
+
+        server.await.unwrap();
     }
 }

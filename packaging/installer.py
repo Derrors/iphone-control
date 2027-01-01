@@ -19,12 +19,16 @@ import tarfile
 import tempfile
 import urllib.parse
 import urllib.request
+from xml.parsers.expat import ExpatError
+from xml.sax.saxutils import escape as xml_escape
 
 
 # packaging/release.py binds these in the generated, standalone install.sh.
 PUBLISHER = ""
 PUBLIC_KEYS = ""
 LABEL = "io.github.derrors.iphone-control"
+VIEWER_LABEL = LABEL + ".viewer"
+VIEWER_UNIT = "iphone-control-viewer"
 MIB = 1024 * 1024
 VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 
@@ -159,10 +163,12 @@ def release_target(system, machine, arm64_capable):
     return None
 
 
-def service_files(config):
+def service_files(config, viewer=False):
     if sys.platform == "darwin":
-        return "launchd", Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
-    return "systemd", config.parent / "systemd/user/iphone-control.service"
+        label = VIEWER_LABEL if viewer else LABEL
+        return "launchd", Path.home() / "Library/LaunchAgents" / (label + ".plist")
+    unit = VIEWER_UNIT + ".service" if viewer else "iphone-control.service"
+    return "systemd", config.parent / "systemd/user" / unit
 
 
 def service_text(binary, kind, config):
@@ -205,6 +211,15 @@ WantedBy=default.target
 """
 
 
+def read_plist(path):
+    """A launch agent's definition; empty when the file is damaged, so that it matches no installation."""
+    try:
+        data = plistlib.loads(path.read_bytes())
+    except (ValueError, ExpatError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def owns_service(path, binary, kind):
     if path.is_symlink() or not path.is_file():
         return False
@@ -212,7 +227,7 @@ def owns_service(path, binary, kind):
     if info.st_uid != os.getuid() or info.st_mode & 0o022:
         return False
     if kind == "launchd":
-        data = plistlib.loads(path.read_bytes())
+        data = read_plist(path)
         args = data.get("ProgramArguments")
         script = f'set -a; f="$HOME/.config/iphone-control/env"; [ -f "$f" ] && . "$f"; set +a; exec "{binary}" daemon'
         # 'service install' can recreate a removed definition using the older shell form.
@@ -228,8 +243,52 @@ def owns_service(path, binary, kind):
             and commands == [f"ExecStart={binary} daemon"])
 
 
-def launchd_loaded(path):
-    result = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"],
+def owns_viewer_service(path, binary, kind):
+    # Unlike the daemon's file, one that others can write still counts: versions before 0.5.0 wrote it 0664 under
+    # umask 0002, and it is only stopped and deleted here, never run or kept.
+    if path.is_symlink() or not path.is_file() or path.stat().st_uid != os.getuid():
+        return False
+    if kind == "launchd":
+        data = read_plist(path)
+        script = f'set -a; f="$HOME/.config/iphone-control/env"; [ -f "$f" ] && . "$f"; set +a; exec "{binary}" viewer'
+        shell_safe = not any(c in str(binary) for c in '\\"$`\n\r')
+        return (data.get("Label") == VIEWER_LABEL and "Program" not in data
+                and shell_safe and data.get("ProgramArguments") == ["/bin/sh", "-c", script])
+    if any(c in str(binary) for c in '\\"$%') or any(ord(c) < 32 for c in str(binary)):
+        return False
+    lines = path.read_text(errors="replace").splitlines()
+    commands = [line.strip() for line in lines if line.strip().startswith("ExecStart=")]
+    exe = f'"{binary}"' if any(c.isspace() for c in str(binary)) else str(binary)
+    return (bool(lines) and lines[0].startswith("# Written by iphone-control. Settings: ")
+            and commands == [f"ExecStart={exe} viewer"])
+
+
+def own_instances(binary, config):
+    """The named instances whose services run this binary. The registry is shared with other installations
+    (Homebrew's, say), whose instances don't stand in the way. Same rules as the CLI's valid_name and instance_runs."""
+    registry = config / "instances"
+    if not registry.is_dir():
+        return []
+    names = sorted(p.stem for p in registry.glob("*.env")
+                   if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", p.stem) and p.stem != "default")
+    kind, path = service_files(config)
+
+    def runs(name):
+        # systemd's instances share one template
+        file = path.with_name(f"{LABEL}.instance.{name}.plist" if kind == "launchd" else "iphone-control@.service")
+        if not file.is_file():
+            return False
+        text = file.read_text(errors="replace")
+        if kind == "launchd":
+            return f'exec "{xml_escape(str(binary))}" --instance' in text
+        exe = f'"{binary}"' if any(c.isspace() for c in str(binary)) else str(binary)
+        return any(line.startswith(f"ExecStart={exe} ") for line in text.splitlines())
+
+    return [name for name in names if runs(name)]
+
+
+def launchd_loaded(path, label=LABEL):
+    result = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{label}"],
                             env={**os.environ, "LC_ALL": "C"}, text=True, capture_output=True)
     if result.returncode:
         if "Could not find service" in result.stderr:
@@ -245,6 +304,13 @@ def systemd_owner(path):
                             text=True, check=True, capture_output=True)
     if f"FragmentPath={path}" not in result.stdout.splitlines() or "DropInPaths=" not in result.stdout.splitlines():
         raise ValueError("systemd loaded another unit or an override for this service")
+
+
+def systemd_loaded(path, unit):
+    """Whether the user manager has this file loaded for the unit, rather than another installation's."""
+    result = subprocess.run(["systemctl", "--user", "show", unit, "-p", "FragmentPath"],
+                            text=True, check=True, capture_output=True)
+    return f"FragmentPath={path}" in result.stdout.splitlines()
 
 
 def service_removed(kind, path):
@@ -392,6 +458,10 @@ def clear_update_policy(binary, config):
 def uninstall(binary, config, receipt, data):
     if data is None:
         raise ValueError("no receipted installation at this prefix")
+    instances = own_instances(binary, config)
+    if instances:
+        cmds = ", ".join(f"iphone-control instance remove {n}" for n in instances)
+        raise ValueError(f"named instances still exist; remove them first ({cmds})")
     kind, path = service_files(config)
     # A first install may have been interrupted between writing the unit and recording its activation.
     owned = owns_service(path, binary, kind)
@@ -402,7 +472,19 @@ def uninstall(binary, config, receipt, data):
     loaded = owned and kind == "launchd" and launchd_loaded(path)
     if owned and kind == "systemd":
         systemd_owner(path)
+    viewer_kind, viewer_path = service_files(config, viewer=True)
+    viewer_owned = owns_viewer_service(viewer_path, binary, viewer_kind)
+    viewer_loaded = viewer_owned and (launchd_loaded(viewer_path, VIEWER_LABEL) if viewer_kind == "launchd"
+                                      else systemd_loaded(viewer_path, VIEWER_UNIT))
     with disabled_update_job(binary, config):
+        if viewer_owned:
+            if viewer_loaded and viewer_kind == "launchd":
+                subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{VIEWER_LABEL}"], check=True)
+            elif viewer_loaded:
+                subprocess.run(["systemctl", "--user", "disable", "--now", VIEWER_UNIT], check=True)
+            viewer_path.unlink()
+            if viewer_kind == "systemd":
+                subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
         if owned:
             if kind == "launchd":
                 domain = f"gui/{os.getuid()}/{LABEL}"
@@ -417,6 +499,11 @@ def uninstall(binary, config, receipt, data):
         binary.unlink()
         receipt.unlink()
     print("Removed iphone-control. Your configuration and device data are preserved.")
+    if viewer_owned:
+        print("The control page's service was removed too. After installing again, set it up with "
+              "'iphone-control service viewer install'.")
+    elif viewer_path.is_symlink() or viewer_path.exists():
+        print(f"Left {viewer_path} in place: it is damaged or belongs to another installation.")
 
 
 @contextlib.contextmanager

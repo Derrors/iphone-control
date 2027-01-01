@@ -7,7 +7,8 @@
 //! - Strict POSIX device-path normalization and push directory allowlist.
 
 use std::io::{Read, Write};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use ictl_types::afc::{AFC_PUSH_ALLOWED_DIRS, MAX_AFC_FILE_BYTES, is_sensitive_afc_pull_path};
 use idevice::RsdService;
@@ -307,9 +308,63 @@ async fn ensure_remote_parents(client: &mut AfcClient, remote: &str) -> Result<(
     Ok(())
 }
 
-/// Streams a local file from `reader` in [`AFC_CHUNK_BYTES`] chunks to allowlisted `remote_path`, enforcing
-/// `max_bytes` (default [`MAX_AFC_FILE_BYTES`]), refusing to overwrite device directories or symlinks, and removing a
-/// partial remote file on mid-stream error or cancellation.
+/// Name of the temporary file a push writes to: this prefix, the writer's own part, then [`PUSH_TEMP_SUFFIX`]
+const PUSH_TEMP_PREFIX: &str = ".ictl-push-";
+const PUSH_TEMP_SUFFIX: &str = ".part";
+/// How long a push's temporary file must have gone unwritten to count as left behind. A push under way, from another
+/// computer say, writes a chunk at least every [`AFC_IO_TIMEOUT`] or fails
+const PUSH_TEMP_STALE: Duration = Duration::from_secs(5 * 60);
+
+/// For removing temporary files, which neither a failed nor a finished push should wait for long
+const PUSH_TEMP_TIMEOUT: Duration = Duration::from_secs(5);
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Removes the temporary file of a push that failed. Best effort: on a connection that broke it stays, for
+/// [`remove_stale_push_temps`] of a later push
+async fn discard_push_temp(client: &mut AfcClient, temp: &str) {
+    let _ = limit(ictl_l10n::text!("清理设备临时文件", "remove temporary device file"), PUSH_TEMP_TIMEOUT, async {
+        Ok(client.remove(temp).await?)
+    })
+    .await;
+}
+
+/// Removes what interrupted pushes (the cable pulled, the daemon killed) left in `parent`. `pushed` was written there
+/// just now, so its time is the phone's own clock. Last thing done on a connection: a timeout here would leave an
+/// answer unread, and the next request would take it for its own
+async fn remove_stale_push_temps(client: &mut AfcClient, parent: &str, pushed: &str) -> Result<()> {
+    let names = limit(ictl_l10n::text!("列出设备目录", "list device directory"), PUSH_TEMP_TIMEOUT, async {
+        Ok(client.list_dir(parent).await?)
+    })
+    .await?;
+    let temps: Vec<String> = names
+        .iter()
+        .filter(|n| n.starts_with(PUSH_TEMP_PREFIX) && n.ends_with(PUSH_TEMP_SUFFIX))
+        .map(|n| format!("{parent}/{n}"))
+        .collect();
+    if temps.is_empty() {
+        return Ok(());
+    }
+    limit(ictl_l10n::text!("清理设备临时文件", "remove temporary device file"), PUSH_TEMP_TIMEOUT, async {
+        let now = client.get_file_info(pushed).await?.modified;
+        for temp in temps {
+            let info = client.get_file_info(&temp).await?;
+            let idle = (now - info.modified).to_std().unwrap_or_default();
+            if info.st_ifmt == "S_IFREG" && idle >= PUSH_TEMP_STALE {
+                client.remove(&temp).await?;
+                tracing::info!("removed {temp}, left by an interrupted push");
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Streams a local file from `reader` in [`AFC_CHUNK_BYTES`] chunks to a temporary file in the same directory as
+/// allowlisted `remote_path`, enforcing `max_bytes` (default [`MAX_AFC_FILE_BYTES`]) and refusing to overwrite device
+/// directories or symlinks, then renames it onto `remote_path` only after all bytes are written and closed. Any failure
+/// removes only the temporary file, leaving any existing destination untouched. A success also removes what earlier,
+/// interrupted pushes left in that directory.
 pub async fn afc_push_stream<R: Read>(
     client: &mut AfcClient,
     reader: &mut R,
@@ -335,57 +390,80 @@ pub async fn afc_push_stream<R: Read>(
         )));
     }
 
-    let mut fd = limit(ictl_l10n::text!("打开设备目标文件", "open device file for write"), AFC_IO_TIMEOUT, async {
-        Ok(client.open(&remote, AfcFopenMode::WrOnly).await?)
-    })
-    .await?;
+    let parent = remote.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = format!("{parent}/{PUSH_TEMP_PREFIX}{}-{nanos}-{seq}{PUSH_TEMP_SUFFIX}", std::process::id());
 
-    let mut total: u64 = 0;
-    let mut buf = vec![0u8; AFC_CHUNK_BYTES];
-    let stream_res: Result<()> = async {
-        loop {
-            if !may_continue() {
-                return Err(DeviceError::Idevice(ictl_l10n::tr!("传输已取消", "Transfer cancelled").into()));
+    let commit_res: Result<u64> = async {
+        let mut fd = limit(
+            ictl_l10n::text!("打开设备临时文件", "open temporary device file for write"),
+            AFC_IO_TIMEOUT,
+            async { Ok(client.open(&temp, AfcFopenMode::WrOnly).await?) },
+        )
+        .await?;
+
+        let mut total: u64 = 0;
+        let mut buf = vec![0u8; AFC_CHUNK_BYTES];
+        let stream_res: Result<()> = async {
+            loop {
+                if !may_continue() {
+                    return Err(DeviceError::Idevice(ictl_l10n::tr!("传输已取消", "Transfer cancelled").into()));
+                }
+                let n = reader.read(&mut buf)?;
+                if !may_continue() {
+                    return Err(DeviceError::Idevice(ictl_l10n::tr!("传输已取消", "Transfer cancelled").into()));
+                }
+                if n == 0 {
+                    break;
+                }
+                total = total
+                    .checked_add(n as u64)
+                    .ok_or_else(|| DeviceError::InvalidInput(ictl_l10n::text!("文件大小溢出", "File size overflow")))?;
+                if total > max_bytes {
+                    return Err(DeviceError::InvalidInput(ictl_l10n::textf!(
+                        "上传文件大小超过上限 {max_bytes} 字节",
+                        "Push file exceeded the {max_bytes} byte transfer limit"
+                    )));
+                }
+                limit(ictl_l10n::text!("写入设备文件分块", "write device file chunk"), AFC_IO_TIMEOUT, async {
+                    Ok(fd.write_entire(&buf[..n]).await?)
+                })
+                .await?;
             }
-            let n = reader.read(&mut buf)?;
-            if !may_continue() {
-                return Err(DeviceError::Idevice(ictl_l10n::tr!("传输已取消", "Transfer cancelled").into()));
-            }
-            if n == 0 {
-                break;
-            }
-            total = total
-                .checked_add(n as u64)
-                .ok_or_else(|| DeviceError::InvalidInput(ictl_l10n::text!("文件大小溢出", "File size overflow")))?;
-            if total > max_bytes {
-                return Err(DeviceError::InvalidInput(ictl_l10n::textf!(
-                    "上传文件大小超过上限 {max_bytes} 字节",
-                    "Push file exceeded the {max_bytes} byte transfer limit"
-                )));
-            }
-            limit(ictl_l10n::text!("写入设备文件分块", "write device file chunk"), AFC_IO_TIMEOUT, async {
-                Ok(fd.write_entire(&buf[..n]).await?)
-            })
-            .await?;
+            Ok(())
         }
-        Ok(())
-    }
-    .await;
+        .await;
 
-    let close_res = limit(ictl_l10n::text!("关闭设备目标文件", "close device file"), AFC_IO_TIMEOUT, async {
-        Ok(fd.close().await?)
-    })
-    .await;
-
-    if let Err(err) = stream_res {
-        let _ =
-            limit(ictl_l10n::text!("清理设备半截文件", "remove partial device file"), Duration::from_secs(5), async {
-                Ok(client.remove(&remote).await?)
+        let close_res =
+            limit(ictl_l10n::text!("关闭设备临时文件", "close temporary device file"), AFC_IO_TIMEOUT, async {
+                Ok(fd.close().await?)
             })
             .await;
-        return Err(err);
+        stream_res?;
+        close_res?;
+        if !may_continue() {
+            return Err(DeviceError::Idevice(ictl_l10n::tr!("传输已取消", "Transfer cancelled").into()));
+        }
+        limit(ictl_l10n::text!("重命名设备目标文件", "rename device destination file"), AFC_IO_TIMEOUT, async {
+            Ok(client.rename(&temp, &remote).await?)
+        })
+        .await?;
+        Ok(total)
     }
-    close_res?;
+    .await;
+
+    let total = match commit_res {
+        Ok(total) => total,
+        Err(err) => {
+            // also when opening failed: the phone may have created it all the same, only too late to say so
+            discard_push_temp(client, &temp).await;
+            return Err(err);
+        }
+    };
+    if let Err(e) = remove_stale_push_temps(client, parent, &remote).await {
+        tracing::debug!("looking for files of interrupted pushes in {parent} failed: {e}");
+    }
 
     Ok(AfcTransferSummary { remote_path: remote, bytes: total })
 }
@@ -543,7 +621,16 @@ mod tests {
                                 ("st_size", sz.to_string()),
                                 ("st_blocks", "8".into()),
                                 ("st_birthtime", "1700000000000000000".into()),
-                                ("st_mtime", "1700000000000000000".into()),
+                                // files named as a push's left-over are an hour older than all others
+                                (
+                                    "st_mtime",
+                                    if path.contains("/.ictl-push-old") {
+                                        "1699996400000000000"
+                                    } else {
+                                        "1700000000000000000"
+                                    }
+                                    .into(),
+                                ),
                                 ("st_nlink", "1".into()),
                                 ("st_ifmt", entry.ifmt.clone()),
                             ]);
@@ -551,6 +638,18 @@ mod tests {
                         } else {
                             status_packet(packet_num, AfcError::ObjectNotFound)
                         }
+                    }
+                    0x03 => {
+                        // ReadDir
+                        let dir = String::from_utf8_lossy(&header_payload).trim_end_matches('\0').to_owned() + "/";
+                        let mut body = b".\0..\0".to_vec();
+                        for name in files.lock().unwrap().keys().filter_map(|k| k.strip_prefix(&dir)) {
+                            if !name.contains('/') {
+                                body.extend_from_slice(name.as_bytes());
+                                body.push(0);
+                            }
+                        }
+                        data_packet(packet_num, AfcOpcode::Data, Vec::new(), body)
                     }
                     0x09 => {
                         // MakeDir
@@ -582,8 +681,17 @@ mod tests {
                                 status_packet(packet_num, AfcError::ObjectNotFound)
                             }
                         } else {
-                            open_writes.insert(fd, (path, Vec::new()));
-                            data_packet(packet_num, AfcOpcode::FileOpenRes, fd.to_le_bytes().to_vec(), Vec::new())
+                            files.lock().unwrap().insert(
+                                path.clone(),
+                                MockEntry { ifmt: "S_IFREG".into(), data: Vec::new(), reported_size: None },
+                            );
+                            if path.starts_with("/Downloads/refused/") {
+                                // created, but the answer is an error
+                                status_packet(packet_num, AfcError::IoError)
+                            } else {
+                                open_writes.insert(fd, (path, Vec::new()));
+                                data_packet(packet_num, AfcOpcode::FileOpenRes, fd.to_le_bytes().to_vec(), Vec::new())
+                            }
                         }
                     }
                     0x0F => {
@@ -604,8 +712,11 @@ mod tests {
                     0x10 => {
                         // Write
                         let fd = u64::from_le_bytes(header_payload[..8].try_into().unwrap());
-                        if let Some((_, buf)) = open_writes.get_mut(&fd) {
+                        if let Some((path, buf)) = open_writes.get_mut(&fd) {
                             buf.extend_from_slice(&payload);
+                            if let Some(entry) = files.lock().unwrap().get_mut(path) {
+                                entry.data = buf.clone();
+                            }
                             status_packet(packet_num, AfcError::Success)
                         } else {
                             status_packet(packet_num, AfcError::InvalidArg)
@@ -622,6 +733,26 @@ mod tests {
                                 .insert(path, MockEntry { ifmt: "S_IFREG".into(), data: buf, reported_size: None });
                         }
                         status_packet(packet_num, AfcError::Success)
+                    }
+                    0x18 => {
+                        // RenamePath: source NUL target NUL
+                        let mut parts = header_payload.split(|&b| b == 0).filter(|s| !s.is_empty());
+                        let src = parts.next().map(|s| String::from_utf8_lossy(s).into_owned()).unwrap_or_default();
+                        let dst = parts.next().map(|s| String::from_utf8_lossy(s).into_owned()).unwrap_or_default();
+                        if src.is_empty() || dst.is_empty() {
+                            status_packet(packet_num, AfcError::InvalidArg)
+                        } else {
+                            let mut guard = files.lock().unwrap();
+                            if !guard.contains_key(&src) {
+                                status_packet(packet_num, AfcError::ObjectNotFound)
+                            } else if dst == "/Downloads/locked.bin" {
+                                status_packet(packet_num, AfcError::OpNotSupported)
+                            } else {
+                                let entry = guard.remove(&src).unwrap();
+                                guard.insert(dst, entry);
+                                status_packet(packet_num, AfcError::Success)
+                            }
+                        }
                     }
                     _ => status_packet(packet_num, AfcError::OpNotSupported),
                 };
@@ -743,6 +874,131 @@ mod tests {
         assert!(
             !store.lock().unwrap().contains_key("/Downloads/partial.bin"),
             "partial remote file must be removed on oversize push"
+        );
+    }
+
+    struct FailingReader;
+    impl Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("disk read failed"))
+        }
+    }
+
+    #[tokio::test]
+    async fn push_preserves_existing_file_and_cleans_temp_on_failure() {
+        let store = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut m = store.lock().unwrap();
+            m.insert("/Downloads".into(), MockEntry { ifmt: "S_IFDIR".into(), data: Vec::new(), reported_size: None });
+            m.insert(
+                "/Downloads/keep.bin".into(),
+                MockEntry { ifmt: "S_IFREG".into(), data: b"old".to_vec(), reported_size: None },
+            );
+            m.insert(
+                "/Downloads/locked.bin".into(),
+                MockEntry { ifmt: "S_IFREG".into(), data: b"old".to_vec(), reported_size: None },
+            );
+        }
+        let mut client = spawn_mock_afc(store.clone());
+
+        let assert_clean = |path: &str, expected: &[u8]| {
+            let guard = store.lock().unwrap();
+            assert_eq!(guard.get(path).unwrap().data, expected, "{path}");
+            assert!(
+                !guard.keys().any(|k| k.contains(".ictl-push-")),
+                "leftover temp file: {:?}",
+                guard.keys().collect::<Vec<_>>()
+            );
+        };
+
+        // 1. Cancelled before the first chunk.
+        assert!(
+            afc_push_stream(&mut client, &mut std::io::Cursor::new(b"new"), "/Downloads/keep.bin", 1024, || false)
+                .await
+                .is_err()
+        );
+        assert_clean("/Downloads/keep.bin", b"old");
+
+        // 2. Cancelled mid-stream, after the first chunk was written.
+        let mut calls = 0usize;
+        assert!(
+            afc_push_stream(&mut client, &mut std::io::Cursor::new(b"new"), "/Downloads/keep.bin", 1024, || {
+                calls += 1;
+                calls <= 2
+            })
+            .await
+            .is_err()
+        );
+        assert_clean("/Downloads/keep.bin", b"old");
+
+        // 3. Reader error.
+        assert!(afc_push_stream(&mut client, &mut FailingReader, "/Downloads/keep.bin", 1024, || true).await.is_err());
+        assert_clean("/Downloads/keep.bin", b"old");
+
+        // 4. Over size cap.
+        let huge = vec![0x77; 2048];
+        assert!(
+            afc_push_stream(&mut client, &mut std::io::Cursor::new(&huge), "/Downloads/keep.bin", 1024, || true)
+                .await
+                .is_err()
+        );
+        assert_clean("/Downloads/keep.bin", b"old");
+
+        // 5. Failing rename (mock rejects `/Downloads/locked.bin`).
+        assert!(
+            afc_push_stream(&mut client, &mut std::io::Cursor::new(b"new"), "/Downloads/locked.bin", 1024, || true)
+                .await
+                .is_err()
+        );
+        assert_clean("/Downloads/locked.bin", b"old");
+
+        // 6. Successful push replaces existing file and leaves no temporary file.
+        let res = afc_push_stream(&mut client, &mut std::io::Cursor::new(b"new"), "/Downloads/keep.bin", 1024, || true)
+            .await
+            .unwrap();
+        assert_eq!(res.bytes, 3);
+        assert_clean("/Downloads/keep.bin", b"new");
+    }
+
+    #[tokio::test]
+    async fn a_temporary_file_the_phone_created_while_refusing_to_open_it_is_removed() {
+        let store = Arc::new(Mutex::new(HashMap::new()));
+        let mut client = spawn_mock_afc(store.clone());
+        let mut new = std::io::Cursor::new(b"new");
+        assert!(afc_push_stream(&mut client, &mut new, "/Downloads/refused/a.bin", 1024, || true).await.is_err());
+        let guard = store.lock().unwrap();
+        assert!(!guard.keys().any(|k| k.contains(".ictl-push-")), "{:?}", guard.keys().collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn a_push_removes_what_interrupted_ones_left_but_not_one_under_way() {
+        let store = Arc::new(Mutex::new(HashMap::new()));
+        for name in [
+            "/Downloads/.ictl-push-old-1.part",
+            "/Downloads/.ictl-push-old-2.part",
+            "/Downloads/.ictl-push-now-1.part",
+            "/Downloads/.ictl-push-old.txt",
+            "/Downloads/sub/.ictl-push-old-3.part",
+            "/Downloads/mine.part",
+        ] {
+            let entry = MockEntry { ifmt: "S_IFREG".into(), data: b"x".to_vec(), reported_size: None };
+            store.lock().unwrap().insert(name.to_owned(), entry);
+        }
+        let mut client = spawn_mock_afc(store.clone());
+        let mut new = std::io::Cursor::new(b"new");
+        afc_push_stream(&mut client, &mut new, "/Downloads/a.bin", 1024, || true).await.unwrap();
+        let guard = store.lock().unwrap();
+        let mut left: Vec<_> = guard.iter().filter(|(_, e)| e.ifmt == "S_IFREG").map(|(k, _)| k.as_str()).collect();
+        left.sort_unstable();
+        assert_eq!(
+            left,
+            [
+                "/Downloads/.ictl-push-now-1.part",
+                "/Downloads/.ictl-push-old.txt",
+                "/Downloads/a.bin",
+                "/Downloads/mine.part",
+                "/Downloads/sub/.ictl-push-old-3.part",
+            ]
         );
     }
 }

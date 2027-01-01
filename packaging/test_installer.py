@@ -41,6 +41,11 @@ class InstallerTest(unittest.TestCase):
             stub = commands / cmd
             stub.write_text('#!/bin/sh\necho "$0 $*" >> "$INSTALL_LOG"\n'
                             'case "$0 $*" in\n'
+                            '  *"launchctl print "*.viewer) if [ -n "$FIXTURE_VIEWER_LOADED" ]; then '
+                            'printf "\\tpath = %s\\n" "$FIXTURE_VIEWER_LOADED"; exit; fi; '
+                            'echo "Could not find service" >&2; exit 1;;\n'
+                            '  *" --user show iphone-control-viewer "*) '
+                            'echo "FragmentPath=${FIXTURE_VIEWER_LOADED-$XDG_CONFIG_HOME/systemd/user/iphone-control-viewer.service}";;\n'
                             '  *"launchctl print "*) echo "Could not find service" >&2; exit 1;;\n'
                             '  *" -p LoadState -p ActiveState") echo LoadState=not-found; echo ActiveState=inactive;;\n'
                             '  *" --user show iphone-control "*) echo "FragmentPath=$XDG_CONFIG_HOME/systemd/user/iphone-control.service"; echo DropInPaths=;;\n'
@@ -286,6 +291,155 @@ class InstallerTest(unittest.TestCase):
         self.assertFalse(installer.owns_service(path, self.binary, "systemd"))
         path.chmod(0o664)
         self.assertFalse(installer.owns_service(path, binary, "systemd"))
+
+    def make_instance(self, name, binary):
+        registry = self.config / "instances"
+        registry.mkdir(parents=True, exist_ok=True)
+        (registry / f"{name}.env").write_text("IPHONE_UDID=abc\n")
+        kind, service = installer.service_files(self.config)
+        if kind == "launchd":
+            path = service.with_name(f"{installer.LABEL}.instance.{name}.plist")
+            script = f'"{binary}" instance check {name} >/dev/null 2>&1 || exit 0; exec "{binary}" --instance {name} daemon'
+            path.write_bytes(plistlib.dumps(dict(ProgramArguments=["/bin/sh", "-c", script])))
+        else:
+            exe = f'"{binary}"' if any(c.isspace() for c in str(binary)) else str(binary)
+            service.with_name("iphone-control@.service").write_text(
+                f"[Service]\nExecCondition={exe} instance check %i\nExecStart={exe} --instance %i daemon\n")
+
+    def uninstall(self):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.install("--uninstall")
+        self.assertFalse(self.binary.exists())
+        self.assertFalse(self.receipt.exists())
+        return output.getvalue()
+
+    def make_viewer_service(self, binary, kind, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if kind == "launchd":
+            script = f'set -a; f="$HOME/.config/iphone-control/env"; [ -f "$f" ] && . "$f"; set +a; exec "{binary}" viewer'
+            path.write_bytes(plistlib.dumps(dict(Label=installer.VIEWER_LABEL, ProgramArguments=["/bin/sh", "-c", script])))
+        else:
+            exe = f'"{binary}"' if any(c.isspace() for c in str(binary)) else str(binary)
+            path.write_text(
+                f"# Written by iphone-control. Settings: ~/.config/iphone-control/env (IPHONE_CONTROL_VIEWER_*)\n"
+                f"[Service]\nExecStart={exe} viewer\n")
+        path.chmod(0o644)
+
+    def test_uninstall_stops_own_viewer_and_leaves_foreign_viewer(self):
+        self.install()
+        kind, _ = installer.service_files(self.config)
+        _, viewer = installer.service_files(self.config, viewer=True)
+        self.make_viewer_service(self.binary, kind, viewer)
+        self.log.write_text("")
+        self.install("--uninstall")
+        self.assertFalse(viewer.exists())
+        self.assertFalse(self.binary.exists())
+        self.assertFalse(self.receipt.exists())
+        if kind == "systemd":
+            log = self.log.read_text()
+            self.assertIn("disable --now iphone-control-viewer", log)
+            self.assertLess(log.index("disable --now iphone-control-viewer"), log.index("disable --now iphone-control\n"))
+
+        self.install()
+        other = self.root / "other/iphone-control"
+        self.make_viewer_service(other, kind, viewer)
+        foreign = viewer.read_bytes()
+        self.log.write_text("")
+        self.install("--uninstall")
+        self.assertTrue(viewer.is_file())
+        self.assertEqual(viewer.read_bytes(), foreign)
+        self.assertNotIn("iphone-control-viewer", self.log.read_text())
+        self.assertNotIn(installer.VIEWER_LABEL, self.log.read_text())
+        self.assertFalse(self.binary.exists())
+
+    def test_uninstall_refuses_when_named_instances_exist(self):
+        self.install()
+        _, service = installer.service_files(self.config)
+        self.make_instance("ipad", self.binary)
+        env = self.config / "instances/ipad.env"
+        self.log.write_text("")
+        with self.assertRaisesRegex(ValueError, "iphone-control instance remove ipad"):
+            self.install("--uninstall")
+        self.assertTrue(self.binary.is_file())
+        self.assertTrue(self.receipt.is_file())
+        self.assertTrue(service.is_file())
+        self.assertTrue(env.is_file())
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_uninstall_ignores_instances_of_another_installation_and_stray_files(self):
+        self.install()
+        self.make_instance("ipad", self.root / "other/iphone-control")
+        registry = self.config / "instances"
+        for name in ("ipad.old.env", "._ipad.env", "default.env", "half.pending"):
+            (registry / name).write_text("IPHONE_UDID=abc\n")
+        before = sorted(registry.iterdir())
+        self.uninstall()
+        self.assertEqual(sorted(registry.iterdir()), before)
+
+    def test_uninstall_stops_the_loaded_viewer(self):
+        self.install()
+        kind, _ = installer.service_files(self.config)
+        _, viewer = installer.service_files(self.config, viewer=True)
+        self.make_viewer_service(self.binary, kind, viewer)
+        # as versions before 0.5.0 left it under umask 0002
+        viewer.chmod(0o664)
+        self.log.write_text("")
+        with patch.dict(os.environ, FIXTURE_VIEWER_LOADED=str(viewer)):
+            output = self.uninstall()
+        self.assertFalse(viewer.exists())
+        self.assertIn("iphone-control service viewer install", output)
+        stop = (f"bootout gui/{os.getuid()}/{installer.VIEWER_LABEL}" if kind == "launchd"
+                else "disable --now iphone-control-viewer")
+        self.assertIn(stop, self.log.read_text())
+
+    def test_uninstall_does_not_stop_a_viewer_loaded_from_elsewhere(self):
+        self.install()
+        kind, _ = installer.service_files(self.config)
+        _, viewer = installer.service_files(self.config, viewer=True)
+        self.make_viewer_service(self.binary, kind, viewer)
+        self.log.write_text("")
+        with patch.dict(os.environ, FIXTURE_VIEWER_LOADED="/elsewhere/viewer"):
+            if kind == "launchd":
+                with self.assertRaisesRegex(ValueError, "another launch agent"):
+                    self.install("--uninstall")
+                self.assertTrue(self.binary.exists())
+            else:
+                self.uninstall()
+        self.assertNotIn("bootout", self.log.read_text())
+        self.assertNotIn("disable --now iphone-control-viewer", self.log.read_text())
+
+    def test_uninstall_leaves_a_damaged_viewer_service_and_says_so(self):
+        _, viewer = installer.service_files(self.config, viewer=True)
+        for damaged in (b"", b"\xff\xfe", b'<?xml version="1.0"?><plist><dict><key>La', plistlib.dumps(["x"])):
+            with self.subTest(damaged=damaged):
+                self.install()
+                viewer.write_bytes(damaged)
+                self.assertIn(f"Left {viewer} in place", self.uninstall())
+                self.assertEqual(viewer.read_bytes(), damaged)
+
+    def test_uninstall_keeps_binary_and_receipt_when_viewer_stop_fails(self):
+        self.install()
+        kind, service = installer.service_files(self.config)
+        _, viewer = installer.service_files(self.config, viewer=True)
+        self.make_viewer_service(self.binary, kind, viewer)
+        real_run = subprocess.run
+
+        def failing_stop(args, **kwargs):
+            if kind == "launchd" and args[:2] == ["launchctl", "print"] and installer.VIEWER_LABEL in args[2]:
+                return subprocess.CompletedProcess(args, 0, stdout=f"\tpath = {viewer}\n", stderr="")
+            if (kind == "launchd" and args[:2] == ["launchctl", "bootout"] and installer.VIEWER_LABEL in args[2]) or (
+                kind == "systemd" and args == ["systemctl", "--user", "disable", "--now", "iphone-control-viewer"]
+            ):
+                raise subprocess.CalledProcessError(1, args)
+            return real_run(args, **kwargs)
+
+        with patch.object(subprocess, "run", failing_stop):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.install("--uninstall")
+        self.assertTrue(viewer.is_file())
+        self.assertTrue(service.is_file())
+        self.assertTrue(self.binary.is_file())
+        self.assertTrue(self.receipt.is_file())
 
     def test_uninstall_removes_verified_update_files(self):
         self.install()

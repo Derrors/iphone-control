@@ -75,18 +75,22 @@ class InstallerTest(unittest.TestCase):
     def make_archive(self, bad=""):
         with tarfile.open(self.archive, "w:gz") as tar:
             exe = (b'#!/bin/sh\nif [ "$1" = --version ]; then echo iphone-control 0.2.1; exit; fi\n'
-                   b'echo "$*" >> "$INSTALL_LOG"\n'
-                   b'job="$XDG_CONFIG_HOME/iphone-control/update-job.sh"\n'
-                   b'case "$*" in "update schedule"|"update policy notify")\n'
-                   b'  printf "#!/bin/sh\\n# iphone-control update job\\nexe=\'%s\'\\n" "$0" > "$job" && chmod 600 "$job";;\n'
-                   b'  "update policy manual") rm -f "$job";;\nesac\n'
-                   b'if [ "$*" = "update check --json" ]; then\n'
-                   b'  if [ -n "$FIXTURE_CHECK_ERROR" ]; then\n'
-                   b'    printf \'{"availability":"available","install_method":"managed","error_code":"%s",\' "$FIXTURE_CHECK_ERROR"\n'
-                   b'    printf \'"guidance":"checked"}\\n\'; exit 1\n'
-                   b'  fi\n'
-                   b'  printf \'{"availability":"%s","install_method":"managed","guidance":"checked"}\\n\' '
-                   b'"${FIXTURE_AVAILABILITY:-available}"\nfi\n')
+               b'if [ "$1" = --help ]; then [ "${FIXTURE_INSTANCE_AWARE:-}" = 1 ] && echo --instance; exit 0; fi\n'
+               b'settings="$XDG_CONFIG_HOME/iphone-control/env"\n'
+               b'if [ "$1" != --instance ] && [ "${FIXTURE_INSTANCE_AWARE:-}" = 1 ] && [ -f "$settings" ]; then . "$settings"; [ -z "${IPHONE_CONTROL_INSTANCE:-}" ] || exit 92; fi\n'
+               b'echo "$*" >> "$INSTALL_LOG"\n'
+               b'if [ "$1" = --instance ]; then [ "$2" = default ] || exit 91; shift 2; fi\n'
+               b'job="$XDG_CONFIG_HOME/iphone-control/update-job.sh"\n'
+               b'case "$*" in "update schedule"|"update policy notify")\n'
+               b'  printf "#!/bin/sh\\n# iphone-control update job\\nexe=\'%s\'\\n" "$0" > "$job" && chmod 600 "$job";;\n'
+               b'  "update policy manual") rm -f "$job";;\nesac\n'
+               b'if [ "$*" = "update check --json" ]; then\n'
+               b'  if [ -n "$FIXTURE_CHECK_ERROR" ]; then\n'
+               b'    printf \'{"availability":"available","install_method":"managed","error_code":"%s",\' "$FIXTURE_CHECK_ERROR"\n'
+               b'    printf \'"guidance":"checked"}\\n\'; exit 1\n'
+               b'  fi\n'
+               b'  printf \'{"availability":"%s","install_method":"managed","guidance":"checked"}\\n\' '
+               b'"${FIXTURE_AVAILABILITY:-available}"\nfi\n')
             for leaf, contents in [("iphone-control", exe), ("env.example", b"# Example\n")]:
                 entry = tarfile.TarInfo(f"{self.name}/{leaf}")
                 entry.size = len(contents)
@@ -204,6 +208,16 @@ class InstallerTest(unittest.TestCase):
         self.assertIn("update policy manual", self.log.read_text())
         self.assertNotIn("bootout", self.log.read_text())
         self.assertNotIn("disable --now iphone-control", self.log.read_text())
+
+    def test_named_instance_setting_cannot_redirect_installer_update_commands(self):
+        self.config.mkdir(parents=True)
+        (self.config / "env").write_text("IPHONE_CONTROL_INSTANCE=ipad\n")
+        with patch.dict(os.environ, FIXTURE_INSTANCE_AWARE="1"):
+            self.install()
+            self.install("--uninstall")
+        calls = self.log.read_text().splitlines()
+        self.assertIn("--instance default update schedule", calls)
+        self.assertIn("--instance default update policy manual", calls)
 
     def test_replaced_service_is_left_alone(self):
         self.install()
@@ -440,6 +454,18 @@ class InstallerTest(unittest.TestCase):
         self.assertTrue(service.is_file())
         self.assertTrue(self.binary.is_file())
         self.assertTrue(self.receipt.is_file())
+
+    def test_cli_recreated_systemd_service_quotes_paths_with_spaces(self):
+        binary = self.root / "my tools/bin/iphone-control"
+        path = self.root / "daemon-service"
+        header = "# Written by iphone-control. Settings: ~/.config/iphone-control/env\n[Service]\n"
+        path.write_text(header + f'ExecStart="{binary}" daemon\n')
+        path.chmod(0o644)
+        self.assertTrue(installer.owns_service(path, binary, "systemd"))
+        path.write_text(header + f"ExecStart={binary} daemon\n")
+        self.assertFalse(installer.owns_service(path, binary, "systemd"))
+        path.write_text(header + f'ExecStart="{binary}" daemon\nExecStart=/other daemon\n')
+        self.assertFalse(installer.owns_service(path, binary, "systemd"))
 
     def test_uninstall_removes_verified_update_files(self):
         self.install()

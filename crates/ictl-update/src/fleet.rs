@@ -161,6 +161,9 @@ pub(crate) trait Machine {
     fn lock_registry(&self) -> Result<ictl_fs::FileLock>;
     /// The registered instances this update goes through, and what of theirs runs now
     fn inventory(&self) -> Result<Vec<Member>>;
+    /// The registry's members now, `(name, id)`, under the registry's lock: a recorded member removed from the
+    /// registry is reconciled, not started again on its old id (g5.17)
+    fn registered(&self) -> Result<Vec<(String, String)>>;
     /// The default instance's daemon and viewer services, if set up: `Ok(None)` only when not set up for sure,
     /// `Err` when that can't be told
     fn default_daemon(&self) -> std::result::Result<Option<Service>, String>;
@@ -246,6 +249,10 @@ impl Machine for Real {
                 })
             })
             .collect()
+    }
+    fn registered(&self) -> Result<Vec<(String, String)>> {
+        let scan = ictl_protocol::instance::scan(&ictl_protocol::instance::registry_dir()?)?;
+        Ok(scan.registered.iter().map(|r| (r.name.clone(), r.managed.id.clone())).collect())
     }
 
     fn default_daemon(&self) -> std::result::Result<Option<Service>, String> {
@@ -411,7 +418,8 @@ pub(crate) fn package_done() -> Result<()> {
 
 impl Fleet<Real> {
     /// The update begins: lock, inventory, record, intent; then the tasks of every instance checked (`default_socket`
-    /// is the default instance's). `None`: no named instance, nothing to do beyond the single service of before
+    /// is the default instance's). `None`: no named instance and the default viewer not running: nothing to record
+    /// beyond the single service of before
     pub async fn begin(default_socket: &Path, target: &str, default_viewer: bool) -> Result<Option<Self>> {
         Self::begin_with(Real, default_socket, target, default_viewer, false).await
     }
@@ -435,7 +443,7 @@ impl<M: Machine> Fleet<M> {
     ) -> Result<Option<Self>> {
         let registry = m.lock_registry()?;
         let members = m.inventory()?;
-        if members.is_empty() && !always {
+        if members.is_empty() && !always && !default_viewer {
             return Ok(None);
         }
         // the socket given is the default instance's: one another instance answers on would leave the default
@@ -793,7 +801,7 @@ async fn recover_with(m: &impl Machine, installed: &str) -> Result<()> {
         ensure!(!m.package_busy(brew.as_deref()), busy());
         remove(&root, PACKAGE)?;
     }
-    let Some(record) = record else {
+    let Some(mut record) = record else {
         // an intent without a record: written by nothing this version does; it would block every new task
         return remove(&root, INTENT);
     };
@@ -810,13 +818,18 @@ async fn recover_with(m: &impl Machine, installed: &str) -> Result<()> {
             );
         }
     }
-    // the intent first: until it goes, no instance opens a task, and a viewer restored would find none to run
-    remove(&root, INTENT)?;
-    if record.phase != Phase::Intent {
-        start_daemons_with(m, &record.members, installed).await?;
+    // a recorded member removed from the registry meanwhile is reconciled out, under the registry's lock (g5.17): it
+    // is never started again on its old id, nor a same-name re-add (which gets a new id)
+    let reg = m.registered()?;
+    let kept = record.members.len();
+    record.members.retain(|x| reg.iter().any(|(n, i)| n == &x.name && i == &x.id));
+    if record.members.len() != kept {
+        write(&root, RECORD, &serde_json::to_vec_pretty(&record)?)?;
     }
     // after a package manager's run the default daemon is started again only once it is done: killed in between,
-    // the old program may still run as the default instance
+    // the old program may still run as the default instance. It is checked before the intent goes: a daemon that
+    // answers with the installed program is verified and never restarted again (a second recover restores the
+    // viewers only), and a restart interrupts no task (g5.4)
     if record.phase == Phase::Package && record.default_daemon {
         // it was running: one that can't be found now isn't taken for started again
         let s = match m.default_daemon() {
@@ -830,15 +843,56 @@ async fn recover_with(m: &impl Machine, installed: &str) -> Result<()> {
                 )
             ),
         };
-        m.restart(&s)?;
-        ensure!(
-            default_answers_with(m, record.default_socket.as_deref(), installed).await,
-            "{}",
-            ictl_l10n::trf!(
-                "默认实例的守护进程没有以 {installed} 起来，记录留着：查看后再运行 update recover",
-                "The default instance's daemon didn't come up with {installed}, so the record stays: look into it, then run update recover again"
-            )
-        );
+        // one look: already answering with the installed program, it stays (it may have a task under way); the old
+        // one is restarted only when no task is under way, the same exclusion as the original update
+        let socket = record.default_socket.clone().unwrap_or_else(|| m.default_socket());
+        let verified = match m.snapshot(&socket).await {
+            Ok(s) if s.version.as_deref() == Some(installed) => true,
+            Ok(_) => {
+                let tasks = m
+                    .tasks(&socket)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "{}",
+                            ictl_l10n::trf!(
+                                "查不了默认实例的守护进程的任务（{e}），没有重启它：查看后再运行 update recover",
+                                "The default instance's daemon's tasks can't be listed ({e}); it wasn't restarted: look into it, then run update recover again"
+                            )
+                        )
+                    })?;
+                ensure!(
+                    !tasks.iter().any(|t| t.active()),
+                    "{}",
+                    ictl_l10n::trf!(
+                        "默认实例的守护进程有任务在进行：等它结束后再运行 update recover（重启会打断它）",
+                        "The default instance's daemon has a task under way: let it finish, then run update recover (a restart would interrupt it)"
+                    )
+                );
+                false
+            }
+            Err(_) => false,
+        };
+        if !verified {
+            m.restart(&s)?;
+            ensure!(
+                default_answers_with(m, record.default_socket.as_deref(), installed).await,
+                "{}",
+                ictl_l10n::trf!(
+                    "默认实例的守护进程没有以 {installed} 起来，记录留着：查看后再运行 update recover",
+                    "The default instance's daemon didn't come up with {installed}, so the record stays: look into it, then run update recover again"
+                )
+            );
+        }
+        // the default daemon answers with the program installed: the recovery is committed (a second recover, for a
+        // viewer that didn't come up, restores the viewers without restarting the daemon)
+        record.phase = Phase::Committed;
+        write(&root, RECORD, &serde_json::to_vec_pretty(&record)?)?;
+    }
+    // the intent first: until it goes, no instance opens a task, and a viewer restored would find none to run
+    remove(&root, INTENT)?;
+    if record.phase != Phase::Intent {
+        start_daemons_with(m, &record.members, installed).await?;
     }
     if start_viewers(m, &record).await {
         remove(&root, RECORD)?;
@@ -990,6 +1044,7 @@ mod tests {
     struct Fake {
         root: PathBuf,
         members: Vec<Member>,
+        registered_now: Option<Vec<(String, String)>>,
         /// Services running, by their name
         running: RefCell<HashSet<String>>,
         /// Services that don't start
@@ -1039,6 +1094,12 @@ mod tests {
         }
         fn inventory(&self) -> Result<Vec<Member>> {
             Ok(self.members.clone())
+        }
+        fn registered(&self) -> Result<Vec<(String, String)>> {
+            Ok(self
+                .registered_now
+                .clone()
+                .unwrap_or_else(|| self.members.iter().map(|x| (x.name.clone(), x.id.clone())).collect()))
         }
         fn default_daemon(&self) -> std::result::Result<Option<Service>, String> {
             if self.default_lookup_fails {
@@ -1292,7 +1353,15 @@ mod tests {
         f.running.borrow_mut().insert("iphone-control-viewer".into());
         f.viewers.insert(default_port(), ("default".into(), "default".into()));
         f.default_restarts_with = Some("1.1.0".into());
-        assert!(Fleet::begin_with(f, Path::new("/run/default.sock"), "1.1.0", true, false).await.unwrap().is_none());
+        // 08.3: a record is kept for the running default viewer even without named instances (the package run's
+        // record below goes through `always`)
+        let fleet0 = Fleet::begin_with(f, Path::new("/run/default.sock"), "1.1.0", true, false)
+            .await
+            .unwrap()
+            .expect("08.3: the running default viewer is recorded");
+        assert!(fleet0.record.default_viewer && fleet0.record.members.is_empty());
+        fleet0.finish(true).unwrap();
+        drop(fleet0);
         let (mut f2, tmp) = {
             let mut f = Fake { root: tmp.path().to_owned(), ..Fake::default() };
             f.answers
@@ -1529,5 +1598,110 @@ mod tests {
 
         let zh_default = with_lang(Lang::Zh, || default_viewer_timeout_msg(20, 8200));
         assert!(zh_default.contains("20 秒内没在端口 8200"), "zh default: {zh_default}");
+    }
+    /// g5.4: a viewer retry after the daemon was verified must not restart it over a newly active task
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retrying_recovery_does_not_restart_a_verified_default_daemon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut f = Fake { root: tmp.path().to_owned(), ..Fake::default() };
+        f.answers
+            .borrow_mut()
+            .insert("/run/default.sock".into(), ("1.0.0".into(), "default".into(), "default".into(), None));
+        f.running.borrow_mut().insert("iphone-control".into());
+        f.running.borrow_mut().insert("iphone-control-viewer".into());
+        f.viewers.insert(default_port(), ("other".into(), "old-id".into()));
+        f.default_restarts_with = Some("1.1.0".into());
+        let mut fleet =
+            Fleet::begin_with(f, Path::new("/run/default.sock"), "1.1.0", true, true).await.unwrap().unwrap();
+        fleet.package(None).unwrap();
+        let Fleet { mut m, _lock: lock, .. } = fleet;
+        drop(lock);
+
+        assert!(recover_with(&m, "1.1.0").await.is_err(), "the default viewer still has the wrong identity");
+        m.tasks_active.insert("/run/default.sock".into());
+        m.viewers.insert(default_port(), ("default".into(), "default".into()));
+        recover_with(&m, "1.1.0").await.unwrap();
+        assert_eq!(m.log.borrow().iter().filter(|x| *x == "restart iphone-control").count(), 1);
+        assert!(!tmp.path().join(RECORD).exists());
+    }
+
+    /// g5.17: a removed member, including a same-name re-add with a new ID, is reconciled out before recovery starts it
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recovery_reconciles_members_removed_while_the_viewer_is_pending() {
+        let (f, tmp) = two();
+        let mut fleet =
+            Fleet::begin_with(f, Path::new("/run/default.sock"), "1.1.0", false, false).await.unwrap().unwrap();
+        fleet.stop_viewers().await.unwrap();
+        fleet.at(Phase::Committed).unwrap();
+        fleet.m.viewers.insert(8203, ("ipad".into(), "replacement-id".into()));
+        fleet.m.viewers.insert(8204, ("phone".into(), "id-phone".into()));
+        assert!(!fleet.start_viewers().await, "the ipad viewer cannot be restored");
+        fleet.finish(false).unwrap();
+        let Fleet { mut m, _lock: lock, .. } = fleet;
+        drop(lock);
+
+        m.registered_now = Some(vec![("phone".into(), "id-phone".into()), ("ipad".into(), "new-id".into())]);
+        for member in &m.members {
+            m.answers.borrow_mut().insert(
+                member.socket.clone(),
+                ("1.1.0".into(), member.name.clone(), member.id.clone(), Some(member.udid.clone())),
+            );
+        }
+        recover_with(&m, "1.1.0").await.unwrap();
+        assert!(!m.log.borrow().contains(&"start iphone-control@ipad".to_string()));
+        assert!(!tmp.path().join(RECORD).exists());
+    }
+
+    /// 08.3: without named instances, an interrupted update still has a durable record to restore the default viewer
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn default_viewer_is_recovered_without_named_instances() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut f = Fake { root: tmp.path().to_owned(), ..Fake::default() };
+        f.answers
+            .borrow_mut()
+            .insert("/run/default.sock".into(), ("1.0.0".into(), "default".into(), "default".into(), None));
+        f.running.borrow_mut().insert("iphone-control".into());
+        f.running.borrow_mut().insert("iphone-control-viewer".into());
+        f.viewers.insert(default_port(), ("default".into(), "default".into()));
+        let fleet = Fleet::begin_with(f, Path::new("/run/default.sock"), "1.1.0", true, false).await.unwrap().unwrap();
+        assert!(fleet.record.members.is_empty() && fleet.record.default_viewer);
+        assert!(tmp.path().join(RECORD).exists(), "the viewer is recorded before pausing it");
+        let Fleet { m, _lock: lock, .. } = fleet;
+        m.running.borrow_mut().remove("iphone-control-viewer");
+        drop(lock);
+
+        recover_with(&m, "1.0.0").await.unwrap();
+        assert!(m.log.borrow().contains(&"start iphone-control-viewer".to_string()));
+        assert!(!tmp.path().join(RECORD).exists());
+    }
+
+    /// 08.3: the default viewer remains recoverable after the binary update has committed but viewer restoration failed
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn default_viewer_is_recovered_after_committed_binary_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut f = Fake { root: tmp.path().to_owned(), ..Fake::default() };
+        f.answers
+            .borrow_mut()
+            .insert("/run/default.sock".into(), ("1.0.0".into(), "default".into(), "default".into(), None));
+        f.running.borrow_mut().insert("iphone-control-viewer".into());
+        f.viewers.insert(default_port(), ("default".into(), "default".into()));
+        f.no_start.insert("iphone-control-viewer".into());
+        let mut fleet =
+            Fleet::begin_with(f, Path::new("/run/default.sock"), "1.1.0", true, false).await.unwrap().unwrap();
+        fleet.stop_viewers().await.unwrap();
+        fleet.at(Phase::Committed).unwrap();
+        assert!(!fleet.start_viewers().await, "the viewer failure keeps recovery state");
+        fleet.finish(false).unwrap();
+        let Fleet { mut m, _lock: lock, .. } = fleet;
+        drop(lock);
+        m.no_start.clear();
+
+        recover_with(&m, "1.1.0").await.unwrap();
+        assert!(m.log.borrow().contains(&"start iphone-control-viewer".to_string()));
+        assert!(!tmp.path().join(RECORD).exists());
     }
 }

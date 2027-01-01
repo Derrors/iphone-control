@@ -104,6 +104,35 @@ fn run(cmd: &mut Command) -> bool {
 fn systemctl(args: &[&str]) -> bool {
     run(Command::new("systemctl").arg("--user").args(args))
 }
+/// Disables and stops the systemd user `unit`, refusing to go on when the manager can't: an uninstall that
+/// ignored the failure would delete the file of a service still running
+fn disable_now(unit: &str) -> anyhow::Result<()> {
+    ensure!(
+        systemctl(&["disable", "--now", unit]),
+        "{}",
+        ictl_l10n::trf!(
+            "停不了 systemd 用户服务 {unit}，没有删除它的文件",
+            "could not disable and stop the systemd user service {unit}, so its file was not removed"
+        )
+    );
+    Ok(())
+}
+
+/// Disables the unit, then removes its file; a reload that fails afterwards is a partial uninstall
+fn disable_and_remove(unit: &str, file: &Path) -> anyhow::Result<()> {
+    disable_now(unit)?;
+    std::fs::remove_file(file)?;
+    let file = file.display();
+    ensure!(
+        systemctl(&["daemon-reload"]),
+        "{}",
+        ictl_l10n::trf!(
+            "已删除 {file}，但 systemd 重新加载失败：卸载没有完全完成",
+            "{file} was removed, but systemd wasn't reloaded: the uninstall is incomplete"
+        )
+    );
+    Ok(())
+}
 
 #[cfg(unix)]
 fn has_systemd_user() -> bool {
@@ -588,9 +617,7 @@ pub fn uninstall() -> anyhow::Result<()> {
             std::fs::remove_file(plist)?;
         }
         Service::Systemd { unit, ours: true } => {
-            systemctl(&["disable", "--now", unit]);
-            std::fs::remove_file(our_unit())?;
-            systemctl(&["daemon-reload"]);
+            disable_and_remove(unit, &our_unit())?;
         }
         Service::Launchd { .. } => bail!(
             "{}",
@@ -600,7 +627,7 @@ pub fn uninstall() -> anyhow::Result<()> {
             )
         ),
         Service::Systemd { unit, .. } => {
-            systemctl(&["disable", "--now", unit]);
+            disable_now(unit)?;
             println!(
                 "{}",
                 ictl_l10n::trf!(
@@ -990,9 +1017,7 @@ pub fn viewer_uninstall() -> anyhow::Result<()> {
             std::fs::remove_file(plist)?;
         }
         Service::Systemd { unit, .. } => {
-            systemctl(&["disable", "--now", unit]);
-            std::fs::remove_file(viewer_unit_file())?;
-            systemctl(&["daemon-reload"]);
+            disable_and_remove(unit, &viewer_unit_file())?;
         }
         #[cfg(windows)]
         Service::Task { name } => {
@@ -1179,6 +1204,12 @@ fn instance_install_unix(name: &str, exe: &str) -> anyhow::Result<(Service, Serv
     Ok((daemon, viewer))
 }
 
+/// Both of an instance's services are stopped for sure: only an explicit stopped state is, a manager that can't
+/// be asked isn't (its failed query used to count a service that still runs as stopped)
+fn instance_stopped(daemon: Option<bool>, viewer: Option<bool>) -> bool {
+    matches!((daemon, viewer), (Some(false), Some(false)))
+}
+
 /// Stops a named instance's services and disables them; `true` once both are confirmed stopped. Their files (the
 /// plists, not the templates) are removed only then
 pub fn instance_stop(name: &str) -> bool {
@@ -1201,7 +1232,7 @@ pub fn instance_stop(name: &str) -> bool {
         }
     }
     for _ in 0..50 {
-        if !running(&daemon) && !running(&viewer) {
+        if instance_stopped(state(&daemon), state(&viewer)) {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -1360,6 +1391,36 @@ mod tests {
         assert_eq!(launchd_state(false, "", "Bootstrap failed: 5: Input/output error"), None);
         assert_eq!(launchd_state(true, "\tstate = spawn scheduled\n", ""), None, "a state not known");
         assert_eq!(launchd_state(true, "no state here", ""), None);
+    }
+
+    /// g5.3: a unit the manager can't disable and stop keeps its file — the uninstall fails instead of deleting
+    /// the file of a service that may still be running and saying it was removed
+    #[test]
+    fn a_unit_that_can_t_be_disabled_keeps_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("iphone-control-viewer.service");
+        std::fs::write(&file, b"[Unit]\n").unwrap();
+        // an invalid unit name: any manager refuses it, as one that can't be reached refuses everything
+        let e = disable_and_remove("g5.3/no-such", &file).unwrap_err();
+        assert!(file.exists(), "removed while the service may still run: {e}");
+    }
+
+    /// g5.2: only an explicit stopped state confirms an instance stopped — a manager that can't be asked doesn't
+    /// (`running()`'s answer of false used to, deleting a registration whose viewer still ran)
+    #[test]
+    fn only_an_explicit_stopped_state_confirms_an_instance_stopped() {
+        assert!(instance_stopped(Some(false), Some(false)));
+        assert!(!instance_stopped(Some(true), Some(false)), "the viewer still runs");
+        assert!(!instance_stopped(None, Some(false)), "the daemon's manager can't be asked");
+        assert!(!instance_stopped(Some(false), None), "the viewer's manager can't be asked");
+        // what `state` says of a manager that can't be asked at all: unknown, not stopped
+        assert_eq!(systemd_state(""), None, "an unreachable systemd manager isn't a stopped one");
+        #[cfg(target_os = "linux")]
+        let unreachable =
+            Service::Launchd { label: "g5.2.none".into(), plist: PathBuf::from("/nonexistent"), ours: true };
+        #[cfg(not(target_os = "linux"))]
+        let unreachable = Service::Systemd { unit: "g5.2/none".into(), ours: true };
+        assert_eq!(state(&unreachable), None, "an unreachable manager isn't a stopped one");
     }
 
     /// A named instance's units and agents: started only once `instance check` passes, as that instance, with the

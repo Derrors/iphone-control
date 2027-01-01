@@ -391,11 +391,21 @@ async fn recovers_after_process_death_using_only_durable_records() {
 #[test]
 fn only_the_recorded_named_daemons_are_let_past() {
     let ps = "1000 10 iphone-control\n1000 11 iphone-control\n1000 12 bash\n1001 13 iphone-control\n";
-    let args = |_| Some("iphone-control --instance ipad daemon".to_owned());
+    let args = |_| {
+        Some(["iphone-control", "--instance", "ipad", "daemon"].into_iter().map(std::ffi::OsString::from).collect())
+    };
     assert!(busy_client(ps, 1000, Some(10), &[11], args).is_ok());
     let e = busy_client(ps, 1000, Some(10), &[], args).unwrap_err().to_string();
     assert!(e.contains("11"), "{e}");
     assert!(busy_client(ps, 1000, None, &[11], args).is_err(), "the default daemon isn't let past by itself");
+}
+
+#[test]
+fn a_suppressed_background_version_is_skipped_before_viewers_are_paused() {
+    assert!(suppressed_background_version(true, Some("0.2.1"), "0.2.1"));
+    assert!(!suppressed_background_version(true, Some("0.2.1"), "0.2.2"));
+    assert!(!suppressed_background_version(true, None, "0.2.1"));
+    assert!(!suppressed_background_version(false, Some("0.2.1"), "0.2.1"));
 }
 
 #[test]
@@ -445,28 +455,28 @@ fn a_release_without_unattended_mark_is_not_a_failure() {
     assert_eq!(failure_status(&anyhow::anyhow!("archive digest mismatch")), "failed");
 }
 
-/// Idle MCP servers of this version don't keep an update waiting; anything else named iphone-control does
+/// Linux exposes the real argv in `/proc/<pid>/cmdline`; executable and socket paths with spaces stay single words
 #[test]
 fn only_mcp_servers_idle_without_the_lease() {
     for args in [
-        "iphone-control mcp",
-        "/home/u/.local/bin/iphone-control mcp",
-        "iphone-control --socket /run/x.sock mcp",
-        "iphone-control --data-dir=/d --socket=/s mcp --url https://h:8200",
-        "iphone-control --instance ipad mcp --local",
-        "iphone-control --instance=ipad mcp",
+        &["iphone-control", "mcp"][..],
+        &["/home/u/My Apps/bin/iphone-control", "mcp"],
+        &["iphone-control", "--socket", "/run/user/1000/My Socket.sock", "mcp", "--local"],
+        &["/home/u/My Apps/bin/iphone-control", "--socket=/run/user/1000/My Socket.sock", "mcp"],
+        &["iphone-control", "--data-dir=/home/u/My Data", "--instance", "ipad", "mcp"],
     ] {
-        assert!(idles_without_lease(args), "{args}");
+        let args = args.iter().map(|arg| std::ffi::OsString::from(*arg)).collect::<Vec<_>>();
+        assert!(idles_without_lease(&args), "{args:?}");
     }
     for args in [
-        "iphone-control",
-        "iphone-control viewer",
-        "iphone-control mcp-config",
-        "iphone-control setup",
-        "iphone-control --socket mcp viewer",
-        "iphone-control task run claude mcp",
+        &["iphone-control"][..],
+        &["iphone-control", "viewer"],
+        &["iphone-control", "mcp-config"],
+        &["iphone-control", "--socket", "mcp", "viewer"],
+        &["iphone-control", "task", "run", "claude", "mcp"],
     ] {
-        assert!(!idles_without_lease(args), "{args}");
+        let args = args.iter().map(|arg| std::ffi::OsString::from(*arg)).collect::<Vec<_>>();
+        assert!(!idles_without_lease(&args), "{args:?}");
     }
 }
 

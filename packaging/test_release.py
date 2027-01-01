@@ -107,6 +107,18 @@ class ReleaseTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "ICTL_UPDATE_TAP"):
                     release.config()
 
+    def test_homebrew_formula_updates_only_to_newer_stable_tags(self):
+        formula = "\n".join(
+            f'url "https://github.com/{REPO}/releases/download/v1.2.3/asset-{i}.tar.gz"' for i in range(4)
+        )
+        self.assertTrue(release.homebrew_candidate_is_newer("v1.2.4", formula))
+        self.assertFalse(release.homebrew_candidate_is_newer("v1.2.3", formula))
+        self.assertFalse(release.homebrew_candidate_is_newer("v1.2.2", formula))
+        with self.assertRaisesRegex(ValueError, "existing Homebrew formula"):
+            release.homebrew_candidate_is_newer("v1.2.4", formula.replace("v1.2.3", "vbad"))
+        with self.assertRaisesRegex(ValueError, "stable release tags"):
+            release.homebrew_candidate_is_newer("v1.2.4-rc.1", formula)
+
     def test_validate_checks_cargo_tag_and_optional_manifests(self):
         fake_root = self.root / "repo"
         (fake_root / ".claude-plugin").mkdir(parents=True)

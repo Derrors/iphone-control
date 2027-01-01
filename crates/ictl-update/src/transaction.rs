@@ -2,6 +2,8 @@
 //! executable. Commit metadata after two healthy snapshots; an unconfirmed swap restores the
 //! original file. Each rename is synced before the next step.
 use ictl_fs::unixfs::{MetadataExt, OpenOptionsExt};
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -304,7 +306,7 @@ fn check_windows_clients(
         let known = daemon == Some(*pid) || *pid == self_pid || allowed.contains(pid);
         let managed_supervisor =
             supervisors.contains(pid) && command_words(args).take(2).eq(["service", "run"]) && owns_pid(*pid);
-        if !known && !idles_without_lease(args) && !managed_supervisor {
+        if !known && !windows_idles_without_lease(args) && !managed_supervisor {
             return Err(busy(*pid));
         }
     }
@@ -376,7 +378,7 @@ fn busy_client(
     uid: u32,
     daemon: Option<u32>,
     allowed: &[u32],
-    args_of: impl Fn(u32) -> Option<String>,
+    args_of: impl Fn(u32) -> Option<Vec<OsString>>,
 ) -> Result<()> {
     for line in ps.lines() {
         let mut parts = line.split_whitespace();
@@ -404,25 +406,48 @@ fn busy_client(
     Ok(())
 }
 
-/// The command line of `pid` (`ps -o args=`), if it can be read
+/// The argument boundaries of `pid`'s command line; unavailable on non-Linux Unix means refusing to let it past
+#[cfg(target_os = "linux")]
+fn process_args(pid: u32) -> Option<Vec<OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let args = bytes
+        .split(|b| *b == 0)
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| OsString::from_vec(arg.to_vec()))
+        .collect::<Vec<_>>();
+    (!args.is_empty()).then_some(args)
+}
+
+/// There is no portable Unix interface for these argument boundaries; conservatively keep the client as busy
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_args(_: u32) -> Option<Vec<OsString>> {
+    None
+}
+
+/// `iphone-control [--data-dir D] [--socket S] [--instance N] mcp …`, using OS argument boundaries so paths with
+/// spaces remain one argument
 #[cfg(unix)]
-fn process_args(pid: u32) -> Option<String> {
-    let out = std::process::Command::new("ps")
-        .args(["-o", "args=", "-p", &pid.to_string()])
-        .env("LC_ALL", "C")
-        .output()
-        .ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+fn idles_without_lease(args: &[OsString]) -> bool {
+    let mut args = args.iter().skip(1);
+    while let Some(arg) = args.next() {
+        let Some(arg) = arg.to_str() else { return false };
+        if ["--data-dir", "--socket", "--instance"].contains(&arg) {
+            if args.next().is_none() {
+                return false;
+            }
+        } else if ["--data-dir=", "--socket=", "--instance="].iter().any(|prefix| arg.starts_with(prefix)) {
+            continue;
+        } else {
+            return arg == "mcp";
+        }
+    }
+    false
 }
 
-/// `iphone-control [--data-dir D] [--socket S] [--instance N] mcp …`: the MCP server, which from this version on takes
-/// the maintenance lease for each tool call only. Older ones hold it for their whole life, so they never get this far
-fn idles_without_lease(args: &str) -> bool {
-    command_words(args).next() == Some("mcp")
-}
-
-/// The words of a command line from the command on, after the program and the global options. What is in quotes, as
-/// Windows gives a path with spaces, is one word
+/// Words after the executable and global options; Windows supplies a quoted command-line string
+#[cfg(any(windows, test))]
 fn command_words(args: &str) -> impl Iterator<Item = &str> {
     let mut quoted = false;
     let mut words = args
@@ -440,6 +465,16 @@ fn command_words(args: &str) -> impl Iterator<Item = &str> {
         }
     }
     words
+}
+
+#[cfg(any(windows, test))]
+fn windows_idles_without_lease(args: &str) -> bool {
+    command_words(args).next() == Some("mcp")
+}
+
+#[cfg(all(windows, test))]
+fn idles_without_lease(args: &str) -> bool {
+    windows_idles_without_lease(args)
 }
 
 impl Host<'_> {
@@ -720,6 +755,10 @@ pub(super) fn eligible(old: &str, new: &str, automatic: bool) -> Result<()> {
     Ok(())
 }
 
+fn suppressed_background_version(background: bool, suppressed: Option<&str>, version: &str) -> bool {
+    background && suppressed == Some(version)
+}
+
 fn managed(receipt: &Receipt) -> Result<(Store, Service)> {
     validate_receipt(receipt, &std::env::current_exe()?)?;
     ensure!(
@@ -769,6 +808,10 @@ pub async fn apply(socket: &Path, background: bool, report: super::Report) -> Re
     let version =
         report.available_version.context(ictl_l10n::tr!("没有可用的正式版", "no stable release is available"))?;
     eligible(&receipt.version, &version, background)?;
+    let suppressed = if background { outcome(&store.binary)?.and_then(|o| o.suppressed_version) } else { None };
+    if suppressed_background_version(background, suppressed.as_deref(), &version) {
+        return Ok(());
+    }
     // with named instances, all of them go through the update (`fleet`): the intent first, every instance's tasks
     // checked, their services stopped, their daemons part of the transaction, the viewers started again as they were
     let default_viewer = crate::service::viewer_find().is_some_and(|s| crate::service::running(&s));
@@ -798,15 +841,6 @@ pub async fn apply(socket: &Path, background: bool, report: super::Report) -> Re
                 matches!(report.policy, super::Policy::AutoPatch),
                 "{}",
                 ictl_l10n::tr!("自动安装已关闭", "automatic installation is disabled")
-            );
-            let suppressed = outcome(&store.binary)?.and_then(|o| o.suppressed_version);
-            ensure!(
-                suppressed.as_ref() != Some(&version),
-                "{}",
-                ictl_l10n::trf!(
-                    "{version} 不再自动重试；要重试，运行 iphone-control update",
-                    "automatic retry suppressed for {version}; run iphone-control update to retry"
-                )
             );
             // An always-open client may stay busy for days. The lease here is deliberately
             // short-lived; replacement reacquires it and rechecks identity after download.

@@ -6,9 +6,20 @@
 
 ## [Unreleased]
 
+## [0.6.3] - 2027-01-01
+
+由另一个进程显示的弹窗，里面的元素能列出来也能点了；新增不用交互终端的 USB 配对命令；配对被拒和自动解锁失败时，报错说得更清楚。
+
+### 新功能
+
+- `iphone-control pair [--device 设备] [--wait [--timeout 秒]]` 不用交互终端就能完成 USB 配对，适合脚本和 Agent（#520）。
+
 ### 改进
 
-- 原生控制（iOS 27+）：由另一个进程显示的弹窗（如 App Store 的「撰写评论」），里面的元素现在能列出来，也能按名字点（#523）。手机不给出这种弹窗的位置，所以用几次无障碍命中测试量出来；弹窗在移动或被挡住时仍和以前一样不列。没有这种弹窗的界面读法不变。
+- 由另一个进程显示的弹窗（如 App Store 的「撰写评论」），里面的元素现在能列出来，也能按名字点；弹窗在移动或被挡住时仍然不列（iOS 27 及以上）（#523、#526）。
+- 手机拒绝配对时，报错会说明接下来可以试什么；`setup` 不再重复显示同一条错误，已在别处（如访达）信任过的手机也不会再要求信任一次（#520）。
+- 自动解锁调出了键盘却认不出密码栏时，报错会如实说明并告诉你怎么反馈，不再归因于待机显示（#524）。
+- 配对时不再把这台电脑的私钥发给手机（#525）。
 
 ## [0.6.2] - 2026-12-31
 
@@ -836,7 +847,8 @@ Linux 上也能经 Wi-Fi 控制；iOS 17–26 的 iPhone 和 iPad 也能经 Wi-F
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.6.3...HEAD
+[0.6.3]: https://github.com/Derrors/iphone-control/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/Derrors/iphone-control/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/Derrors/iphone-control/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/Derrors/iphone-control/compare/v0.5.5...v0.6.0

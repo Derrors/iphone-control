@@ -6,9 +6,20 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.6.3] - 2027-01-01
+
+Lists and taps the elements of sheets shown by another process, adds USB pairing without an interactive terminal, and explains refused pairing and failed auto-unlock better.
+
+### New
+
+- `iphone-control pair [--device DEVICE] [--wait [--timeout SECS]]` pairs over USB without an interactive terminal, for scripts and agents (#520).
+
 ### Improvements
 
-- Native control (iOS 27+): the elements of a sheet another process shows, such as the App Store's "Write a Review", are now listed and can be tapped by name (#523). The phone doesn't say where such a sheet is, so it is measured with a few accessibility hit tests; while it moves or is covered it stays left out as before. Screens without such a sheet are read as before.
+- The elements of a sheet shown by another process, such as the App Store's "Write a Review", are now listed and can be tapped by name; they stay left out while the sheet is moving or covered (iOS 27 and later) (#523, #526).
+- When the phone refuses pairing, the message now says what to try next, and `setup` no longer repeats the same error or asks for trust again if the phone was trusted elsewhere, such as in Finder (#520).
+- When auto-unlock brings up the keypad but doesn't recognize its passcode field, the error now says so and how to report it, instead of blaming StandBy (#524).
+- Pairing no longer sends this computer's private key to the phone (#525).
 
 ## [0.6.2] - 2026-12-31
 
@@ -836,7 +847,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.6.3...HEAD
+[0.6.3]: https://github.com/Derrors/iphone-control/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/Derrors/iphone-control/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/Derrors/iphone-control/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/Derrors/iphone-control/compare/v0.5.5...v0.6.0

@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### Fixes
+
+- `iphone-control element-at` on the home screen no longer names the icon next to the one at the point (iOS 27 and later) (#531).
+
 ## [0.6.3] - 2027-01-01
 
 Lists and taps the elements of sheets shown by another process, adds USB pairing without an interactive terminal, and explains refused pairing and failed auto-unlock better.

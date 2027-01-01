@@ -151,7 +151,7 @@ pub fn passcode_field_clues(elements: &[Element]) -> String {
 
 /// 锁屏密码栏的值形如「共6位数，已输入2位」或英文「0 of 6 values entered」，返回 (总位数, 已输入位数)。
 /// 中文先说总位数，英、法、德、西语先说已输入几位（#174）；已输入位数不会超过总位数，所以大的是总位数，与语言无关。
-/// 有的语言把已输入的 1 位、2 位写成单词，值里只剩总位数一个数字，见 [`ENTERED_AS_WORDS`]
+/// 有的语言把已输入的 1 位、2 位写成单词，值里只剩总位数一个数字，见 `ENTERED_AS_WORDS`
 pub fn parse_passcode_value(value: &str) -> Option<(u32, u32)> {
     static DIGITS: LazyLock<Regex> = LazyLock::new(|| regex(r"\d+"));
     let nums: Vec<u32> = DIGITS.find_iter(value).filter_map(|m| m.as_str().parse().ok()).collect();

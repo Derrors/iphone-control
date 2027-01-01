@@ -95,6 +95,12 @@ const MAX_DEPTH: usize = 200;
 const BUDGET_PER_BYTE: usize = 8;
 const BUDGET_FLOOR: usize = 10_000;
 
+/// Bytes an archive may decode to (strings, data, keys, class names and container slots), per byte of it (plus a
+/// floor). Every reference to one shared object copies it, so an archive whose leaves are shared over and over is
+/// refused instead of expanded into more memory than it takes
+const BUDGET_BYTES_PER_BYTE: usize = 64;
+const BUDGET_BYTES_FLOOR: usize = 1 << 20;
+
 /// Zero-copy fast path for [`decode_root_string`]: borrows an ASCII root string (direct or `NS.string` dictionary)
 /// directly from a `bplist00` `NSKeyedArchiver` payload without constructing `plist::Value`. Returns `None` for
 /// non-`bplist00`, UTF-16, `"$null"`, or unexpected layouts so callers fall back to [`decode_root_string_fallback`].
@@ -488,6 +494,17 @@ pub fn decode(bytes: &[u8]) -> Result<Obj> {
 
 /// [`decode`] with at most `budget` values; also how many it took
 fn decode_within(bytes: &[u8], budget: usize) -> Result<(Obj, usize)> {
+    decode_within_budgets(bytes, budget, byte_budget(bytes))
+}
+
+/// Bytes of decoded copies an archive of `bytes` may take: roomy for a real one, far too little for a shared leaf
+/// copied once per reference
+fn byte_budget(bytes: &[u8]) -> usize {
+    bytes.len().saturating_mul(BUDGET_BYTES_PER_BYTE).saturating_add(BUDGET_BYTES_FLOOR)
+}
+
+/// [`decode_within`] with at most `budget` values and `bytes_budget` bytes of copied strings, data and slots
+fn decode_within_budgets(bytes: &[u8], budget: usize, bytes_budget: usize) -> Result<(Obj, usize)> {
     let top = Value::from_reader(Cursor::new(bytes)).map_err(|e| AxError::Archive(e.to_string()))?;
     let dict = top.as_dictionary().ok_or_else(|| AxError::Archive("not a dictionary".into()))?;
     let objects =
@@ -502,6 +519,7 @@ fn decode_within(bytes: &[u8], budget: usize) -> Result<(Obj, usize)> {
         visiting: Default::default(),
         exhausted: std::cell::Cell::new(false),
         budget: std::cell::Cell::new(budget),
+        bytes_left: std::cell::Cell::new(bytes_budget),
     };
     let obj = reader.resolve(root, 0);
     if reader.exhausted.get() {
@@ -518,20 +536,23 @@ struct Reader<'a> {
     /// Values still to be decoded ([`BUDGET_PER_BYTE`]); at 0 everything reads as [`Obj::Null`] and the archive is
     /// refused
     budget: std::cell::Cell<usize>,
-    /// A value was left out for want of [`Self::budget`] (one that used the last of it exactly is fine)
+    /// Bytes the copies decoded so far may still take ([`BUDGET_BYTES_PER_BYTE`])
+    bytes_left: std::cell::Cell<usize>,
+    /// A value was left out for want of a budget (one that used the last of it exactly is fine)
     exhausted: std::cell::Cell<bool>,
 }
 
 impl Reader<'_> {
     fn resolve(&self, v: &Value, depth: usize) -> Obj {
-        if depth > MAX_DEPTH {
-            return Obj::Null;
-        }
+        // every value read is a slot, a depth-truncated placeholder included
         if self.budget.get() == 0 {
             self.exhausted.set(true);
             return Obj::Null;
         }
         self.budget.set(self.budget.get() - 1);
+        if depth > MAX_DEPTH {
+            return Obj::Null;
+        }
         match v {
             // (on a 32-bit target a UID past usize isn't truncated to another object)
             Value::Uid(u) => match usize::try_from(u.get()).ok().and_then(|i| self.objects.get(i)) {
@@ -551,12 +572,49 @@ impl Reader<'_> {
                 Obj::Int(i.as_signed().map(i128::from).or_else(|| i.as_unsigned().map(i128::from)).unwrap_or(0))
             }
             Value::Real(f) => Obj::Real(*f),
-            Value::String(s) => Obj::Str(s.clone()),
-            Value::Data(d) => Obj::Data(d.clone()),
-            Value::Array(a) => Obj::Array(a.iter().map(|x| self.resolve(x, depth + 1)).collect()),
+            Value::String(s) => {
+                if !self.take_bytes(s.len()) {
+                    return Obj::Null;
+                }
+                Obj::Str(s.clone())
+            }
+            Value::Data(d) => {
+                if !self.take_bytes(d.len()) {
+                    return Obj::Null;
+                }
+                Obj::Data(d.clone())
+            }
+            Value::Array(a) => Obj::Array(self.entries(a.iter(), depth + 1)),
             Value::Dictionary(d) => self.instance(d, depth),
             _ => Obj::Null,
         }
+    }
+
+    /// Takes `n` bytes of the byte budget; `false` and the archive is refused when they do not fit
+    fn take_bytes(&self, n: usize) -> bool {
+        if self.bytes_left.get() < n {
+            self.exhausted.set(true);
+            return false;
+        }
+        self.bytes_left.set(self.bytes_left.get() - n);
+        true
+    }
+
+    /// Resolves the entries of a container, stopping as soon as a budget runs out instead of allocating the rest
+    fn entries<'b>(&self, items: impl Iterator<Item = &'b Value>, depth: usize) -> Vec<Obj> {
+        let mut out = Vec::new();
+        for x in items {
+            // the slot each entry sits in takes memory as well as the entry itself
+            if self.budget.get() == 0 || !self.take_bytes(std::mem::size_of::<Obj>()) {
+                self.exhausted.set(true);
+                break;
+            }
+            out.push(self.resolve(x, depth));
+            if self.exhausted.get() {
+                break;
+            }
+        }
+        out
     }
 
     fn class_name(&self, d: &Dictionary) -> &str {
@@ -572,10 +630,7 @@ impl Reader<'_> {
     }
 
     fn list(&self, d: &Dictionary, key: &str, depth: usize) -> Vec<Obj> {
-        d.get(key)
-            .and_then(Value::as_array)
-            .map(|a| a.iter().map(|x| self.resolve(x, depth + 1)).collect())
-            .unwrap_or_default()
+        d.get(key).and_then(Value::as_array).map(|a| self.entries(a.iter(), depth + 1)).unwrap_or_default()
     }
 
     fn instance(&self, d: &Dictionary, depth: usize) -> Obj {
@@ -584,7 +639,7 @@ impl Reader<'_> {
             "NSDictionary" | "NSMutableDictionary" => {
                 let keys = self.list(d, "NS.keys", depth);
                 let values = self.list(d, "NS.objects", depth);
-                Obj::Dict(keys.into_iter().zip(values).collect())
+                Obj::Dict(self.pairs(keys, values))
             }
             "NSArray" | "NSMutableArray" | "NSSet" | "NSMutableSet" | "NSOrderedSet" | "NSMutableOrderedSet" => {
                 Obj::Array(self.list(d, "NS.objects", depth))
@@ -612,9 +667,31 @@ impl Reader<'_> {
     }
 
     fn object(&self, class: String, d: &Dictionary, depth: usize) -> Obj {
-        let fields =
-            d.iter().filter(|(k, _)| *k != "$class").map(|(k, v)| (k.clone(), self.resolve(v, depth + 1))).collect();
+        let class = if self.take_bytes(class.len()) { class } else { String::new() };
+        let mut fields = Vec::new();
+        for (k, v) in d.iter().filter(|(k, _)| *k != "$class") {
+            // the key's bytes and the pair's slot are as much memory as the value
+            if !self.take_bytes(k.len() + std::mem::size_of::<(String, Obj)>()) {
+                break;
+            }
+            fields.push((k.clone(), self.resolve(v, depth + 1)));
+            if self.exhausted.get() {
+                break;
+            }
+        }
         Obj::Object { class, fields }
+    }
+
+    /// Zips dictionary keys with their values, stopping when the byte budget cannot hold another pair
+    fn pairs(&self, keys: Vec<Obj>, values: Vec<Obj>) -> Vec<(Obj, Obj)> {
+        let mut out = Vec::new();
+        for (k, v) in keys.into_iter().zip(values) {
+            if !self.take_bytes(std::mem::size_of::<(Obj, Obj)>()) {
+                break;
+            }
+            out.push((k, v));
+        }
+        out
     }
 }
 
@@ -1163,6 +1240,70 @@ mod tests {
         let (_, took) = decode_within(&bytes, usize::MAX).unwrap();
         assert!(decode_within(&bytes, took).is_ok());
         assert!(decode_within(&bytes, took - 1).is_err());
+    }
+
+    /// A big leaf referenced from many places is copied once per reference: the bytes copied, not the archive's own
+    /// size, are what limits the memory a decoded archive may take.
+    #[test]
+    fn a_shared_leaf_is_only_copied_as_far_as_the_byte_budget_allows() {
+        let with_refs = |refs: usize| {
+            let mut ndata = Dictionary::new();
+            ndata.insert("$class".into(), Value::Uid(plist::Uid::new(4)));
+            ndata.insert("NS.data".into(), Value::Data(vec![7u8; 1024]));
+            archive(vec![ns_array(&vec![2; refs], 3), Value::Dictionary(ndata), class("NSArray"), class("NSData")])
+        };
+
+        // four references: decoded within the budget of the copies they make, refused below it
+        let few = with_refs(4);
+        assert!(decode(&few).is_ok());
+        let (_, took) = decode_within_budgets(&few, usize::MAX, usize::MAX).unwrap();
+        assert!(took < 100, "{took}");
+        assert!(decode_within_budgets(&few, usize::MAX, 3 * 1024).is_err(), "four KiB of copies do not fit three");
+        assert!(decode_within_budgets(&few, usize::MAX, 8 * 1024).is_ok(), "four KiB of copies fit eight");
+        // 4096 references to the same kilobyte: copying it per reference would take 4 MiB
+        let many = with_refs(4096);
+        assert!(
+            matches!(decode(&many), Err(AxError::Archive(_))),
+            "4 MiB of copies from {} bytes must be refused",
+            many.len()
+        );
+    }
+
+    /// A fan-out under a depth-truncated array: every placeholder the depth limit produces costs a value too, so a
+    /// small value budget stops the shared array instead of being bypassed by it.
+    #[test]
+    fn depth_truncated_array_elements_are_charged_to_the_value_budget() {
+        const REFS: usize = 64;
+        const WIDE: usize = 64;
+        // two raw arrays deep, then uid-to-array hops: the fan-out array lands at depth MAX_DEPTH - 2, so each of its
+        // references resolves the shared array at MAX_DEPTH and each child of that at MAX_DEPTH + 1
+        let mut objects: Vec<Value> = vec![Value::Array(vec![Value::Array(vec![Value::Uid(plist::Uid::new(2))])])];
+        for uid in 2..99u64 {
+            objects.push(Value::Array(vec![Value::Uid(plist::Uid::new(uid + 1))]));
+        }
+        objects.push(Value::Array(vec![Value::Uid(plist::Uid::new(100)); REFS]));
+        objects.push(Value::Array(vec![Value::Uid(plist::Uid::new(101)); WIDE]));
+        objects.push(Value::Integer(1u64.into()));
+        let bytes = archive(objects);
+
+        // with room for every value, the shared array is decoded REFS times and its children are placeholders
+        let (obj, took) = decode_within(&bytes, usize::MAX).unwrap();
+        // the root is the outer of the two raw arrays: 99 links of one element down to the fan-out array (uid 99)
+        let mut node = &obj;
+        for step in 0..99 {
+            let Obj::Array(chain) = node else { panic!("not a link of the chain at step {step}") };
+            assert_eq!(chain.len(), 1, "step {step}");
+            node = &chain[0];
+        }
+        let Obj::Array(fanout) = node else { panic!("not the fan-out array") };
+        assert_eq!(fanout.len(), REFS);
+        let Obj::Array(shared) = &fanout[0] else { panic!("not the shared array") };
+        assert_eq!(shared.len(), WIDE);
+        assert!(shared.iter().all(|o| matches!(o, Obj::Null)), "children past MAX_DEPTH read as null");
+        assert!(took > REFS * WIDE, "{} values", took);
+
+        // the chain alone is ~200 values; the placeholders of the 64 references overflow a budget of 1000
+        assert!(decode_within(&bytes, 1000).is_err());
     }
 
     #[test]

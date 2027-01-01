@@ -402,16 +402,14 @@ pub fn write_atomic_create_new_in_existing(dir: &Path, name: &str, data: &[u8], 
         Err(e) => return Err(e),
     }
 
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!("{}{}-{n}", temp_prefix(name), std::process::id()));
+    let (tmp, mut f) = create_temp(dir, name, mode)?;
     let write_tmp = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
         set_mode(&f, mode)?;
         f.write_all(data)?;
         f.sync_all()
     })();
     if let Err(e) = write_tmp {
+        drop(f);
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
@@ -496,11 +494,8 @@ pub fn write_atomic_with_existing(
     mode: u32,
     write: impl FnOnce(File) -> io::Result<()>,
 ) -> io::Result<()> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!("{}{}-{n}", temp_prefix(name), std::process::id()));
+    let (tmp, f) = create_temp(dir, name, mode)?;
     let r = (|| {
-        let f = OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
         set_mode(&f, mode)?;
         let sync = f.try_clone()?;
         write(f)?;
@@ -539,6 +534,26 @@ pub fn remove_temps(dir: &Path, name: &str) -> io::Result<()> {
 
 fn temp_prefix(name: &str) -> String {
     format!(".{name}.tmp-")
+}
+
+/// Sequence number for the temporary names the atomic writers use, so two writers in the same directory (another
+/// process may share it with the same pid) pick different names
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Creates a fresh temporary for `name` in `dir` with `create_new`, which makes this caller its only owner: a name
+/// something else already holds is tried again with the next sequence number instead of being taken over and later
+/// unlinked by a writer that did not create it.
+fn create_temp(dir: &Path, name: &str, mode: u32) -> io::Result<(PathBuf, File)> {
+    let mut taken = 0;
+    loop {
+        let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!("{}{}-{n}", temp_prefix(name), std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && taken < 64 => taken += 1,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// `name` in `dir` removed, on disk when it returns; not being there is fine.
@@ -682,6 +697,33 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("AA.json")).unwrap(), b"first");
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
         assert_eq!(left.len(), 1, "no temporary file left behind");
+    }
+
+    /// A temporary name another writer already holds (a process sharing the directory under the same pid, or a file
+    /// someone left there) is not ours: a writer must not fail on it nor unlink it, and must still remove its own.
+    #[test]
+    fn a_foreign_temporary_is_left_alone_by_failed_and_created_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let start = TEMP_SEQ.load(Ordering::Relaxed);
+        let foreign: Vec<PathBuf> = (start..start + 32)
+            .map(|n| dir.join(format!("{}{}-{n}", temp_prefix("target"), std::process::id())))
+            .collect();
+        for f in &foreign {
+            std::fs::write(f, b"someone else's").unwrap();
+        }
+
+        let err = write_atomic_with_existing(dir, "target", 0o600, |_| Err(io::Error::other("boom"))).unwrap_err();
+        assert_eq!(err.to_string(), "boom");
+        assert!(!dir.join("target").exists(), "a failed write must publish nothing");
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), foreign.len(), "only its own temporary is removed");
+
+        assert!(write_atomic_create_new_in_existing(dir, "target", b"ours", 0o600).unwrap());
+        assert_eq!(std::fs::read(dir.join("target")).unwrap(), b"ours");
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), foreign.len() + 1);
+        for f in &foreign {
+            assert_eq!(std::fs::read(f).unwrap(), b"someone else's", "{}", f.display());
+        }
     }
 
     /// Lightweight `tracing::Subscriber` counting `INFO`-level events without pulling `tracing-subscriber` into `ictl-fs`.

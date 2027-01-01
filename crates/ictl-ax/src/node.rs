@@ -207,56 +207,59 @@ fn place(els: &[Element], keyboard: &HashSet<i64>, web: &HashSet<i64>) -> Vec<Op
     let mut out = Vec::with_capacity(els.len());
     for (i, e) in els.iter().enumerate() {
         let parent_host = e.parent.and_then(|p| subtree_host.get(p).copied().flatten());
-        let my_host = if e.traits & trait_bit::REMOTE_HOST != 0 && e.frame.is_some() {
-            last_host = e.frame;
-            e.frame
-        } else {
-            if e.pid() == app_pid {
-                last_host = None;
+        let is_host = e.traits & trait_bit::REMOTE_HOST != 0 && e.frame.is_some();
+        if !is_host && e.pid() == app_pid {
+            last_host = None;
+        }
+
+        let parent_out = e.parent.map(|p| out.get(p).copied().flatten().is_some());
+        let placed = if parent_out == Some(false) {
+            // under something left out
+            None
+        } else if let Some((x, y, w, h)) = e.frame {
+            if i == 0 || e.pid() == app_pid {
+                Some((x, y, w, h))
+            } else {
+                let chosen_offset = if let Some(hf) = parent_host {
+                    if w <= hf.2 + 1.0 && h <= hf.3 + 1.0 {
+                        pid_offset.entry(e.pid()).or_insert((hf.0, hf.1));
+                        Some((hf.0, hf.1))
+                    } else {
+                        pid_offset.get(&e.pid()).copied()
+                    }
+                } else {
+                    if let Some(hf) = last_host
+                        && !pid_offset.contains_key(&e.pid())
+                        && w <= hf.2 + 1.0
+                        && h <= hf.3 + 1.0
+                    {
+                        pid_offset.insert(e.pid(), (hf.0, hf.1));
+                    }
+                    pid_offset.get(&e.pid()).copied()
+                };
+                match chosen_offset {
+                    Some((dx, dy)) => Some((x + dx, y + dy, w, h)),
+                    // the keyboard is kept (it marks the keyboard as shown) even when its keys can't be placed
+                    None if keyboard.contains(&e.pid()) => Some((0.0, 0.0, 0.0, 0.0)),
+                    // a page (WebKit's web content process) is listed without a host, in screen points
+                    None if web.contains(&e.pid()) => Some((x, y, w, h)),
+                    None => None,
+                }
             }
+        } else {
+            Some((0.0, 0.0, 0.0, 0.0))
+        };
+
+        // Descendants and following remote siblings are offset by where the host itself was placed on screen.
+        let my_host = if is_host {
+            let host = placed.or(e.frame);
+            last_host = host;
+            host
+        } else {
             parent_host
         };
         subtree_host.push(my_host);
-
-        let parent_out = e.parent.map(|p| out.get(p).copied().flatten().is_some());
-        if parent_out == Some(false) {
-            // under something left out
-            out.push(None);
-            continue;
-        }
-        let Some((x, y, w, h)) = e.frame else {
-            out.push(Some((0.0, 0.0, 0.0, 0.0)));
-            continue;
-        };
-        if i == 0 || e.pid() == app_pid {
-            out.push(Some((x, y, w, h)));
-            continue;
-        }
-        let chosen_offset = if let Some(hf) = parent_host {
-            if w <= hf.2 + 1.0 && h <= hf.3 + 1.0 {
-                pid_offset.entry(e.pid()).or_insert((hf.0, hf.1));
-                Some((hf.0, hf.1))
-            } else {
-                pid_offset.get(&e.pid()).copied()
-            }
-        } else {
-            if let Some(hf) = last_host
-                && !pid_offset.contains_key(&e.pid())
-                && w <= hf.2 + 1.0
-                && h <= hf.3 + 1.0
-            {
-                pid_offset.insert(e.pid(), (hf.0, hf.1));
-            }
-            pid_offset.get(&e.pid()).copied()
-        };
-        match chosen_offset {
-            Some((dx, dy)) => out.push(Some((x + dx, y + dy, w, h))),
-            // the keyboard is kept (it marks the keyboard as shown) even when its keys can't be placed
-            None if keyboard.contains(&e.pid()) => out.push(Some((0.0, 0.0, 0.0, 0.0))),
-            // a page (WebKit's web content process) is listed without a host, in screen points
-            None if web.contains(&e.pid()) => out.push(Some((x, y, w, h))),
-            None => out.push(None),
-        }
+        out.push(placed);
     }
     out
 }
@@ -1144,6 +1147,23 @@ mod tests {
         let s = tree(&els);
         assert_eq!(frame(find(&s, "北京").unwrap()), (30.0, 100.0, 40.0, 20.0));
         assert_eq!(frame(find(&s, "深圳").unwrap()), (235.0, 325.0, 40.0, 20.0));
+    }
+
+    #[test]
+    fn a_nested_remote_host_offsets_its_subtree_by_its_own_screen_place() {
+        let mut outer = el(10, 2, Some(0), "", 1, (20.0, 80.0, 300.0, 400.0));
+        outer.traits = trait_bit::REMOTE_HOST;
+        let mut inner = el(77, 1, Some(1), "", 1, (10.0, 30.0, 200.0, 200.0));
+        inner.traits = trait_bit::REMOTE_HOST;
+        let els = vec![
+            el(10, 1, None, "主屏", 2, (0.0, 0.0, 430.0, 932.0)),
+            outer,                                                 // idx 1: app process, screen points
+            inner,                                                 // idx 2: pid 77, relative to outer
+            el(88, 1, Some(2), "按钮", 9, (5.0, 7.0, 40.0, 20.0)), // idx 3: pid 88, relative to inner
+        ];
+        let s = tree(&els);
+        // inner sits at (30, 110) on screen, so its own child goes there too, not at (5, 7) + (10, 30)
+        assert_eq!(frame(find(&s, "按钮").unwrap()), (35.0, 117.0, 40.0, 20.0));
     }
 
     /// A read: the app's elements, SpringBoard's over it, the web content processes, SpringBoard in front

@@ -28,6 +28,8 @@ use tokio::time::Instant;
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 /// Writing one message; a phone that stops reading must not hold the caller forever
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time kept back from the target probe so a direct command (older WebKit, no page target announced) still runs
+const DIRECT_COMMAND_RESERVE: Duration = Duration::from_millis(250);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -243,7 +245,8 @@ impl WebInspector {
 
         let mut session = Session { sender: sender.to_owned(), target: None, next_id: 1 };
         // current WebKit announces the page target first; older versions take commands directly
-        let probe = (Instant::now() + Duration::from_millis(1500)).min(deadline);
+        let probe_cap = deadline.checked_sub(DIRECT_COMMAND_RESERVE).unwrap_or(deadline);
+        let probe = (Instant::now() + Duration::from_millis(1500)).min(probe_cap);
         while session.target.is_none() {
             let got = self.take_data(&session.sender);
             for m in got {
@@ -279,7 +282,7 @@ impl WebInspector {
             let plain = r["result"]["className"] == "Object" || r["result"]["subtype"] == "array";
             if v["result"].get("value").is_some() && (!empty || plain) { v } else { r }
         };
-        Ok(eval_result(&r))
+        eval_result(&r)
     }
 
     /// Sends one Web Inspector protocol command to the page and waits for its result
@@ -291,6 +294,10 @@ impl WebInspector {
         params: serde_json::Value,
         deadline: Instant,
     ) -> Result<serde_json::Value> {
+        if Instant::now() >= deadline {
+            // too late to ask: the page may change only if its answer can still be read
+            return Err(Error::Timeout("the page to answer"));
+        }
         let id = s.next_id;
         s.next_id += 1;
         let inner = json!({"id": id, "method": method, "params": params});
@@ -303,7 +310,7 @@ impl WebInspector {
         a.insert("WIRSessionIdentifierKey".into(), s.sender.clone().into());
         a.insert("WIRSenderKey".into(), s.sender.clone().into());
         a.insert("WIRSocketDataKey".into(), Value::Data(msg.to_string().into_bytes()));
-        self.send("_rpc_forwardSocketData:", a).await?;
+        self.send_until("_rpc_forwardSocketData:", a, deadline).await?;
         let outer = s.target.as_ref().map(|_| id + 1_000_000);
         loop {
             for m in self.take_data(&s.sender) {
@@ -328,7 +335,12 @@ impl WebInspector {
         self.data.remove(sender).unwrap_or_default()
     }
 
-    async fn send(&mut self, selector: &str, mut args: Dictionary) -> Result<()> {
+    async fn send(&mut self, selector: &str, args: Dictionary) -> Result<()> {
+        self.send_until(selector, args, Instant::now() + SEND_TIMEOUT).await
+    }
+
+    /// Writes one message, bounded by `deadline` as well as [`SEND_TIMEOUT`]
+    async fn send_until(&mut self, selector: &str, mut args: Dictionary, deadline: Instant) -> Result<()> {
         if self.broken {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
@@ -350,7 +362,8 @@ impl WebInspector {
             self.socket.write_all(&framed).await?;
             self.socket.flush().await
         };
-        let r = tokio::time::timeout(SEND_TIMEOUT, write).await.map_err(|_| {
+        let write_deadline = deadline.min(Instant::now() + SEND_TIMEOUT);
+        let r = tokio::time::timeout_at(write_deadline, write).await.map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::TimedOut, "the phone stopped reading Web Inspector messages")
         });
         if matches!(r, Ok(Ok(()))) {
@@ -525,11 +538,16 @@ fn parse_app(d: &Dictionary) -> Option<App> {
         return None;
     }
     let proxy = d.get("WIRIsApplicationProxyKey").and_then(Value::as_boolean).unwrap_or(false);
+    // WebKit reports the active flag as a boolean or as 0/1, depending on the version
+    let active = d
+        .get("WIRIsApplicationActiveKey")
+        .and_then(|v| v.as_boolean().or_else(|| v.as_unsigned_integer().map(|n| n != 0)))
+        .unwrap_or(false);
     Some(App {
         name: s("WIRApplicationNameKey"),
         bundle_id: s("WIRApplicationBundleIdentifierKey"),
         host: proxy.then(|| s("WIRHostApplicationIdentifierKey")).filter(|h| !h.is_empty()),
-        active: d.get("WIRIsApplicationActiveKey").and_then(Value::as_unsigned_integer).unwrap_or(0) != 0,
+        active,
         id,
     })
 }
@@ -588,25 +606,30 @@ fn response_for(m: &serde_json::Value, id: u64) -> Option<Result<serde_json::Val
     if m["id"].as_u64() != Some(id) {
         return None;
     }
-    Some(match m.get("error") {
-        Some(e) => Err(Error::Command(e["message"].as_str().unwrap_or("command failed").to_owned())),
-        None => Ok(m["result"].clone()),
+    Some(match (m.get("error"), m.get("result")) {
+        (Some(e), _) => Err(Error::Command(e["message"].as_str().unwrap_or("command failed").to_owned())),
+        (None, Some(r)) => Ok(r.clone()),
+        // a reply with neither is incomplete, never a value
+        (None, None) => Err(Error::Protocol(format!("the page's reply to command {id} has no result"))),
     })
 }
 
-fn eval_result(r: &serde_json::Value) -> Eval {
+fn eval_result(r: &serde_json::Value) -> Result<Eval> {
     let v = &r["result"];
+    if v.get("type").and_then(serde_json::Value::as_str).is_none() {
+        return Err(Error::Protocol("the page's reply carries no result object".into()));
+    }
     if r["wasThrown"] == true {
-        return Eval::Thrown(v["description"].as_str().unwrap_or("exception").to_owned());
+        return Ok(Eval::Thrown(v["description"].as_str().unwrap_or("exception").to_owned()));
     }
     if v["type"] == "undefined" {
-        return Eval::Value(None);
+        return Ok(Eval::Value(None));
     }
-    match v.get("value") {
+    Ok(match v.get("value") {
         Some(x) => Eval::Value(Some(x.clone())),
         // functions, symbols and objects that can't be serialized come back without a value
         None => Eval::Value(v.get("description").cloned()),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -738,7 +761,7 @@ mod tests {
         let wrapped = json!({"method": "Target.dispatchMessageFromTarget",
             "params": {"targetId": "page-1", "message": "{\"id\":3,\"result\":{\"result\":{\"type\":\"number\",\"value\":2}}}"}});
         let r = response_for(&wrapped, 3).unwrap().unwrap();
-        assert_eq!(eval_result(&r), Eval::Value(Some(json!(2))));
+        assert_eq!(eval_result(&r).unwrap(), Eval::Value(Some(json!(2))));
         assert!(response_for(&wrapped, 4).is_none());
         let direct = json!({"id": 1, "error": {"message": "no such method"}});
         assert!(matches!(response_for(&direct, 1), Some(Err(Error::Command(m))) if m == "no such method"));
@@ -746,15 +769,46 @@ mod tests {
 
     #[test]
     fn evaluation_results() {
-        assert_eq!(eval_result(&json!({"result": {"type": "undefined"}})), Eval::Value(None));
+        assert_eq!(eval_result(&json!({"result": {"type": "undefined"}})).unwrap(), Eval::Value(None));
         assert_eq!(
-            eval_result(&json!({"result": {"type": "object", "value": {"a": [1]}}})),
+            eval_result(&json!({"result": {"type": "object", "value": {"a": [1]}}})).unwrap(),
             Eval::Value(Some(json!({"a": [1]})))
         );
         assert_eq!(
-            eval_result(&json!({"result": {"type": "object", "description": "ReferenceError: x"}, "wasThrown": true})),
+            eval_result(&json!({"result": {"type": "object", "description": "ReferenceError: x"}, "wasThrown": true}))
+                .unwrap(),
             Eval::Thrown("ReferenceError: x".into())
         );
+    }
+
+    /// A reply with the command's id but no result, or without a Runtime remote object, is a protocol failure; an
+    /// `undefined` result still comes back as a value, because it carries a remote object of that type.
+    #[test]
+    fn incomplete_evaluation_replies_are_protocol_errors() {
+        // neither result nor error: no answer at all
+        assert!(matches!(response_for(&json!({"id": 1}), 1), Some(Err(Error::Protocol(_)))));
+        let wrapped = json!({"method": "Target.dispatchMessageFromTarget",
+            "params": {"targetId": "page-1", "message": json!({"id": 3}).to_string()}});
+        assert!(matches!(response_for(&wrapped, 3), Some(Err(Error::Protocol(_)))));
+        // a result that is not a Runtime remote object (an empty envelope included)
+        for bad in [
+            json!({"id": 1, "result": {}}),
+            json!({"id": 1, "result": null}),
+            json!({"id": 1, "result": {"result": {}}}),
+            json!({"id": 1, "result": {"result": {"value": 1}}}),
+            json!({"id": 1, "result": {"wasThrown": true}}),
+        ] {
+            let r = response_for(&bad, 1).unwrap().unwrap();
+            assert!(matches!(eval_result(&r), Err(Error::Protocol(_))), "{bad}");
+        }
+        let wrapped_bad = json!({"method": "Target.dispatchMessageFromTarget",
+            "params": {"targetId": "page-1", "message": json!({"id": 3, "result": {}}).to_string()}});
+        let r = response_for(&wrapped_bad, 3).unwrap().unwrap();
+        assert!(matches!(eval_result(&r), Err(Error::Protocol(_))));
+        // a real undefined result has nothing to return, but says so
+        let undefined =
+            response_for(&json!({"id": 1, "result": {"result": {"type": "undefined"}}}), 1).unwrap().unwrap();
+        assert_eq!(eval_result(&undefined).unwrap(), Eval::Value(None));
     }
 
     #[test]
@@ -965,5 +1019,119 @@ mod tests {
             .and_then(|d| d.get("WIRConnectionIdentifierKey"))
             .and_then(Value::as_string);
         assert_eq!(conn_id, Some(w.connection.as_str()));
+    }
+
+    fn eval_page() -> Page {
+        Page {
+            app_id: "PID:1".into(),
+            id: 7,
+            kind: "WebPage".into(),
+            title: String::new(),
+            url: String::new(),
+            in_use: false,
+        }
+    }
+
+    /// Once the deadline has passed nothing may reach the page: a script whose answer can no longer be read must not
+    /// run (and change the page) behind the caller's back.
+    #[tokio::test]
+    async fn an_expired_deadline_sends_no_command() {
+        let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+        let mut w = WebInspector::with_socket(Box::new(ours));
+        let page = eval_page();
+        let peer = tokio::spawn(async move {
+            let setup = read_framed_msg(&mut theirs).await;
+            assert_eq!(setup.get("__selector").and_then(Value::as_string), Some("_rpc_forwardSocketSetup:"));
+            let next = tokio::time::timeout(Duration::from_secs(2), read_framed_msg(&mut theirs)).await.unwrap();
+            assert_eq!(next.get("__selector").and_then(Value::as_string), Some("_rpc_forwardDidClose:"));
+            let mut len = [0u8; 4];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), theirs.read_exact(&mut len)).await.is_err(),
+                "no command may follow the closed session"
+            );
+        });
+        let err = w.evaluate(&page, "document.body.remove()", Duration::ZERO).await.unwrap_err();
+        assert!(matches!(err, Error::Timeout(_)), "{err:?}");
+        peer.await.unwrap();
+    }
+
+    /// Older WebKit takes commands directly and never announces a page target: the target probe must keep time back
+    /// for the command, or the command would be sent only once the deadline had already passed.
+    #[tokio::test]
+    async fn a_direct_only_page_keeps_time_for_its_command() {
+        let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+        let mut w = WebInspector::with_socket(Box::new(ours));
+        let page = eval_page();
+        let peer = tokio::spawn(async move {
+            let _setup = read_framed_msg(&mut theirs).await;
+            let cmd = read_framed_msg(&mut theirs).await;
+            assert_eq!(cmd.get("__selector").and_then(Value::as_string), Some("_rpc_forwardSocketData:"));
+            let sender = cmd
+                .get("__argument")
+                .and_then(Value::as_dictionary)
+                .and_then(|d| d.get("WIRSenderKey"))
+                .and_then(Value::as_string)
+                .unwrap()
+                .to_owned();
+            let reply = json!({"id": 1, "result": {"result": {"type": "string", "value": "ok"}}});
+            let mut arg = Dictionary::new();
+            arg.insert("WIRDestinationKey".into(), sender.into());
+            arg.insert("WIRMessageDataKey".into(), Value::Data(reply.to_string().into_bytes()));
+            write_framed_msg(&mut theirs, "_rpc_applicationSentData:", arg).await;
+            let close = read_framed_msg(&mut theirs).await;
+            assert_eq!(close.get("__selector").and_then(Value::as_string), Some("_rpc_forwardDidClose:"));
+        });
+        // the probe is capped at 150 ms of the 400 ms, leaving the direct command its round trip
+        let eval = w.evaluate(&page, "1 + 1", Duration::from_millis(400)).await.unwrap();
+        assert_eq!(eval, Eval::Value(Some(json!("ok"))));
+        peer.await.unwrap();
+    }
+
+    /// A phone may report `WIRIsApplicationActiveKey` as a plist boolean: such an application counts as awake, so
+    /// its listing (and that of its WebContent proxy) is read instead of being thrown away unread.
+    #[tokio::test]
+    async fn a_boolean_active_app_keeps_its_available_listing() {
+        let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+        let mut w = WebInspector::with_socket(Box::new(ours));
+        let peer = tokio::spawn(async move {
+            let ask = read_framed_msg(&mut theirs).await;
+            assert_eq!(ask.get("__selector").and_then(Value::as_string), Some("_rpc_getConnectedApplications:"));
+            let apps = dict(json!({
+                "PID:640": {
+                    "WIRApplicationIdentifierKey": "PID:640",
+                    "WIRApplicationNameKey": "Safari",
+                    "WIRApplicationBundleIdentifierKey": "com.apple.mobilesafari",
+                    "WIRIsApplicationActiveKey": true
+                },
+                "PID:812": {
+                    "WIRApplicationIdentifierKey": "PID:812",
+                    "WIRApplicationNameKey": "WebContent",
+                    "WIRApplicationBundleIdentifierKey": "com.apple.WebKit.WebContent",
+                    "WIRIsApplicationProxyKey": true,
+                    "WIRHostApplicationIdentifierKey": "PID:640"
+                }
+            }));
+            let mut arg = Dictionary::new();
+            arg.insert("WIRApplicationDictionaryKey".into(), Value::Dictionary(apps));
+            write_framed_msg(&mut theirs, "_rpc_reportConnectedApplicationList:", arg).await;
+
+            // the awake app and the proxy working for it are asked for their listing and answer at once
+            for id in ["PID:640", "PID:812"] {
+                let ask = read_framed_msg(&mut theirs).await;
+                assert_eq!(ask.get("__selector").and_then(Value::as_string), Some("_rpc_forwardGetListing:"));
+                let pages = dict(json!({
+                    "7": {"WIRPageIdentifierKey": 7, "WIRTypeKey": "WIRTypeWebPage", "WIRURLKey": "https://example.com"}
+                }));
+                let mut arg = Dictionary::new();
+                arg.insert("WIRApplicationIdentifierKey".into(), id.into());
+                arg.insert("WIRListingKey".into(), Value::Dictionary(pages));
+                write_framed_msg(&mut theirs, "_rpc_applicationSentListing:", arg).await;
+            }
+        });
+
+        let (apps, pages) = w.pages(Duration::from_secs(2)).await.unwrap();
+        peer.await.unwrap();
+        assert!(apps.iter().any(|a| a.id == "PID:640" && a.active), "{apps:?}");
+        assert_eq!(pages.iter().map(|p| p.app_id.as_str()).collect::<Vec<_>>(), ["PID:640", "PID:812"]);
     }
 }

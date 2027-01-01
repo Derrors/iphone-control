@@ -1606,13 +1606,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                             }
                         }
                         if cutoff.is_none() {
+                            // Children are told apart by (pid, id): a reference's `is_app` flag may differ between reads.
                             let all_gone = missing.iter().all(|(parent, child)| {
                                 fresh.get(parent).is_some_and(|a| {
                                     let (_, kids) = tree::element(Some(*parent), a, None, 0);
-                                    !kids.contains(child) && kids.iter().all(|k| seen.contains(&(k.pid, k.id)))
+                                    kids.iter().all(|k| {
+                                        (k.pid, k.id) != (child.pid, child.id) && seen.contains(&(k.pid, k.id))
+                                    })
                                 })
                             });
-                            if !all_gone {
+                            if all_gone {
+                                // Drop the edges the re-read showed gone, so a vanished child cannot reach the tree.
+                                for (parent, child) in &missing {
+                                    if let Some((_, kids)) = parsed.get_mut(&(parent.pid, parent.id)) {
+                                        kids.retain(|k| (k.pid, k.id) != (child.pid, child.id));
+                                    }
+                                }
+                            } else {
                                 cutoff = Some(WalkCutoff::Unreadable);
                             }
                         }
@@ -1917,6 +1927,27 @@ mod tests {
         .await;
         let (_, cutoff) = unreadable.walk_report(obj(1), 100, Duration::from_secs(2), 0).await.unwrap();
         assert_eq!(cutoff, Some(WalkCutoff::Unreadable));
+    }
+
+    /// A child a re-read still lists under another `is_app` flag is the same unreadable element, not one that went
+    /// away: the walk must report a cutoff instead of a complete tree without it.
+    #[tokio::test]
+    async fn a_recheck_tells_children_apart_by_identity_not_by_the_app_flag() {
+        let child = |id, is_app| ObjectRef { pid: 74, id, is_app };
+        let mut root_reads = 0usize;
+        let tree = tree_phone(move |o, _| match o.id {
+            1 => {
+                root_reads += 1;
+                let unreadable = if root_reads == 1 { child(3, false) } else { child(3, true) };
+                vec![archive::encode_attr_response(o, 0, Some("root"), &[child(2, false), unreadable])]
+            }
+            2 => vec![archive::encode_attr_response(o, 0, Some("alive"), &[])],
+            _ => vec![archive::encode_attr_response(o, -25212, None, &[])],
+        })
+        .await;
+        let (els, cutoff) = tree.walk_report(child(1, true), 50, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(cutoff, Some(WalkCutoff::Unreadable));
+        assert_eq!(els.len(), 2);
     }
 
     #[tokio::test]
@@ -4185,8 +4216,11 @@ mod tests {
             _ => vec![archive::encode_attr_response(o, -25212, None, &[])],
         })
         .await;
-        let (_, cutoff) = vanished_child_fb.walk_report(obj(1, true), 50, Duration::from_secs(2), 0).await.unwrap();
+        let (els, cutoff) = vanished_child_fb.walk_report(obj(1, true), 50, Duration::from_secs(2), 0).await.unwrap();
         assert_eq!(cutoff, None);
+        // the recheck confirmed the WebView is gone: it must not stay in the tree as a stale element
+        assert_eq!(els.len(), 1);
+        assert_eq!(els[0].label, "App");
 
         // 4. Slow NAV_ORDER_FALLBACK exceeding walk budget -> WalkCutoff::Timeout and session abandoned.
         let mut root_calls = 0usize;

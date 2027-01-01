@@ -1039,7 +1039,10 @@ impl Shared {
         for t in self.lock_targets().values_mut() {
             if t.pairing.as_ref().is_some_and(|p| advert.matches(p)) {
                 if t.attach_task.is_none() {
-                    t.retry_at = None;
+                    // normal backoff is dropped, but a recent round's RETRY_MIN floor still holds, so repeated
+                    // changes cannot shorten the minimum delay between rounds
+                    let now = Instant::now();
+                    t.retry_at = t.last_round_start.map(|s| s + RETRY_MIN).filter(|&at| at > now);
                     t.fresh_advert_pending = false;
                     if t.pairing_task.is_none() {
                         woken = true;
@@ -1591,6 +1594,68 @@ mod tests {
         probe.abort();
         probe_fast.abort();
         probe2.abort();
+    }
+
+    /// A second changed advertisement arriving between a fast failure and the expiry of its `RETRY_MIN` floor must
+    /// not wake the target early: only once that floor has passed does new information retry without further backoff.
+    #[tokio::test]
+    async fn another_advert_during_the_minimum_delay_keeps_the_retry_floor() {
+        const UDID: &str = "00008130-CCCC";
+        let shared = Shared::new(|| {});
+        shared.set_targets([UDID]);
+        let probe = tokio::spawn(std::future::pending::<()>());
+        let fast_start = Instant::now();
+        {
+            let mut targets = shared.lock_targets();
+            let t = targets.get_mut(UDID).unwrap();
+            t.pairing = Some(test_pairing("HOST-C", "aa:bb:cc:dd:ee:01"));
+            t.last_id = Some(FIRST_ID);
+            t.last_round_start = Some(fast_start);
+            t.failures = 2;
+            t.attach_task = Some(probe.abort_handle());
+        }
+
+        shared.note_new_advert(&advert(b"ident-one", vec![tag("HOST-C", b"ident-one")], None));
+        shared.failed_round(
+            UDID,
+            FIRST_ID,
+            vec![("192.168.10.40:0".parse().unwrap(), LostReason::AttachFailed("fast fail".into()))],
+        );
+        {
+            let targets = shared.lock_targets();
+            let t = targets.get(UDID).unwrap();
+            assert_eq!(t.retry_at, Some(fast_start + RETRY_MIN), "a fast failure with new information keeps the floor");
+        }
+
+        // 100 ms later the advertisement changes again: the floor set by that round still holds
+        shared.note_new_advert(&advert(b"ident-two", vec![tag("HOST-C", b"ident-two")], None));
+        {
+            let targets = shared.lock_targets();
+            let t = targets.get(UDID).unwrap();
+            assert_eq!(
+                t.retry_at,
+                Some(fast_start + RETRY_MIN),
+                "a second change must not cancel the minimum delay of the last round"
+            );
+            assert_eq!(t.failures, 2, "retrying sooner must not add a backoff step");
+        }
+
+        // once that floor has passed, new information wakes the target at once
+        {
+            let mut targets = shared.lock_targets();
+            targets.get_mut(UDID).unwrap().last_round_start =
+                Instant::now().checked_sub(RETRY_MIN + Duration::from_millis(100));
+        }
+        shared.note_new_advert(&advert(b"ident-three", vec![tag("HOST-C", b"ident-three")], None));
+        {
+            let targets = shared.lock_targets();
+            let t = targets.get(UDID).unwrap();
+            assert!(
+                t.retry_at.is_none(),
+                "a round past RETRY_MIN no longer holds a floor, so the change retries at once"
+            );
+        }
+        probe.abort();
     }
 
     struct DropFlag(Arc<std::sync::atomic::AtomicBool>);

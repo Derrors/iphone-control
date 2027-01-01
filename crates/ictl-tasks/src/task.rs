@@ -210,10 +210,9 @@ impl Task {
             File { path: PathBuf, len: u64 },
             Hybrid { path: Option<PathBuf>, prefix_len: u64, tail: Vec<(u64, TaskEvent)> },
         }
-        let (source, snap_seq, rx, ended) = {
-            let st = self.lock();
+        let (source, snap_seq, rx, ended, snapshot) = {
+            let mut st = self.lock();
             let rx = self.tx.subscribe();
-            let snap_seq = st.next_seq;
             let ended = !st.status.active();
             let source = match self.file.as_deref() {
                 Some(f) if st.unflushed.is_empty() => Source::File { path: f.to_owned(), len: st.flushed_bytes },
@@ -224,9 +223,11 @@ impl Task {
                 },
                 None => Source::Hybrid { path: None, prefix_len: 0, tail: st.log.clone() },
             };
-            (source, snap_seq, rx, ended)
+            let snapshot = st.live_snapshot();
+            let snap_seq = st.next_seq;
+            (source, snap_seq, rx, ended, snapshot)
         };
-        let events = match source {
+        let mut events = match source {
             Source::Hybrid { prefix_len: 0, tail, .. } | Source::Hybrid { path: None, tail, .. } => tail,
             Source::Hybrid { path: Some(path), prefix_len, tail } => {
                 let mut prefix = tokio::task::spawn_blocking(move || read_events_prefix(&path, prefix_len))
@@ -240,6 +241,8 @@ impl Task {
                 tokio::task::spawn_blocking(move || read_events_prefix(&path, len)).await.unwrap_or_default()
             }
         };
+        // what the log no longer holds (past the cap) goes on top of it, with the highest sequence numbers
+        events.extend(snapshot);
         Subscription { events, snap_seq, rx, ended }
     }
 
@@ -263,6 +266,8 @@ impl Task {
         }
         // the steps under way end with the task, said before `done` (nothing is written after it)
         st.last = None;
+        // the question a standalone `iphone_confirm` waits on: the user's wait, as it is when they answer it
+        let waiting_confirm = st.confirm.as_ref().map(|(waiting, _)| *waiting);
         for id in std::mem::take(&mut st.in_flight) {
             let elapsed =
                 st.step_started.remove(&id).map(|t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
@@ -273,7 +278,13 @@ impl Task {
                 d["ms"] = json!(ms);
             }
             if !nested && (delta.is_some() || elapsed.is_some()) {
-                let timings = delta.unwrap_or_default().to_ms(elapsed.unwrap_or(0));
+                let mut delta = delta.unwrap_or_default();
+                if waiting_confirm == Some(id) {
+                    let waited = Duration::from_millis(elapsed.unwrap_or(0));
+                    delta.admit = delta.admit.max(waited);
+                    delta.human_wait = delta.human_wait.max(waited);
+                }
+                let timings = delta.to_ms(elapsed.unwrap_or(0));
                 d["timings_ms"] = serde_json::to_value(timings).expect("StepTimingsMs serializes");
             }
             self.emit(&mut st, "step", d);
@@ -292,13 +303,15 @@ impl Task {
         if let Some((_, tx)) = st.confirm.take() {
             let _ = tx.send(false);
         }
+        st.question = None;
         let ok = end == End::Completed;
         let stopped = matches!(end, End::Cancelled | End::Rejected);
-        self.emit(
-            &mut st,
-            "done",
-            json!({"ok": ok, "stopped": stopped, "outcome": end.name(), "summary": summary, "ended": ended}),
-        );
+        let mut done = json!({"ok": ok, "stopped": stopped, "outcome": end.name(), "summary": summary, "ended": ended});
+        if st.capped {
+            // ordinary events were dropped from the log: whoever reads it must know it is incomplete
+            done["capped"] = json!(true);
+        }
+        self.emit(&mut st, "done", done);
         self.changed.notify_waiters();
         true
     }
@@ -662,9 +675,10 @@ impl Task {
             if let Some(t) = self.confirm_timeout {
                 confirm_ev["timeout_secs"] = json!(t.as_secs());
             }
-            self.emit(&mut st, "confirm", confirm_ev);
+            self.emit(&mut st, "confirm", confirm_ev.clone());
             let (tx, rx) = oneshot::channel();
             st.confirm = Some((id, tx));
+            st.question = Some(confirm_ev);
             self.set_status(&mut st, Status::Waiting);
             break (rx, id);
         };
@@ -773,6 +787,9 @@ impl Task {
         st.step_timings.remove(&id);
         st.nested_steps.remove(&id);
         st.dry_run_steps.remove(&id);
+        if st.question.as_ref().is_some_and(|q| q["step"].as_u64() == Some(id)) {
+            st.question = None;
+        }
         let ended = !st.status.active();
         let (asked, status, result) = match (outcome, ended) {
             (_, true) => (Asked::Ended, "stopped", ictl_l10n::tr!("任务已停止。", "The task was stopped.").to_owned()),
@@ -819,7 +836,8 @@ impl Task {
             d["timings_ms"] = serde_json::to_value(timings).expect("StepTimingsMs serializes");
         }
         self.emit(st, "step", d);
-        if !ended && st.status == Status::Waiting {
+        // only when no other waiter has put up its own question meanwhile
+        if !ended && st.status == Status::Waiting && st.confirm.is_none() {
             self.set_status(st, Status::Running);
         }
         asked
@@ -972,6 +990,7 @@ impl Task {
                 Some((waiting, tx)) if step.is_none_or(|s| s == waiting) => {
                     what["step"] = json!(waiting);
                     what["approve"] = json!(approve);
+                    st.question = None;
                     let _ = tx.send(approve);
                 }
                 other => {

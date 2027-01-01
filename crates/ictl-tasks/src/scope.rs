@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use serde_json::json;
 use tokio::sync::oneshot;
 
 use ictl_protocol::{Request, Response, TouchPhase};
@@ -461,7 +462,10 @@ impl Task {
                     if let Some(a) = adds_scope
                         && !in_scope(&st.scope, &a)
                     {
-                        st.scope.push(a);
+                        st.scope.push(a.clone());
+                        // the task's apps as they are now: history, replay and restart recovery all read it here
+                        let apps = st.scope.clone();
+                        self.emit(&mut st, "scope", json!({"apps": apps, "added": a}));
                     }
                     if let Some(p) = adds_protected {
                         let trimmed = p.trim();

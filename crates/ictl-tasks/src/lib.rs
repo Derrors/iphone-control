@@ -299,6 +299,32 @@ struct TaskState {
     nested_steps: HashSet<u64>,
     /// In-flight tool steps that executed in `dry_run` mode (tagged `"dry_run": true` when the step closes).
     dry_run_steps: HashSet<u64>,
+    /// The question the task is waiting on, as it was emitted (`confirm`'s data); cleared when it is resolved.
+    question: Option<serde_json::Value>,
+}
+
+impl TaskState {
+    /// The current state, mode and open question as events, for a subscriber that missed them: past the log cap
+    /// ordinary events are broadcast only, so a new or lagged follower gets them from here instead of the log.
+    fn live_snapshot(&mut self) -> Vec<(u64, TaskEvent)> {
+        if !self.capped || !self.status.active() {
+            return Vec::new();
+        }
+        let mut items =
+            vec![("state", json!({"state": self.status.name()})), ("mode", json!({"mode": self.mode.as_str()}))];
+        if let Some(q) = self.question.clone()
+            && self.confirm.as_ref().is_some_and(|(step, _)| q["step"].as_u64() == Some(*step))
+        {
+            items.push(("confirm", q));
+        }
+        items
+            .into_iter()
+            .map(|(name, data)| {
+                self.next_seq += 1;
+                (self.next_seq, TaskEvent { event: name.to_owned(), data })
+            })
+            .collect()
+    }
 }
 
 /// Consistent snapshot of a task's stored history paired with its live event receiver, captured without holding the
@@ -738,13 +764,15 @@ impl Tasks {
                 }
             }
             files.sort();
-            let extra = files.len().saturating_sub(KEEP);
-            for (_, p) in files.drain(..extra) {
-                let _ = std::fs::remove_file(p);
-            }
-            for (_, p) in files {
+            // Newest first, counting only logs that really restore: a corrupt one must not push a valid one past KEEP
+            let mut kept: Vec<Arc<Task>> = Vec::new();
+            for (_, p) in files.into_iter().rev() {
+                if kept.len() >= KEEP {
+                    let _ = std::fs::remove_file(p);
+                    continue;
+                }
                 match restore(&p, writer.clone()) {
-                    RestoreResult::Restored(t) => list.push(Arc::from(t)),
+                    RestoreResult::Restored(t) => kept.push(Arc::from(t)),
                     RestoreResult::Corrupt => quarantine_corrupt(&p),
                     RestoreResult::Io(err) => {
                         tracing::warn!(
@@ -758,6 +786,8 @@ impl Tasks {
                     }
                 }
             }
+            kept.reverse();
+            list = kept;
             if let Some(w) = &writer {
                 // Ensure any `interrupted` terminal records appended during recovery are durable before returning.
                 w.flush(Duration::from_secs(5));
@@ -951,6 +981,7 @@ impl Tasks {
                 step_started: HashMap::new(),
                 nested_steps: HashSet::new(),
                 dry_run_steps: HashSet::new(),
+                question: None,
             })),
             tx: broadcast::channel(4096).0,
             changed: Notify::new(),

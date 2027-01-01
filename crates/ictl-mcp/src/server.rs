@@ -2490,10 +2490,12 @@ impl McpServer {
                             if let Some(g) = &mut guard {
                                 g.fresh = false;
                             }
-                            if el_state == batch::ElementState::Absent && element.is_none() && absence_unverified {
+                            // an unverified miss can't answer either polarity: the element may be there
+                            if element.is_none() && absence_unverified {
                                 lines.push(ictl_l10n::trf!(
-                                    "{n}. when(absent) → 无法确认不存在:{text}",
-                                    "{n}. when(absent) → absence unverified: {text}"
+                                    "{n}. when({}) → 无法确认元素是否存在:{text}",
+                                    "{n}. when({}) → element lookup unverified: {text}",
+                                    el_state.as_str()
                                 ));
                                 if rem_with_branches > 0 {
                                     lines.push(ictl_l10n::trf!(

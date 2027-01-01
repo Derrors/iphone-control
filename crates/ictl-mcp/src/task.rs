@@ -190,10 +190,21 @@ pub async fn after(socket: &std::path::Path, step: u64, result: &Value, ms: u64,
     }
 }
 
+/// Both arguments are required strings (see [`crate::confirm_tool`]): an omitted or mistyped `detail` is refused here
+/// instead of being dropped, which would ask the user to approve something without showing what it is
+fn confirm_request(args: &Map<String, Value>) -> Result<Request, String> {
+    let required = |k: &str| {
+        args.get(k)
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .ok_or_else(|| ictl_l10n::trf!("缺少文字参数 {k}", "missing text parameter {k}"))
+    };
+    Ok(Request::TaskConfirm { action: required("action")?, detail: required("detail")? })
+}
+
 /// Waits for the user's answer. `Ok(message)` when approved, `Err(message)` when rejected or the task ended
 pub async fn confirm(socket: &std::path::Path, args: &Map<String, Value>) -> Result<String, String> {
-    let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or_default().trim().to_owned();
-    let req = Request::TaskConfirm { action: s("action"), detail: s("detail") };
+    let req = confirm_request(args)?;
     match protocol::call(socket, &req, None).await {
         Ok(Response::Text { text, .. }) => Ok(text),
         Ok(Response::Error { message, .. }) => Err(message),
@@ -401,6 +412,25 @@ mod tests {
         assert!(matches!(before(socket, "iphone_tap", &Map::new()).await, Before::Refuse(_)));
         let args = json!({"action": "发送消息"}).as_object().cloned().unwrap();
         assert!(confirm(socket, &args).await.is_err());
+    }
+
+    /// 07.3: a missing or mistyped `detail` must not be sent as an empty one, or the user approves what they can't see
+    #[test]
+    fn confirm_requires_both_text_arguments() {
+        let obj = |v: Value| v.as_object().cloned().unwrap();
+        let ok = confirm_request(&obj(json!({"action": " Send message ", "detail": " to Mum: on my way "}))).unwrap();
+        assert_eq!(ok, Request::TaskConfirm { action: "Send message".into(), detail: "to Mum: on my way".into() });
+        let mistyped = obj(json!({"action": "Send message", "detail": {"recipient": "Mum", "body": "hi"}}));
+        let e = ictl_l10n::with_lang(ictl_l10n::Lang::En, || confirm_request(&mistyped).unwrap_err());
+        assert!(e.contains("detail"), "{e}");
+        for bad in [
+            json!({"action": "Send message"}),
+            json!({"detail": "to Mum"}),
+            json!({"action": "Send message", "detail": null}),
+            json!({"action": "Send message", "detail": 7}),
+        ] {
+            assert!(confirm_request(&obj(bad.clone())).is_err(), "{bad}");
+        }
     }
 
     #[test]

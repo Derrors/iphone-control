@@ -173,6 +173,25 @@ pub const MAX_SEQUENCE_POINTS: usize = 20;
 /// [`Request::Keys`]: most chords in one request, so a batch can't hold the device for long
 pub const MAX_KEYS: usize = 64;
 
+/// Longest a hold, swipe or long press may last, in seconds: HID drags are sampled by time, so without a bound one
+/// request could hold the device for a long while
+pub const MAX_GESTURE_SECONDS: f64 = 10.0;
+
+/// A hardware button name: what `ictl_device::hid::Button::parse` takes, hyphenated spellings included
+fn is_button_name(button: &str) -> bool {
+    matches!(button, "home" | "lock" | "volume_up" | "volume-up" | "volume_down" | "volume-down")
+}
+
+fn check_gesture_seconds(seconds: f64) -> Result<(), String> {
+    if !seconds.is_finite() || !(0.0..=MAX_GESTURE_SECONDS).contains(&seconds) {
+        return Err(ictl_l10n::trf!(
+            "seconds 要在 0 到 {MAX_GESTURE_SECONDS} 之间",
+            "seconds must be between 0 and {MAX_GESTURE_SECONDS}"
+        ));
+    }
+    Ok(())
+}
+
 /// One key press of [`Request::Keys`], as usages of the HID Keyboard/Keypad page (0x07): the modifiers go down in
 /// order, the key down and up, the modifiers up in reverse. Always the whole chord, never a separate down or up: a
 /// client that crashes or loses focus can't leave a key held
@@ -781,6 +800,28 @@ impl Request {
                 }
                 Ok(())
             }
+            Self::PressButton { button } if !is_button_name(button) => Err(ictl_l10n::tr!(
+                "button 只能是 home / volume_up / volume_down / lock",
+                "button must be home / volume_up / volume_down / lock"
+            )
+            .into()),
+            Self::Swipe { seconds, hold, .. } => {
+                if !hold.is_finite() || *hold < 0.0 {
+                    return Err(ictl_l10n::trf!(
+                        "hold 要是不小于 0 的秒数",
+                        "hold must be a number of seconds, 0 or more"
+                    ));
+                }
+                // 按住加移动一共多久：HID 两段都要逐个发采样。seconds 自己的范围下面照常查，负数不能靠 hold 凑过去
+                if seconds.is_finite() && *seconds >= 0.0 && seconds + hold > MAX_GESTURE_SECONDS {
+                    return Err(ictl_l10n::trf!(
+                        "seconds 加 hold 不能超过 {MAX_GESTURE_SECONDS} 秒",
+                        "seconds plus hold must be at most {MAX_GESTURE_SECONDS} s"
+                    ));
+                }
+                check_gesture_seconds(*seconds)
+            }
+            Self::LongPress { seconds, .. } => check_gesture_seconds(*seconds),
             Self::Annotate(spec) => spec.validate().map_err(|e| e.to_string()),
             Self::FillSecret { handle, .. } => {
                 crate::validate_secret_handle(handle).map(|_| ()).map_err(|e| e.to_string())

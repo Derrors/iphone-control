@@ -33,7 +33,7 @@ pub const TICK: Duration = Duration::from_secs(10);
 /// 改变手机状态的请求排队超过这么久就放弃
 pub const STALE: Duration = Duration::from_secs(30);
 /// 长按、滑动的时长上限（秒）：HID 拖动按时长换算采样点，不设上限一个请求就能占住设备很久
-pub const MAX_GESTURE_SECONDS: f64 = 10.0;
+pub const MAX_GESTURE_SECONDS: f64 = ictl_protocol::MAX_GESTURE_SECONDS;
 /// 等界面稳定、等元素出现的上限（毫秒）：持着设备锁等，不能太久
 pub const MAX_WAIT_MS: u64 = 30_000;
 /// Longest a JavaScript evaluation in a page may take (`WebEval`)

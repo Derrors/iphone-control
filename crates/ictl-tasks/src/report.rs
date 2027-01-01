@@ -106,6 +106,9 @@ pub fn render_html(report: &TaskReplayReport, redacted: bool) -> String {
     write_meta(&mut h, ictl_l10n::tr!("设备 UDID", "Device UDID"), &rep.task.udid);
     write_meta(&mut h, ictl_l10n::tr!("总墙钟耗时", "Wall Time"), &wall_str);
     write_meta(&mut h, ictl_l10n::tr!("允许范围", "App Scope"), &scope_str);
+    if !rep.scope_added.is_empty() {
+        write_meta(&mut h, ictl_l10n::tr!("任务中批准加入", "Approved During Task"), &rep.scope_added.join(", "));
+    }
     write_meta(&mut h, ictl_l10n::tr!("控制模式", "Control Mode"), rep.task.mode.as_str());
     let _ = writeln!(h, "</dl>");
     if rep.truncated {
@@ -113,8 +116,8 @@ pub fn render_html(report: &TaskReplayReport, redacted: bool) -> String {
             h,
             "<p class=\"note-trunc\">{}</p>",
             esc(ictl_l10n::tr!(
-                "注：原始任务日志存在截断或损坏尾部，已完整渲染所有有效事件。",
-                "Note: the source task log had a truncated or malformed tail; all valid events are rendered."
+                "注：原始任务日志不完整（尾部截断、损坏行，或有事件因达到上限未写入），已渲染所有有效事件。",
+                "Note: the source task log is incomplete (cut off, malformed, or events skipped past its cap); all valid events are rendered."
             ))
         );
     }

@@ -531,6 +531,60 @@ async fn two_questions_at_once_are_asked_in_turn() {
     assert_eq!(t.info().state, "completed", "nobody said no");
 }
 
+/// g4.1: a waiter finishing its question must not turn `Waiting` back to `Running` while another waiter's question
+/// is up (the user answered the first one and handed back before its waiter ran)
+#[tokio::test]
+async fn a_finishing_question_leaves_another_waiters_question_waiting() {
+    let ts = Arc::new(tasks());
+    let t = open(&ts);
+    let asked = ask(&ts, &t);
+    let a_step = t.wait_waiting(0).await;
+    // the user answered A, which took its slot; B got as far as putting up its own question before A's waiter ran
+    let (waiting, a_tx) = t.lock().confirm.take().expect("A is waiting");
+    assert_eq!(waiting, a_step);
+    let (b_tx, _b_rx) = oneshot::channel();
+    let b_step;
+    {
+        let mut st = t.lock();
+        let args = json!({"action": "再问一次", "detail": "B"});
+        b_step = t.begin_step(&mut st, "iphone_confirm", &args, None, "waiting", None);
+        t.emit(&mut st, "confirm", json!({"step": b_step, "action": "再问一次", "detail": "B"}));
+        st.confirm = Some((b_step, b_tx));
+        st.status = Status::Waiting;
+    }
+    a_tx.send(true).unwrap();
+    assert!(matches!(asked.await.unwrap(), Response::Text { .. }));
+    assert_eq!(t.info().state, "waiting", "B's question is still open");
+    assert!(t.lock().confirm.is_some(), "B's slot is still there");
+    // and it can still be answered
+    t.control("confirm", Some(b_step), true, None, None).unwrap();
+}
+
+/// g4.21: stopping while a standalone question waits counts that wait as the user's, not as automation time
+#[tokio::test]
+async fn stopping_while_a_confirm_waits_counts_it_as_human_wait() {
+    let ts = Arc::new(tasks());
+    let t = open(&ts);
+    let asked = ask(&ts, &t);
+    t.wait_waiting(0).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    t.end(End::Cancelled, "stopped");
+    assert!(matches!(asked.await.unwrap(), Response::Error { .. }));
+    let (log, _) = log_of(&t).await;
+    let stopped = log
+        .iter()
+        .rev()
+        .find(|e| e.event == "step" && e.data["status"] == "stopped")
+        .expect("the waiting question is stopped");
+    let ms = stopped.data["ms"].as_u64().expect("elapsed");
+    assert!(ms >= 10, "{stopped:?}");
+    let tm = &stopped.data["timings_ms"];
+    assert_eq!((tm["admit"].as_u64(), tm["human_wait"].as_u64(), tm["total"].as_u64()), (Some(ms), Some(ms), Some(ms)));
+    let rep = crate::replay::TaskReplayReport::from_events(&log, None).unwrap();
+    assert_eq!(rep.stats.human_wait_ms, ms);
+    assert_eq!(rep.stats.auto_ms, 0, "waiting for the user is not automation time");
+}
+
 #[tokio::test]
 async fn steps_get_thoughts_results_and_marks() {
     let ts = tasks();
@@ -694,6 +748,55 @@ async fn logs_survive_a_restart_and_unfinished_tasks_are_interrupted() {
     let ts = Tasks::load(Some(dir.clone()));
     let (log, _) = log_of(&ts.get(&running.id).unwrap()).await;
     assert_eq!(log.iter().filter(|e| e.event == "done").count(), 1);
+    ts.shutdown();
+    drop(ts);
+}
+
+/// g4.15: a log that left steps open (the daemon exited while a tool ran and a confirmation waited) has them stopped
+/// before the `interrupted` `done`, so replay and reports show no step still running or waiting
+#[tokio::test]
+async fn restart_stops_the_steps_a_log_left_open() {
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
+    let file = dir.join("opensteps0001.jsonl");
+    let raw = concat!(
+        r#"{"t":1000,"seq":1,"event":"task","data":{"id":"opensteps0001","title":"改设置","owner":"test","udid":"u1","started":1000,"apps":["com.apple.Preferences"]}}"#,
+        "\n",
+        r#"{"t":1001,"seq":2,"event":"step","data":{"id":1,"tool":"iphone_screenshot","args":{},"status":"running"}}"#,
+        "\n",
+        r#"{"t":1002,"seq":3,"event":"step","data":{"id":2,"tool":"iphone_tap_element","args":{"text":"通用"},"status":"running"}}"#,
+        "\n",
+        // a late thought is no closing event
+        r#"{"t":1003,"seq":4,"event":"step","data":{"id":1,"thought":"看一眼"}}"#,
+        "\n",
+        r#"{"t":1004,"seq":5,"event":"step","data":{"id":3,"tool":"iphone_confirm","args":{"action":"发送消息","detail":"给妈妈"},"status":"waiting","parent_step":2}}"#,
+        "\n",
+        r#"{"t":1005,"seq":6,"event":"confirm","data":{"step":3,"action":"发送消息","detail":"给妈妈"}}"#,
+        "\n",
+    );
+    std::fs::write(&file, raw).unwrap();
+    let ts = Tasks::load(Some(dir.clone()));
+    let t = ts.get("opensteps0001").expect("restored");
+    let (log, ended) = log_of(&t).await;
+    assert!(ended);
+    let last_status =
+        |id: u64| log.iter().rev().find(|e| e.event == "step" && e.data["id"] == id).map(|e| e.data["status"].clone());
+    for id in 1..=3 {
+        assert_eq!(last_status(id), Some(json!("stopped")), "step {id}: {log:?}");
+    }
+    assert_eq!(log.last().unwrap().event, "done");
+    assert_eq!(log.last().unwrap().data["outcome"], "interrupted");
+    let last_stopped = log.iter().rposition(|e| e.event == "step" && e.data["status"] == "stopped").unwrap();
+    assert_eq!(last_stopped, log.len() - 2, "stopped steps come right before done: {log:?}");
+    drop(t);
+    ts.shutdown();
+    drop(ts);
+
+    // a second start keeps them stopped and adds nothing
+    let ts = Tasks::load(Some(dir.clone()));
+    let (log, _) = log_of(&ts.get("opensteps0001").unwrap()).await;
+    assert_eq!(log.iter().filter(|e| e.event == "done").count(), 1);
+    assert_eq!(log.iter().filter(|e| e.event == "step" && e.data["status"] == "stopped").count(), 3);
     ts.shutdown();
     drop(ts);
 }
@@ -894,6 +997,43 @@ fn the_scope_survives_a_restart() {
     drop(ts);
 }
 
+/// g4.14: an app the user lets the task into after it was opened is recorded in the log, so replay, the report and
+/// the next start all keep the scope the task really had
+#[tokio::test]
+async fn an_approved_app_is_recorded_for_replay_and_restart() {
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
+    let ts = Tasks::load(Some(dir.clone()));
+    let t = ts.open("改设置", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap().0;
+    answer_soon(&t, true).await;
+    let wechat = Target::Foreground("com.tencent.xin".into());
+    assert_eq!(t.check_scope(&wechat, None, &mut None).await.ok(), Some(true), "asked, then let through");
+    assert_eq!(t.info().apps, scope(&["com.apple.Preferences", "com.tencent.xin"]));
+    t.end(End::Completed, "");
+    ts.flush();
+    let id = t.id.clone();
+    drop(t);
+    ts.shutdown();
+    drop(ts);
+
+    let ts = Tasks::load(Some(dir.clone()));
+    let t = ts.get(&id).expect("restored");
+    let (log, _) = log_of(&t).await;
+    let scope_ev = log.iter().find(|e| e.event == "scope").expect("the approved addition is in the log");
+    assert_eq!(scope_ev.data["added"], "com.tencent.xin");
+    assert_eq!(scope_ev.data["apps"], json!(["com.apple.Preferences", "com.tencent.xin"]));
+    // the replay and its report keep the whole scope, and say which app was let in during the task
+    let rep = crate::replay::TaskReplayReport::from_events(&log, None).unwrap();
+    assert_eq!(rep.task.apps, scope(&["com.apple.Preferences", "com.tencent.xin"]));
+    assert_eq!(rep.scope_added, scope(&["com.tencent.xin"]));
+    let html = crate::report::render_html(&rep, true);
+    assert!(html.contains("com.apple.Preferences") && html.contains("com.tencent.xin"), "{html}");
+    // and the next start shows the whole scope too
+    assert_eq!(t.info().apps, scope(&["com.apple.Preferences", "com.tencent.xin"]));
+    ts.shutdown();
+    drop(ts);
+}
+
 #[test]
 fn only_the_newest_logs_are_kept() {
     let _tmp = tempfile::tempdir().unwrap();
@@ -933,6 +1073,33 @@ fn unreadable_logs_are_removed() {
     assert!(dir.join("notes.txt").is_file(), "only task logs are touched");
     assert!(dir.join("corrupt/cut.jsonl").is_file(), "corrupt log quarantined");
     assert!(dir.join("corrupt/empty.jsonl").is_file(), "empty log quarantined");
+    ts.shutdown();
+    drop(ts);
+}
+
+/// 07.1: a newer log whose header reads but can't be restored (no id) must not count towards KEEP and cost a valid one
+#[test]
+fn a_newer_log_that_cannot_be_restored_does_not_cost_a_valid_one() {
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
+    let ts = Tasks::load(Some(dir.clone()));
+    for _ in 0..KEEP {
+        open(&ts).end(End::Completed, "");
+    }
+    ts.flush();
+    ts.shutdown();
+    drop(ts);
+    std::fs::write(dir.join("noid.jsonl"), "{\"seq\":1,\"event\":\"task\",\"data\":{\"started\":2000000000000}}\n")
+        .unwrap();
+    let ts = Tasks::load(Some(dir.clone()));
+    assert_eq!(ts.infos().len(), KEEP, "every valid log survives the bad header");
+    assert!(dir.join("corrupt/noid.jsonl").is_file(), "the bad header is quarantined");
+    let jsonl = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+        .count();
+    assert_eq!(jsonl, KEEP);
     ts.shutdown();
     drop(ts);
 }
@@ -1016,6 +1183,74 @@ async fn task_log_caps_ordinary_events_by_bytes_and_still_writes_done() {
     drop(t);
     reloaded.shutdown();
     drop(reloaded);
+}
+
+/// g4.2: past the log cap the question the task waits on is not on disk, so a viewer connecting later gets it (and the
+/// current state) in its subscription instead
+#[tokio::test]
+async fn a_subscriber_past_the_log_cap_still_gets_the_open_question() {
+    let ts = Arc::new(tasks());
+    let t = open(&ts);
+    t.set_log_limits(3, 16 * 1024 * 1024);
+    for i in 1..=5 {
+        t.step_done(i, true, 1, "ok", None);
+    }
+    assert!(t.lock().capped);
+    assert_eq!(t.lock().log.len(), 3, "task header + 2 ordinary events");
+    let asked = ask(&ts, &t);
+    t.wait_waiting(0).await;
+    assert_eq!(t.lock().log.len(), 3, "the question was not written past the cap");
+    let sub = t.subscribe().await;
+    assert!(!sub.ended);
+    let confirm = sub.events.iter().find(|(_, e)| e.event == "confirm").expect("the question is in the snapshot");
+    assert_eq!(confirm.1.data["action"], "发送消息");
+    assert_eq!(confirm.1.data["detail"], "给妈妈");
+    assert!(confirm.1.data["step"].as_u64().is_some());
+    let state = sub.events.iter().rev().find(|(_, e)| e.event == "state").expect("the state is in the snapshot");
+    assert_eq!(state.1.data["state"], "waiting");
+    assert!(sub.events.windows(2).all(|w| w[0].0 < w[1].0), "sequence numbers stay in order: {:?}", sub.events);
+    assert_eq!(sub.events.last().unwrap().0, sub.snap_seq);
+    // answered: the question is gone for the next one connecting
+    t.control("confirm", None, true, None, None).unwrap();
+    assert!(matches!(asked.await.unwrap(), Response::Text { .. }));
+    let after = t.subscribe().await;
+    assert!(
+        !after.events.iter().any(|(_, e)| e.event == "confirm"),
+        "an answered question is not shown again: {:?}",
+        after.events
+    );
+}
+
+/// g4.17: a task whose log hit its cap says so in `done`, and its report is marked incomplete instead of looking
+/// complete
+#[tokio::test]
+async fn a_capped_task_log_replays_and_reports_as_incomplete() {
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
+    let ts = Tasks::load(Some(dir.clone()));
+    let t = open(&ts);
+    t.set_log_limits(3, 16 * 1024 * 1024);
+    for i in 1..=5 {
+        t.step_done(i, true, 1, "ok", None);
+    }
+    assert!(t.lock().capped);
+    t.end(End::Completed, "done");
+    ts.flush();
+    let file = t.file.clone().unwrap();
+    let (log, ended) = log_of(&t).await;
+    assert!(ended);
+    assert_eq!(log.last().unwrap().event, "done");
+    assert_eq!(log.last().unwrap().data["capped"], json!(true), "done says ordinary events were skipped");
+    let rep = crate::replay::TaskReplayReport::from_jsonl_file(&file).unwrap();
+    assert!(rep.truncated, "the report must not look complete");
+    assert_eq!(rep.stats.total_steps, 2, "only what the log kept can be counted");
+    let html = crate::report::render_html(&rep, true);
+    assert!(html.contains("note-trunc"), "the report carries its incomplete-log notice");
+    let online = crate::replay::TaskReplayReport::from_events(&log, None).unwrap();
+    assert!(online.truncated, "the online replay path says so too");
+    drop(t);
+    ts.shutdown();
+    drop(ts);
 }
 
 /// Reading the exact file prefix captured under the lock ignores events appended concurrently after the lock is

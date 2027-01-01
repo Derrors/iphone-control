@@ -445,7 +445,12 @@ async function typeText(submit) {
   if (guarded()) { nudgeGuard(); return; }
   const text = typeEl.value;
   if (!text && !submit) { show(tr('先输入要打到设备上的文字'), 'err'); typeEl.focus(); return; }
-  if (S.mode === 'live') { if ((await act('/api/type', { text, submit }, true)).ok) typeEl.value = ''; return; }
+  if (S.mode === 'live') {
+    const epoch = feedEpoch;
+    // 迟到的成功不能抹掉期间改过的输入，或另一台设备的草稿
+    if ((await act('/api/type', { text, submit }, true)).ok && epoch === feedEpoch && typeEl.value === text) typeEl.value = '';
+    return;
+  }
   const r = demoType(text, submit);
   show(r.message, r.ok ? null : 'err');
   if (r.ok) typeEl.value = '';

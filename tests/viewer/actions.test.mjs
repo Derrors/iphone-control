@@ -209,3 +209,38 @@ test('the Apps tab refreshes on the new ready endpoint and ignores the old respo
   await old;
   assert.deepEqual(S.apps, ['new']);
 });
+
+test('a delayed typing success never erases a newer draft or another phone\'s field', async () => {
+  const mk = () => {
+    const S = { mode: 'live', udid: 'phone' };
+    const typeEl = { value: 'first', focus: noop };
+    let release;
+    const gate = new Promise(r => { release = r; });
+    const sent = [];
+    const context = {
+      S, typeEl, feedEpoch: 1, guarded: () => false, nudgeGuard: noop, tr: String, show: noop,
+      demoType: () => ({ ok: true, message: '' }),
+      async act(path, body) { sent.push(body.text); await gate; return { ok: true }; },
+    };
+    const { typeText } = handlers(['typeText'], context);
+    return { typeEl, sent, context, typeText, release };
+  };
+  const t1 = mk();
+  const inFlight = t1.typeText(false);
+  t1.typeEl.value = 'second';
+  t1.release();
+  await inFlight;
+  assert.equal(t1.typeEl.value, 'second', 'a late success leaves the re-typed draft');
+  assert.deepEqual(t1.sent, ['first'], 'only the first text was sent');
+  const t2 = mk();
+  const stale = t2.typeText(false);
+  t2.context.feedEpoch = 2;
+  t2.release();
+  await stale;
+  assert.equal(t2.typeEl.value, 'first', 'a reply from an old feed does not touch the field');
+  const t3 = mk();
+  const clean = t3.typeText(false);
+  t3.release();
+  await clean;
+  assert.equal(t3.typeEl.value, '', 'an unchanged field is still cleared');
+});

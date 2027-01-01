@@ -660,25 +660,38 @@ async fn task_stream_with_timeout(
             "An update is being prepared, so no new task is opened now; try again after it"
         )
         .into()),
-        protocol::Request::TaskOpen { title, owner, apps, mode } => {
+        protocol::Request::TaskOpen { title, owner, apps, mode, udid } => {
             let mode = crate::mode::effective_mode(mode, control_mode);
             let latch = held.as_ref().expect("TaskOpen holds select_latch");
-            match daemon.resolve_scope(latch, &apps).await {
-                Err(m) => Err(m),
-                Ok(apps) => daemon
-                    .tasks
-                    .open_with_mode(&title, &owner, daemon.controlled_udid().as_deref(), apps, peer, mode)
-                    .map(|(t, token)| {
-                        daemon.log.log(&ictl_l10n::log_trf!(
-                            "开始任务 {}（{owner}，模式 {}）：{title}",
-                            "Task {} started ({owner}, mode {}): {title}",
-                            t.id(),
-                            mode
-                        ));
-                        let opened = protocol::TaskOpened { id: t.id().to_owned(), token };
-                        (t, Some(opened))
-                    })
-                    .map_err(crate::error::Error::from),
+            // a page may start the task for the phone it shows; a switch that won the race must be refused,
+            // not silently bind the task to another device
+            if let Some(want) = udid.as_deref()
+                && daemon.controlled_udid().as_deref() != Some(want)
+            {
+                let have = daemon.controlled_udid().unwrap_or_default();
+                Err(ictl_l10n::trf!(
+                    "设备已切换成 {have}，不是选中时看的 {want}；任务没有开始，刷新页面再开",
+                    "The phone is now {have}, not the one you selected ({want}); the task didn't start — refresh and start again"
+                )
+                .into())
+            } else {
+                match daemon.resolve_scope(latch, &apps).await {
+                    Err(m) => Err(m),
+                    Ok(apps) => daemon
+                        .tasks
+                        .open_with_mode(&title, &owner, daemon.controlled_udid().as_deref(), apps, peer, mode)
+                        .map(|(t, token)| {
+                            daemon.log.log(&ictl_l10n::log_trf!(
+                                "开始任务 {}（{owner}，模式 {}）：{title}",
+                                "Task {} started ({owner}, mode {}): {title}",
+                                t.id(),
+                                mode
+                            ));
+                            let opened = protocol::TaskOpened { id: t.id().to_owned(), token };
+                            (t, Some(opened))
+                        })
+                        .map_err(crate::error::Error::from),
+                }
             }
         }
         protocol::Request::TaskEvents { id } => daemon
@@ -1336,6 +1349,7 @@ mod tests {
                 owner: "device-test".into(),
                 apps: vec!["com.apple.Preferences".into()],
                 mode: protocol::ControlMode::Drive,
+                udid: None,
             }
         );
         assert!(!*cancel && ctx.task.is_none() && *lang == Lang::Zh);
@@ -1524,6 +1538,7 @@ mod tests {
                         owner: "test".into(),
                         apps: vec![],
                         mode: protocol::ControlMode::Drive,
+                        udid: None,
                     };
                     task_stream_with_timeout(
                         &d2,
@@ -1629,6 +1644,7 @@ mod tests {
                         owner: "test".into(),
                         apps: vec![],
                         mode: protocol::ControlMode::Drive,
+                        udid: None,
                     };
                     task_stream_with_timeout(
                         &d2,

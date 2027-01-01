@@ -189,3 +189,64 @@ test('a read-only login sets data-readonly and blocks actions, tasks, say, and w
   assert.equal(page.S.readOnly, false);
   assert.equal(page.doc.documentElement.hasAttribute('data-readonly'), false);
 });
+
+// A read-only login following a paused AI task: the guard must not offer takeover/resume (requests that would
+// always 403) and liveControl must not send anything; navigation to the confirmation stays available.
+test('a read-only login gets no mutating guard buttons and sends no control request', async () => {
+  const page = bootViewer({
+    secureContext: false,
+    fetch: url => {
+      if (url === '/api/updates' || url.startsWith('/api/info')) return new Promise(() => {});
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+    },
+  });
+  const sent = [];
+  page.ctx.fetch = async path => {
+    sent.push(path);
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  page.S.mode = 'live';
+  page.applyInfo({
+    udid: 'PHONE-GUARD',
+    state: 'Ready',
+    link: 'usb',
+    width: 390,
+    height: 844,
+    display: { id: 'd1', width: 390, height: 844 },
+    login: { name: 'tv', role: 'view' },
+  });
+  assert.equal(page.S.readOnly, true);
+
+  const task = { id: 't1', status: 'paused', source: 'live', agent: 'claude', remoteId: 'abc', steps: [], pendingControl: null };
+  page.S.tasks.push(task);
+  page.ctx.renderGuard();
+  assert.equal(page.el('guard').hidden, false, 'the guard bar still shows for the followed task');
+  assert.ok(!page.el('guard').innerHTML.includes('data-action="takeover"'), 'no take-over button for a read-only login');
+  assert.ok(!page.el('guard').innerHTML.includes('data-action="resume"'), 'no resume button for a read-only login');
+
+  task.status = 'waiting';
+  page.ctx.renderGuard();
+  assert.ok(page.el('guard').innerHTML.includes('data-action="goto-confirm"'), 'navigation to the confirmation stays available');
+  assert.ok(!page.el('guard').innerHTML.includes('data-action="takeover"'), 'waiting state still offers no take-over');
+
+  task.status = 'paused';
+  await page.ctx.liveControl(task, 'resume');
+  assert.equal(sent.length, 0, 'liveControl must not send any request in read-only mode');
+
+  // Switching to an operate login restores the buttons and the requests.
+  page.applyInfo({
+    udid: 'PHONE-GUARD',
+    state: 'Ready',
+    link: 'usb',
+    width: 390,
+    height: 844,
+    display: { id: 'd1', width: 390, height: 844 },
+    login: { name: 'owner', role: 'operate' },
+  });
+  assert.equal(page.S.readOnly, false);
+  page.ctx.renderGuard();
+  assert.ok(page.el('guard').innerHTML.includes('data-action="resume"'), 'resume returns for an operate login');
+  assert.ok(page.el('guard').innerHTML.includes('data-action="takeover"'), 'take-over returns for an operate login');
+  await page.ctx.liveControl(task, 'resume');
+  assert.deepEqual(sent, ['/api/agent/tasks/abc/resume']);
+});

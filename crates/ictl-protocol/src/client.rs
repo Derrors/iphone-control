@@ -61,15 +61,15 @@ fn stream_request_line(req: &Request, expect_udid: Option<&str>, low_bandwidth: 
 /// JSON-escaped; point-resolution/crop JPEG screenshots < 1 MiB) while strictly bounding client memory.
 pub const MAX_REPLY_LINE: usize = 16 * 1024 * 1024;
 
-/// Reads a single `\n`-terminated line (or EOF) from `reader`, rejecting any line exceeding `max_bytes` with
-/// `io::ErrorKind::InvalidData` without silently truncating or buffering unbounded bytes. Preserves any bytes buffered
-/// after `\n` for subsequent streaming reads.
-async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+/// Reads a single `\n`-terminated line (or EOF) from `reader` into `buf`, rejecting any line exceeding `max_bytes`
+/// with `io::ErrorKind::InvalidData` without silently truncating or buffering unbounded bytes. Preserves any bytes
+/// buffered after `\n` for subsequent streaming reads. On a short read, the partial line stays in `buf`.
+async fn read_line_bounded_into<R: tokio::io::AsyncBufRead + Unpin>(
+    buf: &mut Vec<u8>,
     reader: &mut R,
     max_bytes: usize,
 ) -> std::io::Result<Option<String>> {
     use tokio::io::AsyncBufReadExt;
-    let mut buf = Vec::new();
     loop {
         let available = reader.fill_buf().await?;
         if available.is_empty() {
@@ -100,7 +100,17 @@ async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
         buf.extend_from_slice(available);
         reader.consume(n);
     }
-    String::from_utf8(buf).map(Some).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    let line = std::mem::take(buf);
+    Ok(Some(String::from_utf8(line).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?))
+}
+
+/// Like [`read_line_bounded_into`] with a fresh buffer (the line is fully read before the caller can drop the read)
+async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    read_line_bounded_into(&mut buf, reader, max_bytes).await
 }
 
 async fn read_stream_reply<R: tokio::io::AsyncRead + Unpin>(
@@ -472,17 +482,41 @@ pub struct TaskOpened {
 /// this is also its lease: dropping it ends the task as abandoned unless it ended before
 pub struct TaskStream {
     reader: tokio::io::BufReader<crate::ipc::OwnedReadHalf>,
+    /// Partial bytes of a line whose read was dropped before completion (e.g. a heartbeat `select`);
+    /// the next `next()` call resumes from here instead of a mid-line offset.
+    pending: Vec<u8>,
     _w: crate::ipc::OwnedWriteHalf,
 }
 
 impl TaskStream {
-    /// The next event; `None` when the task ended (after its `done`) or the daemon went away
+    /// The next event; `None` when the task ended (after its `done`) or the daemon went away.
+    /// If this future is dropped mid-read, the partial line is kept for the next call.
     pub async fn next(&mut self) -> Option<TaskEvent> {
         loop {
-            let line = read_line_bounded(&mut self.reader, MAX_REPLY_LINE).await.ok()??;
+            let buf = std::mem::take(&mut self.pending);
+            let mut prefix = LinePrefix { restore: &mut self.pending, buf };
+            let line = match read_line_bounded_into(&mut prefix.buf, &mut self.reader, MAX_REPLY_LINE).await {
+                Ok(line) => line?,
+                Err(_) => return None,
+            };
             if let Ok(e) = serde_json::from_str(&line) {
                 return Some(e);
             }
+        }
+    }
+}
+
+/// Restores a partially read line to the stream when the owning [`TaskStream::next`] read is dropped
+/// before it completes (heartbeat `select`), so the next read resumes the same line.
+struct LinePrefix<'a> {
+    restore: &'a mut Vec<u8>,
+    buf: Vec<u8>,
+}
+
+impl Drop for LinePrefix<'_> {
+    fn drop(&mut self) {
+        if !self.buf.is_empty() {
+            self.restore.extend_from_slice(&self.buf);
         }
     }
 }
@@ -514,7 +548,7 @@ pub(crate) async fn open_stream_with_timeout(
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out waiting for daemon stream reply"))??
     .ok_or_else(|| std::io::Error::other("the daemon closed the connection"))?;
     let resp = serde_json::from_str(&first).map_err(std::io::Error::other)?;
-    Ok((resp, TaskStream { reader, _w: w }))
+    Ok((resp, TaskStream { reader, pending: Vec::new(), _w: w }))
 }
 
 /// Opens a task bound to the device the daemon controls now ([`Request::TaskOpen`]). `Err` is a message
@@ -525,19 +559,27 @@ pub async fn open_task(
     owner: &str,
     apps: &[String],
 ) -> Result<(TaskOpened, TaskStream), String> {
-    open_task_with_mode(socket, title, owner, apps, crate::ControlMode::Drive).await
+    open_task_with_mode(socket, title, owner, apps, crate::ControlMode::Drive, None).await
 }
 
 /// Like [`open_task`], with an explicit progressive safety [`crate::ControlMode`]. Non-`Drive` modes are automatically
 /// wrapped in [`MODE_GUARDED`] so older daemons fail closed instead of opening a `drive` task.
+/// `udid`: when `Some`, the daemon must currently control this device or the open is refused.
 pub async fn open_task_with_mode(
     socket: &std::path::Path,
     title: &str,
     owner: &str,
     apps: &[String],
     mode: crate::ControlMode,
+    udid: Option<&str>,
 ) -> Result<(TaskOpened, TaskStream), String> {
-    let req = Request::TaskOpen { title: title.to_owned(), owner: owner.to_owned(), apps: apps.to_vec(), mode };
+    let req = Request::TaskOpen {
+        title: title.to_owned(),
+        owner: owner.to_owned(),
+        apps: apps.to_vec(),
+        mode,
+        udid: udid.map(str::to_owned),
+    };
     match open_stream(socket, &req).await.map_err(|e| e.to_string())? {
         (Response::Text { text, .. }, s) => Ok((serde_json::from_str(&text).map_err(|e| e.to_string())?, s)),
         (Response::Error { message, .. }, _) => Err(message),

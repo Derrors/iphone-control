@@ -465,16 +465,19 @@ impl Agents {
     /// Opens a task in the daemon and starts the agent on it; `Err` is a message for the page. `apps` limits the
     /// task to those apps (names or bundle IDs, resolved by the daemon); empty for no limit
     pub async fn start(self: &Arc<Self>, prompt: &str, backend: &str, apps: &[String]) -> Result<String, String> {
-        self.start_with_mode(prompt, backend, apps, protocol::ControlMode::Drive).await
+        self.start_with_mode(prompt, backend, apps, protocol::ControlMode::Drive, None).await
     }
 
     /// Like [`Self::start`], opening the task in an explicit progressive safety [`protocol::ControlMode`].
+    /// `udid`: when `Some`, the task may only bind to that phone; the daemon refuses the open if it
+    /// controls another by then (a device switch raced the start).
     pub async fn start_with_mode(
         self: &Arc<Self>,
         prompt: &str,
         backend: &str,
         apps: &[String],
         mode: protocol::ControlMode,
+        udid: Option<&str>,
     ) -> Result<String, String> {
         let prompt = prompt.trim();
         if prompt.is_empty() {
@@ -502,7 +505,8 @@ impl Agents {
             check_codex(&program).await?;
         }
         // the daemon resolves names and refuses an app the phone doesn't have
-        let (opened, lease) = protocol::open_task_with_mode(&self.socket, prompt, backend.id(), &apps, mode).await?;
+        let (opened, lease) =
+            protocol::open_task_with_mode(&self.socket, prompt, backend.id(), &apps, mode, udid).await?;
         let id = opened.id.clone();
         let me = self.clone();
         let prompt = prompt.to_owned();

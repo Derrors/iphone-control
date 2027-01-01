@@ -40,7 +40,7 @@ function applyInfo(v) {
   const reconnect = feedId && (wasOffline && S.stream === 'error' || videoUpgraded || retryNative || (retryHost && !(S.deviceVideo && !V.noDevice)) || changed || routeChanged || S.display?.id !== display?.id);
   S.udid = udid; S.display = display;
   S.link = link; S.links = v.links || []; S.handoff = handoff; S.connectionIssue = v.connection_issue || '';
-  if (changed) { renderManual(); syncSend(); }
+  if (changed) { renderManual(); syncSend(); renderScopePick(); }
   S.family = v.family || 'unknown'; frame.dataset.kind = S.family; S.deviceName = v.device || '';
   S.hidCapable = !!v.live_touch;
   S.liveTouch = !handoff && T.fails < 2 && S.hidCapable;
@@ -320,7 +320,8 @@ function startStateEvents() {
   });
   es.addEventListener('tasks', e => {
     if (stateEvents !== es) return;
-    const v = parse(e); if (Array.isArray(v) && wantsTasks()) adoptTask(v);
+    const v = parse(e);
+    if (Array.isArray(v)) { if (wantsTasks()) adoptTask(v); else pendingTaskList = v; }
   });
   es.addEventListener('annotate', e => {
     if (stateEvents !== es) return;

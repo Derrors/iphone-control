@@ -4230,3 +4230,214 @@ async fn task_export_enforces_auth_active_conflict_redaction_csp_language_and_no
 
     daemon_task.abort();
 }
+
+/// g4.13: the SSE heartbeat wins the `select!` while the task-event read is waiting for the rest of a
+/// line the daemon sent in two reads. The dropped read used to lose its already-read bytes, so the next
+/// read started mid-line and silently skipped the whole event (e.g. a confirmation). The partial bytes
+/// must survive the dropped read; the event must arrive on the next `next()`.
+#[tokio::test]
+async fn task_stream_heartbeat_drop_keeps_partial_line() {
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let daemon = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+    let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let (peer, _) = daemon.accept().await.unwrap();
+        let (mut r, mut w) = peer.into_split();
+        let mut req = String::new();
+        tokio::io::BufReader::new(&mut r).read_line(&mut req).await.unwrap();
+        let opened = protocol::TaskOpened { id: "hb00000001".into(), token: "tk".into() };
+        let reply = Response::text(serde_json::to_string(&opened).unwrap());
+        w.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await.unwrap();
+        let _ = hold_rx.await; // the half-line only starts once the open reply has been read
+        w.write_all(b"{\"event\":\"state\",\"data\":{\"state\":").await.unwrap();
+        let _ = go_rx.await;
+        w.write_all(b"\"waiting\"}}\n").await.unwrap();
+        drop(w);
+    });
+
+    let (opened, mut tasks) = ictl_protocol::open_task(&socket, "heartbeat", "test", &[]).await.unwrap();
+    assert_eq!(opened.id, "hb00000001");
+    hold_tx.send(()).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await; // the half-line reaches the stream
+
+    // the heartbeat tick wins the `select!` (the read is still waiting on the socket for the rest of the line):
+    // the read future, with its partial bytes, is dropped
+    {
+        let mut read = Box::pin(tasks.next());
+        tokio::select! {
+            ev = read.as_mut() => panic!("the line finished before the heartbeat: {ev:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
+    }
+    go_tx.send(()).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await; // the rest of the line arrives
+
+    // the resumed read must yield the whole event, not skip it as invalid JSON
+    let ev = tokio::time::timeout(std::time::Duration::from_secs(5), tasks.next())
+        .await
+        .expect("the split event must still arrive")
+        .expect("the split event must still arrive");
+    assert_eq!(ev.event, "state");
+    assert_eq!(ev.data["state"], "waiting");
+}
+
+/// g4.12: exporting a task whose event stream ends before the terminal `done` (a daemon restart cut the
+/// connection) must not answer 200 with a "finished" report. A complete local log still rescues the
+/// export; a local log that itself lacks `done` is refused, not attached.
+#[tokio::test]
+async fn export_task_refuses_truncated_event_streams_and_logs() {
+    use tokio::io::BufReader;
+
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let daemon = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+
+    let tasks_dir = temp.path().join("tasks");
+    std::fs::create_dir_all(&tasks_dir).unwrap();
+    let complete_log = concat!(
+        r#"{"t":1000,"seq":1,"event":"task","data":{"id":"fall00000002","title":"Fell back","owner":"claude","udid":"00008130-001A2B3C4D5E6F78","started":1000,"apps":[]}}"#,
+        "\n",
+        r#"{"t":1100,"seq":2,"event":"step","data":{"id":1,"tool":"iphone_tap","args":{"x":1,"y":2},"status":"ok","ms":50}}"#,
+        "\n",
+        r#"{"t":1200,"seq":3,"event":"done","data":{"ok":true,"stopped":false,"outcome":"completed","summary":"done","ended":1200}}"#,
+        "\n"
+    );
+    std::fs::write(tasks_dir.join("fall00000002.jsonl"), complete_log).unwrap();
+    let no_done_log = concat!(
+        r#"{"t":1000,"seq":1,"event":"task","data":{"id":"nodone00000003","title":"No done","owner":"claude","udid":"U","started":1000,"apps":[]}}"#,
+        "\n",
+        r#"{"t":1100,"seq":2,"event":"step","data":{"id":1,"tool":"iphone_tap","args":{"x":1,"y":2},"status":"ok","ms":50}}"#,
+        "\n"
+    );
+    std::fs::write(tasks_dir.join("nodone00000003.jsonl"), no_done_log).unwrap();
+
+    let daemon_task = tokio::spawn(async move {
+        while let Ok((mut peer, _)) = daemon.accept().await {
+            let mut line = String::new();
+            if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            match req["op"].as_str() {
+                Some("task_list") => {
+                    let info = |id: &str| protocol::TaskInfo {
+                        id: id.into(),
+                        title: "Export".into(),
+                        owner: "claude".into(),
+                        udid: "U".into(),
+                        state: "completed".into(),
+                        started: 1000,
+                        ended: Some(2000),
+                        steps: 2,
+                        apps: vec![],
+                        mode: protocol::ControlMode::Drive,
+                    };
+                    let list = vec![info("cut00000001"), info("fall00000002"), info("nodone00000003")];
+                    let r = Response::text(serde_json::to_string(&list).unwrap());
+                    let _ = peer.write_all(format!("{}\n", serde_json::to_string(&r).unwrap()).as_bytes()).await;
+                }
+                Some("task_events") => {
+                    // header plus a few steps, then the connection dies before `done`
+                    let mut out = format!("{}\n", serde_json::to_string(&Response::text("streaming")).unwrap());
+                    for ev in [
+                        json!({"event":"step","data":{"id":1,"tool":"iphone_tap","args":{"x":1,"y":2},"status":"ok","ms":50}}),
+                        json!({"event":"step","data":{"id":2,"tool":"iphone_tap","args":{"x":3,"y":4},"status":"running"}}),
+                    ] {
+                        out.push_str(&format!("{ev}\n"));
+                    }
+                    let _ = peer.write_all(out.as_bytes()).await;
+                    // the peer drops at the end of this iteration: EOF without `done`
+                }
+                _ => {
+                    let r = Response::error("not found");
+                    let _ = peer.write_all(format!("{}\n", serde_json::to_string(&r).unwrap()).as_bytes()).await;
+                }
+            }
+        }
+    });
+
+    let op_tok = "o".repeat(64);
+    let mut ctx = test_ctx(temp.path(), &socket);
+    ctx.port = 8203;
+    ctx.auth = Some(auth::Auth::fixed(
+        vec![auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: op_tok.clone(), created: 0 }],
+        8203,
+    ));
+    let ctx = Arc::new(ctx);
+
+    let get_export = |id: &str, hdrs: &str| {
+        format!("GET /api/agent/tasks/{id}/export HTTP/1.1\r\nHost: 127.0.0.1:8203\r\n{hdrs}\r\n")
+    };
+
+    // 1. Stream cut before `done` and no local log: an explicit 502, not a 200 "finished" report.
+    let cut_resp =
+        exchange(&ctx, get_export("cut00000001", &format!("Authorization: Bearer {op_tok}\r\nX-Ictl-Lang: en\r\n")))
+            .await;
+    assert!(cut_resp.starts_with("HTTP/1.1 502"), "{cut_resp}");
+    let (_, cut_body) = cut_resp.split_once("\r\n\r\n").unwrap();
+    assert!(cut_body.contains("ended early"), "explains the cut stream: {cut_body}");
+
+    // 2. Stream cut, but the complete local log exists: the export falls back to it and succeeds.
+    let fall_resp =
+        exchange(&ctx, get_export("fall00000002", &format!("Authorization: Bearer {op_tok}\r\nX-Ictl-Lang: en\r\n")))
+            .await;
+    assert!(fall_resp.starts_with("HTTP/1.1 200"), "{fall_resp}");
+    let (_, fall_body) = fall_resp.split_once("\r\n\r\n").unwrap();
+    assert!(fall_body.contains("Redacted report"), "rendered from the complete local log");
+
+    // 3. Stream cut and the local log itself lacks `done`: refused with 502, not attached as finished.
+    let nodone_resp =
+        exchange(&ctx, get_export("nodone00000003", &format!("Authorization: Bearer {op_tok}\r\nX-Ictl-Lang: en\r\n")))
+            .await;
+    assert!(nodone_resp.starts_with("HTTP/1.1 502"), "{nodone_resp}");
+    let (_, nodone_body) = nodone_resp.split_once("\r\n\r\n").unwrap();
+    assert!(nodone_body.contains("terminal event"), "explains the unfinished log: {nodone_body}");
+
+    daemon_task.abort();
+}
+
+/// 06.3: the viewer forwards the page's selected device with `task_open` so the daemon can refuse a task
+/// that would bind to another phone after a device switch. No selection keeps the request `udid`-less.
+#[tokio::test]
+async fn task_open_carries_the_selected_device_on_the_wire() {
+    use tokio::io::BufReader;
+
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let daemon = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+    let (got_tx, mut got_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let daemon_task = tokio::spawn(async move {
+        while let Ok((mut peer, _)) = daemon.accept().await {
+            let mut line = String::new();
+            if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let _ = got_tx.send(req);
+            let r = Response::error("captured");
+            let _ = peer.write_all(format!("{}\n", serde_json::to_string(&r).unwrap()).as_bytes()).await;
+        }
+    });
+
+    let err =
+        ictl_protocol::open_task_with_mode(&socket, "t", "me", &[], protocol::ControlMode::Drive, Some("phone-a"))
+            .await
+            .err()
+            .unwrap();
+    assert_eq!(err, "captured");
+    let req = got_rx.try_recv().expect("the daemon saw the request");
+    assert_eq!(req["op"], "task_open");
+    assert_eq!(req["udid"], "phone-a", "the selected device rides along");
+
+    let err = ictl_protocol::open_task_with_mode(&socket, "t", "me", &[], protocol::ControlMode::Drive, None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err, "captured");
+    let req = got_rx.try_recv().expect("the daemon saw the request");
+    assert!(req.get("udid").is_none(), "no selection: no udid field on the wire");
+
+    daemon_task.abort();
+}

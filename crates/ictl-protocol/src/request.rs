@@ -251,7 +251,8 @@ pub enum Request {
         keep_locked: bool,
     },
     /// Element on top at screen point `(x, y)` in points: a single native hit-test RPC on iOS 27+ (no full tree walk),
-    /// or bounding-box lookup on the current element tree under WDA.
+    /// or bounding-box lookup on the current element tree under WDA and on the home screen when the hit test names an
+    /// element that isn't at the point.
     ElementAt {
         x: f64,
         y: f64,

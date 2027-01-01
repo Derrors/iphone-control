@@ -129,6 +129,8 @@ impl Daemon {
     /// Note: on native iOS 27+, `HIT_TEST` queries the system-wide element at `(x, y)` and returns its raw single-node
     /// attributes without walking parent hosts, so cross-process elements hosted via `REMOTE_HOST` or rotated iPad
     /// SpringBoard views may report host- or panel-relative frames, and UIKit rows may resolve to an inner label/view.
+    /// On the home screen iOS often names the icon next to the point: an answer that isn't at the point is looked up
+    /// in the element tree there ([`hit_or_home_tree`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn element_at(
         &self,
@@ -141,11 +143,14 @@ impl Daemon {
     ) -> crate::error::Result<(String, crate::protocol::Data)> {
         self.ensure_unlocked_for_mode(g, control_mode).await?;
         Box::pin(self.check_foreground_after_unlock(g, privacy_active, approved_task)).await?;
-        let mut hit = match self.route(g) {
-            Route::Native => self.native_element_at(g, x, y).await?.map(|e| hit_from_ax(&e)),
+        let (mut hit, absence_unverified) = match self.route(g) {
+            Route::Native => {
+                let hit = self.native_element_at(g, x, y).await?.map(|e| hit_from_ax(&e));
+                hit_or_home_tree(hit, (x, y), DaemonHomeTreeOps { daemon: self, g }).await?
+            }
             Route::Wda { .. } => {
                 let tree = self.tree(g, Duration::ZERO).await?;
-                wda_element_at(&tree, x, y).map(hit_from_ui)
+                (wda_element_at(&tree, x, y).map(hit_from_ui), false)
             }
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
         };
@@ -155,7 +160,7 @@ impl Daemon {
             h.value = ictl_ui::redact::redact_otp(&h.value).text;
         }
         let text = format_element_at(x, y, hit.as_ref());
-        Ok((text, crate::protocol::Data::Element { element: hit.map(Box::new), absence_unverified: false }))
+        Ok((text, crate::protocol::Data::Element { element: hit.map(Box::new), absence_unverified }))
     }
 
     /// Instant (zero-poll) element lookup on the current (or `max_age` cached) accessibility tree.
@@ -1140,9 +1145,9 @@ fn finite_whole_frame((x, y, w, h): (f64, f64, f64, f64)) -> Option<(f64, f64, f
     })
 }
 
-/// WDA hit lookup at `(x, y)`: prefers [`elements::element_at`] (smallest non-occluded element `<= 35%` of screen
-/// area), falling back to the smallest non-covered visible element containing `(x, y)` when only a large view (such
-/// as a full-screen `TextView` or `Image`) sits under the point.
+/// Tree hit lookup at `(x, y)` (WDA, and the home screen under native control): prefers [`elements::element_at`]
+/// (smallest non-occluded element `<= 35%` of screen area), falling back to the smallest non-covered visible element
+/// containing `(x, y)` when only a large view (such as a full-screen `TextView` or `Image`) sits under the point.
 pub(super) fn wda_element_at(tree: &Tree, x: f64, y: f64) -> Option<&elements::Element> {
     elements::element_at(tree, x, y).or_else(|| {
         tree.elements
@@ -1163,6 +1168,64 @@ pub(super) fn wda_element_at(tree: &Tree, x: f64, y: f64) -> Option<&elements::E
             })
             .map(|(_, e)| e)
     })
+}
+
+/// Whether the frame of `hit` holds the point, give or take the 1 pt its rounding to whole points can take off
+fn holds_point(hit: &crate::protocol::HitElementData, (x, y): (f64, f64)) -> bool {
+    let e = &hit.element;
+    e.width > 0.0
+        && e.height > 0.0
+        && (e.x - 1.0..=e.x + e.width + 1.0).contains(&x)
+        && (e.y - 1.0..=e.y + e.height + 1.0).contains(&y)
+}
+
+/// What [`hit_or_home_tree`] asks the phone
+pub(super) trait HomeTreeOps {
+    /// Whether the home screen (SpringBoard) is in front; false when it can't be told
+    fn home_in_front(&mut self) -> impl std::future::Future<Output = bool>;
+    fn read_tree(&mut self) -> impl std::future::Future<Output = crate::error::Result<Tree>>;
+}
+
+struct DaemonHomeTreeOps<'a> {
+    daemon: &'a Daemon,
+    g: &'a mut Inner,
+}
+
+impl HomeTreeOps for DaemonHomeTreeOps<'_> {
+    async fn home_in_front(&mut self) -> bool {
+        self.daemon.native_foreground(self.g).await.is_ok_and(|b| b.eq_ignore_ascii_case(SPRINGBOARD))
+    }
+
+    async fn read_tree(&mut self) -> crate::error::Result<Tree> {
+        self.daemon.tree(self.g, Duration::ZERO).await
+    }
+}
+
+/// The phone's answer `hit` to a hit test at `point`, or, on the home screen, what the element tree has there when that
+/// answer isn't at the point. iOS names the icon next to the one asked about for most of the home screen's icons, the
+/// same one every time (14 of 20 on iPhone16,2, iOS 27.3; 15 of 19 on a virtual iPhone17,3, iOS 27.3.1), while in
+/// Settings all 22 elements asked about were right.
+///
+/// Only on the home screen: in an app, the frame of an element another process draws may be relative to its host, so
+/// one that doesn't hold the point proves nothing. Also returns whether "nothing there" comes from a tree that can't
+/// prove it.
+pub(super) async fn hit_or_home_tree<Ops: HomeTreeOps>(
+    hit: Option<crate::protocol::HitElementData>,
+    point: (f64, f64),
+    mut ops: Ops,
+) -> crate::error::Result<(Option<crate::protocol::HitElementData>, bool)> {
+    let Some(wrong) = hit.as_ref().filter(|h| !holds_point(h, point)) else { return Ok((hit, false)) };
+    if !ops.home_in_front().await {
+        return Ok((hit, false));
+    }
+    tracing::debug!(
+        "the phone names {:?} at {point:?}, which isn't there: reading the home screen",
+        wrong.element.kind
+    );
+    let tree = ops.read_tree().await?;
+    let found = wda_element_at(&tree, point.0, point.1).map(hit_from_ui);
+    let unverified = found.is_none() && (tree.incomplete || tree.elements.is_empty());
+    Ok((found, unverified))
 }
 
 /// Converts a raw native [`ictl_ax::Element`] returned by Type-6 `HIT_TEST` into structured [`crate::protocol::HitElementData`].
@@ -1425,6 +1488,100 @@ mod element_at_tests {
         assert!(elements::element_at(&tree, 200.0, 400.0).is_none());
         assert_eq!(wda_element_at(&tree, 200.0, 400.0).map(|e| e.label.as_str()), Some("Editor"));
         assert!(wda_element_at(&tree, 50.0, 20.0).is_none());
+    }
+
+    /// A home screen with the icons of the iPhone17,3 row the phone mixed up, and what was asked of it
+    struct FakeHome<'a> {
+        front: bool,
+        tree: crate::error::Result<Tree>,
+        asked: &'a mut Vec<&'static str>,
+    }
+
+    impl HomeTreeOps for FakeHome<'_> {
+        async fn home_in_front(&mut self) -> bool {
+            self.asked.push("front");
+            self.front
+        }
+
+        async fn read_tree(&mut self) -> crate::error::Result<Tree> {
+            self.asked.push("tree");
+            std::mem::replace(&mut self.tree, Err("read twice".into()))
+        }
+    }
+
+    fn home_row() -> Tree {
+        elements::parse_tree(
+            r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="393" height="852">
+                <XCUIElementTypeIcon type="XCUIElementTypeIcon" label="FaceTime" x="23" y="276" width="74" height="91"/>
+                <XCUIElementTypeIcon type="XCUIElementTypeIcon" label="Calendar" x="115" y="276" width="72" height="91"/>
+            </XCUIElementTypeApplication>"#,
+            ictl_device::ScreenSize { width: 393.0, height: 852.0 },
+        )
+    }
+
+    fn icon(label: &str, frame: Option<(f64, f64, f64, f64)>) -> Option<crate::protocol::HitElementData> {
+        Some(hit_from_ax(&ictl_ax::Element {
+            object: Some(ictl_ax::ObjectRef { pid: 36, id: 7, is_app: false }),
+            label: label.into(),
+            frame,
+            ..Default::default()
+        }))
+    }
+
+    const FACETIME: (f64, f64) = (60.0, 321.0);
+    const CALENDAR_FRAME: (f64, f64, f64, f64) = (115.0, 275.5, 72.0, 91.0);
+
+    #[tokio::test]
+    async fn a_neighbour_named_on_the_home_screen_is_replaced_by_the_icon_at_the_point() {
+        for frame in [Some(CALENDAR_FRAME), None] {
+            let mut asked = Vec::new();
+            let ops = FakeHome { front: true, tree: Ok(home_row()), asked: &mut asked };
+            let (hit, unverified) = hit_or_home_tree(icon("Calendar", frame), FACETIME, ops).await.unwrap();
+            assert_eq!(hit.map(|h| h.element.label).as_deref(), Some("FaceTime"));
+            assert!(!unverified);
+            assert_eq!(asked, ["front", "tree"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_at_the_point_or_none_costs_no_more_requests() {
+        // the second point is inside only by the 1 pt that rounding the frame can take off
+        for (hit, point) in [
+            (icon("Calendar", Some(CALENDAR_FRAME)), (151.0, 321.0)),
+            (icon("Calendar", Some(CALENDAR_FRAME)), (187.6, 321.0)),
+            (None, FACETIME),
+        ] {
+            let mut asked = Vec::new();
+            let ops = FakeHome { front: true, tree: Ok(home_row()), asked: &mut asked };
+            assert_eq!(hit_or_home_tree(hit.clone(), point, ops).await.unwrap(), (hit, false));
+            assert!(asked.is_empty(), "{asked:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn in_an_app_a_frame_away_from_the_point_is_kept() {
+        let mut asked = Vec::new();
+        let hit = icon("Send", Some((0.0, 10.0, 80.0, 44.0)));
+        let ops = FakeHome { front: false, tree: Ok(home_row()), asked: &mut asked };
+        assert_eq!(hit_or_home_tree(hit.clone(), (200.0, 600.0), ops).await.unwrap(), (hit, false));
+        assert_eq!(asked, ["front"]);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_answer_is_not_given_when_the_home_screen_shows_nothing_there_or_cannot_be_read() {
+        // the gap between the two icons
+        let gap = (106.0, 321.0);
+        let mut cut_short = home_row();
+        cut_short.incomplete = true;
+        for (tree, unverified) in [(home_row(), false), (cut_short, true), (Tree::default(), true)] {
+            let mut asked = Vec::new();
+            let ops = FakeHome { front: true, tree: Ok(tree), asked: &mut asked };
+            let got = hit_or_home_tree(icon("Calendar", Some(CALENDAR_FRAME)), gap, ops).await.unwrap();
+            assert_eq!(got, (None, unverified));
+        }
+        let mut asked = Vec::new();
+        let ops = FakeHome { front: true, tree: Err("no answer".into()), asked: &mut asked };
+        assert!(hit_or_home_tree(icon("Calendar", Some(CALENDAR_FRAME)), gap, ops).await.is_err());
     }
 
     #[tokio::test]

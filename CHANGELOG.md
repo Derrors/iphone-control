@@ -13,6 +13,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - The control page starts again when its settings are left blank in `~/.config/iphone-control/env` (#530).
 - `install.sh --uninstall` also stops and removes the control page's service, and refuses while named instances it runs exist (#530).
 - Stopping `iphone-control push` or `pull` with Ctrl-C no longer leaves a copy of the file in the data directory; copies left by a killed or crashed command are removed by a later `push` or `pull` (#533).
+- Auto-unlock recognizes the passcode field with a 4- or 6-digit passcode when the iPhone is set to Bengali, Finnish, Hebrew, Hindi, Hungarian, Kazakh, Malayalam, Odia, Punjabi or Turkish (iOS 27 and later), and in Hebrew and Arabic on iOS 26.
 
 ## [0.6.3] - 2027-01-01
 

@@ -150,15 +150,30 @@ pub fn passcode_field_clues(elements: &[Element]) -> String {
 }
 
 /// 锁屏密码栏的值形如「共6位数，已输入2位」或英文「0 of 6 values entered」，返回 (总位数, 已输入位数)。
-/// 中文先说总位数，英、法、德、西语先说已输入几位（#174）；已输入位数不会超过总位数，所以大的是总位数，与语言无关
+/// 中文先说总位数，英、法、德、西语先说已输入几位（#174）；已输入位数不会超过总位数，所以大的是总位数，与语言无关。
+/// 有的语言把已输入的 1 位、2 位写成单词，值里只剩总位数一个数字，见 [`ENTERED_AS_WORDS`]
 pub fn parse_passcode_value(value: &str) -> Option<(u32, u32)> {
     static DIGITS: LazyLock<Regex> = LazyLock::new(|| regex(r"\d+"));
     let nums: Vec<u32> = DIGITS.find_iter(value).filter_map(|m| m.as_str().parse().ok()).collect();
     match nums[..] {
         [a, b] if a.max(b) > 0 => Some((a.max(b), a.min(b))),
+        [total] => {
+            let (_, entered) = ENTERED_AS_WORDS.iter().find(|(words, _)| value.contains(words))?;
+            (total >= *entered).then_some((total, *entered))
+        }
         _ => None,
     }
 }
+
+/// 写成单词的已输入位数，连同后面的「共……中的」，免得别的文字里碰巧有这个词。
+/// 取自系统自带的文字（iOS 26.1 和 27.3.1），没在真机上核对过
+const ENTERED_AS_WORDS: [(&str, u32); 5] = [
+    ("אחד מתוך", 1),       // 希伯来语
+    ("שני ערכים מתוך", 2), // 希伯来语，iOS 27
+    ("שניים מתוך", 2),     // 希伯来语，iOS 26
+    ("واحدة من", 1),       // 阿拉伯语，iOS 26
+    ("قيمتين من", 2),      // 阿拉伯语，iOS 26
+];
 
 /// SpringBoard 元素树看到的是哪种「封面」界面。用来纠正 `/wda/locked`（见 `ictl_wda::WdaClient::locked`）。
 /// 锁屏的标识（iOS 27 iPhone 和 iPadOS 26.6.1 iPad mini 5 真机样本）：

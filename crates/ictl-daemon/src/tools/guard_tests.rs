@@ -847,6 +847,47 @@ async fn wait_for_reuses_fresh_element_cache_and_populates_cache_on_fresh_read()
     }
 }
 
+/// `g1.14`: a tap by name with no cached tree reads its target during the tap, after `acted_at`. That tree is of
+/// the screen before the tap, so an immediate zero-timeout wait must read the page the tap opened.
+#[tokio::test]
+async fn a_tree_read_inside_a_tap_is_not_taken_as_the_screen_after_it() {
+    const DONE_PAGE: &str = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="A" x="0" y="0" width="430" height="932"><XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Done" x="20" y="100" width="100" height="44"/></XCUIElementTypeApplication>"#;
+    let p = phone("wait-after-cold-tap").await;
+    assert!(p.d.inner.lock().await.cache.elements.is_none(), "cold cache: the tap must read the screen itself");
+    p.screen.lock().unwrap().page_after_actions = Some(DONE_PAGE.into());
+    let tapped = p
+        .ask(
+            Request::TapElement {
+                text: "Go".into(),
+                index: 0,
+                max_age_ms: 5000,
+                scroll: None,
+                selector: Default::default(),
+                method: Default::default(),
+            },
+            CallCtx::default(),
+        )
+        .await;
+    assert!(matches!(tapped, Response::Text { .. }), "tap by name must go through: {tapped:?}");
+    {
+        let g = p.d.inner.lock().await;
+        let (at, cached) = g.cache.elements.as_ref().expect("the tap's max_age_ms keeps the tree it read");
+        assert!(cached.elements.iter().any(|e| e.label == "Go"), "the kept tree is the one the tap read before it");
+        assert!(
+            !g.cache.after_last_action(*at),
+            "a tree read while the tap was going out is not of the screen after it"
+        );
+    }
+    let done = p
+        .ask(Request::WaitFor { text: "Done".into(), timeout_ms: 0, selector: Default::default() }, CallCtx::default())
+        .await;
+    assert!(matches!(done, Response::Text { .. }), "the wait must see the page the tap opened: {done:?}");
+    let gone = p
+        .ask(Request::WaitFor { text: "Go".into(), timeout_ms: 0, selector: Default::default() }, CallCtx::default())
+        .await;
+    assert!(matches!(gone, Response::Error { .. }), "the button the tap pressed is gone: {gone:?}");
+}
+
 /// Kills Must-Fix #2 (scrolled `TapElement` ending in `tapped_nothing` still bumps `screen_gen`) and M10
 /// (0-scroll `ScrollCollect` must NOT bump `screen_gen`, while >=1-scroll `ScrollCollect` DOES bump it).
 #[tokio::test]
@@ -4814,4 +4855,44 @@ async fn fill_secret_unknown_foreground_fails_closed_and_shutdown_scrubs_secret_
         "Daemon::shutdown must invoke scrub_secret_pasteboard before drop_session"
     );
     assert!(d_scrub.inner.lock().await.dev.pending_paste.is_none());
+}
+
+/// `01.1`: a task's background read that gave way to an action (`Data::Busy`) read nothing, so it must not count as
+/// the observation the task owes after a handback.
+#[tokio::test]
+async fn a_preempted_background_read_does_not_clear_the_tasks_recheck() {
+    let p = phone("preempt-recheck").await;
+    p.d.inner.lock().await.cache.unlocked_at = Some(Instant::now());
+    let (task, token) = p.d.tasks.open("look first", "test", Some(UDID), Vec::new(), None).unwrap();
+    task.control_as_user("takeover").unwrap();
+    task.control_as_user("handback").unwrap();
+    let permit = ictl_tasks::TaskPermit::test_actor(task.clone());
+    let action = Request::Tap { x: 1.0, y: 1.0, count: 1 };
+    let owes_look = || matches!(p.d.tasks.still(permit.queue_check(), &action), ictl_tasks::Still::Refused(_));
+    assert!(owes_look(), "a handback leaves the task owing a look at the screen first");
+
+    // a slow `/source` keeps the task's background read in flight while the foreground query arrives
+    p.screen.lock().unwrap().source_delay = Duration::from_millis(600);
+    let bg = async {
+        p.d.handle(
+            Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: true },
+            Instant::now(),
+            CallCtx { task: Some(token.clone()), background: true, ..Default::default() },
+        )
+        .await
+    };
+    let fg = async {
+        while p.d.inner.try_lock().is_ok() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        p.d.handle(Request::ListApps { include_system: true }, Instant::now(), CallCtx::default()).await
+    };
+    let (bg_resp, _fg) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(bg, fg) })
+        .await
+        .expect("both requests answer");
+    assert!(
+        matches!(bg_resp, Response::Text { data: Some(crate::protocol::Data::Busy), .. }),
+        "the background read must give way to the foreground query: {bg_resp:?}"
+    );
+    assert!(owes_look(), "a background read that gave way must not clear the task's recheck");
 }

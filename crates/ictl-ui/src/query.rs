@@ -175,8 +175,10 @@ impl Tree {
         } else {
             first.name.clone()
         };
-        match points.into_iter().find(|p| cover(*p).is_none()) {
-            Some(p) => TapPoint::Moved { at: (p.0.round(), p.1.round()), by },
+        // the point is rounded before it is tested: a candidate that rounds onto the covering control, or out of
+        // what is visible of the element, is skipped for the next one
+        match points.into_iter().map(|p| (p.0.round(), p.1.round())).find(|p| v.contains(*p) && cover(*p).is_none()) {
+            Some(p) => TapPoint::Moved { at: p, by },
             None => TapPoint::Covered { by },
         }
     }
@@ -633,7 +635,26 @@ fn search<'a>(
 ) -> (Vec<&'a Element>, bool) {
     let pool = elements.iter().filter(|e| sel.matches_structure(e));
     if !sel.has_scope() {
-        return (match_text(pool.collect(), sel, shown), false);
+        if !shown {
+            return (match_text(pool.collect(), sel, shown), false);
+        }
+        // What is typed into a field is echoed by its StaticText child too: that echo alone is no wait result, only
+        // uncertainty (as in the scoped path). An empty field with no label of its own shows its placeholder that way,
+        // which is text on screen
+        let (echoes, rest): (Vec<_>, Vec<_>) = pool.partition(|e| e.input_echo);
+        let found = match_text(rest, sel, shown);
+        if !found.is_empty() {
+            return (found, false);
+        }
+        let echoed = match_text(echoes, sel, shown);
+        if echoed.is_empty() {
+            return (Vec::new(), false);
+        }
+        let (placeholder, _): (Vec<_>, Vec<_>) = echoed.into_iter().partition(|e| is_placeholder_echo(e, elements));
+        if !placeholder.is_empty() {
+            return (placeholder, false);
+        }
+        return (Vec::new(), true);
     }
     let scopes = resolve_scopes(elements, tree, sel, shown);
     let screen = tree.and_then(|t| t.screen);
@@ -697,6 +718,20 @@ fn match_text<'a>(pool: Vec<&'a Element>, sel: Selector<'_>, shown: bool) -> Vec
     pool.into_iter().filter(|e| if shown { shown_contains(e, &t) } else { e.contains_text(&t) }).collect()
 }
 
+/// Whether `echo` is the text a field shows because its value is its placeholder: the editable field it is inside has
+/// no label or identifier of its own, so the value it echoes is all the field says. A field with its own label
+/// echoes what was typed into it instead
+fn is_placeholder_echo(echo: &Element, elements: &[Element]) -> bool {
+    let text = [&echo.label, &echo.name, &echo.value].into_iter().find(|t| !t.is_empty());
+    elements.iter().any(|f| {
+        EDITABLE.contains(&f.kind.as_str())
+            && span_contains(f.span, echo.span)
+            && f.label.is_empty()
+            && f.name.is_empty()
+            && text.is_some_and(|t| *t == f.value)
+    })
+}
+
 /// 类型/标签/名字/值里包含 `text` 的元素（不区分大小写）。列元素时筛选用，可以按类型筛（如 `SearchField`）
 pub fn filter<'a>(elements: &'a [Element], text: &str) -> Vec<&'a Element> {
     let t = text.to_lowercase();
@@ -758,7 +793,13 @@ pub fn find_shown_matching<'a>(elements: &'a [Element], sel: Selector<'_>) -> Ve
 /// than 35% of `tree.screen` (when screen dimensions are known). Sorted from smallest area outward, breaking ties by
 /// the latest element in tree order (drawn on top).
 pub fn elements_at(tree: &Tree, x: f64, y: f64) -> Vec<&Element> {
-    let max_area = tree.screen.map(|s| s.width * s.height * 0.35);
+    elements_at_upto(tree, x, y, Some(0.35))
+}
+
+/// [`elements_at`] with its area cap given as the share of `tree.screen` an element may cover (`None`: no cap, so a
+/// fallback hit test still finds a full-screen view)
+pub fn elements_at_upto(tree: &Tree, x: f64, y: f64, max_area_share: Option<f64>) -> Vec<&Element> {
+    let max_area = max_area_share.and_then(|share| tree.screen.map(|s| s.width * s.height * share));
     let mut hits: Vec<(f64, usize, &Element)> = tree
         .elements
         .iter()

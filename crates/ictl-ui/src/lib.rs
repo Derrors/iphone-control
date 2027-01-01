@@ -35,8 +35,8 @@ pub use lock::{
 };
 pub use parse::{parse, parse_tree};
 pub use query::{
-    MatchMode, MatchedScope, Selector, element_at, elements_at, filter, find, find_matching, find_shown,
-    find_shown_matching,
+    MatchMode, MatchedScope, Selector, element_at, elements_at, elements_at_upto, filter, find, find_matching,
+    find_shown, find_shown_matching,
 };
 
 use std::sync::LazyLock;

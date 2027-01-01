@@ -229,6 +229,44 @@ fn replacing_text_requires_one_readable_focused_field() {
     assert_eq!(focused_text_field(&screen).map(|f| f.value.as_str()), None);
 }
 
+/// `g1.7`: when the keys of a replacement moved the focus on to another field, the paste fallback must not select all
+/// and paste into that field: the original field is only confirmed as the paste's target while it still has the
+/// focus of the app in front
+#[test]
+fn a_key_replacement_falls_back_to_paste_only_while_the_original_field_keeps_focus() {
+    let field = |id: u64, value: &str, focused: bool| ictl_ax::Element {
+        xc_type: 49,
+        object: Some(ictl_ax::ObjectRef { pid: 1, id, is_app: false }),
+        value: value.into(),
+        focused,
+        visible: true,
+        enabled: true,
+        ..Default::default()
+    };
+    let app = ictl_ax::ObjectRef { pid: 1, id: 1, is_app: true };
+    let (a, b) = (field(2, "123", true), field(3, "", false));
+    let (target_a, target_b) = (a.object.unwrap(), b.object.unwrap());
+    let mut screen = ictl_device::ax::AxScreen {
+        app: vec![a, b],
+        app_complete: true,
+        app_cutoff: None,
+        overlays: Vec::new(),
+        overlays_complete: true,
+        overlays_cutoff: None,
+        app_pid: 1,
+        springboard_front: false,
+        at: Instant::now(),
+    };
+    assert!(replacement_target_focused(&screen, app, target_a), "A still has the focus");
+    // the last key advanced the focus to B: no further input may go out on A's behalf
+    screen.app = vec![field(2, "123", false), field(3, "", true)];
+    assert!(!replacement_target_focused(&screen, app, target_a));
+    assert!(replacement_target_focused(&screen, app, target_b), "the focus really is on B now");
+    // another app in front: the original field's focus can't be confirmed
+    screen.app_pid = 2;
+    assert!(!replacement_target_focused(&screen, app, target_b));
+}
+
 /// The HID session isn't closed right after a touch (the phone takes the touch back): the rest of
 /// `TOUCH_LANDS` is waited out first, and nothing when no touch was sent or it was long enough ago
 #[test]
@@ -2478,6 +2516,30 @@ async fn typed_keys_are_taken_back_without_touching_the_old_text() {
     assert_eq!(run(&[Some("ab")], 0, "ab", 3).await, (true, 0));
 }
 
+/// An app that selects the whole field on a validation failure must not have the original text deleted: a Backspace
+/// goes out only while the live selection or caret deletes nothing but the keys just typed
+#[tokio::test]
+async fn a_selection_the_app_moved_over_the_old_text_refuses_the_take_back() {
+    let fs = |t: &str, sel: Option<(usize, usize)>| Some(FieldState { text: t.into(), selected_range: sel });
+    let before = FieldState { text: "abc".into(), selected_range: Some((3, 0)) };
+    let kb_en = kb_keys("空格键", &["space"], Some("search"));
+
+    // the app normalized the typed "x" to "X" and selected the whole field: Backspace would delete the original "abc"
+    let mut all = FakeVerify::new(vec![fs("abcX", Some((0, 4)))], vec![fs("abc", Some((3, 0)))], kb_en.clone());
+    assert_eq!(verify_typed_keys(&before, "x", 1, &kb_en, &mut all).await, KeyVerifyOutcome::Unrestored);
+    assert_eq!(all.backspaces, 0, "a selection over the old text must not be deleted");
+
+    // a caret inside the original text would delete one of its characters too
+    let mut caret = FakeVerify::new(vec![fs("abcX", Some((1, 0)))], vec![fs("abc", Some((3, 0)))], kb_en.clone());
+    assert_eq!(verify_typed_keys(&before, "x", 1, &kb_en, &mut caret).await, KeyVerifyOutcome::Unrestored);
+    assert_eq!(caret.backspaces, 0, "a caret before the typed text must not delete the old text");
+
+    // a selection of only the typed text (the app selected its new suffix) is safe to delete
+    let mut suffix = FakeVerify::new(vec![fs("abcX", Some((3, 1)))], vec![fs("abc", Some((3, 0)))], kb_en.clone());
+    assert_eq!(verify_typed_keys(&before, "x", 1, &kb_en, &mut suffix).await, KeyVerifyOutcome::FallbackPaste);
+    assert_eq!(suffix.backspaces, 1);
+}
+
 fn kb_keys(space_label: &str, space_uils: &[&str], submit_label: Option<&str>) -> ictl_ax::KeyboardKeys {
     ictl_ax::KeyboardKeys {
         space: Some(ictl_ax::KeyboardKey {
@@ -2549,7 +2611,17 @@ impl FakeVerify {
 
 impl TakeBackOps for FakeVerify {
     async fn field_text(&mut self) -> Option<String> {
-        KeyVerifyOps::field_state(self).await.map(|s| s.text)
+        TakeBackOps::field_state(self).await.map(|s| s.text)
+    }
+
+    async fn field_state(&mut self) -> Option<FieldState> {
+        if self.backspaces > 0 {
+            let idx = (self.backspaces - 1).min(self.after_bs.len().saturating_sub(1));
+            return self.after_bs.get(idx).cloned().flatten();
+        }
+        let idx = self.polls.min(self.states.len().saturating_sub(1));
+        self.polls += 1;
+        self.states.get(idx).cloned().flatten()
     }
 
     async fn backspace(&mut self) -> crate::error::Result<()> {
@@ -2563,16 +2635,6 @@ impl TakeBackOps for FakeVerify {
 }
 
 impl KeyVerifyOps for FakeVerify {
-    async fn field_state(&mut self) -> Option<FieldState> {
-        if self.backspaces > 0 {
-            let idx = (self.backspaces - 1).min(self.after_bs.len().saturating_sub(1));
-            return self.after_bs.get(idx).cloned().flatten();
-        }
-        let idx = self.polls.min(self.states.len().saturating_sub(1));
-        self.polls += 1;
-        self.states.get(idx).cloned().flatten()
-    }
-
     async fn keyboard_keys(&mut self) -> ictl_ax::KeyboardKeys {
         self.kb.clone()
     }

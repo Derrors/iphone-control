@@ -37,6 +37,8 @@ impl Daemon {
         let mut scrolls = 0;
         loop {
             let cur_view = if privacy_active { tree.redacted_for_output() } else { tree.clone() };
+            let rows_before = rows.len();
+            let lines_before = lines.len();
             let matched_found = {
                 let page = visible_page(&cur_view, scan.down);
                 let before = prev_view.as_ref().map(|t| visible_page(t, scan.down)).unwrap_or_default();
@@ -54,25 +56,56 @@ impl Daemon {
                 visible_match(&page, &until).is_some()
             };
             let end = previous.as_ref().is_some_and(|p| unchanged_viewport(p, &tree));
-            if let Some(reason) = stop_reason(matched_found, rows.len() == limit, end, scrolls == scan.max_scrolls)
+            if let Some(mut reason) = stop_reason(matched_found, rows.len() == limit, end, scrolls == scan.max_scrolls)
                 .or_else(|| (!may_continue()).then_some(ScrollStop::Interrupted))
             {
                 // Intermediate native scroll viewports skipped SpringBoard overlay walks; attach overlays once at the
-                // end via `with_overlays_or` so alerts, `springboard_front`, and `g.cache.elements` stay accurate
-                // without an extra app walk.
+                // end so the returned rows and match describe the viewport that is actually visible.
+                let mut final_native_view = false;
+                let mut overlays_confirmed = true;
                 if scrolls > 0 && matches!(self.route(g), Route::Native) {
+                    final_native_view = true;
                     if let Some(screen) = last_screen.take() {
-                        if let Ok(updated) = Box::pin(self.with_overlays_or(g, screen, tree.clone())).await {
-                            tree = updated;
-                            g.cache.elements = Some((Instant::now(), tree.clone()));
+                        match Box::pin(self.with_overlays_or(g, screen, tree.clone())).await {
+                            Ok(updated) => {
+                                tree = updated;
+                                g.cache.elements = Some((Instant::now(), tree.clone()));
+                            }
+                            Err(_) => overlays_confirmed = false,
                         }
                     } else if let Ok(full) = self.tree(g, Duration::ZERO).await {
                         tree = full;
+                    } else {
+                        overlays_confirmed = false;
                     }
                 }
                 let final_view = if privacy_active { tree.redacted_for_output() } else { tree.clone() };
                 let final_page = visible_page(&final_view, scan.down);
-                let matched = visible_match(&final_page, &until);
+                let final_end = previous.as_ref().is_some_and(|p| unchanged_viewport(p, &tree));
+                let matched = if overlays_confirmed { visible_match(&final_page, &until) } else { None };
+                if final_native_view {
+                    rows.truncate(rows_before);
+                    lines.truncate(lines_before);
+                    let before_page = prev_view.as_ref().map(|t| visible_page(t, scan.down)).unwrap_or_default();
+                    for e in new_rows(&before_page, &final_page)
+                        .into_iter()
+                        .filter(|e| e.matches_filter(&filter))
+                        .take(limit.saturating_sub(rows.len()))
+                    {
+                        lines.push(e.describe_text());
+                        rows.push(ScrollRow {
+                            kind: e.kind.clone(),
+                            label: e.label.clone(),
+                            name: e.name.clone(),
+                            value: e.value.clone(),
+                        });
+                    }
+                    if reason != ScrollStop::Interrupted {
+                        let found = matched.is_some() && !tree.incomplete;
+                        let row_limit = rows.len() == limit;
+                        reason = final_stop_reason(reason, found, row_limit, final_end, scrolls == scan.max_scrolls);
+                    }
+                }
                 let why = match reason {
                     ScrollStop::Interrupted => ictl_l10n::tr!("滚动已中断", "collection interrupted"),
                     ScrollStop::Found => ictl_l10n::tr!("找到目标", "found the target"),
@@ -129,6 +162,14 @@ fn stop_reason(found: bool, row_limit: bool, end: bool, scroll_limit: bool) -> O
         Some(ScrollStop::MaxScrolls)
     } else {
         None
+    }
+}
+
+fn final_stop_reason(reason: ScrollStop, found: bool, row_limit: bool, end: bool, scroll_limit: bool) -> ScrollStop {
+    if reason == ScrollStop::Interrupted {
+        reason
+    } else {
+        stop_reason(found, row_limit, end, scroll_limit).unwrap_or(ScrollStop::Unknown)
     }
 }
 
@@ -464,6 +505,18 @@ mod tests {
         assert!(visible_match(&page, "资源库").is_none());
         assert!(visible_match(&page, "相机").is_some());
         assert!(visible_match(&page, "").is_none());
+
+        let app_only_found = stop_reason(true, false, false, false).unwrap();
+        assert_eq!(
+            final_stop_reason(app_only_found, false, false, false, false),
+            ScrollStop::Unknown,
+            "an overlay-aware final viewport with no reachable match must not report Found"
+        );
+        assert_eq!(
+            final_stop_reason(app_only_found, true, false, false, false),
+            ScrollStop::Found,
+            "a match still visible after overlays are attached remains Found"
+        );
     }
 
     #[test]

@@ -242,8 +242,9 @@ pub(super) enum ScrollSettleOutcome {
     /// The selector names a container (`within` / `within_kind`) and no fresh full read confirmed the target still
     /// sits in the same one: a reused list cell keeps its button while its title changes, so nothing is tapped.
     ScopeUnverified,
+    /// The app tree or its SpringBoard overlays were incomplete even after a fresh full read.
+    OverlaysIncomplete,
 }
-
 /// Injectable I/O operations for [`settle_scrolled_target_for`] so production code and unit tests share one state machine.
 pub(super) trait ScrollSettleOps {
     fn probe_single(&mut self) -> impl std::future::Future<Output = SingleProbe>;
@@ -371,18 +372,33 @@ async fn settle_scrolled_target_for<Ops: ScrollSettleOps>(
     }
     if !has_overlays {
         if let Some(updated) = ops.attach_overlays(tree.clone()).await {
-            tree = updated;
+            if updated.incomplete {
+                match ops.read_full_tree().await {
+                    Ok(full) if !full.incomplete => {
+                        tree = full;
+                        full_tree_read = true;
+                    }
+                    Ok(_) => return ScrollSettleOutcome::OverlaysIncomplete,
+                    Err(e) => return ScrollSettleOutcome::OverlaysUnavailable(e),
+                }
+            } else {
+                tree = updated;
+            }
         } else if let Some(err) = read_err {
             return ScrollSettleOutcome::OverlaysUnavailable(err);
         } else {
             match ops.read_full_tree().await {
-                Ok(full) => {
+                Ok(full) if !full.incomplete => {
                     tree = full;
                     full_tree_read = true;
                 }
+                Ok(_) => return ScrollSettleOutcome::OverlaysIncomplete,
                 Err(e) => return ScrollSettleOutcome::OverlaysUnavailable(e),
             }
         }
+    }
+    if tree.incomplete {
+        return ScrollSettleOutcome::OverlaysIncomplete;
     }
     ScrollSettleOutcome::Ready { tree, verify_foreground: started_overlay_free && !full_tree_read }
 }
@@ -640,6 +656,12 @@ impl Daemon {
                 }
                 ScrollSettleOutcome::OverlaysUnavailable(e) => {
                     return Err(Error::preflight(e));
+                }
+                ScrollSettleOutcome::OverlaysIncomplete => {
+                    return Err(Error::preflight(ictl_l10n::tr!(
+                        "滚动后无法完整确认系统浮层，没有点击；请先查看屏幕",
+                        "Could not fully confirm system overlays after scrolling, not tapped; inspect the screen first"
+                    )));
                 }
                 ScrollSettleOutcome::ScopeUnverified => {
                     return Ok(TapResult::Done((

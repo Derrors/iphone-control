@@ -134,6 +134,12 @@ async fn write_back(
     }
 }
 
+/// Whether a readback that didn't match our text is still our own write: only the pasteboard's change count rising
+/// by exactly our one write proves nobody copied something else meanwhile.
+fn readback_is_our_write(saved_change_count: Option<i64>, written_change_count: Option<i64>) -> bool {
+    matches!((saved_change_count, written_change_count), (Some(before), Some(after)) if after == before + 1)
+}
+
 /// 一条活着的隧道。HID、截图、cryptexd 都经它访问 RSD 服务；丢掉它隧道就断了。
 ///
 /// HID 会话归隧道所有：它持有屏幕媒体流，必须在隧道断开之前停掉，否则手机端一直挂着这个会话
@@ -519,12 +525,13 @@ impl Tunnel {
             )));
         }
         // 读不出来不影响粘贴；连接卡住时别等太久
-        let saved = limit(ictl_l10n::text!("读剪贴板", "read the pasteboard"), Duration::from_secs(5), async {
+        let saved_read = limit(ictl_l10n::text!("读剪贴板", "read the pasteboard"), Duration::from_secs(5), async {
             pasteboard.read(adapter, handshake).await
         })
         .await
-        .ok()
-        .and_then(|c| c.items);
+        .ok();
+        let saved_count = saved_read.as_ref().and_then(|c| c.change_count);
+        let saved = saved_read.and_then(|c| c.items);
         let ours = pasteboard::text_items(text);
         let written = limit(ictl_l10n::text!("写剪贴板", "write the pasteboard"), Duration::from_secs(10), async {
             pasteboard.write(adapter, handshake, &ours).await?;
@@ -538,8 +545,10 @@ impl Tunnel {
             ))
         })?;
         if written.text.as_deref() != Some(text) {
-            // 还没粘贴，马上写回
-            if let Some(items) = &saved {
+            // 还没粘贴。剪贴板已经是别人刚复制的内容就不写回，免得把那份新内容盖掉
+            if readback_is_our_write(saved_count, written.change_count)
+                && let Some(items) = &saved
+            {
                 write_back(pasteboard, adapter, handshake, items).await;
             }
             return Err(DeviceError::PasteNotSent(ictl_l10n::text!(
@@ -597,12 +606,13 @@ impl Tunnel {
                 "The phone offers no pasteboard service, so secret fill cannot paste over HID"
             )));
         }
-        let saved = limit(ictl_l10n::text!("读剪贴板", "read the pasteboard"), Duration::from_secs(5), async {
+        let saved_read = limit(ictl_l10n::text!("读剪贴板", "read the pasteboard"), Duration::from_secs(5), async {
             pasteboard.read(adapter, handshake).await
         })
         .await
-        .ok()
-        .and_then(|c| c.items);
+        .ok();
+        let saved_count = saved_read.as_ref().and_then(|c| c.change_count);
+        let saved = saved_read.and_then(|c| c.items);
         let ours = SecretItemsGuard(pasteboard::text_items(secret));
         let written =
             match limit(ictl_l10n::text!("写剪贴板", "write the pasteboard"), Duration::from_secs(10), async {
@@ -632,7 +642,10 @@ impl Tunnel {
             zeroize_pasteboard_items(&mut items);
         }
         if !matched {
-            let _ = write_back(pasteboard, adapter, handshake, saved.as_deref().unwrap_or(&[])).await;
+            // 剪贴板已经是别人刚复制的内容（不是我们写的密钥）时不动它，密钥已经不在了
+            if readback_is_our_write(saved_count, change_count) {
+                let _ = write_back(pasteboard, adapter, handshake, saved.as_deref().unwrap_or(&[])).await;
+            }
             return Err(DeviceError::PasteNotSent(ictl_l10n::text!(
                 "密钥写进剪贴板后读回来对不上，没有粘贴",
                 "The secret read back from the pasteboard didn't match what was written; nothing was pasted"
@@ -1182,5 +1195,18 @@ mod tests {
         let safe = redact_secret_in_error(&err, secret);
         assert!(!safe.contains(secret), "{safe}");
         assert!(safe.contains("[REDACTED]"), "{safe}");
+    }
+
+    /// The clipboard holds A, our write puts B, the user copies C before the readback: C reads back as someone
+    /// else's, so A is not written back over it. Only a phone-side rewrite of our own write may be rolled back.
+    #[test]
+    fn an_old_clipboard_is_not_written_back_over_someone_elses_copy() {
+        // change counts: reading A (5), our write of B (6), the user's copy of C (7)
+        assert!(!readback_is_our_write(Some(5), Some(7)), "the newer copy C must survive");
+        // the phone rewrote our own text: nothing else wrote since, so the saved items may be put back
+        assert!(readback_is_our_write(Some(5), Some(6)));
+        assert!(!readback_is_our_write(Some(5), Some(5)));
+        assert!(!readback_is_our_write(None, Some(6)), "no change count when the saved clipboard was read: unproven");
+        assert!(!readback_is_our_write(Some(5), None), "the readback gave no change count: unproven");
     }
 }

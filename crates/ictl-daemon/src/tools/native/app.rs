@@ -245,6 +245,38 @@ where
         .collect())
 }
 
+/// What [`wait_for_exit`] asks the phone: which of the processes to end are still there
+trait ExitOps {
+    fn still_running(&mut self, pids: &[u64]) -> impl std::future::Future<Output = crate::error::Result<bool>>;
+}
+
+/// Waits until every pid in `pids` has left the process list, at most until `deadline`: `Ok(true)` only once its
+/// disappearance was seen, `Ok(false)` when the deadline passed first, `Err` when the phone couldn't be asked
+async fn wait_for_exit<Ops: ExitOps>(ops: &mut Ops, pids: &[u64], deadline: Instant) -> crate::error::Result<bool> {
+    loop {
+        if !ops.still_running(pids).await? {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+struct DaemonExitOps<'a> {
+    daemon: &'a Daemon,
+    g: &'a mut Inner,
+    device: ictl_device::Device,
+}
+
+impl ExitOps for DaemonExitOps<'_> {
+    async fn still_running(&mut self, pids: &[u64]) -> crate::error::Result<bool> {
+        let procs = self.daemon.tunnel_processes(self.g, &self.device).await?;
+        Ok(procs.iter().any(|(p, _)| pids.contains(p)))
+    }
+}
+
 impl Daemon {
     /// Launches `bundle_id` in front (with `url`, the link for it to open) and waits for it to be there
     pub(in crate::tools) async fn native_launch(
@@ -261,7 +293,8 @@ impl Daemon {
         run_native_launch(bundle_id, DaemonNativeLaunchOps { daemon: self, g, device, bundle_id, url }).await
     }
 
-    /// Ends `bundle_id`'s process (SIGKILL through CoreDevice); Ok(false) when it wasn't running
+    /// Ends `bundle_id`'s process (SIGKILL through CoreDevice); Ok(false) when it wasn't running, Err when the signal
+    /// went out but a process was still listed at [`TERMINATE_WAIT`] (its exit is unconfirmed)
     pub(crate) async fn native_terminate(&self, g: &mut Inner, bundle_id: &str) -> crate::error::Result<bool> {
         let device = g
             .conn
@@ -279,17 +312,26 @@ impl Daemon {
             // the frontmost-app cache must not name a pid that may be reused
             g.dev.bundles.remove(*pid as i64);
         }
+        if pids.is_empty() {
+            return Ok(false);
+        }
         // gone before this says so: a launch right after one killed failed with «The process identifier of the
         // launched application could not be determined. It may have already terminated.»
-        let deadline = Instant::now() + TERMINATE_WAIT;
-        while !pids.is_empty() && Instant::now() < deadline {
-            let procs = self.tunnel_processes(g, &device).await?;
-            if !procs.iter().any(|(p, _)| pids.contains(p)) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut ops = DaemonExitOps { daemon: self, g, device };
+        if wait_for_exit(&mut ops, &pids, Instant::now() + TERMINATE_WAIT).await? {
+            return Ok(true);
         }
-        Ok(!pids.is_empty())
+        let listed: Vec<String> = pids.iter().map(u64::to_string).collect();
+        Err(Error::action(
+            Delivery::Unknown,
+            FailureStage::Send,
+            ictl_l10n::trf!(
+                "已向 {bundle_id} 的进程 {} 发送结束信号，但进程没有在 {} 秒内消失（未确认已结束）；截图确认后再操作",
+                "Sent the end signal to {bundle_id}'s process {}, but it didn't go away within {} s (its exit is unconfirmed); check with a screenshot before going on",
+                listed.join(", "),
+                TERMINATE_WAIT.as_secs()
+            ),
+        ))
     }
 
     /// The app that opens `url`
@@ -300,5 +342,30 @@ impl Daemon {
             Ok(device.list_apps(include_system).await?)
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Alive(bool);
+
+    impl ExitOps for Alive {
+        async fn still_running(&mut self, pids: &[u64]) -> crate::error::Result<bool> {
+            Ok(self.0 && !pids.is_empty())
+        }
+    }
+
+    /// `02.3`: a process still in the list when the wait runs out is not reported as ended, only one seen gone is
+    #[tokio::test]
+    async fn a_process_that_outlives_the_deadline_is_not_reported_ended() {
+        let deadline = Instant::now() + Duration::from_millis(20);
+        assert!(
+            !wait_for_exit(&mut Alive(true), &[700], deadline).await.unwrap(),
+            "a process still listed at the deadline must not count as ended"
+        );
+        assert!(Instant::now() >= deadline, "the whole wait is used before giving up");
+        assert!(wait_for_exit(&mut Alive(false), &[700], Instant::now()).await.unwrap());
     }
 }

@@ -520,8 +520,12 @@ pub(super) async fn motion_from_feed(slot: &mut Option<FeedDecoder>, feed: Scree
 async fn run_motion_on_slot(slot: &mut Option<FeedDecoder>) -> Option<bool> {
     let decoder = slot.as_mut()?;
     let (epoch, mut last_seq, mut last_lag, _guard) = decoder.begin_use();
-    let mut deadline = Instant::now() + FIRST_FRAME_TIMEOUT + MOTION_SAMPLE_GAP;
+    // One fixed wall-clock deadline for the whole probe: a feed that keeps falling behind recovers on a new keyframe
+    // every few hundred ms with a new `lag_epoch`, and each such frame resets the baseline; it must not keep the
+    // probe (and the device lock its caller holds) waiting
+    let give_up = Instant::now() + FIRST_FRAME_TIMEOUT + MOTION_SAMPLE_GAP;
     let first_deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
+    let mut deadline = give_up;
     let mut first: Option<(Instant, Vec<u8>)> = None;
     let mut broken = false;
 
@@ -529,9 +533,13 @@ async fn run_motion_on_slot(slot: &mut Option<FeedDecoder>) -> Option<bool> {
         let wait_until = if first.is_some() { deadline } else { first_deadline };
         match decoder.next_frame(epoch, &mut last_seq, wait_until).await {
             NextFrame::Frame(frame) => {
+                // a frame past the probe's deadline is not consumed: the caller falls back
+                if frame.at >= give_up || Instant::now() >= give_up {
+                    break None;
+                }
                 if frame.lag_epoch != last_lag {
                     last_lag = frame.lag_epoch;
-                    deadline = deadline.max(frame.at + Duration::from_millis(500));
+                    deadline = deadline.max(frame.at + Duration::from_millis(500)).min(give_up);
                     first = Some((frame.at, frame.thumb));
                     continue;
                 }
@@ -539,7 +547,7 @@ async fn run_motion_on_slot(slot: &mut Option<FeedDecoder>) -> Option<bool> {
                     None => {
                         // Allow at least 500 ms after the first decoded frame so static VFR screens survive
                         // `media.rs`'s 300 ms PLI cooldown without falling back to CoreDevice PNG captures.
-                        deadline = deadline.max(frame.at + Duration::from_millis(500));
+                        deadline = deadline.max(frame.at + Duration::from_millis(500)).min(give_up);
                         first = Some((frame.at, frame.thumb));
                     }
                     Some((t1, thumb1)) if frame.at.saturating_duration_since(*t1) >= MOTION_SAMPLE_GAP => {
@@ -986,6 +994,36 @@ mod tests {
             assert_eq!(poll_once(&mut fut).await, std::task::Poll::Ready(None));
         }
         assert!(slot.is_none());
+        assert!(!ctrl.active.load(Ordering::Acquire));
+    }
+
+    /// A feed that keeps falling behind recovers on a new keyframe every few hundred ms with a new `lag_epoch`: each
+    /// one resets the baseline and must not push the probe out past its fixed deadline while it holds the lock
+    #[tokio::test]
+    async fn motion_on_slot_gives_up_at_its_deadline_under_repeated_lag() {
+        let (mut slot, tx, ctrl) = test_decoder();
+        let ms = Duration::from_millis;
+        let blank = vec![240u8; THUMB_BYTES];
+        let t0 = Instant::now();
+        {
+            let fut = run_motion_on_slot(&mut slot);
+            tokio::pin!(fut);
+            assert!(poll_once(&mut fut).await.is_pending());
+            for (i, lag) in [1usize, 2, 3].into_iter().enumerate() {
+                let at = t0 + ms(350) * (i as u32 + 1);
+                tx.send(Some(DecodedFrame { seq: i as u64 + 1, epoch: 1, lag_epoch: lag, at, thumb: blank.clone() }))
+                    .unwrap();
+                if i < 2 {
+                    assert!(poll_once(&mut fut).await.is_pending(), "lag {lag} is still inside the probe's budget");
+                }
+            }
+            assert_eq!(
+                poll_once(&mut fut).await,
+                std::task::Poll::Ready(None),
+                "a third lag past the probe's fixed deadline must end it with no result"
+            );
+        }
+        assert!(slot.is_some(), "the lagging decoder is healthy and stays warm for the fallback");
         assert!(!ctrl.active.load(Ordering::Acquire));
     }
 

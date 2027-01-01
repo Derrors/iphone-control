@@ -274,6 +274,27 @@ fn tap_point_reports_fully_covered() {
     assert_eq!(t.tap_point(b), TapPoint::Covered { by: "浮层".into() });
 }
 
+/// A candidate point that only clears the covering control before rounding must not be returned rounded onto it:
+/// the 51-point-tall button's closest uncovered fractional point (150,114.75) rounds to 115, the alert's top edge
+#[test]
+fn tap_point_rounding_never_moves_the_point_onto_the_covering_control() {
+    let xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="400" height="800">
+        <XCUIElementTypeButton type="XCUIElementTypeButton" label="底下的按钮" x="100" y="100" width="100" height="51"/>
+        <XCUIElementTypeAlert type="XCUIElementTypeAlert" label="提示" x="80" y="115" width="150" height="80"/>
+    </XCUIElementTypeApplication>"#;
+    let t = parse_tree(xml, ScreenSize { width: 400.0, height: 800.0 });
+    let b = t.elements.iter().find(|e| e.label == "底下的按钮").unwrap();
+    let alert = Rect { x: 80.0, y: 115.0, w: 150.0, h: 80.0 };
+    match t.tap_point(b) {
+        TapPoint::Moved { at, by } => {
+            assert!(!alert.contains(at), "rounded tap {at:?} landed on the alert covering the button");
+            assert!(b.visible.contains(at), "rounded tap {at:?} left the button");
+            assert_eq!(by, "提示");
+        }
+        other => panic!("expected a moved tap off the alert, got {other:?}"),
+    }
+}
+
 /// 真机：主屏天气小组件里的文字，WDA 给的是相对小组件的坐标
 #[test]
 fn widget_contents_are_moved_to_screen_coordinates() {
@@ -1144,6 +1165,31 @@ fn nested_input_echo_is_neither_a_wait_result_nor_a_scope_title() {
         assert!(tree.find_shown_matching(Selector { text: "Save", within: Some(text), ..sheet }).is_empty());
     }
     assert_eq!(tree.find_shown_matching(Selector { text: "Save", within: Some("Search"), ..sheet }).len(), 1);
+}
+
+/// Without a scope, the StaticText a search field echoes its typed text with is no wait result either: a matching
+/// echo alone is only uncertainty, not a result
+#[test]
+fn unscoped_wait_does_not_accept_a_search_term_echoed_by_top_level_children() {
+    let tree = parse_tree(
+        r#"<Application x="0" y="0" width="430" height="932">
+            <Sheet x="10" y="180" width="410" height="400">
+                <SearchField label="Search" value="Alice" x="20" y="200" width="390" height="40">
+                    <StaticText label="Alice" x="35" y="210" width="80" height="20"/>
+                </SearchField>
+                <Button label="Save" x="200" y="420" width="140" height="44"/>
+            </Sheet>
+        </Application>"#,
+        SCREEN,
+    );
+    for text in ["Alice", "ali"] {
+        assert!(tree.find_shown_matching(Selector::text(text)).is_empty(), "{text} echoed is no result");
+        assert!(tree.scope_unsure(Selector::text(text), true), "{text} echoed must stay uncertain");
+    }
+    // the field's own label and a real result still count
+    assert_eq!(tree.find_shown_matching(Selector::text("Search")).len(), 1);
+    assert_eq!(tree.find_shown_matching(Selector::text("Save")).len(), 1);
+    assert!(!tree.scope_unsure(Selector::text("Save"), true));
 }
 
 #[test]

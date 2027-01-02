@@ -17,10 +17,12 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - Exporting a task report from the control page now fails with a message when the task's record is incomplete, instead of downloading a report with steps missing (#537).
 - Filling a secret on iOS 27 and later no longer wipes what was already on the phone's clipboard before pasting, and keeps the user's newer clipboard copy if it changed during a paste (#544).
 - Waiting for text right after a tap inside `iphone_batch` (with `reuse_elements`) or after running a page script now checks the updated screen instead of matching elements from before the action (#544).
-- Replacing text now stops instead of typing into another field or pressing Return if focus moves away, refuses to delete existing text when an app changes the selection during recovery, and recognizes self-overlapping text insertions (#544).
+- Replacing text now stops instead of typing into another field or pressing Return if focus moves away (#544).
 - Scrolling to tap or collect items now rechecks system alerts and banners before acting or reporting a match, without blocking taps on long pages (#544).
 - Waiting for text on screen no longer mistakes text you just typed into a search field for a loaded result on iOS 27 and later, while still matching field placeholders (#544).
-- Pinching in landscape without WebDriverAgent, ending an app that has not exited yet, and tapping or inspecting partially covered elements now report accurate coordinates and outcomes (#544).
+- Pinching in landscape without WebDriverAgent no longer rejects valid coordinates outside the portrait width (#544).
+- Ending an app on iOS 27 and later now reports an unconfirmed error if the app has not exited within the wait instead of claiming it was terminated (#544).
+- Tapping a partially covered element no longer rounds its tap point onto the covering alert or bar, and inspecting a point covered by the keyboard no longer names the button underneath it (#544).
 
 ## [0.6.4] - 2027-01-02
 

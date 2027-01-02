@@ -28,6 +28,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - `iphone-control record` now stops and saves cleanly if the phone's video stream parameters change on any frame, and reports accurate durations on very long recordings (#543).
 - `iphone-control sign` now discovers and verifies extensions inside nested `.app` bundles, rejects IPA archives without a single real `.app` directory in `Payload/` (while ignoring macOS `._` sidecar files), and stops a superseded Apple ID login from overwriting a newer login's saved state (#543).
 - Malformed WebDriverAgent replies now return a clear error instead of dropping the request connection or treating a missing value as empty, and are not retried automatically during unlock (#543).
+- Automatic background updates now skip an already suppressed version before pausing the control page, recognize idle MCP servers whose paths contain spaces on both macOS and Linux, and keep the default control page recoverable after an interrupted or partially failed single-instance update without blocking new tasks (#540).
+- `iphone-control update` and `iphone-control update recover` now restart CLI-installed Homebrew services, preserve recovery records if a failed package upgrade may already have replaced the binary, avoid restarting an already verified default daemon or starting removed named instances, and still clear the update lock and bring healthy named instances back up if default-daemon recovery fails (#540).
+- `iphone-control service uninstall`, `service viewer uninstall`, and `instance remove` no longer remove unit files or instance registrations when the service manager cannot confirm the service stopped (with verified fallback checks when no GUI/systemd session exists), and `instance add` checks upfront that a systemd user session is available on Linux (#540).
+- `install.sh` now recognizes systemd services whose binary path contains spaces and always runs updater commands against the default instance even when `IPHONE_CONTROL_INSTANCE` is configured; the release workflow also refuses to downgrade the Homebrew tap formula (#540).
 
 ## [0.6.4] - 2027-01-02
 

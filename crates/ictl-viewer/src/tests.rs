@@ -3803,9 +3803,15 @@ async fn one_transient_task_check_failure_keeps_the_task_sessions_usable() {
     let sid = extract_sid(&opened);
     let session_hdr = format!("Mcp-Session-Id: {sid}\r\nMcp-Protocol-Version: 2025-06-18\r\n");
 
+    let not_sent_hdr = format!("{}: 1", ictl_protocol::NOT_SENT_HEADER);
+
     drop_next_tok1.store(true, Ordering::SeqCst);
     let transient = exchange(&ctx1, task_req("tok-1", &session_hdr, list)).await;
     assert!(transient.starts_with("HTTP/1.1 503"), "a transport failure is retryable: {transient}");
+    assert!(
+        transient.to_ascii_lowercase().contains(&not_sent_hdr),
+        "login_gate 503 must advertise {not_sent_hdr}: {transient}"
+    );
     assert_eq!(sessions1.active_count().await, 1, "active task session must not be closed on transport error");
 
     let recovered = exchange(&ctx1, task_req("tok-1", &session_hdr, list)).await;
@@ -3825,14 +3831,23 @@ async fn one_transient_task_check_failure_keeps_the_task_sessions_usable() {
     for i in 0..20 {
         let r = exchange(&ctx2, task_req("drop-always", "", init)).await;
         assert!(r.starts_with("HTTP/1.1 503"), "transport attempt {i} under limit should be 503: {r}");
+        assert!(r.to_ascii_lowercase().contains(&not_sent_hdr), "503 must carry {not_sent_hdr}: {r}");
     }
     assert_eq!(accepts.load(Ordering::SeqCst), 20);
     let limited_bad = exchange(&ctx2, task_req("drop-always", "", init)).await;
     assert!(limited_bad.starts_with("HTTP/1.1 429"), "21st transport failure must be 429: {limited_bad}");
+    assert!(
+        limited_bad.to_ascii_lowercase().contains(&not_sent_hdr),
+        "login_gate 429 must advertise {not_sent_hdr}: {limited_bad}"
+    );
     let limited_good = exchange(&ctx2, task_req("tok-1", "", init)).await;
     assert!(
         limited_good.starts_with("HTTP/1.1 429"),
         "capped task gate must block before dialing socket: {limited_good}"
+    );
+    assert!(
+        limited_good.to_ascii_lowercase().contains(&not_sent_hdr),
+        "capped 429 must advertise {not_sent_hdr}: {limited_good}"
     );
     assert_eq!(accepts.load(Ordering::SeqCst), 20, "rate-limited task requests must not connect to daemon socket");
     let ok_bearer = exchange(&ctx2, req_with(&format!("Authorization: Bearer {owner_tok}\r\n"), "", init)).await;

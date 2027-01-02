@@ -219,6 +219,10 @@ pub const TASK_STEP: &str = "task_step";
 pub const TASK_TOKEN_ENV: &str = env::TASK_TOKEN;
 /// The HTTP header that does the same for MCP over HTTP (the viewer's `/mcp`), per request
 pub const TASK_TOKEN_HEADER: &str = "iphone-control-task-token";
+/// Response header emitted by the viewer's pre-dispatch gates (such as `login_gate` `503`/`429`) when a request was
+/// rejected before reaching any MCP handler or the daemon, allowing `mcp --url` to classify those replies as
+/// [`Delivery::NotSent`] without misclassifying reverse-proxy `503`/`429` responses after upstream dispatch.
+pub const NOT_SENT_HEADER: &str = "x-iphone-control-not-sent";
 
 static PROCESS_TASK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
@@ -611,14 +615,17 @@ pub async fn task_events(socket: &std::path::Path, id: &str) -> Result<TaskStrea
     }
 }
 
-/// The id of the active task with `token` ([`Request::TaskCheck`]); `Err` is why not (ended, unknown, no daemon)
-pub async fn task_check(socket: &std::path::Path, token: &str) -> Result<String, String> {
+/// The id of the active task with `token` ([`Request::TaskCheck`]):
+/// - `Ok(Ok(task_id))` when the daemon confirms the task is active;
+/// - `Ok(Err(message))` when the daemon explicitly rejects the token (ended or unknown task);
+/// - `Err(io::Error)` on transport or framing failure (the daemon could not be reached or closed without replying).
+pub async fn task_check(socket: &std::path::Path, token: &str) -> std::io::Result<Result<String, String>> {
     let call = call(socket, &Request::TaskCheck, Some(std::time::Duration::from_secs(10)));
-    match as_task(Some(token.to_owned()), None, call).await.map_err(|e| e.to_string())? {
+    Ok(match as_task(Some(token.to_owned()), None, call).await? {
         Response::Text { text, .. } => Ok(text),
         Response::Error { message, .. } => Err(message),
         Response::Image { caption, .. } => Err(caption),
-    }
+    })
 }
 
 /// Default timeout for [`daemon_snapshot`] queries (3 minutes, matching CLI / viewer / updater).

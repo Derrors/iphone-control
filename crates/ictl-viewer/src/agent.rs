@@ -1918,7 +1918,7 @@ mod tests {
         let mut waited = false;
         let lines = std::sync::Mutex::new(Vec::<String>::new());
         let run = tokio::time::timeout(
-            Duration::from_millis(900),
+            Duration::from_secs(10),
             drive_agent_child(
                 child,
                 pid,
@@ -1930,9 +1930,10 @@ mod tests {
                     let l = String::from_utf8_lossy(&line).into_owned();
                     lines.lock().unwrap().push(l.clone());
                     async move {
-                        // Only the post-exit line simulates a slow TaskNote RPC: far longer than the drain deadline
+                        // Only the post-exit line simulates a slow TaskNote RPC: far longer than both the drain
+                        // deadline and the outer test timeout so reverting the deadline fix always fails.
                         if send_note && l.contains("drain") {
-                            tokio::time::sleep(Duration::from_millis(1000)).await;
+                            tokio::time::sleep(Duration::from_secs(30)).await;
                         }
                     }
                 },

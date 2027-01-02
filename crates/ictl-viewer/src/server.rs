@@ -417,28 +417,26 @@ async fn login_gate(
         if v == Verdict::Limited || a.task_token_limited() {
             v = Verdict::Limited;
         } else {
-            // Distinguish daemon-side rejection from transport failures by return type (`Ok(_)` vs `Err(io::Error)`):
-            // a transport failure does not close active MCP sessions or tombstone the task token, while still counting
-            // toward the task-token rate limit so floods against a down/restarting/slow daemon still trip 429 before
-            // exhausting the daemon control socket.
-            match protocol::as_task(
-                Some(t.to_owned()),
-                None,
-                protocol::call(&ctx.socket, &protocol::Request::TaskCheck, Some(Duration::from_secs(10))),
-            )
-            .await
-            {
-                Ok(protocol::Response::Text { text, .. }) => {
-                    return Ok(Pass { who: None, agent: true, task_id: Some(text) });
-                }
+            // Distinguish daemon-side rejection from transport failures via `protocol::task_check`'s nested result:
+            // a transport failure (`Err`) does not close active MCP sessions or tombstone the task token, while still
+            // counting toward the task-token rate limit so floods against a down/restarting/slow daemon still trip 429
+            // before exhausting the daemon control socket. Both 503 and 429 carry `NOT_SENT_HEADER` so `mcp --url`
+            // knows the request was refused before dispatch (unlike a reverse-proxy 503 after upstream forwarding).
+            match protocol::task_check(&ctx.socket, t).await {
+                Ok(Ok(task_id)) => return Ok(Pass { who: None, agent: true, task_id: Some(task_id) }),
                 Err(_) => {
                     if a.task_token_failed() == Verdict::Limited {
                         v = Verdict::Limited;
                     } else {
-                        return Err(Box::new(reply(503, "text/plain", "service unavailable")));
+                        return Err(Box::new(reply_with(
+                            503,
+                            "text/plain",
+                            "service unavailable",
+                            &[(protocol::NOT_SENT_HEADER, "1")],
+                        )));
                     }
                 }
-                Ok(_) => {
+                Ok(Err(_)) => {
                     ctx.close_task_mcp_sessions(None, Some(t)).await;
                     v = a.task_token_failed();
                 }
@@ -453,9 +451,9 @@ async fn login_gate(
             status,
             "text/plain",
             "log in: Authorization: Bearer <token>",
-            &[("WWW-Authenticate", "Bearer realm=\"iphone-control\"")],
+            &[("WWW-Authenticate", "Bearer realm=\"iphone-control\""), (protocol::NOT_SENT_HEADER, "1")],
         ),
-        _ => reply(status, "text/plain", "log in first"),
+        _ => reply_with(status, "text/plain", "log in first", &[(protocol::NOT_SENT_HEADER, "1")]),
     }))
 }
 

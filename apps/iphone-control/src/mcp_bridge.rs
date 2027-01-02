@@ -520,8 +520,14 @@ impl Link {
         }
         if !resp.status().is_success() {
             let status = resp.status();
+            let not_sent = resp
+                .headers()
+                .get(protocol::NOT_SENT_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim() == "1");
             let delivery = match status.as_u16() {
                 401 | 403 | 404 => protocol::Delivery::NotSent,
+                429 | 503 if not_sent => protocol::Delivery::NotSent,
                 _ => protocol::Delivery::Unknown,
             };
             let expired_sid = (status == reqwest::StatusCode::NOT_FOUND).then_some(sent_sid).flatten();
@@ -2248,5 +2254,157 @@ mod tests {
             bridge_task.await.unwrap().unwrap();
             server.abort();
         }
+    }
+
+    /// Viewer `login_gate` `503`/`429` responses carry `X-Iphone-Control-Not-Sent: 1` so the bridge reports
+    /// `Delivery::NotSent`; a bare `503`/`429` without that header (e.g. a reverse proxy disconnecting after upstream
+    /// dispatch) stays `Delivery::Unknown`. After transient `503` recovery, the existing bridge session continues
+    /// calling tools without re-handshaking.
+    #[tokio::test]
+    async fn bridge_marks_not_sent_only_for_flagged_503_and_429_and_reuses_session_after_recovery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+
+        let init_count = Arc::new(AtomicUsize::new(0));
+        let tool_call = Arc::new(AtomicUsize::new(0));
+        let init_srv = init_count.clone();
+        let call_srv = tool_call.clone();
+        let not_sent_line = format!("{}: 1\r\n", protocol::NOT_SENT_HEADER);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let init_srv = init_srv.clone();
+                let call_srv = call_srv.clone();
+                let not_sent_line = not_sent_line.clone();
+                tokio::spawn(async move {
+                    let (headers, body) = read_http_post(&mut socket).await;
+                    if headers.starts_with("DELETE ") {
+                        write_http_response(&mut socket, "200 OK", "", "").await;
+                        return;
+                    }
+                    let method = body["method"].as_str().unwrap_or("");
+                    let sid = header_value(&headers, "mcp-session-id");
+
+                    if method == "initialize" {
+                        let n = init_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        let reply = json!({
+                            "jsonrpc": "2.0", "id": body["id"],
+                            "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}
+                        })
+                        .to_string();
+                        let extra = format!("Content-Type: application/json\r\nMcp-Session-Id: sess-{n}\r\n");
+                        write_http_response(&mut socket, "200 OK", &extra, &reply).await;
+                    } else if method == "notifications/initialized" {
+                        write_http_response(&mut socket, "202 Accepted", "", "").await;
+                    } else {
+                        let step = call_srv.fetch_add(1, Ordering::SeqCst);
+                        match step {
+                            // 1. Viewer login_gate 503 with NOT_SENT_HEADER -> NotSent
+                            0 => {
+                                write_http_response(
+                                    &mut socket,
+                                    "503 Service Unavailable",
+                                    &not_sent_line,
+                                    "service unavailable",
+                                )
+                                .await;
+                            }
+                            // 2. Bare reverse-proxy 503 without NOT_SENT_HEADER -> Unknown
+                            1 => {
+                                write_http_response(&mut socket, "503 Service Unavailable", "", "upstream reset").await;
+                            }
+                            // 3. Viewer login_gate 429 with NOT_SENT_HEADER -> NotSent
+                            2 => {
+                                write_http_response(
+                                    &mut socket,
+                                    "429 Too Many Requests",
+                                    &not_sent_line,
+                                    "log in: Authorization: Bearer <token>",
+                                )
+                                .await;
+                            }
+                            // 4. Bare reverse-proxy 429 without NOT_SENT_HEADER -> Unknown
+                            3 => {
+                                write_http_response(&mut socket, "429 Too Many Requests", "", "proxy rate limit").await;
+                            }
+                            // 5. Daemon recovered: same session ID succeeds
+                            _ => {
+                                let reply = json!({
+                                    "jsonrpc": "2.0", "id": body["id"],
+                                    "result": {"content": [{"type": "text", "text": format!("tapped-on-{}", sid.unwrap_or_default())}]}
+                                })
+                                .to_string();
+                                write_http_response(
+                                    &mut socket,
+                                    "200 OK",
+                                    "Content-Type: application/json\r\n",
+                                    &reply,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let remote = Remote::new(&url, None, None).unwrap();
+        let (mut to_bridge, from_client) = tokio::io::duplex(1 << 16);
+        let (to_client, from_bridge) = tokio::io::duplex(1 << 16);
+        let bridge_task = tokio::spawn(bridge(remote, None, BufReader::new(from_client), to_client));
+        let mut answers = BufReader::new(from_bridge).lines();
+
+        to_bridge
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n")
+            .await
+            .unwrap();
+        let init_reply: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(init_reply["id"], 1);
+        to_bridge.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n").await.unwrap();
+
+        let tap_call = |id: u64| {
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"iphone_tap\",\"arguments\":{{\"x\":10,\"y\":20}}}}}}\n"
+            )
+        };
+
+        // 1. Flagged 503 -> NotSent
+        to_bridge.write_all(tap_call(2).as_bytes()).await.unwrap();
+        let r2: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r2["id"], 2);
+        assert_eq!(r2["error"]["data"]["delivery"], "not_sent", "flagged 503 must be NotSent: {r2}");
+
+        // 2. Bare proxy 503 -> Unknown
+        to_bridge.write_all(tap_call(3).as_bytes()).await.unwrap();
+        let r3: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r3["id"], 3);
+        assert_eq!(r3["error"]["data"]["delivery"], "unknown", "bare 503 must remain Unknown: {r3}");
+
+        // 3. Flagged 429 -> NotSent
+        to_bridge.write_all(tap_call(4).as_bytes()).await.unwrap();
+        let r4: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r4["id"], 4);
+        assert_eq!(r4["error"]["data"]["delivery"], "not_sent", "flagged 429 must be NotSent: {r4}");
+
+        // 4. Bare proxy 429 -> Unknown
+        to_bridge.write_all(tap_call(5).as_bytes()).await.unwrap();
+        let r5: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r5["id"], 5);
+        assert_eq!(r5["error"]["data"]["delivery"], "unknown", "bare 429 must remain Unknown: {r5}");
+
+        // 5. Recovered: same session `sess-1` still works with no re-handshake
+        to_bridge.write_all(tap_call(6).as_bytes()).await.unwrap();
+        let r6: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r6["id"], 6);
+        assert_eq!(r6["result"]["content"][0]["text"], "tapped-on-sess-1", "{r6}");
+        assert_eq!(init_count.load(Ordering::SeqCst), 1, "same bridge session must be reused without re-initializing");
+
+        drop(to_bridge);
+        bridge_task.await.unwrap().unwrap();
+        server.abort();
     }
 }

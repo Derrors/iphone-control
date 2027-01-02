@@ -592,12 +592,16 @@ impl ScreenMsgReader {
     }
 }
 
+/// Opens `path` as a fresh private regular file. An existing file there is removed first and a new inode created
+/// (`create_new`): a FIFO can't block the runtime thread, a hard link's other name is left as it is, and nothing
+/// already on disk is truncated or chmodded
 #[cfg(unix)]
 fn open_private_output(path: &Path) -> io::Result<File> {
     use ictl_fs::unixfs::{OpenOptionsExt as _, PermissionsExt as _, open_no_follow};
 
+    remove_existing_output(path)?;
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true).mode(0o600);
+    opts.write(true).create_new(true).mode(0o600);
     let file = open_no_follow(&mut opts, 0, path)?;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     Ok(file)
@@ -605,18 +609,28 @@ fn open_private_output(path: &Path) -> io::Result<File> {
 
 #[cfg(not(unix))]
 fn open_private_output(path: &Path) -> io::Result<File> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("refusing to write to symlink {}", path.display()),
-            ));
+    remove_existing_output(path)?;
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+/// Clears the way for a new output file: a file already at `path` goes (a fresh inode is made afterwards), anything
+/// that isn't a regular file is refused (a FIFO without a reader would block the open for ever)
+fn remove_existing_output(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to write to symlink {}", path.display()),
+        )),
+        Ok(meta) if meta.is_dir() => {
+            Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is a directory", path.display())))
         }
-        if meta.is_dir() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is a directory", path.display())));
+        Ok(meta) if !meta.is_file() => {
+            Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a regular file", path.display())))
         }
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
-    std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(path)
 }
 
 #[cfg(test)]
@@ -975,5 +989,41 @@ mod tests {
                 "{tag}: mid-stream push_frame error must flush prior buffered frame as playable moof+mdat"
             );
         }
+    }
+
+    /// An output that isn't a regular file (a FIFO with no reader) is refused before anything opens it, so the
+    /// runtime thread never blocks on it; a file already at the path is replaced by a fresh private one instead of
+    /// being truncated and chmodded in place (a hard link's other name keeps its bytes and its mode)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fifo_and_a_hard_link_output_never_block_or_change_the_original() {
+        use std::os::unix::fs::FileTypeExt as _;
+
+        let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+
+        use ictl_fs::unixfs::PermissionsExt as _;
+        let fifo = dir.path().join("out.fifo");
+        let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: `c` is a NUL-terminated path that outlives this call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo: {}", io::Error::last_os_error());
+        let started = Instant::now();
+        let err = open_private_output(&fifo).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2), "opening a FIFO must not block");
+        let (_tx, rx) = watch::channel(false);
+        let err = record_to_file(&dir.path().join("no-daemon.sock"), &fifo, None, rx).await.unwrap_err();
+        assert!(format!("{err:#}").contains("out.fifo"), "{err:#}");
+        assert!(std::fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo(), "the FIFO is left as it was");
+
+        // 2. A hard link: the original keeps its bytes and its mode; the recording gets its own 0600 file.
+        let original = dir.path().join("original.txt");
+        std::fs::write(&original, b"keep-me").unwrap();
+        std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = dir.path().join("rec.mp4");
+        std::fs::hard_link(&original, &link).unwrap();
+        drop(open_private_output(&link).unwrap());
+        assert_eq!(std::fs::read(&original).unwrap(), b"keep-me", "the other name keeps its bytes");
+        assert_eq!(std::fs::metadata(&original).unwrap().permissions().mode() & 0o777, 0o644, "and its mode");
+        assert_eq!(std::fs::metadata(&link).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }

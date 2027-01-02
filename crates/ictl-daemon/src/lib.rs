@@ -660,25 +660,50 @@ async fn task_stream_with_timeout(
             "An update is being prepared, so no new task is opened now; try again after it"
         )
         .into()),
-        protocol::Request::TaskOpen { title, owner, apps, mode } => {
+        protocol::Request::TaskOpen { title, owner, apps, mode, udid } => {
             let mode = crate::mode::effective_mode(mode, control_mode);
             let latch = held.as_ref().expect("TaskOpen holds select_latch");
-            match daemon.resolve_scope(latch, &apps).await {
+            let want = udid.as_deref().map(str::trim).filter(|u| !u.is_empty());
+            // a page may start the task for the phone it shows; a switch that won the race must be refused,
+            // not silently bind the task to another device. When no device is controlled at all, fall through
+            // to the normal NoControlledDevice error instead of reporting an empty target UDID.
+            let check_device = |current: Option<&str>| -> crate::error::Result<()> {
+                if let (Some(want), Some(have)) = (want, current)
+                    && !have.eq_ignore_ascii_case(want)
+                {
+                    return Err(ictl_l10n::trf!(
+                        "设备已切换成 {have}，不是选中时看的 {want}；任务没有开始，刷新页面再开",
+                        "The phone is now {have}, not the one you selected ({want}); the task didn't start — refresh and start again"
+                    )
+                    .into());
+                }
+                Ok(())
+            };
+            match check_device(daemon.controlled_udid().as_deref()) {
                 Err(m) => Err(m),
-                Ok(apps) => daemon
-                    .tasks
-                    .open_with_mode(&title, &owner, daemon.controlled_udid().as_deref(), apps, peer, mode)
-                    .map(|(t, token)| {
-                        daemon.log.log(&ictl_l10n::log_trf!(
-                            "开始任务 {}（{owner}，模式 {}）：{title}",
-                            "Task {} started ({owner}, mode {}): {title}",
-                            t.id(),
-                            mode
-                        ));
-                        let opened = protocol::TaskOpened { id: t.id().to_owned(), token };
-                        (t, Some(opened))
-                    })
-                    .map_err(crate::error::Error::from),
+                Ok(()) => match daemon.resolve_scope(latch, &apps).await {
+                    Err(m) => Err(m),
+                    Ok(apps) => {
+                        let current = daemon.controlled_udid();
+                        match check_device(current.as_deref()) {
+                            Err(m) => Err(m),
+                            Ok(()) => daemon
+                                .tasks
+                                .open_with_mode(&title, &owner, current.as_deref(), apps, peer, mode)
+                                .map(|(t, token)| {
+                                    daemon.log.log(&ictl_l10n::log_trf!(
+                                        "开始任务 {}（{owner}，模式 {}）：{title}",
+                                        "Task {} started ({owner}, mode {}): {title}",
+                                        t.id(),
+                                        mode
+                                    ));
+                                    let opened = protocol::TaskOpened { id: t.id().to_owned(), token };
+                                    (t, Some(opened))
+                                })
+                                .map_err(crate::error::Error::from),
+                        }
+                    }
+                },
             }
         }
         protocol::Request::TaskEvents { id } => daemon
@@ -1123,10 +1148,11 @@ mod tests {
                 let done_count = got.iter().filter(|l| l.contains("\"event\":\"done\"")).count();
                 assert_eq!(done_count, 1, "done must arrive exactly once even after cap + lag");
                 assert!(got.last().unwrap().contains("\"done\""), "{}", got.last().unwrap());
-                // Persisted log stayed capped to 20 ordinary events + terminal `done`.
+                // Persisted log stayed capped to 20 ordinary events + 1 capped marker + terminal `done`.
                 let sub = t.subscribe().await;
                 assert!(sub.ended);
-                assert_eq!(sub.events.len(), 21, "20 events up to cap + mandatory done");
+                assert_eq!(sub.events.len(), 22, "20 events up to cap + 1 capped marker + mandatory done");
+                assert_eq!(sub.events[20].1.event, "capped");
                 assert_eq!(sub.events.last().unwrap().1.event, "done");
                 // Restart recovery reads the capped file and sees `cancelled`, not `interrupted`.
                 let reloaded = ictl_tasks::Tasks::load(Some(d.path().join("tasks")));
@@ -1336,6 +1362,7 @@ mod tests {
                 owner: "device-test".into(),
                 apps: vec!["com.apple.Preferences".into()],
                 mode: protocol::ControlMode::Drive,
+                udid: None,
             }
         );
         assert!(!*cancel && ctx.task.is_none() && *lang == Lang::Zh);
@@ -1524,6 +1551,7 @@ mod tests {
                         owner: "test".into(),
                         apps: vec![],
                         mode: protocol::ControlMode::Drive,
+                        udid: None,
                     };
                     task_stream_with_timeout(
                         &d2,
@@ -1629,6 +1657,7 @@ mod tests {
                         owner: "test".into(),
                         apps: vec![],
                         mode: protocol::ControlMode::Drive,
+                        udid: None,
                     };
                     task_stream_with_timeout(
                         &d2,
@@ -1949,6 +1978,124 @@ mod tests {
 
                 drop(w);
                 drop(reader);
+            })
+            .await;
+    }
+
+    /// Selecting device B and sending `TaskOpen` for device A must be rejected without creating any task;
+    /// a case-insensitive match for B succeeds.
+    #[tokio::test]
+    async fn task_open_rejects_mismatched_device_and_allows_case_insensitive_match() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let d = core::tests::test_daemon("task-open-device-bind");
+                const DEVICE_A: &str = "00008130-00AAAA000000001";
+                const DEVICE_B: &str = "00008130-00BBBB000000002";
+                d.fake_controlled(DEVICE_B);
+
+                let socket = d.path().join("ctl.sock");
+                let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+                let daemon = d.clone();
+                tokio::task::spawn_local(async move {
+                    let shutdown = daemon.bg.token();
+                    while let Ok((s, _)) = listener.accept().await {
+                        tokio::task::spawn_local(serve_conn(daemon.clone(), s, shutdown.clone()));
+                    }
+                });
+
+                // 1. Opening for A while daemon controls B must be refused and create no task.
+                let err = ictl_l10n::scope(
+                    ictl_l10n::Lang::En,
+                    protocol::open_task_with_mode(
+                        &socket,
+                        "wrong phone task",
+                        "claude",
+                        &[],
+                        protocol::ControlMode::Drive,
+                        Some(DEVICE_A),
+                    ),
+                )
+                .await
+                .err()
+                .expect("TaskOpen for device A while controlling B must fail");
+                assert!(err.contains(DEVICE_B) && err.contains(DEVICE_A), "unexpected error: {err}");
+                assert!(d.tasks.active().is_none(), "rejected TaskOpen must not leave an active task");
+                assert!(d.tasks.infos().is_empty(), "rejected TaskOpen must not create any task record");
+                assert!(!d.is_select_latch_held(), "select_latch must be released after rejection");
+
+                // 2. Matching B with different ASCII letter case must succeed and bind to B.
+                let (opened, lease) = protocol::open_task_with_mode(
+                    &socket,
+                    "right phone task",
+                    "claude",
+                    &[],
+                    protocol::ControlMode::Drive,
+                    Some(&DEVICE_B.to_ascii_lowercase()),
+                )
+                .await
+                .expect("case-insensitive UDID match must open task");
+                let list = protocol::task_list(&socket).await.unwrap();
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0].id, opened.id);
+                assert!(list[0].udid.eq_ignore_ascii_case(DEVICE_B));
+                drop(lease);
+            })
+            .await;
+    }
+
+    /// When no device is controlled, `TaskOpen` carrying a `udid` must return the normal no-controlled-device
+    /// error instead of reporting an empty current UDID.
+    #[tokio::test]
+    async fn task_open_with_udid_and_no_controlled_device_returns_no_device_error() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let d = core::tests::test_daemon("task-open-no-device");
+                assert!(d.controlled_udid().is_none());
+
+                let socket = d.path().join("ctl.sock");
+                let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+                let daemon = d.clone();
+                tokio::task::spawn_local(async move {
+                    let shutdown = daemon.bg.token();
+                    while let Ok((s, _)) = listener.accept().await {
+                        tokio::task::spawn_local(serve_conn(daemon.clone(), s, shutdown.clone()));
+                    }
+                });
+
+                let err_en = ictl_l10n::scope(
+                    ictl_l10n::Lang::En,
+                    protocol::open_task_with_mode(
+                        &socket,
+                        "no device task",
+                        "claude",
+                        &[],
+                        protocol::ControlMode::Drive,
+                        Some("00008130-00AAAA000000001"),
+                    ),
+                )
+                .await
+                .err()
+                .expect("TaskOpen without a controlled device must fail");
+                assert_eq!(err_en, "No device is being controlled, so a task can't be opened");
+
+                let err_zh = ictl_l10n::scope(
+                    ictl_l10n::Lang::Zh,
+                    protocol::open_task_with_mode(
+                        &socket,
+                        "no device task",
+                        "claude",
+                        &[],
+                        protocol::ControlMode::Drive,
+                        Some("00008130-00AAAA000000001"),
+                    ),
+                )
+                .await
+                .err()
+                .expect("TaskOpen without a controlled device must fail");
+                assert_eq!(err_zh, "现在没有在控制的设备，开不了任务");
+                assert!(d.tasks.infos().is_empty(), "failed TaskOpen must not create any task record");
             })
             .await;
     }

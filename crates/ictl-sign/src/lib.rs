@@ -82,9 +82,9 @@ pub enum SignError {
     /// a configuration error, never a transient network glitch or an expired Apple ID session
     #[error("{}", ictl_l10n::trf!("Anisette 自定义 CA 证书配置无效（请检查 ICTL_ANISETTE_CA）：{0}", "Invalid custom CA certificate for Anisette (check ICTL_ANISETTE_CA): {0}", .0))]
     AnisetteCaInvalid(String),
-    /// While this login waited (for a verification code), the same Apple ID was signed in again elsewhere, or the
-    /// anisette state changed: its result isn't written over the newer one
-    #[error("{}", ictl_l10n::tr!("等待验证码期间，同一个 Apple ID 在别处（另一个命令或实例）重新登录过，或者 Anisette 状态变了：这次登录的结果没有写入，以免覆盖更新的凭据；需要的话重新登录", "While this login waited for the verification code, the same Apple ID was signed in again elsewhere (another command or instance), or the anisette state changed: this login's result wasn't written, so the newer credentials aren't overwritten; sign in again if needed"))]
+    /// While this login was in progress (before or during 2FA), the same Apple ID was signed in again elsewhere,
+    /// or the anisette state changed: its result isn't written over the newer one
+    #[error("{}", ictl_l10n::tr!("登录期间，同一个 Apple ID 在别处（另一个命令或实例）重新登录过，或者 Anisette 状态变了：这次登录的结果没有写入，以免覆盖更新的状态或凭据；需要的话重新登录", "While this login was in progress, the same Apple ID was signed in again elsewhere (another command or instance), or the anisette state changed: this login's result wasn't written, so the newer state or credentials aren't overwritten; sign in again if needed"))]
     LoginSuperseded,
     #[error("{}", ictl_l10n::trf!("签名失败：{0}", "Signing failed: {0}", .0))]
     Codesign(ictl_l10n::Text),
@@ -427,8 +427,10 @@ impl AccountDir {
         .await?;
         if let Some(cand_state) = accepted_candidate {
             // Persist the Apple-accepted candidate atomically before interactive 2FA so mid-2FA
-            // `AnisetteData::refresh()` (>60 s) and subsequent `DeveloperSession` reuse the same machine.
-            origin = self.commit_candidate_state(&cand_state).await?;
+            // `AnisetteData::refresh()` (>60 s) and subsequent `DeveloperSession` reuse the same machine. A login
+            // superseded meanwhile (another one accepted a candidate, or the credentials moved on) is refused here
+            // instead of replacing that newer state, which would leave it paired with the newer tokens.
+            origin = self.commit_candidate_state(&cand_state, email, &before, &origin).await?;
         }
         account.finish_login_from_state(email, password, initial_state, two_factor).await?;
         let gsa = plume_store::account_from_session(email.to_owned(), account).await?;
@@ -2292,8 +2294,10 @@ mod tests {
         let cand_state = cand_state.expect("retry recovery must return accepted candidate state");
         // Disk still holds the original state until explicit commit.
         assert_eq!(std::fs::read(dir.join("state.plist")).unwrap(), original_bytes);
-
-        let committed_identity = acct_dir.commit_candidate_state(&cand_state).await.unwrap();
+        let started = acct_dir.anisette_identity().unwrap();
+        let credentials = acct_dir.credentials_of("x@y.z").unwrap();
+        let committed_identity =
+            acct_dir.commit_candidate_state(&cand_state, "x@y.z", &credentials, &started).await.unwrap();
         assert_eq!(committed_identity.origin, account::OriginCheck::Known);
         assert_eq!(acct_dir.anisette_identity().unwrap(), committed_identity);
         assert_ne!(std::fs::read(dir.join("state.plist")).unwrap(), original_bytes);

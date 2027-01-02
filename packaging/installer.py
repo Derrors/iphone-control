@@ -238,9 +238,12 @@ def owns_service(path, binary, kind):
     commands = [line.strip() for line in lines if line.strip().startswith("ExecStart=")]
     if "# Installed by install.sh" in lines:
         return commands == [f'ExecStart="{binary}" daemon']
-    return (bool(lines) and lines[0].startswith("# Written by iphone-control. Settings: ")
-            and not any(c.isspace() or c in '\\"$%' for c in str(binary))
-            and commands == [f"ExecStart={binary} daemon"])
+    if not lines or not lines[0].startswith("# Written by iphone-control. Settings: "):
+        return False
+    if any(c in "\"'\\&<>$`%" for c in str(binary)) or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in str(binary)):
+        return False
+    executable = f'"{binary}"' if any(c.isspace() for c in str(binary)) else str(binary)
+    return commands == [f"ExecStart={executable} daemon"]
 
 
 def owns_viewer_service(path, binary, kind):
@@ -429,10 +432,20 @@ def owns_update_job(binary, config):
     return False
 
 
+def update_cli(binary, *arguments, **kwargs):
+    # Override instance selection in a child env copy so an IPHONE_CONTROL_INSTANCE setting in the
+    # user's shell or config env file never redirects installer update commands to a named instance
+    # (and without mutating os.environ or probing `--help`, which fails on broken named instances).
+    env = dict(kwargs.pop("env", os.environ))
+    env["IPHONE_CONTROL_INSTANCE"] = "default"
+    env.pop("IPHONE_CONTROL_INSTANCE_ID", None)
+    return subprocess.run([binary, *arguments], env=env, **kwargs)
+
+
 @contextlib.contextmanager
 def disabled_update_job(binary, config):
     if owns_update_job(binary, config):
-        subprocess.run([binary, "update", "policy", "manual"], check=True)
+        update_cli(binary, "update", "policy", "manual", check=True)
     # The CLI acquires this lock itself. Recheck after it exits, and keep the
     # lock through receipt changes/deletion so a concurrent CLI cannot re-arm.
     fd = os.open(config / "update-schedule.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -541,7 +554,7 @@ def bootstrap(binary, config, receipt, data, target, requested, no_service):
             new["service"] = start_service(binary, config)
             write_receipt(receipt, new)
             if new["service"] != "none":
-                subprocess.run([binary, "update", "schedule"], check=True)
+                update_cli(binary, "update", "schedule", check=True)
     print(f"Installed iphone-control {version} at {binary} ({new['service']}).")
     if str(binary.parent) not in map(os.path.realpath, os.get_exec_path()):
         print("To run iphone-control by name, run this command and add it to your shell profile.")
@@ -607,13 +620,13 @@ def main():
             else:
                 systemd_owner(path)
         # The updater acquires the same per-prefix lock.
-        subprocess.run([binary, "update", "schedule"], check=True)
+        update_cli(binary, "update", "schedule", check=True)
         if data["pinned"]:
             print(f"Keeping pinned iphone-control {data['version']}.")
             return
         # `update check` exits non-zero when the release check failed (rate limit, offline: a cached error is kept
         # until its retry time) but still prints the report. The reinstall itself succeeded: keep this version
-        report = json.loads(subprocess.run([binary, "update", "check", "--json"], stdout=subprocess.PIPE).stdout)
+        report = json.loads(update_cli(binary, "update", "check", "--json", stdout=subprocess.PIPE).stdout)
         if report.get("error_code"):
             print(f"Could not check for a newer release ({report['error_code']}); keeping iphone-control "
                   f"{data['version']}. Run `iphone-control update check` later.")
@@ -623,7 +636,7 @@ def main():
             return
         if report["availability"] != "available" or report["install_method"] != "managed":
             raise ValueError(report["guidance"])
-        subprocess.run([binary, "update", "apply"], check=True)
+        update_cli(binary, "update", "apply", check=True)
 
 
 

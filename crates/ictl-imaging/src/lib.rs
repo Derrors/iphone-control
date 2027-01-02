@@ -235,15 +235,16 @@ fn open_streaming_png(bytes: &[u8]) -> Option<Result<StreamingPng<'_>, String>> 
         Ok(r) => r,
         Err(e) => return Some(Err(decode_err(e))),
     };
+    let (w, h) = (reader.info().width, reader.info().height);
+    // checked before the interlaced/colour fallbacks: an oversized frame must fail closed however it is encoded
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_DECODE_PIXELS {
+        return Some(Err(decode_err(format!("invalid PNG dimensions {w}x{h}"))));
+    }
     if reader.info().interlaced {
         return None;
     }
     let (color, depth) = reader.output_color_type();
     let bpp = if depth == png::BitDepth::Eight { color_bpp(color)? } else { return None };
-    let (w, h) = (reader.info().width, reader.info().height);
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_DECODE_PIXELS {
-        return Some(Err(decode_err(format!("invalid PNG dimensions {w}x{h}"))));
-    }
     if reader.info().frame_control.is_some_and(|fc| fc.width != w || fc.height != h) {
         return None;
     }
@@ -543,7 +544,20 @@ fn stream_crop_with_thumb(
     Ok((img, thumb))
 }
 
+/// Reads only the header of a format the streaming path doesn't take (JPEG), to apply the same pixel limit before
+/// `image` allocates the whole frame.
+fn check_fallback_dimensions(bytes: &[u8]) -> Result<(), String> {
+    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(decode_err)?;
+    if let Ok((w, h)) = reader.into_dimensions()
+        && (w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_DECODE_PIXELS)
+    {
+        return Err(decode_err(format!("invalid image dimensions {w}x{h}")));
+    }
+    Ok(())
+}
+
 fn decode_fallback(bytes: &[u8]) -> Result<DynamicImage, String> {
+    check_fallback_dimensions(bytes)?;
     let img = image::load_from_memory(bytes).map_err(decode_err)?;
     Ok(DynamicImage::ImageRgb8(img.into_rgb8()))
 }
@@ -632,6 +646,7 @@ pub fn thumbnail(png: &[u8]) -> Result<Vec<u8>, String> {
     if let Some(res) = thumbnail_png_streaming(png) {
         return res;
     }
+    check_fallback_dimensions(png)?;
     let img = image::load_from_memory(png).map_err(decode_err)?;
     Ok(thumb_of(&img))
 }
@@ -979,7 +994,9 @@ fn plan_zoom(
     let long = cw.max(ch) as f64;
     let k = if long < ZOOM_MIN_LONG_SIDE { ZOOM_MIN_LONG_SIDE / long } else { (ZOOM_MAX_LONG_SIDE / long).min(1.0) };
     let out = (((cw as f64 * k).round() as u32).max(1), ((ch as f64 * k).round() as u32).max(1));
-    Ok(ZoomPlan { crop: (cx1, cy1, cw, ch), out, zoom: out.0 as f64 / (x2 - x1), region: (x1, y1, x2 - x1, y2 - y1) })
+    // The longer output side carries the uniform scale: the shorter side is rounded to whole pixels
+    let zoom = if out.0 >= out.1 { out.0 as f64 / (x2 - x1) } else { out.1 as f64 / (y2 - y1) };
+    Ok(ZoomPlan { crop: (cx1, cy1, cw, ch), out, zoom, region: (x1, y1, x2 - x1, y2 - y1) })
 }
 
 /// 从原始高清截图裁出一块并放大。返回 (jpeg, 说明文字，含坐标换算式)
@@ -1227,6 +1244,34 @@ mod tests {
         assert!(asym.crop.1 + asym.crop.3 <= 2700, "{asym:?}");
     }
 
+    /// 1290×2796 截图、430×932 点的屏幕上裁一条 1 点宽、整屏高的竖条：像素行要按竖直方向的比例换算回点
+    #[test]
+    fn zoom_scale_follows_the_longer_output_side_so_tall_crops_map_back_to_screen_points() {
+        // (10,0,1,932) becomes a 1×1200 strip: the horizontal ratio (1 px per point) put row 1200 at y=1200
+        let plan = plan_zoom(1290, 2796, SCREEN, 10.0, 0.0, 1.0, 932.0).unwrap();
+        assert_eq!((plan.crop, plan.out), ((30, 0, 3, 2796), (1, 1200)), "{plan:?}");
+        assert!((plan.zoom - 1200.0 / 932.0).abs() < 1e-9, "{plan:?}");
+        let y = |v: f64| plan.region.1 + v / plan.zoom;
+        for (row, point) in [(0.0, 0.0), (600.0, 466.0), (1200.0, 932.0)] {
+            assert!((y(row) - point).abs() < 0.01, "row {row} maps to {}", y(row));
+        }
+
+        // The same 1200-pixel height for a 20-point-wide crop: the bottom row landed 9 points short of 932
+        let wide = plan_zoom(1290, 2796, SCREEN, 10.0, 0.0, 20.0, 932.0).unwrap();
+        assert_eq!(wide.out.1, 1200, "{wide:?}");
+        assert!((wide.region.1 + 1200.0 / wide.zoom - 932.0).abs() < 0.01, "{wide:?}");
+
+        // The caption and the structured geometry report that same scale
+        let (_, caption, geo, _) = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+            answer(&png(1290, 2796), SCREEN, Some((10.0, 0.0, 1.0, 932.0)), "WDA").unwrap()
+        });
+        assert!((geo.coordinate_scale - 1200.0 / 932.0).abs() < 1e-9, "{geo:?}");
+        assert_eq!(
+            caption,
+            "区域 (10,0) 起 1x932 点,放大 1.29 倍;图中像素 (u,v) 对应屏幕点 (10+u/1.29, 0+v/1.29)(经 WDA)"
+        );
+    }
+
     #[test]
     fn streaming_thumbnail_and_rgba16_decode_match_reference() {
         let rgba16 = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_fn(129, 279, |x, y| {
@@ -1272,6 +1317,16 @@ mod tests {
         out
     }
 
+    /// Minimal JPEG header whose SOF0 declares `w`×`h` and whose SOS carries no data: readable dimensions, never decodable
+    fn jpeg_header_only(w: u16, h: u16) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&[0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        out
+    }
+
     #[test]
     fn open_streaming_png_preserves_three_state_error_and_fallback_semantics() {
         // 1. Oversized PNG (> MAX_DECODE_PIXELS) must fail closed as Some(Err(..)), never None fallback.
@@ -1303,6 +1358,28 @@ mod tests {
         assert!(open_streaming_png(&interlaced).is_none());
         assert!(decode_png_streaming(&interlaced, true).is_none());
         assert!(thumbnail_png_streaming(&interlaced).is_none());
+    }
+
+    /// 9000×8000 的 Adam7 灰度 PNG（7200 万像素）超过 64M 上限：在因隔行而回退到 `image` 整帧解码之前就拒绝，
+    /// 交给 `image` 的格式（JPEG）也一样先只看文件头
+    #[test]
+    fn oversized_interlaced_png_and_oversized_jpeg_are_rejected_before_full_decode() {
+        let big = png_header_only(9000, 8000, 8, 0, 1);
+        let err = match open_streaming_png(&big) {
+            Some(Err(e)) => e,
+            Some(Ok(_)) => panic!("oversized interlaced PNG must not open"),
+            None => panic!("oversized interlaced PNG must not fall back to `image`"),
+        };
+        assert!(err.contains("9000x8000"), "{err}");
+        let thumb_err = thumbnail(&big).unwrap_err();
+        assert!(thumb_err.contains("9000x8000"), "{thumb_err}");
+        let decoded_err = decode_with_thumb(&big).err().expect("oversized PNG must fail");
+        assert!(decoded_err.contains("9000x8000"), "{decoded_err}");
+
+        let jpeg = jpeg_header_only(9000, 8000);
+        for err in [thumbnail(&jpeg).unwrap_err(), decode_fallback(&jpeg).unwrap_err()] {
+            assert!(err.contains("9000x8000"), "{err}");
+        }
     }
 
     /// Pins byte-for-byte SHA-256 hashes captured verbatim from pre-migration `ictl-daemon::imaging` (`2fa6df4`)

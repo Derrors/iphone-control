@@ -749,15 +749,10 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         Command::Diagnose(DiagnoseArgs { output }) => {
             boxed_future(|| diagnose::run(&cli.socket, &cli.data_dir, named.as_deref(), output)).await
         }
-        // a named instance's setup is its phone's: the guide's other parts (language, proxy, the background service,
-        // MCP registration) are the default instance's, and its services are `instance add`'s
-        Command::Setup(_) if named.is_some() => {
-            boxed_future(|| async {
-                let udid = setup::device_setup(&cli).await?;
-                guide::offer_wifi(&cli, udid).await
-            })
-            .await
-        }
+        // a named instance's setup is its phone's, behind the guide's terminal guard: piped input must not change
+        // devices (the guide's other parts (language, proxy, the background service, MCP registration) are the
+        // default instance's, and its services are `instance add`'s)
+        Command::Setup(_) if named.is_some() => boxed_future(|| guide::named_setup(&cli)).await,
         Command::Setup(SetupArgs { reconfigure }) => boxed_future(|| guide::setup(&cli, reconfigure)).await,
         Command::Pair(PairArgs { device, wait, timeout }) => {
             boxed_future(|| setup::pair_cmd(&cli, device.as_deref(), wait, timeout)).await

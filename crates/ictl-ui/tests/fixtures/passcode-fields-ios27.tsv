@@ -1,0 +1,118 @@
+# The lock screen's passcode field in every language of iOS 27.3.1, from SpringBoard's accessibility strings
+# (not read from phones). Language, label, number of digits, then the value with 0, 1, 2... digits entered
+ar	فشل رمز الدخول	4	‏0 من تم إدخال 4 قيم	‏1 من تم إدخال 4 قيم	‏2 من تم إدخال 4 قيم	‏3 من تم إدخال 4 قيم	‏4 من تم إدخال 4 قيم
+ar	فشل رمز الدخول	6	‏0 من تم إدخال 6 قيم	‏1 من تم إدخال 6 قيم	‏2 من تم إدخال 6 قيم	‏3 من تم إدخال 6 قيم	‏4 من تم إدخال 6 قيم	‏5 من تم إدخال 6 قيم	‏6 من تم إدخال 6 قيم
+bg	Поле за код	4	0 от 4 въведени стойности	1 от 4 въведени стойности	2 от 4 въведени стойности	3 от 4 въведени стойности	4 от 4 въведени стойности
+bg	Поле за код	6	0 от 6 въведени стойности	1 от 6 въведени стойности	2 от 6 въведени стойности	3 от 6 въведени стойности	4 от 6 въведени стойности	5 от 6 въведени стойности	6 от 6 въведени стойности
+bn	পাসকোড লেখার ফিল্ড	4	0/4 মান লেখা হয়েছে	1/4 মান লেখা হয়েছে	2/4 মান লেখা হয়েছে	3/4 মান লেখা হয়েছে	4/4 মান লেখা হয়েছে
+bn	পাসকোড লেখার ফিল্ড	6	0/6 মান লেখা হয়েছে	1/6 মান লেখা হয়েছে	2/6 মান লেখা হয়েছে	3/6 মান লেখা হয়েছে	4/6 মান লেখা হয়েছে	5/6 মান লেখা হয়েছে	6/6 মান লেখা হয়েছে
+ca	Camp del codi	4	0 de 4 valors introduïts	1 de 4 valors introduïts	2 de 4 valors introduïts	3 de 4 valors introduïts	4 de 4 valors introduïts
+ca	Camp del codi	6	0 de 6 valors introduïts	1 de 6 valors introduïts	2 de 6 valors introduïts	3 de 6 valors introduïts	4 de 6 valors introduïts	5 de 6 valors introduïts	6 de 6 valors introduïts
+cs	Pole kódu	4	0 ze 4 zadaných hodnot	1 ze 4 zadaných hodnot	2 ze 4 zadaných hodnot	3 ze 4 zadaných hodnot	4 ze 4 zadaných hodnot
+cs	Pole kódu	6	0 z 6 zadaných hodnot	1 z 6 zadaných hodnot	2 z 6 zadaných hodnot	3 z 6 zadaných hodnot	4 z 6 zadaných hodnot	5 z 6 zadaných hodnot	6 z 6 zadaných hodnot
+da	Felt til kode	4	0 af 4 indtastede værdier	1 af 4 indtastede værdier	2 af 4 indtastede værdier	3 af 4 indtastede værdier	4 af 4 indtastede værdier
+da	Felt til kode	6	0 af 6 indtastede værdier	1 af 6 indtastede værdier	2 af 6 indtastede værdier	3 af 6 indtastede værdier	4 af 6 indtastede værdier	5 af 6 indtastede værdier	6 af 6 indtastede værdier
+de	Codefeld	4	0 von 4 Werte eingegeben	1 von 4 Werte eingegeben	2 von 4 Werte eingegeben	3 von 4 Werte eingegeben	4 von 4 Werte eingegeben
+de	Codefeld	6	0 von 6 Werte eingegeben	1 von 6 Werte eingegeben	2 von 6 Werte eingegeben	3 von 6 Werte eingegeben	4 von 6 Werte eingegeben	5 von 6 Werte eingegeben	6 von 6 Werte eingegeben
+el	Πεδίο κωδικού	4	0 από 4 τιμές εισάχθηκαν	1 από 4 τιμές εισάχθηκαν	2 από 4 τιμές εισάχθηκαν	3 από 4 τιμές εισάχθηκαν	4 από 4 τιμές εισάχθηκαν
+el	Πεδίο κωδικού	6	0 από 6 τιμές εισάχθηκαν	1 από 6 τιμές εισάχθηκαν	2 από 6 τιμές εισάχθηκαν	3 από 6 τιμές εισάχθηκαν	4 από 6 τιμές εισάχθηκαν	5 από 6 τιμές εισάχθηκαν	6 από 6 τιμές εισάχθηκαν
+en	Passcode field	4	0 of 4 values entered	1 of 4 values entered	2 of 4 values entered	3 of 4 values entered	4 of 4 values entered
+en	Passcode field	6	0 of 6 values entered	1 of 6 values entered	2 of 6 values entered	3 of 6 values entered	4 of 6 values entered	5 of 6 values entered	6 of 6 values entered
+en_AU	Passcode field	4	0 of 4 values entered	1 of 4 values entered	2 of 4 values entered	3 of 4 values entered	4 of 4 values entered
+en_AU	Passcode field	6	0 of 6 values entered	1 of 6 values entered	2 of 6 values entered	3 of 6 values entered	4 of 6 values entered	5 of 6 values entered	6 of 6 values entered
+en_CA	Passcode field	4	0 of 4 values entered	1 of 4 values entered	2 of 4 values entered	3 of 4 values entered	4 of 4 values entered
+en_CA	Passcode field	6	0 of 6 values entered	1 of 6 values entered	2 of 6 values entered	3 of 6 values entered	4 of 6 values entered	5 of 6 values entered	6 of 6 values entered
+en_GB	Passcode field	4	0 of 4 values entered	1 of 4 values entered	2 of 4 values entered	3 of 4 values entered	4 of 4 values entered
+en_GB	Passcode field	6	0 of 6 values entered	1 of 6 values entered	2 of 6 values entered	3 of 6 values entered	4 of 6 values entered	5 of 6 values entered	6 of 6 values entered
+en_IN	Passcode field	4	0 of 4 values entered	1 of 4 values entered	2 of 4 values entered	3 of 4 values entered	4 of 4 values entered
+en_IN	Passcode field	6	0 of 6 values entered	1 of 6 values entered	2 of 6 values entered	3 of 6 values entered	4 of 6 values entered	5 of 6 values entered	6 of 6 values entered
+en_PH	Passcode field	4	0 of 4 values entered	1 of 4 values entered	2 of 4 values entered	3 of 4 values entered	4 of 4 values entered
+en_PH	Passcode field	6	0 of 6 values entered	1 of 6 values entered	2 of 6 values entered	3 of 6 values entered	4 of 6 values entered	5 of 6 values entered	6 of 6 values entered
+es	Campo del código	4	0 de 4 valores introducidos	1 de 4 valores introducidos	2 de 4 valores introducidos	3 de 4 valores introducidos	4 de 4 valores introducidos
+es	Campo del código	6	0 de 6 valores introducidos	1 de 6 valores introducidos	2 de 6 valores introducidos	3 de 6 valores introducidos	4 de 6 valores introducidos	5 de 6 valores introducidos	6 de 6 valores introducidos
+es_419	Campo del código	4	0 de 4 valores ingresados	1 de 4 valores ingresados	2 de 4 valores ingresados	3 de 4 valores ingresados	4 de 4 valores ingresados
+es_419	Campo del código	6	0 de 6 valores ingresados	1 de 6 valores ingresados	2 de 6 valores ingresados	3 de 6 valores ingresados	4 de 6 valores ingresados	5 de 6 valores ingresados	6 de 6 valores ingresados
+es_US	Campo del código	4	0 de 4 valores ingresados	1 de 4 valores ingresados	2 de 4 valores ingresados	3 de 4 valores ingresados	4 de 4 valores ingresados
+es_US	Campo del código	6	0 de 6 valores ingresados	1 de 6 valores ingresados	2 de 6 valores ingresados	3 de 6 valores ingresados	4 de 6 valores ingresados	5 de 6 valores ingresados	6 de 6 valores ingresados
+fi	Pääsykoodikenttä	4	0/4 arvoa syötetty	1/4 arvoa syötetty	2/4 arvoa syötetty	3/4 arvoa syötetty	4/4 arvoa syötetty
+fi	Pääsykoodikenttä	6	0/6 arvoa syötetty	1/6 arvoa syötetty	2/6 arvoa syötetty	3/6 arvoa syötetty	4/6 arvoa syötetty	5/6 arvoa syötetty	6/6 arvoa syötetty
+fr	Champ du code	4	0 valeur saisie sur 4	1 valeur saisie sur 4	2 valeurs saisies sur 4	3 valeurs saisies sur 4	4 valeurs saisies sur 4
+fr	Champ du code	6	0 valeur saisie sur 6	1 valeur saisie sur 6	2 valeurs saisies sur 6	3 valeurs saisies sur 6	4 valeurs saisies sur 6	5 valeurs saisies sur 6	6 valeurs saisies sur 6
+fr_CA	Champ du code	4	0 sur 4	1 sur 4	2 sur 4	3 sur 4	4 sur 4
+fr_CA	Champ du code	6	0 sur 6	1 sur 6	2 sur 6	3 sur 6	4 sur 6	5 sur 6	6 sur 6
+gu	પાસકોડ ફીલ્ડ	4	4 વૅલ્યૂ એંટર કરાયાની 0	4 વૅલ્યૂ એંટર કરાયાની 1	4 વૅલ્યૂ એંટર કરાયાની 2	4 વૅલ્યૂ એંટર કરાયાની 3	4 વૅલ્યૂ એંટર કરાયાની 4
+gu	પાસકોડ ફીલ્ડ	6	6 વૅલ્યૂ એંટર કરાયાની 0	6 વૅલ્યૂ એંટર કરાયાની 1	6 વૅલ્યૂ એંટર કરાયાની 2	6 વૅલ્યૂ એંટર કરાયાની 3	6 વૅલ્યૂ એંટર કરાયાની 4	6 વૅલ્યૂ એંટર કરાયાની 5	6 વૅલ્યૂ એંટર કરાયાની 6
+he	שדה קוד הגישה	4	‏הוזנו 0 ערכים מתוך 4‏	‏הוזן ערך אחד מתוך 4‏	‏הוזנו שני ערכים מתוך 4‏	‏הוזנו 3 ערכים מתוך 4‏	‏הוזנו 4 ערכים מתוך 4‏
+he	שדה קוד הגישה	6	‏הוזנו 0 ערכים מתוך 6‏	‏הוזן ערך אחד מתוך 6‏	‏הוזנו שני ערכים מתוך 6‏	‏הוזנו 3 ערכים מתוך 6‏	‏הוזנו 4 ערכים מתוך 6‏	‏הוזנו 5 ערכים מתוך 6‏	‏הוזנו 6 ערכים מתוך 6‏
+hi	पासकोड का स्थान	4	0/4 मान दर्ज	1/4 मान दर्ज	2/4 मान दर्ज	3/4 मान दर्ज	4/4 मान दर्ज
+hi	पासकोड का स्थान	6	0/6 मान दर्ज	1/6 मान दर्ज	2/6 मान दर्ज	3/6 मान दर्ज	4/6 मान दर्ज	5/6 मान दर्ज	6/6 मान दर्ज
+hr	Polje šifre	4	0 od 4 vrijednosti unesene	1 od 4 vrijednosti unesene	2 od 4 vrijednosti unesene	3 od 4 vrijednosti unesene	4 od 4 vrijednosti unesene
+hr	Polje šifre	6	0 od 6 vrijednosti uneseno	1 od 6 vrijednosti uneseno	2 od 6 vrijednosti uneseno	3 od 6 vrijednosti uneseno	4 od 6 vrijednosti uneseno	5 od 6 vrijednosti uneseno	6 od 6 vrijednosti uneseno
+hu	Jelkódmező	4	0/4 érték megadva	1/4 érték megadva	2/4 érték megadva	3/4 érték megadva	4/4 érték megadva
+hu	Jelkódmező	6	0/6 érték megadva	1/6 érték megadva	2/6 érték megadva	3/6 érték megadva	4/6 érték megadva	5/6 érték megadva	6/6 érték megadva
+id	Bidang kode sandi	4	0 dari 4 nilai dimasukkan	1 dari 4 nilai dimasukkan	2 dari 4 nilai dimasukkan	3 dari 4 nilai dimasukkan	4 dari 4 nilai dimasukkan
+id	Bidang kode sandi	6	0 dari 6 nilai dimasukkan	1 dari 6 nilai dimasukkan	2 dari 6 nilai dimasukkan	3 dari 6 nilai dimasukkan	4 dari 6 nilai dimasukkan	5 dari 6 nilai dimasukkan	6 dari 6 nilai dimasukkan
+it	Campo codice	4	0 di 4 valori inseriti	1 di 4 valori inseriti	2 di 4 valori inseriti	3 di 4 valori inseriti	4 di 4 valori inseriti
+it	Campo codice	6	0 di 6 valori inseriti	1 di 6 valori inseriti	2 di 6 valori inseriti	3 di 6 valori inseriti	4 di 6 valori inseriti	5 di 6 valori inseriti	6 di 6 valori inseriti
+ja	パスコードフィールド	4	4個中0桁の値が入力されました	4個中1桁の値が入力されました	4個中2桁の値が入力されました	4個中3桁の値が入力されました	4個中4桁の値が入力されました
+ja	パスコードフィールド	6	6個中0桁の値が入力されました	6個中1桁の値が入力されました	6個中2桁の値が入力されました	6個中3桁の値が入力されました	6個中4桁の値が入力されました	6個中5桁の値が入力されました	6個中6桁の値が入力されました
+kk	Құпиякод өрісі	4	0/4 мән енгізілді	1/4 мән енгізілді	2/4 мән енгізілді	3/4 мән енгізілді	4/4 мән енгізілді
+kk	Құпиякод өрісі	6	0/6 мән енгізілді	1/6 мән енгізілді	2/6 мән енгізілді	3/6 мән енгізілді	4/6 мән енгізілді	5/6 мән енгізілді	6/6 мән енгізілді
+kn	ಪಾಸ್‌ಕೋಡ್ ಫೀಲ್ಡ್	4	ನಮೂದಿಸಿದ 4 ಮೌಲ್ಯಗಳಲ್ಲಿ 0	ನಮೂದಿಸಿದ 4 ಮೌಲ್ಯಗಳಲ್ಲಿ 1	ನಮೂದಿಸಿದ 4 ಮೌಲ್ಯಗಳಲ್ಲಿ 2	ನಮೂದಿಸಿದ 4 ಮೌಲ್ಯಗಳಲ್ಲಿ 3	ನಮೂದಿಸಿದ 4 ಮೌಲ್ಯಗಳಲ್ಲಿ 4
+kn	ಪಾಸ್‌ಕೋಡ್ ಫೀಲ್ಡ್	6	ನಮೂದಿಸಿದ 6 ಮೌಲ್ಯಗಳಲ್ಲಿ 0	ನಮೂದಿಸಿದ 6 ಮೌಲ್ಯಗಳಲ್ಲಿ 1	ನಮೂದಿಸಿದ 6 ಮೌಲ್ಯಗಳಲ್ಲಿ 2	ನಮೂದಿಸಿದ 6 ಮೌಲ್ಯಗಳಲ್ಲಿ 3	ನಮೂದಿಸಿದ 6 ಮೌಲ್ಯಗಳಲ್ಲಿ 4	ನಮೂದಿಸಿದ 6 ಮೌಲ್ಯಗಳಲ್ಲಿ 5	ನಮೂದಿಸಿದ 6 ಮೌಲ್ಯಗಳಲ್ಲಿ 6
+ko	암호 필드	4	4개 중 0개의 값이 입력됨	4개 중 1개의 값이 입력됨	4개 중 2개의 값이 입력됨	4개 중 3개의 값이 입력됨	4개 중 4개의 값이 입력됨
+ko	암호 필드	6	6개 중 0개의 값이 입력됨	6개 중 1개의 값이 입력됨	6개 중 2개의 값이 입력됨	6개 중 3개의 값이 입력됨	6개 중 4개의 값이 입력됨	6개 중 5개의 값이 입력됨	6개 중 6개의 값이 입력됨
+lt	Prieigos kodo laukas	4	0 iš Įvestos 4 reikšmės	1 iš Įvestos 4 reikšmės	2 iš Įvestos 4 reikšmės	3 iš Įvestos 4 reikšmės	4 iš Įvestos 4 reikšmės
+lt	Prieigos kodo laukas	6	0 iš Įvestos 6 reikšmės	1 iš Įvestos 6 reikšmės	2 iš Įvestos 6 reikšmės	3 iš Įvestos 6 reikšmės	4 iš Įvestos 6 reikšmės	5 iš Įvestos 6 reikšmės	6 iš Įvestos 6 reikšmės
+ml	പാസ്കോഡ് ഫീൽഡ്	4	0/4	1/4	2/4	3/4	4/4
+ml	പാസ്കോഡ് ഫീൽഡ്	6	0/6	1/6	2/6	3/6	4/6	5/6	6/6
+mr	पासकोड फील्ड	4	0 पैकी 4 मूल्य प्रविष्ट केले आहेत	1 पैकी 4 मूल्य प्रविष्ट केले आहेत	2 पैकी 4 मूल्य प्रविष्ट केले आहेत	3 पैकी 4 मूल्य प्रविष्ट केले आहेत	4 पैकी 4 मूल्य प्रविष्ट केले आहेत
+mr	पासकोड फील्ड	6	0 पैकी 6 मूल्य प्रविष्ट केले आहेत	1 पैकी 6 मूल्य प्रविष्ट केले आहेत	2 पैकी 6 मूल्य प्रविष्ट केले आहेत	3 पैकी 6 मूल्य प्रविष्ट केले आहेत	4 पैकी 6 मूल्य प्रविष्ट केले आहेत	5 पैकी 6 मूल्य प्रविष्ट केले आहेत	6 पैकी 6 मूल्य प्रविष्ट केले आहेत
+ms	Medan kod laluan	4	0 daripada 4 nilai dimasukkan	1 daripada 4 nilai dimasukkan	2 daripada 4 nilai dimasukkan	3 daripada 4 nilai dimasukkan	4 daripada 4 nilai dimasukkan
+ms	Medan kod laluan	6	0 daripada 6 nilai dimasukkan	1 daripada 6 nilai dimasukkan	2 daripada 6 nilai dimasukkan	3 daripada 6 nilai dimasukkan	4 daripada 6 nilai dimasukkan	5 daripada 6 nilai dimasukkan	6 daripada 6 nilai dimasukkan
+nl	Toegangscodeveld	4	0 van 4 waarden ingevoerd	1 van 4 waarden ingevoerd	2 van 4 waarden ingevoerd	3 van 4 waarden ingevoerd	4 van 4 waarden ingevoerd
+nl	Toegangscodeveld	6	0 van 6 waarden ingevoerd	1 van 6 waarden ingevoerd	2 van 6 waarden ingevoerd	3 van 6 waarden ingevoerd	4 van 6 waarden ingevoerd	5 van 6 waarden ingevoerd	6 van 6 waarden ingevoerd
+no	Kodefelt	4	0 av 4 verdier angitt	1 av 4 verdier angitt	2 av 4 verdier angitt	3 av 4 verdier angitt	4 av 4 verdier angitt
+no	Kodefelt	6	0 av 6 verdier angitt	1 av 6 verdier angitt	2 av 6 verdier angitt	3 av 6 verdier angitt	4 av 6 verdier angitt	5 av 6 verdier angitt	6 av 6 verdier angitt
+or	ପାସ୍‌କୋଡ୍ କ୍ଷେତ୍ର	4	0/4 ଟି ମୂଲ୍ୟ ଏଣ୍ଟର୍ କରାଯାଇଛି	1/4 ଟି ମୂଲ୍ୟ ଏଣ୍ଟର୍ କରାଯାଇଛି	2/4 ଟି ମୂଲ୍ୟ ଏଣ୍ଟର୍ କରାଯାଇଛି	3/4 ଟି ମୂଲ୍ୟ ଏଣ୍ଟର୍ କରାଯାଇଛି	4/4 ଟି ମୂଲ୍ୟ ଏଣ୍ଟର୍ କରାଯାଇଛି
+or	ପାସ୍‌କୋଡ୍ କ୍ଷେତ୍ର	6	0/6 ଟି ମୂଲ୍ୟ ଏଣ୍ଟର୍ କରାଯାଇଛି	1/6 ଟି ମୂଲ୍ୟ ଏଣ୍ଟର୍ କରାଯାଇଛି	2/6 ଟି ମୂଲ୍ୟ ଏଣ୍ଟର୍ କରାଯାଇଛି	3/6 ଟି ମୂଲ୍ୟ ଏଣ୍ଟର୍ କରାଯାଇଛି	4/6 ଟି ମୂଲ୍ୟ ଏଣ୍ଟର୍ କରାଯାଇଛି	5/6 ଟି ମୂଲ୍ୟ ଏଣ୍ଟର୍ କରାଯାଇଛି	6/6 ଟି ମୂଲ୍ୟ ଏଣ୍ଟର୍ କରାଯାଇଛି
+pa	ਪਾਸਕੋਡ ਖੇਤਰ	4	0/4 ਮੁੱਲ ਭਰੇ ਗਏ	1/4 ਮੁੱਲ ਭਰੇ ਗਏ	2/4 ਮੁੱਲ ਭਰੇ ਗਏ	3/4 ਮੁੱਲ ਭਰੇ ਗਏ	4/4 ਮੁੱਲ ਭਰੇ ਗਏ
+pa	ਪਾਸਕੋਡ ਖੇਤਰ	6	0/6 ਮੁੱਲ ਭਰੇ ਗਏ	1/6 ਮੁੱਲ ਭਰੇ ਗਏ	2/6 ਮੁੱਲ ਭਰੇ ਗਏ	3/6 ਮੁੱਲ ਭਰੇ ਗਏ	4/6 ਮੁੱਲ ਭਰੇ ਗਏ	5/6 ਮੁੱਲ ਭਰੇ ਗਏ	6/6 ਮੁੱਲ ਭਰੇ ਗਏ
+pl	Pole kodu	4	0 z 4 wpisanej wartości	1 z 4 wpisanej wartości	2 z 4 wpisanej wartości	3 z 4 wpisanej wartości	4 z 4 wpisanej wartości
+pl	Pole kodu	6	0 z 6 wpisanej wartości	1 z 6 wpisanej wartości	2 z 6 wpisanej wartości	3 z 6 wpisanej wartości	4 z 6 wpisanej wartości	5 z 6 wpisanej wartości	6 z 6 wpisanej wartości
+pt	Campo da senha	4	0 de 4 valores inseridos	1 de 4 valores inseridos	2 de 4 valores inseridos	3 de 4 valores inseridos	4 de 4 valores inseridos
+pt	Campo da senha	6	0 de 6 valores inseridos	1 de 6 valores inseridos	2 de 6 valores inseridos	3 de 6 valores inseridos	4 de 6 valores inseridos	5 de 6 valores inseridos	6 de 6 valores inseridos
+pt_PT	Código falhou	4	0 de 4 valores digitados	1 de 4 valores digitados	2 de 4 valores digitados	3 de 4 valores digitados	4 de 4 valores digitados
+pt_PT	Código falhou	6	0 de 6 valores digitados	1 de 6 valores digitados	2 de 6 valores digitados	3 de 6 valores digitados	4 de 6 valores digitados	5 de 6 valores digitados	6 de 6 valores digitados
+ro	Câmp de cod	4	0 din 4 valori introduse	1 din 4 valori introduse	2 din 4 valori introduse	3 din 4 valori introduse	4 din 4 valori introduse
+ro	Câmp de cod	6	0 din 6 valori introduse	1 din 6 valori introduse	2 din 6 valori introduse	3 din 6 valori introduse	4 din 6 valori introduse	5 din 6 valori introduse	6 din 6 valori introduse
+ru	Поле для ввода код‑пароля	4	0 из Введено 4 значения	1 из Введено 4 значения	2 из Введено 4 значения	3 из Введено 4 значения	4 из Введено 4 значения
+ru	Поле для ввода код‑пароля	6	0 из Введено 6 значений	1 из Введено 6 значений	2 из Введено 6 значений	3 из Введено 6 значений	4 из Введено 6 значений	5 из Введено 6 значений	6 из Введено 6 значений
+sk	Pole pre kód	4	0 z 4 zadaných hodnôt	1 z 4 zadaných hodnôt	2 z 4 zadaných hodnôt	3 z 4 zadaných hodnôt	4 z 4 zadaných hodnôt
+sk	Pole pre kód	6	0 z 6 zadaných hodnôt	1 z 6 zadaných hodnôt	2 z 6 zadaných hodnôt	3 z 6 zadaných hodnôt	4 z 6 zadaných hodnôt	5 z 6 zadaných hodnôt	6 z 6 zadaných hodnôt
+sl	Polje za vnos kode za dostop	4	0 od 4 vnesenih vrednosti	1 od 4 vnesenih vrednosti	2 od 4 vnesenih vrednosti	3 od 4 vnesenih vrednosti	4 od 4 vnesenih vrednosti
+sl	Polje za vnos kode za dostop	6	0 od 6 vnesenih vrednosti	1 od 6 vnesenih vrednosti	2 od 6 vnesenih vrednosti	3 od 6 vnesenih vrednosti	4 od 6 vnesenih vrednosti	5 od 6 vnesenih vrednosti	6 od 6 vnesenih vrednosti
+sv	Lösenkodsfält	4	0 av 4 angivna värden	1 av 4 angivna värden	2 av 4 angivna värden	3 av 4 angivna värden	4 av 4 angivna värden
+sv	Lösenkodsfält	6	0 av 6 angivna värden	1 av 6 angivna värden	2 av 6 angivna värden	3 av 6 angivna värden	4 av 6 angivna värden	5 av 6 angivna värden	6 av 6 angivna värden
+ta	பாஸ்கோடு புலம்	4	உள்ளிடப்பட்ட 4 மதிப்புகளில்/0	உள்ளிடப்பட்ட 4 மதிப்புகளில்/1	உள்ளிடப்பட்ட 4 மதிப்புகளில்/2	உள்ளிடப்பட்ட 4 மதிப்புகளில்/3	உள்ளிடப்பட்ட 4 மதிப்புகளில்/4
+ta	பாஸ்கோடு புலம்	6	உள்ளிடப்பட்ட 6 மதிப்புகளில்/0	உள்ளிடப்பட்ட 6 மதிப்புகளில்/1	உள்ளிடப்பட்ட 6 மதிப்புகளில்/2	உள்ளிடப்பட்ட 6 மதிப்புகளில்/3	உள்ளிடப்பட்ட 6 மதிப்புகளில்/4	உள்ளிடப்பட்ட 6 மதிப்புகளில்/5	உள்ளிடப்பட்ட 6 மதிப்புகளில்/6
+te	పాస్‌కోడ్ ఫీల్డ్	4	నమోదు చేయబడిన విలువలు 4లో 0	నమోదు చేయబడిన విలువలు 4లో 1	నమోదు చేయబడిన విలువలు 4లో 2	నమోదు చేయబడిన విలువలు 4లో 3	నమోదు చేయబడిన విలువలు 4లో 4
+te	పాస్‌కోడ్ ఫీల్డ్	6	నమోదు చేయబడిన విలువలు 6లో 0	నమోదు చేయబడిన విలువలు 6లో 1	నమోదు చేయబడిన విలువలు 6లో 2	నమోదు చేయబడిన విలువలు 6లో 3	నమోదు చేయబడిన విలువలు 6లో 4	నమోదు చేయబడిన విలువలు 6లో 5	నమోదు చేయబడిన విలువలు 6లో 6
+th	ช่องป้อนรหัส	4	0 จาก ได้ป้อน 4 ค่า	1 จาก ได้ป้อน 4 ค่า	2 จาก ได้ป้อน 4 ค่า	3 จาก ได้ป้อน 4 ค่า	4 จาก ได้ป้อน 4 ค่า
+th	ช่องป้อนรหัส	6	0 จาก ได้ป้อน 6 ค่า	1 จาก ได้ป้อน 6 ค่า	2 จาก ได้ป้อน 6 ค่า	3 จาก ได้ป้อน 6 ค่า	4 จาก ได้ป้อน 6 ค่า	5 จาก ได้ป้อน 6 ค่า	6 จาก ได้ป้อน 6 ค่า
+tr	Parola alanı	4	0 / 4 değer girildi	1 / 4 değer girildi	2 / 4 değer girildi	3 / 4 değer girildi	4 / 4 değer girildi
+tr	Parola alanı	6	0 / 6 değer girildi	1 / 6 değer girildi	2 / 6 değer girildi	3 / 6 değer girildi	4 / 6 değer girildi	5 / 6 değer girildi	6 / 6 değer girildi
+uk	Поле коду допуску	4	0 із 4 значення введено	1 із 4 значення введено	2 із 4 значення введено	3 із 4 значення введено	4 із 4 значення введено
+uk	Поле коду допуску	6	0 із 6 значень введено	1 із 6 значень введено	2 із 6 значень введено	3 із 6 значень введено	4 із 6 значень введено	5 із 6 значень введено	6 із 6 значень введено
+ur	پاس کوڈ کا خانہ	4	‏‏0 میں سے ‏4 درج کی گئیں قدریں	‏‏1 میں سے ‏4 درج کی گئیں قدریں	‏‏2 میں سے ‏4 درج کی گئیں قدریں	‏‏3 میں سے ‏4 درج کی گئیں قدریں	‏‏4 میں سے ‏4 درج کی گئیں قدریں
+ur	پاس کوڈ کا خانہ	6	‏‏0 میں سے ‏6 درج کی گئیں قدریں	‏‏1 میں سے ‏6 درج کی گئیں قدریں	‏‏2 میں سے ‏6 درج کی گئیں قدریں	‏‏3 میں سے ‏6 درج کی گئیں قدریں	‏‏4 میں سے ‏6 درج کی گئیں قدریں	‏‏5 میں سے ‏6 درج کی گئیں قدریں	‏‏6 میں سے ‏6 درج کی گئیں قدریں
+vi	Trường mật mã	4	0 / Đã nhập 4 giá trị	1 / Đã nhập 4 giá trị	2 / Đã nhập 4 giá trị	3 / Đã nhập 4 giá trị	4 / Đã nhập 4 giá trị
+vi	Trường mật mã	6	0 / Đã nhập 6 giá trị	1 / Đã nhập 6 giá trị	2 / Đã nhập 6 giá trị	3 / Đã nhập 6 giá trị	4 / Đã nhập 6 giá trị	5 / Đã nhập 6 giá trị	6 / Đã nhập 6 giá trị
+yue_CN	密码栏	4	共4位数，已输入0位	共4位数，已输入1位	共4位数，已输入2位	共4位数，已输入3位	共4位数，已输入4位
+yue_CN	密码栏	6	共6位数，已输入0位	共6位数，已输入1位	共6位数，已输入2位	共6位数，已输入3位	共6位数，已输入4位	共6位数，已输入5位	共6位数，已输入6位
+zh_CN	密码栏	4	共4位数，已输入0位	共4位数，已输入1位	共4位数，已输入2位	共4位数，已输入3位	共4位数，已输入4位
+zh_CN	密码栏	6	共6位数，已输入0位	共6位数，已输入1位	共6位数，已输入2位	共6位数，已输入3位	共6位数，已输入4位	共6位数，已输入5位	共6位数，已输入6位
+zh_HK	密碼欄位	4	共已輸入4項數值個數值，已輸入0個	共已輸入4項數值個數值，已輸入1個	共已輸入4項數值個數值，已輸入2個	共已輸入4項數值個數值，已輸入3個	共已輸入4項數值個數值，已輸入4個
+zh_HK	密碼欄位	6	共已輸入6項數值個數值，已輸入0個	共已輸入6項數值個數值，已輸入1個	共已輸入6項數值個數值，已輸入2個	共已輸入6項數值個數值，已輸入3個	共已輸入6項數值個數值，已輸入4個	共已輸入6項數值個數值，已輸入5個	共已輸入6項數值個數值，已輸入6個
+zh_TW	密碼欄位	4	共4個數值，已輸入0個	共4個數值，已輸入1個	共4個數值，已輸入2個	共4個數值，已輸入3個	共4個數值，已輸入4個
+zh_TW	密碼欄位	6	共6個數值，已輸入0個	共6個數值，已輸入1個	共6個數值，已輸入2個	共6個數值，已輸入3個	共6個數值，已輸入4個	共6個數值，已輸入5個	共6個數值，已輸入6個

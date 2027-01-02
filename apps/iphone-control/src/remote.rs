@@ -291,10 +291,14 @@ pub async fn failure(r: reqwest::Response) -> String {
     }
 }
 
-/// Explicit error returned by [`Events`] when an SSE event violates framing/size limits instead of silently returning `None`.
+/// Explicit error returned by [`Events`] when an SSE event violates framing/size limits or the stream breaks
+/// (transport error, silence timeout, or truncated trailing frame) instead of silently returning `Ok(None)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventError {
     TooLarge { limit: usize },
+    Timeout,
+    Transport(String),
+    Truncated,
 }
 
 impl std::fmt::Display for EventError {
@@ -307,6 +311,24 @@ impl std::fmt::Display for EventError {
                     "远端 SSE 事件超过大小上限（{limit} 字节）",
                     "Remote SSE event exceeded the {limit}-byte limit"
                 )
+            ),
+            Self::Timeout => write!(
+                f,
+                "{}",
+                ictl_l10n::tr!(
+                    "远端事件流长时间无响应（连接可能已断开）",
+                    "Remote event stream timed out with no data"
+                )
+            ),
+            Self::Transport(err) => write!(
+                f,
+                "{}",
+                ictl_l10n::trf!("远端事件流连接中断：{err}", "Remote event stream connection failed: {err}")
+            ),
+            Self::Truncated => write!(
+                f,
+                "{}",
+                ictl_l10n::tr!("远端事件流在事件未完整结束前断开", "Remote event stream ended with a truncated event")
             ),
         }
     }
@@ -340,6 +362,10 @@ impl EventBuffer {
         self.buf.extend_from_slice(chunk);
     }
 
+    fn has_trailing_partial(&self) -> bool {
+        self.buf.iter().any(|b| !b.is_ascii_whitespace())
+    }
+
     fn next_block(&mut self) -> Result<Option<(Option<String>, String)>, EventError> {
         loop {
             let tail = &self.buf[self.scanned..];
@@ -364,7 +390,9 @@ impl EventBuffer {
                 }
                 continue;
             }
-            if self.buf.len() > self.max_event {
+            // the bytes at the end of an unfinished frame may be the start of its separator (`\n\n`, `\r\n\r\n`), not
+            // payload: the same event must not be refused just because the transport split the separator off
+            if self.buf.len() - pending_separator(&self.buf) > self.max_event {
                 self.buf.clear();
                 self.scanned = 0;
                 return Err(EventError::TooLarge { limit: self.max_event });
@@ -379,6 +407,7 @@ impl EventBuffer {
 pub struct Events {
     resp: reqwest::Response,
     parser: EventBuffer,
+    silence: Duration,
 }
 
 impl Events {
@@ -387,11 +416,16 @@ impl Events {
     }
 
     pub fn with_max_event(resp: reqwest::Response, max_event: usize) -> Self {
-        Self { resp, parser: EventBuffer::new(max_event) }
+        Self { resp, parser: EventBuffer::new(max_event), silence: EVENT_SILENCE }
     }
 
-    /// The next event; `Ok(None)` when the response ended (the task ended, or the viewer went away),
-    /// `Err` if a single event exceeded the configured byte cap.
+    #[cfg(test)]
+    fn with_silence(resp: reqwest::Response, silence: Duration) -> Self {
+        Self { resp, parser: EventBuffer::new(MAX_EVENT), silence }
+    }
+
+    /// The next event; `Ok(None)` only when the response closed cleanly at an event boundary,
+    /// `Err` on framing/size violation, truncated trailing event, transport error, or silence timeout.
     pub async fn next(&mut self) -> Result<Option<TaskEvent>, EventError> {
         loop {
             let Some((event, data)) = self.next_raw().await? else { return Ok(None) };
@@ -409,9 +443,16 @@ impl Events {
                 return Ok(Some(ev));
             }
             // nothing at all for this long, not even the viewer's ping every 15 s: it is gone
-            match tokio::time::timeout(EVENT_SILENCE, self.resp.chunk()).await {
+            match tokio::time::timeout(self.silence, self.resp.chunk()).await {
                 Ok(Ok(Some(c))) => self.parser.push(&c),
-                _ => return Ok(None),
+                Ok(Ok(None)) => {
+                    if self.parser.has_trailing_partial() {
+                        return Err(EventError::Truncated);
+                    }
+                    return Ok(None);
+                }
+                Ok(Err(e)) => return Err(EventError::Transport(e.to_string())),
+                Err(_) => return Err(EventError::Timeout),
             }
         }
     }
@@ -430,6 +471,13 @@ fn event_end(buf: &[u8]) -> Option<(usize, usize)> {
         (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
         (a, b) => a.or(b),
     }
+}
+
+/// How many bytes at the end of `buf` may still be the start of an event's separator (`\n\n` or `\r\n\r\n`, of which
+/// the longest is 4 bytes): at most 3 bytes, which belong to the separator rather than to the event's payload
+fn pending_separator(buf: &[u8]) -> usize {
+    const STARTS: [&[u8]; 4] = [b"\r\n\r", b"\r\n", b"\r", b"\n"];
+    STARTS.iter().find(|start| buf.ends_with(start)).map_or(0, |start| start.len())
 }
 
 /// One server-sent event: its `event:` name and `data:` lines; `None` for one without data (comments such as
@@ -547,6 +595,112 @@ mod tests {
         let mut tiny = EventBuffer::new(32);
         tiny.push(b"data: 0123456789012345678901234567890123456789\n\n");
         assert_eq!(tiny.next_block(), Err(EventError::TooLarge { limit: 32 }));
+    }
+
+    /// An event exactly at the byte limit is accepted however the transport splits it, so the separator's own
+    /// bytes crossing a chunk boundary never make the same event TooLarge
+    #[test]
+    fn an_event_at_the_limit_is_accepted_whatever_chunk_splits_its_separator() {
+        for (event, limit) in [(&b"data: one\n\n"[..], 9usize), (&b"data: one\r\n\r\n"[..], 9)] {
+            let mut whole = EventBuffer::new(limit);
+            whole.push(event);
+            assert_eq!(whole.next_block().unwrap(), Some((None, "one".into())), "one chunk: {:?}", event);
+
+            // every split across two chunks
+            for cut in 1..event.len() {
+                let mut p = EventBuffer::new(limit);
+                p.push(&event[..cut]);
+                if let Some(ev) = p.next_block().unwrap() {
+                    assert_eq!(ev, (None, "one".into()), "cut {cut}");
+                    continue;
+                }
+                p.push(&event[cut..]);
+                assert_eq!(p.next_block().unwrap(), Some((None, "one".into())), "cut {cut}: {:?}", event);
+            }
+
+            // and one byte at a time
+            let mut p = EventBuffer::new(limit);
+            let mut got = None;
+            for b in event {
+                p.push(&[*b]);
+                if let Some(ev) = p.next_block().unwrap() {
+                    got = Some(ev);
+                }
+            }
+            assert_eq!(got, Some((None, "one".into())), "byte by byte: {:?}", event);
+
+            // one byte more than the limit is still refused, split or not
+            let mut over = EventBuffer::new(limit - 1);
+            over.push(&event[..event.len() - 2]);
+            assert_eq!(over.next_block(), Err(EventError::TooLarge { limit: limit - 1 }));
+        }
+    }
+
+    /// A remote SSE stream that ends mid-event, resets its chunked transfer, or stays silent past its timeout returns
+    /// an explicit `EventError` instead of pretending the stream ended cleanly (`Ok(None)`).
+    #[tokio::test]
+    async fn broken_or_silent_sse_stream_returns_explicit_event_error() {
+        use tokio::io::AsyncWriteExt;
+
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let accept_req = async |l: &tokio::net::TcpListener| {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut head = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut s, &mut head).await;
+                s
+            };
+            // 1. Complete first event, then truncated trailing frame on clean EOF.
+            let mut s = accept_req(&listener).await;
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\nevent: task\ndata: {\"id\":\"t1\"}\n\nevent: step\ndata: {\"id\":",
+            )
+            .await
+            .unwrap();
+            drop(s);
+
+            // 2. Chunked encoding cut before final 0-length chunk (transport error).
+            let mut s = accept_req(&listener).await;
+            let ev = b"event: task\ndata: {\"id\":\"t1\"}\n\n";
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n",
+                ev.len()
+            );
+            s.write_all(hdr.as_bytes()).await.unwrap();
+            s.write_all(ev).await.unwrap();
+            s.write_all(b"\r\n").await.unwrap();
+            drop(s);
+
+            // 3. Stays open and silent past the silence deadline.
+            let mut s = accept_req(&listener).await;
+            s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n").await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(s);
+        });
+
+        // 1. Truncated trailing event -> EventError::Truncated
+        let resp = client.get(format!("http://{addr}/1")).send().await.unwrap();
+        let mut events = Events::new(resp);
+        assert_eq!(events.next().await.unwrap().unwrap().event, "task");
+        assert_eq!(events.next().await, Err(EventError::Truncated));
+
+        // 2. Cut chunked transfer -> EventError::Transport
+        let resp = client.get(format!("http://{addr}/2")).send().await.unwrap();
+        let mut events = Events::new(resp);
+        assert_eq!(events.next().await.unwrap().unwrap().event, "task");
+        assert!(matches!(events.next().await, Err(EventError::Transport(_))));
+
+        // 3. Silence timeout -> EventError::Timeout
+        let resp = client.get(format!("http://{addr}/3")).send().await.unwrap();
+        let mut events = Events::with_silence(resp, Duration::from_millis(80));
+        assert_eq!(events.next().await, Err(EventError::Timeout));
+
+        server.abort();
     }
 
     #[test]

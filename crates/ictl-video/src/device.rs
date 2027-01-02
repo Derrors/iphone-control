@@ -174,8 +174,9 @@ pub async fn serve(
                     }
                     k @ (ScreenMsg::Key | ScreenMsg::Delta) => {
                         let key = k == ScreenMsg::Key;
-                        // frames were dropped: only a keyframe continues the picture
-                        if need_key && !key {
+                        // frames were dropped: only a keyframe continues the picture, or a delta that follows a
+                        // keyframe already waiting in `held`
+                        if need_key && !key && !held.starts_with_key() {
                             if pacer.try_request(now, false) && daemon_w.write_all(&[SCREEN_KEYFRAME]).await.is_err() {
                                 return;
                             }
@@ -310,6 +311,11 @@ struct Hold {
 impl Hold {
     fn is_empty(&self) -> bool {
         self.frames.is_empty()
+    }
+
+    /// A keyframe at the start of the wait: the deltas after it continue that chain and are kept too
+    fn starts_with_key(&self) -> bool {
+        self.frames.first().is_some_and(|&(_, key)| key)
     }
 
     fn push(&mut self, m: Bytes, key: bool, now: Instant) {
@@ -496,5 +502,91 @@ mod tests {
         trunc[1..5].copy_from_slice(&10u32.to_be_bytes());
         let mut short = std::io::Cursor::new(&[1u8, 2, 3][..]);
         assert!(read_framed_body(&mut short, trunc).await.is_none(), "truncated payload must fail");
+    }
+
+    async fn write_screen(w: &mut (impl tokio::io::AsyncWrite + Unpin), kind: ScreenMsg, body: &[u8]) {
+        let mut head = [0u8; 5];
+        head[0] = kind as u8;
+        head[1..5].copy_from_slice(&(body.len() as u32).to_be_bytes());
+        w.write_all(&head).await.unwrap();
+        w.write_all(body).await.unwrap();
+        w.flush().await.unwrap();
+    }
+
+    async fn read_frame(r: &mut (impl AsyncRead + Unpin)) -> (u8, Vec<u8>) {
+        let mut head = [0u8; 5];
+        r.read_exact(&mut head).await.unwrap();
+        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let mut body = vec![0u8; len];
+        r.read_exact(&mut body).await.unwrap();
+        (head[0], body)
+    }
+
+    /// A keyframe held for a behind page starts a new chain: the deltas that follow it must go with it,
+    /// or the page decodes a broken inter-frame chain after the catch-up ack.
+    #[tokio::test]
+    async fn held_keyframe_keeps_the_deltas_that_follow_it_until_the_catch_up_ack() {
+        async fn read_timed(r: &mut (impl AsyncRead + Unpin), what: &str) -> (u8, Vec<u8>) {
+            tokio::time::timeout(Duration::from_secs(2), read_frame(r))
+                .await
+                .unwrap_or_else(|_| panic!("no message: {what}"))
+        }
+        let (to_serve, test_end) = ictl_protocol::ipc::Stream::pair().unwrap();
+        let (src, daemon_w) = to_serve.into_split();
+        let (mut test_r, mut test_w) = test_end.into_split();
+        let acks = Arc::new(Acks::default());
+        let (client, mut browser) = tokio::io::duplex(64 * 1024);
+        let serve_task = tokio::spawn(serve(tokio::io::BufReader::new(src), daemon_w, acks.clone(), client));
+
+        write_screen(&mut test_w, ScreenMsg::Config, br#"{"width":430,"height":932}"#).await;
+        let (kind, config) = read_timed(&mut browser, "config").await;
+        assert_eq!(kind, 0);
+        let stream =
+            serde_json::from_slice::<serde_json::Value>(&config).unwrap()["stream"].as_str().unwrap().to_owned();
+        let mut total = (5 + config.len()) as u64;
+        assert!(acks.report(&stream, total));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // One un-acked delta older than the allowance puts the page behind.
+        write_screen(&mut test_w, ScreenMsg::Delta, &[2; 8]).await;
+        let (kind, first) = read_timed(&mut browser, "delta 2").await;
+        assert_eq!((kind, first.len()), (2, 8));
+        total += (5 + first.len()) as u64;
+        tokio::time::sleep(HOLD + Duration::from_millis(100)).await;
+
+        // This frame waits for the page; the hold expiring drops it and asks for a keyframe.
+        write_screen(&mut test_w, ScreenMsg::Delta, &[3; 8]).await;
+        let mut request = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(2), test_r.read_exact(&mut request))
+            .await
+            .expect("hold expiry must ask the daemon for a keyframe")
+            .unwrap();
+        assert_eq!(request[0], SCREEN_KEYFRAME);
+
+        // The requested keyframe K and its deltas D1, D2 arrive while the page is still behind.
+        write_screen(&mut test_w, ScreenMsg::Key, &[10; 8]).await;
+        write_screen(&mut test_w, ScreenMsg::Delta, &[11; 8]).await;
+        write_screen(&mut test_w, ScreenMsg::Delta, &[12; 8]).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Catch-up ack: K, D1 and D2 must all arrive, in order.
+        assert!(acks.report(&stream, total));
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            got.push(read_timed(&mut browser, "held keyframe and its deltas").await);
+        }
+        assert_eq!(
+            got,
+            vec![(1, vec![10; 8]), (2, vec![11; 8]), (2, vec![12; 8])],
+            "deltas following a held keyframe belong to its chain"
+        );
+
+        // Once the page acknowledges those, the chain continues live.
+        total += got.iter().map(|(_, body)| (5 + body.len()) as u64).sum::<u64>();
+        assert!(acks.report(&stream, total));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        write_screen(&mut test_w, ScreenMsg::Delta, &[13; 8]).await;
+        assert_eq!(read_timed(&mut browser, "live delta after catchup").await, (2, vec![13; 8]));
+        serve_task.abort();
     }
 }

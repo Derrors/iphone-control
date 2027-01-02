@@ -94,6 +94,9 @@ pub struct Agents {
     tokens: PathBuf,
     /// The process groups of the agents running now ([`Self::stop_all`])
     running: std::sync::Mutex<std::collections::HashSet<u32>>,
+    /// Test-only agent binary override so HTTP route tests don't depend on `PATH`
+    #[cfg(test)]
+    fake_program: Option<PathBuf>,
 }
 
 /// Takes an agent's process group off [`Agents::running`] when its run ends. A run that ends before the agent was
@@ -449,6 +452,23 @@ impl Agents {
             workdir: sub_dir(&private, "work")?,
             tokens,
             running: Default::default(),
+            #[cfg(test)]
+            fake_program: None,
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_in_with_fake_program(socket: &Path, base: &Path, program: PathBuf) -> anyhow::Result<Arc<Self>> {
+        let private = private_dir(base)?;
+        let tokens = sub_dir(&private, "tokens")?;
+        clear_stale_tokens(&tokens);
+        Ok(Arc::new(Self {
+            exe: std::env::current_exe()?,
+            socket: socket.to_path_buf(),
+            workdir: sub_dir(&private, "work")?,
+            tokens,
+            running: Default::default(),
+            fake_program: Some(program),
         }))
     }
 
@@ -465,16 +485,19 @@ impl Agents {
     /// Opens a task in the daemon and starts the agent on it; `Err` is a message for the page. `apps` limits the
     /// task to those apps (names or bundle IDs, resolved by the daemon); empty for no limit
     pub async fn start(self: &Arc<Self>, prompt: &str, backend: &str, apps: &[String]) -> Result<String, String> {
-        self.start_with_mode(prompt, backend, apps, protocol::ControlMode::Drive).await
+        self.start_with_mode(prompt, backend, apps, protocol::ControlMode::Drive, None).await
     }
 
     /// Like [`Self::start`], opening the task in an explicit progressive safety [`protocol::ControlMode`].
+    /// `udid`: when `Some`, the task may only bind to that phone; the daemon refuses the open if it
+    /// controls another by then (a device switch raced the start).
     pub async fn start_with_mode(
         self: &Arc<Self>,
         prompt: &str,
         backend: &str,
         apps: &[String],
         mode: protocol::ControlMode,
+        udid: Option<&str>,
     ) -> Result<String, String> {
         let prompt = prompt.trim();
         if prompt.is_empty() {
@@ -490,7 +513,11 @@ impl Agents {
         let Some(backend) = Backend::parse(backend) else {
             return Err(ictl_l10n::trf!("不认识的 agent「{backend}」", "Unknown agent “{backend}”"));
         };
-        let Some(program) = backend.find() else {
+        #[cfg(test)]
+        let found = self.fake_program.clone().or_else(|| backend.find());
+        #[cfg(not(test))]
+        let found = backend.find();
+        let Some(program) = found else {
             return Err(ictl_l10n::trf!(
                 "这台机器上没有找到 {}（PATH 里没有 {}）",
                 "{} isn't installed on this machine ({} isn't on PATH)",
@@ -502,7 +529,8 @@ impl Agents {
             check_codex(&program).await?;
         }
         // the daemon resolves names and refuses an app the phone doesn't have
-        let (opened, lease) = protocol::open_task_with_mode(&self.socket, prompt, backend.id(), &apps, mode).await?;
+        let (opened, lease) =
+            protocol::open_task_with_mode(&self.socket, prompt, backend.id(), &apps, mode, udid).await?;
         let id = opened.id.clone();
         let me = self.clone();
         let prompt = prompt.to_owned();

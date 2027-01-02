@@ -127,9 +127,11 @@ struct Field {
     gone: bool,
     /// its text is selected: the next keys replace it (a search field keeps its last search, selected)
     selected: bool,
-    /// element id returned by `/element/active` (switches on the 2nd+ active check if `switch_active_to` is set)
+    /// element id returned by `/element/active` (switches on the `switch_after`th active check if `switch_active_to` is
+    /// set)
     active_id: &'static str,
     switch_active_to: Option<&'static str>,
+    switch_after: usize,
     active_checks: usize,
     /// scripted `/attribute/value` responses for testing unstable readbacks
     scripted_values: std::collections::VecDeque<String>,
@@ -151,6 +153,7 @@ impl Fake {
             selected: false,
             active_id: "F",
             switch_active_to: None,
+            switch_after: 2,
             active_checks: 0,
             scripted_values: std::collections::VecDeque::new(),
             seen: vec![],
@@ -181,7 +184,11 @@ impl ictl_wda::http::Transport for &Fake {
             }
             ("GET", "/element/active") => {
                 f.active_checks += 1;
-                let id = if f.active_checks >= 2 { f.switch_active_to.unwrap_or(f.active_id) } else { f.active_id };
+                let id = if f.active_checks >= f.switch_after {
+                    f.switch_active_to.unwrap_or(f.active_id)
+                } else {
+                    f.active_id
+                };
                 value(serde_json::json!({"ELEMENT": id}))
             }
             ("GET", "/element/F/attribute/type") => value(format!("XCUIElementType{}", f.kind).into()),
@@ -440,6 +447,8 @@ async fn wda_replace_refuses_repair_when_field_still_changing_or_focus_moved() {
         let mut guard = f.0.lock().unwrap();
         guard.drop_next = 2;
         guard.switch_active_to = Some("OTHER");
+        // the active checks before the new text and before the first repair key keep the original field focused
+        guard.switch_after = 3;
     }
     let e = ictl_l10n::scope(ictl_l10n::Lang::Zh, replace(&f, "故宫博物院", true)).await.unwrap_err();
     assert!(e.contains("焦点已改变") && e.contains("没有按回车"), "{e}");
@@ -452,6 +461,47 @@ async fn wda_replace_empty_field_mismatch_does_not_claim_old_text_was_deleted() 
     f.0.lock().unwrap().mangle = |s| s.to_uppercase();
     let e = ictl_l10n::scope(ictl_l10n::Lang::Zh, replace(&f, "abc", true)).await.unwrap_err();
     assert!(e.contains("输入框原本是空的") && !e.contains("原来的文字已经删掉了"), "{e}");
+}
+
+/// A replacement must not send its untargeted keys (the new text, a repair key, Return) into whichever field
+/// took the focus over while the old text was being replaced
+#[tokio::test]
+async fn a_replacement_sends_nothing_untargeted_once_the_focus_has_moved() {
+    // the text went in and reads back exactly, then the focus moves: no Return into the field that took it
+    let f = Fake::new("TextField", "old");
+    {
+        let mut guard = f.0.lock().unwrap();
+        guard.switch_active_to = Some("OTHER");
+        guard.switch_after = 3;
+    }
+    let e = ictl_l10n::scope(ictl_l10n::Lang::En, replace(&f, "123", true)).await.unwrap_err();
+    assert!(e.contains("lost focus") && e.contains("Return wasn't pressed"), "{e}");
+    let f = f.0.into_inner().unwrap();
+    assert_eq!(f.value, "123");
+    assert_eq!(f.keys, ["123"], "Return must not be sent to the field that took the focus");
+
+    // the focus moves once the old text was cleared: the new text is not typed into the other field either
+    let f = Fake::new("TextField", "old");
+    {
+        let mut guard = f.0.lock().unwrap();
+        guard.switch_active_to = Some("OTHER");
+        guard.switch_after = 2;
+    }
+    let e = ictl_l10n::scope(ictl_l10n::Lang::En, replace(&f, "123", false)).await.unwrap_err();
+    assert!(e.contains("lost focus"), "{e}");
+    assert!(f.0.into_inner().unwrap().keys.is_empty(), "nothing may be sent to the field that took the focus");
+}
+
+/// An insertion that overlaps itself still verifies (appending "aba" to "ab" reads "ababa"), while text that
+/// isn't exactly the requested insertion still doesn't
+#[test]
+fn newly_typed_sees_an_insertion_that_overlaps_itself() {
+    assert!(newly_typed("ab", "ababa", "aba"));
+    assert!(newly_typed("12", "12121", "121"));
+    assert!(newly_typed("1 2", "12121", "121"));
+    assert!(newly_typed("ab", "abab", "ab"));
+    assert!(!newly_typed("ab", "ababa", "bab"));
+    assert!(!newly_typed("abc", "axbd", "x"));
 }
 
 /// A screen of text fields 100 by 30 points, each with its label and its centre's height
@@ -1308,4 +1358,72 @@ async fn a_scoped_target_never_settles_without_a_fresh_read_of_its_row() {
         }
         assert_eq!(ops.events, vec!["read_full_tree"; reads.len()], "{reads:?}");
     }
+}
+
+#[tokio::test]
+async fn incomplete_overlay_attachment_retries_full_tree_and_refuses_a_second_cutoff() {
+    let sel = elements::Selector::text("隐私与安全");
+    let pace = (Duration::from_millis(1), Duration::from_millis(300));
+    let mut cutoff = settings_at(831.0);
+    cutoff.incomplete = true;
+    cutoff.overlays_incomplete = true;
+
+    let mut still_cut_off = MockScrollSettleOps {
+        probe_result: SingleProbe::AtRest,
+        overlay_result: Some(cutoff.clone()),
+        full_reads: [Some(cutoff)].into(),
+        events: Vec::new(),
+    };
+    assert!(matches!(
+        settle_scrolled_target(settings_at(831.0), false, true, (sel, 0), pace, &mut still_cut_off).await,
+        ScrollSettleOutcome::OverlaysIncomplete
+    ));
+    assert_eq!(still_cut_off.events, vec!["probe_single", "attach_overlays", "read_full_tree"]);
+
+    let mut recovered = MockScrollSettleOps {
+        probe_result: SingleProbe::AtRest,
+        overlay_result: Some({
+            let mut tree = settings_at(831.0);
+            tree.incomplete = true;
+            tree.overlays_incomplete = true;
+            tree
+        }),
+        full_reads: [Some(settings_at(831.0))].into(),
+        events: Vec::new(),
+    };
+    let ScrollSettleOutcome::Ready { tree, verify_foreground } =
+        settle_scrolled_target(settings_at(831.0), false, true, (sel, 0), pace, &mut recovered).await
+    else {
+        panic!("a complete full read after an incomplete overlay attachment must recover safely");
+    };
+    assert!(!tree.overlays_incomplete);
+    assert!(!verify_foreground, "the fresh complete read confirms the final context");
+    assert_eq!(recovered.events, vec!["probe_single", "attach_overlays", "read_full_tree"]);
+}
+
+/// A long page whose app element tree hit the walk cap (`incomplete = true`), while SpringBoard overlays were read
+/// in full (`overlays_incomplete = false`), must still allow tapping the settled target without retrying or refusing.
+#[tokio::test]
+async fn app_tree_cutoff_with_complete_overlays_still_allows_scroll_tap() {
+    let sel = elements::Selector::text("隐私与安全");
+    let pace = (Duration::from_millis(1), Duration::from_millis(300));
+    let mut long_app = settings_at(831.0);
+    long_app.incomplete = true;
+    long_app.overlays_incomplete = false;
+    long_app.incomplete_reason = Some(elements::IncompleteReason::ElementLimit);
+
+    let mut ops = MockScrollSettleOps {
+        probe_result: SingleProbe::AtRest,
+        overlay_result: Some(long_app.clone()),
+        full_reads: Default::default(),
+        events: Vec::new(),
+    };
+    let ScrollSettleOutcome::Ready { tree, verify_foreground } =
+        settle_scrolled_target(long_app, false, true, (sel, 0), pace, &mut ops).await
+    else {
+        panic!("an app-only tree cutoff with complete overlays must still be Ready to tap");
+    };
+    assert!(tree.incomplete && !tree.overlays_incomplete);
+    assert!(verify_foreground);
+    assert_eq!(ops.events, vec!["probe_single", "attach_overlays"]);
 }

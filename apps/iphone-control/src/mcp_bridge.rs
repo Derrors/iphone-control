@@ -419,21 +419,34 @@ impl Link {
         };
         let init_id = init_req.get("id").cloned().filter(|i| !i.is_null());
         let outcome = self.send_with(&init_req, init_id.as_ref(), false, SendSession::Fresh).await?;
+        // An HTTP 200 answering `initialize` with a JSON-RPC error matches the id like a result does: only a result
+        // that negotiated a protocol version is a session. A failed handshake sends nothing more on it and leaves the
+        // shared session as it was (the old, expired one), so the next 404 tries a handshake again
+        let Some(version) = outcome.version.clone() else {
+            return Err(ForwardError {
+                message: ictl_l10n::tr!(
+                    "远端没有完成重新握手（initialize 的回复里没有协议版本）",
+                    "The viewer didn't complete the new handshake (its initialize reply named no protocol version)"
+                )
+                .to_owned(),
+                delivery: protocol::Delivery::NotSent,
+                stage: "transport",
+                expired_sid: None,
+            });
+        };
         if initialized {
             let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
             self.send_with(
                 &notif,
                 None,
                 false,
-                SendSession::Explicit { id: outcome.sid.as_deref(), version: outcome.version.as_deref() },
+                SendSession::Explicit { id: outcome.sid.as_deref(), version: Some(version.as_str()) },
             )
             .await?;
         }
         let mut s = self.session();
         s.id = outcome.sid;
-        if outcome.version.is_some() {
-            s.version = outcome.version;
-        }
+        s.version = Some(version);
         let server_guarded = outcome.server_session_guard;
         s.server_session_guard = server_guarded;
         s.server_mode_guard = outcome.server_mode_guard;
@@ -2105,5 +2118,135 @@ mod tests {
         t2.await.unwrap().unwrap();
 
         server.abort();
+    }
+
+    /// A hidden re-handshake whose `initialize` comes back as a JSON-RPC error inside an HTTP 200 (a matching
+    /// id, no session id, no protocol version) — sent as a JSON body or as an SSE event — is a failed handshake:
+    /// nothing is sent on it, the old shared session stays, and the next 404 tries a handshake again
+    #[tokio::test]
+    async fn a_json_rpc_error_answering_initialize_never_becomes_a_rebuilt_session() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::BufReader;
+
+        for sse_error in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let init_count = Arc::new(AtomicUsize::new(0));
+            let initialized_count = Arc::new(AtomicUsize::new(0));
+            let recover = Arc::new(AtomicBool::new(false));
+            let init_srv = init_count.clone();
+            let initialized_srv = initialized_count.clone();
+            let recover_srv = recover.clone();
+
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else { break };
+                    let (init_count, initialized_count, recover) =
+                        (init_srv.clone(), initialized_srv.clone(), recover_srv.clone());
+                    tokio::spawn(async move {
+                        let (headers, body) = read_http_post(&mut socket).await;
+                        if headers.starts_with("DELETE ") {
+                            write_http_response(&mut socket, "200 OK", "", "").await;
+                            return;
+                        }
+                        let method = body["method"].as_str().unwrap_or("");
+                        let sid = header_value(&headers, "mcp-session-id");
+                        if method == "initialize" {
+                            let n = init_count.fetch_add(1, Ordering::SeqCst) + 1;
+                            if n == 1 || recover.load(Ordering::SeqCst) {
+                                // a real handshake: a session id and a negotiated protocol version
+                                let reply = json!({
+                                    "jsonrpc": "2.0", "id": body["id"],
+                                    "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}
+                                })
+                                .to_string();
+                                let extra = format!("Content-Type: application/json\r\nmcp-session-id: sess-{n}\r\n");
+                                write_http_response(&mut socket, "200 OK", &extra, &reply).await;
+                            } else {
+                                // HTTP 200 with the matching id, but an error: no session was made (the replacement
+                                // server refuses the version this client asks for)
+                                let error = json!({
+                                    "jsonrpc": "2.0", "id": body["id"],
+                                    "error": {"code": -32603, "message": "unsupported protocol version"}
+                                })
+                                .to_string();
+                                if sse_error {
+                                    write_http_response(
+                                        &mut socket,
+                                        "200 OK",
+                                        "Content-Type: text/event-stream\r\n",
+                                        &format!("data: {error}\n\n"),
+                                    )
+                                    .await;
+                                } else {
+                                    write_http_response(
+                                        &mut socket,
+                                        "200 OK",
+                                        "Content-Type: application/json\r\n",
+                                        &error,
+                                    )
+                                    .await;
+                                }
+                            }
+                        } else if method == "notifications/initialized" {
+                            initialized_count.fetch_add(1, Ordering::SeqCst);
+                            write_http_response(&mut socket, "202 Accepted", "", "").await;
+                        } else if sid.as_deref() == Some("sess-1") {
+                            write_http_response(&mut socket, "404 Not Found", "", "Not Found: Session not found").await;
+                        } else {
+                            let reply = json!({
+                                "jsonrpc": "2.0", "id": body["id"],
+                                "result": {"content": [{"type": "text", "text": format!("ok-on-{}", sid.unwrap_or_default())}]}
+                            })
+                            .to_string();
+                            write_http_response(&mut socket, "200 OK", "Content-Type: application/json\r\n", &reply)
+                                .await;
+                        }
+                    });
+                }
+            });
+
+            let remote = Remote::new(&url, None, None).unwrap();
+            let (mut to_bridge, from_client) = tokio::io::duplex(1 << 16);
+            let (to_client, from_bridge) = tokio::io::duplex(1 << 16);
+            let bridge_task = tokio::spawn(bridge(remote, None, BufReader::new(from_client), to_client));
+            let mut answers = BufReader::new(from_bridge).lines();
+
+            to_bridge
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n")
+                .await
+                .unwrap();
+            let init_reply: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(init_reply["id"], 1);
+            to_bridge.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n").await.unwrap();
+
+            // sess-1 expired on the viewer, and the replacement's `initialize` is answered with an error
+            to_bridge.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n").await.unwrap();
+            let r2: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(r2["id"], 2);
+            assert_eq!(r2["error"]["code"], -32603, "sse_error={sse_error}: {r2}");
+            assert!(
+                r2["error"]["message"].as_str().unwrap_or_default().contains("404"),
+                "the request that hit the expired session is what fails: {r2}"
+            );
+            assert_eq!(init_count.load(Ordering::SeqCst), 2, "one re-handshake was tried");
+            assert_eq!(
+                initialized_count.load(Ordering::SeqCst),
+                1,
+                "nothing is sent on a handshake that failed: sse_error={sse_error}"
+            );
+
+            // the server recovers: the next 404 tries a handshake again, and this time the session is replaced
+            recover.store(true, Ordering::SeqCst);
+            to_bridge.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n").await.unwrap();
+            let r3: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(r3["result"]["content"][0]["text"], "ok-on-sess-3", "{r3}");
+            assert_eq!(init_count.load(Ordering::SeqCst), 3);
+            assert_eq!(initialized_count.load(Ordering::SeqCst), 2);
+
+            drop(to_bridge);
+            bridge_task.await.unwrap().unwrap();
+            server.abort();
+        }
     }
 }

@@ -175,7 +175,6 @@ pub(super) enum KeyVerifyOutcome {
 
 /// What [`verify_typed_keys`] and [`verify_replaced_keys`] need from the phone
 pub(super) trait KeyVerifyOps: TakeBackOps {
-    fn field_state(&mut self) -> impl std::future::Future<Output = Option<FieldState>>;
     fn keyboard_keys(&mut self) -> impl std::future::Future<Output = ictl_ax::KeyboardKeys>;
     fn now(&self) -> Instant;
 }
@@ -316,46 +315,69 @@ enum ReplaceKeys {
     Err(Error),
 }
 
-/// What [`take_back`] needs of the phone: the field's text, asked of it alone, and one Backspace
+/// What [`take_back`] needs of the phone: the field's text and live selection, asked of it alone, and one Backspace
 pub(super) trait TakeBackOps {
     /// The field's text now; None when it can't be read
     fn field_text(&mut self) -> impl std::future::Future<Output = Option<String>>;
+    /// The field's text and active selection now; None when it can't be read. A phone that can't tell the selection
+    /// leaves it unknown, which [`take_back`] takes as a caret at the end of the text
+    fn field_state(&mut self) -> impl std::future::Future<Output = Option<FieldState>> {
+        async move { self.field_text().await.map(|text| FieldState { text, selected_range: None }) }
+    }
     fn backspace(&mut self) -> impl std::future::Future<Output = crate::error::Result<()>>;
     fn sleep(&mut self, d: Duration) -> impl std::future::Future<Output = ()>;
 }
 
 /// Takes back typed keys that didn't read back as typed, one Backspace at a time, so that nothing the field held
-/// before (`old`) is deleted: a Backspace goes out only while the field shows `old` followed by more, and the next one
-/// only once the field shows the last one. An input method that composes (pinyin) may show the keys as marked letters
-/// with spaces, or commit several as fewer characters: the field is followed, not the count of keys. At most `keys`
-/// Backspaces (one per key sent). True when the field reads `old` again; false when it can't be read, shows something
-/// that doesn't start with `old` (auto-correction changed it), or doesn't show a Backspace: then nothing more is sent
+/// before (`old`) is deleted: a Backspace goes out only while the field shows `old` followed by more and the deletion
+/// the live selection or caret calls for lies wholly in that new text (an app that selects the whole field on a
+/// validation failure is not deleted), and the next one only once the field shows the last one. An input method that
+/// composes (pinyin) may show the keys as marked letters with spaces, or commit several as fewer characters: the field
+/// is followed, not the count of keys. At most `keys` Backspaces (one per key sent). True when the field reads `old`
+/// again; false when it can't be read, shows something that doesn't start with `old` (auto-correction changed it), its
+/// selection is not safely after `old`, or it doesn't show a Backspace: then nothing more is sent
 pub(super) async fn take_back<Ops: TakeBackOps>(old: &str, keys: usize, ops: &mut Ops) -> bool {
-    let mut now = ops.field_text().await;
+    let old_u16 = old.encode_utf16().count();
+    let mut now = ops.field_state().await;
     for _ in 0..keys {
-        match now.as_deref() {
-            Some(v) if v == old => return true,
-            Some(v) if v.len() > old.len() && v.starts_with(old) => {}
-            _ => return false,
+        let Some(state) = now.as_ref() else { return false };
+        let text = state.text.as_str();
+        if text == old {
+            return true;
+        }
+        if !(text.len() > old.len() && text.starts_with(old)) || !backspace_stays_in_suffix(old_u16, state) {
+            return false;
         }
         if ops.backspace().await.is_err() {
             return false;
         }
-        let was = now.take();
+        let was = now.take().map(|s| s.text);
         let mut waited = Duration::ZERO;
         loop {
-            now = ops.field_text().await;
-            if now != was || waited >= BACKSPACE_SHOWN {
+            now = ops.field_state().await;
+            if now.as_ref().map(|s| &s.text) != was.as_ref() || waited >= BACKSPACE_SHOWN {
                 break;
             }
             ops.sleep(FIELD_POLL).await;
             waited += FIELD_POLL;
         }
-        if now == was {
+        if now.as_ref().map(|s| &s.text) == was.as_ref() {
             return false;
         }
     }
-    now.as_deref() == Some(old)
+    now.as_ref().is_some_and(|s| s.text == old)
+}
+
+/// Whether the Backspace the field's live selection calls for deletes only text after `old` (in UTF-16 units of the
+/// field's value), leaving what the field held before typing untouched: a selection or caret that reaches into `old`,
+/// or past the text, is refused. A selection the tree doesn't report is taken as a caret at the end of the text
+fn backspace_stays_in_suffix(old_u16: usize, state: &FieldState) -> bool {
+    let len = state.text.encode_utf16().count();
+    match state.selected_range {
+        Some((loc, n)) if n > 0 => loc >= old_u16 && loc.checked_add(n).is_some_and(|end| end <= len),
+        Some((loc, _)) => loc > old_u16 && loc <= len,
+        None => old_u16 < len,
+    }
 }
 
 /// After the paste prompt was answered, a field that already showed the text and doesn't change for this long took
@@ -1022,15 +1044,35 @@ impl Daemon {
                 ReplaceKeys::Skip | ReplaceKeys::FallbackPaste => {
                     let keys_sent = matches!(key_res, ReplaceKeys::FallbackPaste);
                     async {
-                        let before = match before {
-                            Some(b) => b,
-                            None => self.ax_snapshot(g, self.ax_wait(), false).await.map_err(|e| {
-                                if keys_sent {
-                                    Error::action(Delivery::Sent, FailureStage::Send, e)
-                                } else {
-                                    Error::preflight(e)
-                                }
-                            })?,
+                        // Keys that didn't read back may have moved the focus on: select all and paste there would
+                        // overwrite the text of the field that took it, so the original one is confirmed focused first,
+                        // and the same snapshot is reused as `before` for the paste fallback.
+                        let before = if keys_sent
+                            && let Some(app) = app
+                        {
+                            let screen = self.ax_snapshot(g, self.ax_wait(), true).await.map_err(|e| {
+                                Error::action(Delivery::Sent, FailureStage::Send, e)
+                            })?;
+                            if !replacement_target_focused(&screen, app, target)
+                                || self.snapshot_tree(g, &screen).await?.alert().is_some()
+                            {
+                                return Err(Error::readback(ictl_l10n::tr!(
+                                    "按键替换后焦点已离开原输入框或被弹窗遮挡，没有再选择或粘贴，请查看手机界面",
+                                    "The original field lost focus (or an alert came up) after the key replacement, so nothing more was selected or pasted; inspect the screen"
+                                )));
+                            }
+                            screen
+                        } else {
+                            match before {
+                                Some(b) => b,
+                                None => self.ax_snapshot(g, self.ax_wait(), false).await.map_err(|e| {
+                                    if keys_sent {
+                                        Error::action(Delivery::Sent, FailureStage::Send, e)
+                                    } else {
+                                        Error::preflight(e)
+                                    }
+                                })?,
+                            }
                         };
                         self.hid_do(g, |h| Box::pin(h.select_all())).await?;
                         let seen = if text.is_empty() {
@@ -1211,6 +1253,17 @@ pub(super) fn replacement_seen(screen: &ictl_device::ax::AxScreen, target: ictl_
     }
 }
 
+/// Whether `target` is still the focused readable text field of the frontmost app `app` in `screen`. Keys that
+/// replaced a field's text may have moved the focus on: selecting all and pasting again would then overwrite the
+/// text of whichever field took it
+pub(super) fn replacement_target_focused(
+    screen: &ictl_device::ax::AxScreen,
+    app: ictl_ax::ObjectRef,
+    target: ictl_ax::ObjectRef,
+) -> bool {
+    screen.app_pid == app.pid && focused_text_field(screen).and_then(|f| f.object) == Some(target)
+}
+
 pub(super) trait PastePromptOps {
     fn frontmost_pid(&mut self) -> impl std::future::Future<Output = std::result::Result<i64, super::ax::AxRetryErr>>;
     fn snapshot_app_with_overlays(
@@ -1289,7 +1342,13 @@ pub(super) async fn run_paste_prompt<Ops: PastePromptOps>(
 }
 
 pub(in crate::tools) trait NativePasteOps {
+    /// Puts back the pasteboard an earlier paste saved: does nothing when nothing is pending, so the phone's own
+    /// clipboard is never overwritten before a paste that then fails.
     fn restore_pasteboard(&mut self) -> impl std::future::Future<Output = ()>;
+    /// Cleanup after this paste went out; a secret must not be left on the phone (`restore_pasteboard` otherwise)
+    fn scrub_pasteboard(&mut self) -> impl std::future::Future<Output = ()> {
+        async { self.restore_pasteboard().await }
+    }
     fn send_paste(&mut self, text: &str) -> impl std::future::Future<Output = crate::error::Result<()>>;
     fn paste_prompt(
         &mut self,
@@ -1347,20 +1406,9 @@ struct KeysBack<'a> {
 
 impl TakeBackOps for KeysBack<'_> {
     async fn field_text(&mut self) -> Option<String> {
-        KeyVerifyOps::field_state(self).await.map(|s| s.text)
+        TakeBackOps::field_state(self).await.map(|s| s.text)
     }
 
-    async fn backspace(&mut self) -> crate::error::Result<()> {
-        let key = vec![(ictl_device::hid::KEY_BACKSPACE, None)];
-        self.daemon.hid_do(self.g, move |h| Box::pin(h.type_usages(key, Duration::ZERO))).await
-    }
-
-    async fn sleep(&mut self, d: Duration) {
-        tokio::time::sleep(d).await;
-    }
-}
-
-impl KeyVerifyOps for KeysBack<'_> {
     async fn field_state(&mut self) -> Option<FieldState> {
         // Once `object` has already been confirmed as the active target (via `editing_field` or `focused_text_field`),
         // read-back accepts `focused && enabled && readable` even for fields that don't expose `IS_EDITING`.
@@ -1376,6 +1424,17 @@ impl KeyVerifyOps for KeysBack<'_> {
         focused_text_field(&s).filter(|f| f.object == Some(self.object)).map(FieldState::from_element)
     }
 
+    async fn backspace(&mut self) -> crate::error::Result<()> {
+        let key = vec![(ictl_device::hid::KEY_BACKSPACE, None)];
+        self.daemon.hid_do(self.g, move |h| Box::pin(h.type_usages(key, Duration::ZERO))).await
+    }
+
+    async fn sleep(&mut self, d: Duration) {
+        tokio::time::sleep(d).await;
+    }
+}
+
+impl KeyVerifyOps for KeysBack<'_> {
     async fn keyboard_keys(&mut self) -> ictl_ax::KeyboardKeys {
         self.daemon.ax_keyboard_keys(self.g, self.app).await
     }
@@ -1639,12 +1698,13 @@ pub(in crate::tools) async fn run_native_paste<Ops: NativePasteOps>(
         Ok((typed, answered.is_some()))
     }
     .await;
-    ops.restore_pasteboard().await;
+    ops.scrub_pasteboard().await;
     result
 }
 
 /// Native paste ops specialized for `iphone_fill_secret` (`1C`): uses zero-residual [`Tunnel::paste_secret`] and
-/// mandatory [`Daemon::scrub_secret_pasteboard`] so secrets never linger on the phone or in `g.dev.pending_paste`.
+/// mandatory [`Daemon::scrub_secret_pasteboard`] once the secret went out (before it, only an earlier paste's pending
+/// restore is put back, so the user's own clipboard is never wiped to make room for a fill that may not happen).
 struct DaemonNativeSecretPasteOps<'a> {
     daemon: &'a Daemon,
     g: &'a mut Inner,
@@ -1652,7 +1712,15 @@ struct DaemonNativeSecretPasteOps<'a> {
 
 impl NativePasteOps for DaemonNativeSecretPasteOps<'_> {
     async fn restore_pasteboard(&mut self) {
-        self.daemon.scrub_secret_pasteboard(self.g).await;
+        self.daemon.restore_pasteboard(self.g, false).await;
+    }
+
+    async fn scrub_pasteboard(&mut self) {
+        if self.g.dev.pending_paste.is_some() {
+            self.daemon.scrub_secret_pasteboard(self.g).await;
+        } else {
+            self.restore_pasteboard().await;
+        }
     }
 
     async fn send_paste(&mut self, text: &str) -> crate::error::Result<()> {
@@ -1849,7 +1917,7 @@ async fn run_native_paste_blind<Ops: NativePasteOps>(text: &str, ops: &mut Ops) 
     }
     .await;
     if matches!(result, Ok(true)) {
-        ops.restore_pasteboard().await;
+        ops.scrub_pasteboard().await;
     }
     result
 }
@@ -1993,4 +2061,42 @@ pub(super) async fn run_native_type_with<Ops: NativeTypeOps>(
         "Typed {n} characters{note}{}",
         if submitted { ictl_l10n::tr!(",并按了回车", " and pressed Return") } else { "" }
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// The cleanup before a native secret fill only puts back an earlier paste's saved clipboard; the phone's
+    /// own clipboard is never wiped to make room for a secret that may not go out.
+    #[tokio::test]
+    async fn secret_fill_cleanup_before_the_send_leaves_the_phones_clipboard_alone() {
+        let d = crate::core::tests::test_daemon("secret-fill-pasteboard");
+        let scrubs = || d.test_secret_scrub_calls.load(Ordering::SeqCst);
+        let mut guard = d.inner.lock().await;
+        {
+            let mut ops = DaemonNativeSecretPasteOps { daemon: &d, g: &mut guard };
+            assert!(ops.g.dev.pending_paste.is_none());
+            ops.restore_pasteboard().await;
+            assert_eq!(scrubs(), 0, "nothing pending: the pre-paste cleanup must not scrub the pasteboard");
+            ops.scrub_pasteboard().await;
+            assert_eq!(scrubs(), 0, "no secret went out: the cleanup after the send must not scrub either");
+        }
+
+        // an earlier secret paste still pending is scrubbed by both the pre-paste cleanup and the forced one
+        for forced in [false, true] {
+            guard.dev.pending_paste =
+                Some((Instant::now(), ictl_device::PendingRestore::for_test_secret("secret value")));
+            let before = scrubs();
+            let mut ops = DaemonNativeSecretPasteOps { daemon: &d, g: &mut guard };
+            if forced {
+                ops.scrub_pasteboard().await;
+            } else {
+                ops.restore_pasteboard().await;
+            }
+            assert_eq!(scrubs(), before + 1, "a pending secret is scrubbed (forced: {forced})");
+            assert!(ops.g.dev.pending_paste.is_none(), "the pending secret is taken (forced: {forced})");
+        }
+    }
 }

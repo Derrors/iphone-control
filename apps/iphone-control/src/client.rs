@@ -9,12 +9,17 @@ use ictl_daemon::config::env as env_nonempty;
 use ictl_protocol::{self as protocol, DaemonSnapshot, Request, Response};
 
 pub async fn ask(socket: &Path, req: Request) -> anyhow::Result<Response> {
+    ask_expecting(socket, req, None).await
+}
+
+/// Like [`ask`], with [`protocol::EXPECT_UDID`]: the daemon refuses the request if it no longer controls that device (a `select` elsewhere may have switched)
+pub async fn ask_expecting(socket: &Path, req: Request, expect_udid: Option<&str>) -> anyhow::Result<Response> {
     // 签名要等装完，不设时限；其余命令守护进程忙也最多等 3 分钟
     let timeout = match req {
         Request::Resign { .. } => None,
         _ => Some(req.client_timeout(Duration::from_secs(180))),
     };
-    protocol::call(socket, &req, timeout).await.with_context(|| {
+    protocol::call_expecting(socket, &req, timeout, expect_udid).await.with_context(|| {
         ictl_l10n::trf!("连不上守护进程（{}）：先启动它（iphone-control service start；没装后台服务的，运行 iphone-control 按引导装，或在另一个终端运行 iphone-control daemon）；\
              守护进程以别的用户运行时，用 --socket 或 ICTL_SOCKET 指到它的控制接口", "Can't reach the daemon ({}): start it first (iphone-control service start; without a background service, run iphone-control and let the guide set one up, or run iphone-control daemon in another terminal); if the daemon runs as another user, point --socket or ICTL_SOCKET at its control socket",
             socket.display()
@@ -23,7 +28,12 @@ pub async fn ask(socket: &Path, req: Request) -> anyhow::Result<Response> {
 }
 
 pub async fn print_text(socket: &Path, req: Request) -> anyhow::Result<()> {
-    match ask(socket, req).await? {
+    print_text_expecting(socket, req, None).await
+}
+
+/// Like [`print_text`], with [`protocol::EXPECT_UDID`]
+pub async fn print_text_expecting(socket: &Path, req: Request, expect_udid: Option<&str>) -> anyhow::Result<()> {
+    match ask_expecting(socket, req, expect_udid).await? {
         Response::Text { text, .. } => {
             println!("{text}");
             Ok(())

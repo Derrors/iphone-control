@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.6.4] - 2027-01-02
+
+Fixes file transfers that lost or left behind files, `element-at` on the home screen, control page startup, uninstalling, and auto-unlock in ten more system languages.
+
 ### Fixes
 
 - `iphone-control element-at` on the home screen no longer names the icon next to the one at the point (iOS 27 and later) (#531).
@@ -13,6 +17,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - The control page starts again when its settings are left blank in `~/.config/iphone-control/env` (#530).
 - `install.sh --uninstall` also stops and removes the control page's service, and refuses while named instances it runs exist (#530).
 - Stopping `iphone-control push` or `pull` with Ctrl-C no longer leaves a copy of the file in the data directory; copies left by a killed or crashed command are removed by a later `push` or `pull` (#533).
+- Auto-unlock recognizes the passcode field with a 4- or 6-digit passcode when the iPhone is set to Bengali, Finnish, Hebrew, Hindi, Hungarian, Kazakh, Malayalam, Odia, Punjabi or Turkish (iOS 27 and later), and in Hebrew and Arabic on iOS 26 (#535).
 
 ## [0.6.3] - 2027-01-01
 
@@ -855,7 +860,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.6.3...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.6.4...HEAD
+[0.6.4]: https://github.com/Derrors/iphone-control/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/Derrors/iphone-control/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/Derrors/iphone-control/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/Derrors/iphone-control/compare/v0.6.0...v0.6.1

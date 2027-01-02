@@ -540,6 +540,10 @@ pub enum Request {
         /// for wire compatibility with older daemons.
         #[serde(default, skip_serializing_if = "crate::ControlMode::is_drive")]
         mode: crate::ControlMode,
+        /// The device the opening page shows: the daemon refuses the open when it now controls a different device
+        /// (compared under its selection latch). Older daemons ignore the extra key
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        udid: Option<String>,
     },
     /// Streaming like [`Request::TaskOpen`]: the task's events so far, then new ones, until it ends
     TaskEvents {

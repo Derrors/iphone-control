@@ -101,7 +101,7 @@ function switchablePage({ apiImpl } = {}) {
     esc: s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
     $: () => el, guarded: () => false, dims: () => ({ W: 430, H: 932 }),
     cancelGestures: noop, highlight: noop, connect: noop, loadDeviceState: noop,
-    renderManual: noop, syncSend: noop, loadApps: noop, show: noop, feedError: noop,
+    renderManual: noop, syncSend: noop, loadApps: noop, show: noop, feedError: noop, renderScopePick: noop,
     async api(path, body, device) { return apiImpl(path, body, device); },
     async act(path, body) { taps.push([path, context.S.udid, body]); return { ok: true }; },
   };

@@ -791,3 +791,47 @@ test('2E: non-Drive running task unlocks click-through dock while keeping device
   assert.equal(apiObj.activeAnnotations.size, 0);
 });
 
+
+test('a task list that arrives before the followed task ends is adopted when that task ends', async () => {
+  const { ctx, S } = await livePage();
+  const task = S.tasks[0];
+  const created = [];
+  const BaseES = ctx.EventSource;
+  ctx.EventSource = class extends BaseES { constructor(url) { super(url); created.push(this); } };
+  ctx.startStateEvents();
+  const stateEs = created.find(e => e.url.startsWith('/api/events'));
+  assert.ok(stateEs, 'state SSE opened');
+  stateEs.on.open();
+  // B opens elsewhere and waits: its only list event arrives while the page follows its own task
+  stateEs.on['tasks']({ data: JSON.stringify([{ id: 'bbb', state: 'waiting', title: 'B', owner: 'claude' }]) });
+  assert.equal(S.tasks.length, 1, 'not adopted while the page follows its own task');
+  task.es.emit('done', { ok: true, summary: 'done' });
+  assert.equal(S.tasks.length, 2, 'the kept list is reconciled once the followed task ends');
+  const b = S.tasks.find(t => t.remoteId === 'bbb');
+  assert.ok(b && b.status === 'waiting' && b.source === 'live', 'B is followed with its state');
+});
+
+test('serializeTasks keeps the dry-run marker and the task mode so the rehearsal badge survives a reload', () => {
+  const S = {
+    tasks: [{
+      id: 't1', prompt: 'Check', status: 'success', source: 'live', agent: 'claude', apps: [], mode: 'dry_run',
+      startedAt: 1000, endedAt: 2000, summary: 'ok', remoteId: 'abc123',
+      steps: [
+        { id: 1, n: 1, tool: 'iphone_tap', thought: '点设置', status: 'ok', dry_run: true },
+        { id: 2, n: 2, tool: 'iphone_screenshot', thought: '看屏幕', status: 'ok' },
+      ],
+    }],
+  };
+  const { serializeTasks } = handlers(['serializeTasks'], { S, MAX_TASKS: 50 });
+  const [saved] = JSON.parse(serializeTasks(true));
+  assert.equal(saved.mode, 'dry_run', 'the task mode survives');
+  assert.equal(saved.steps[0].dry_run, true, 'the rehearsal marker survives');
+  assert.equal(saved.steps[1].dry_run, undefined);
+  const stepHtml = handlers(['describeStep', 'stepHtml'], {
+    LANG: 'zh', tr: String, esc: String, icon: () => '', appLabel: String,
+    NOTE_STATUS: { pending: { label: 'p' } },
+    STEP_STATUS: { ok: { label: 'ok', tone: 'ok', icon: 'check' } },
+  }).stepHtml;
+  assert.match(stepHtml(saved.steps[0]), /step-dryrun/, 'the badge renders after the round-trip');
+  assert.doesNotMatch(stepHtml(saved.steps[1]), /step-dryrun/);
+});

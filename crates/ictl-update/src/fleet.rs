@@ -1740,6 +1740,33 @@ mod tests {
         assert!(!tmp.path().join(RECORD).exists());
     }
 
+    /// The updater was killed after the package manager had already brought the default daemon back on the new
+    /// program: the first recovery leaves it running, a task it has under way included
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn first_recovery_leaves_a_default_daemon_already_on_the_installed_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut f = Fake { root: tmp.path().to_owned(), ..Fake::default() };
+        f.answers
+            .borrow_mut()
+            .insert("/run/default.sock".into(), ("1.0.0".into(), "default".into(), "default".into(), None));
+        f.running.borrow_mut().insert("iphone-control".into());
+        f.default_restarts_with = Some("1.1.0".into());
+        let mut fleet =
+            Fleet::begin_with(f, Path::new("/run/default.sock"), "1.1.0", false, true).await.unwrap().unwrap();
+        fleet.package(None).unwrap();
+        let Fleet { mut m, _lock: lock, .. } = fleet;
+        drop(lock);
+
+        m.answers
+            .borrow_mut()
+            .insert("/run/default.sock".into(), ("1.1.0".into(), "default".into(), "default".into(), None));
+        m.tasks_active.insert("/run/default.sock".into());
+        recover_with(&m, "1.1.0").await.unwrap();
+        assert!(!m.log.borrow().contains(&"restart iphone-control".to_string()), "{:?}", m.log.borrow());
+        assert!(!tmp.path().join(INTENT).exists() && !tmp.path().join(RECORD).exists());
+    }
+
     /// A removed member, including a same-name re-add with a new ID, is reconciled out before recovery starts it
     #[cfg(unix)]
     #[tokio::test]
@@ -1816,7 +1843,7 @@ mod tests {
         assert!(!tmp.path().join(RECORD).exists(), "stale viewer-only record cleared on next success");
 
         //    ...and unblocks a subsequent named-instance fleet update.
-        let mut f_named = Fake { root: tmp.path().to_owned(), members: vec![member("ipad", 8203)], ..Fake::default() };
+        let f_named = Fake { root: tmp.path().to_owned(), members: vec![member("ipad", 8203)], ..Fake::default() };
         f_named.answers.borrow_mut().insert(
             PathBuf::from("/run/ipad.sock"),
             ("1.1.0".into(), "ipad".into(), "id-ipad".into(), Some("UDID-ipad".into())),

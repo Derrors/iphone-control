@@ -957,6 +957,9 @@ impl ReplayBuilder {
                     self.timeline.push(TimelineItem::State { state: state.to_owned() });
                 }
             }
+            "capped" => {
+                self.capped = true;
+            }
             "scope" => {
                 if let Some(apps) = data["apps"].as_array() {
                     let apps: Vec<String> = apps.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
@@ -1564,7 +1567,7 @@ mod tests {
         assert_eq!(report.stats.step_total_ms, 1500);
     }
 
-    /// g4.17: a log whose ordinary events were skipped (past the cap, or a gap in `seq`) is incomplete, not complete
+    /// A log whose ordinary events were skipped (past the cap, or a gap in `seq`) is incomplete, not complete
     #[test]
     fn a_log_with_skipped_events_is_marked_incomplete() {
         let with_gap = concat!(

@@ -1148,10 +1148,11 @@ mod tests {
                 let done_count = got.iter().filter(|l| l.contains("\"event\":\"done\"")).count();
                 assert_eq!(done_count, 1, "done must arrive exactly once even after cap + lag");
                 assert!(got.last().unwrap().contains("\"done\""), "{}", got.last().unwrap());
-                // Persisted log stayed capped to 20 ordinary events + terminal `done`.
+                // Persisted log stayed capped to 20 ordinary events + 1 capped marker + terminal `done`.
                 let sub = t.subscribe().await;
                 assert!(sub.ended);
-                assert_eq!(sub.events.len(), 21, "20 events up to cap + mandatory done");
+                assert_eq!(sub.events.len(), 22, "20 events up to cap + 1 capped marker + mandatory done");
+                assert_eq!(sub.events[20].1.event, "capped");
                 assert_eq!(sub.events.last().unwrap().1.event, "done");
                 // Restart recovery reads the capped file and sees `cancelled`, not `interrupted`.
                 let reloaded = ictl_tasks::Tasks::load(Some(d.path().join("tasks")));

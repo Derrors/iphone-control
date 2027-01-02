@@ -954,6 +954,8 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
     let mut mode = ictl_protocol::ControlMode::Drive;
     let mut open_steps: Vec<u64> = Vec::new();
     let mut updated_scope: Option<Vec<String>> = None;
+    let mut saw_capped = false;
+    let mut prev_explicit_seq: Option<u64> = None;
 
     loop {
         buf.clear();
@@ -969,6 +971,10 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
                 if let Ok(line) = serde_json::from_slice::<DiskLine>(&buf) {
                     let seq = match line.seq {
                         Some(s) if s > 0 => {
+                            if prev_explicit_seq.is_some_and(|prev| s > prev + 1) {
+                                saw_capped = true;
+                            }
+                            prev_explicit_seq = Some(prev_explicit_seq.map_or(s, |prev| prev.max(s)));
                             fallback_seq = fallback_seq.max(s);
                             s
                         }
@@ -1019,7 +1025,13 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
                                 mode = m;
                             }
                         }
+                        "capped" => {
+                            saw_capped = true;
+                        }
                         "done" => {
+                            if line.data["capped"].as_bool().unwrap_or(false) {
+                                saw_capped = true;
+                            }
                             done = Some(TaskEvent { event: line.event, data: line.data });
                         }
                         "note" => {
@@ -1098,7 +1110,7 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
             next_seq: last_seq,
             stored_events,
             stored_bytes: valid_bytes,
-            capped: stored_events >= MAX_LOG_EVENTS || valid_bytes >= MAX_LOG_BYTES,
+            capped: saw_capped || stored_events >= MAX_LOG_EVENTS || valid_bytes >= MAX_LOG_BYTES,
             max_events: MAX_LOG_EVENTS,
             max_bytes: MAX_LOG_BYTES,
             next_step: max_step.unwrap_or(0) + 1,

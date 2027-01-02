@@ -531,7 +531,7 @@ async fn two_questions_at_once_are_asked_in_turn() {
     assert_eq!(t.info().state, "completed", "nobody said no");
 }
 
-/// g4.1: a waiter finishing its question must not turn `Waiting` back to `Running` while another waiter's question
+/// A waiter finishing its question must not turn `Waiting` back to `Running` while another waiter's question
 /// is up (the user answered the first one and handed back before its waiter ran)
 #[tokio::test]
 async fn a_finishing_question_leaves_another_waiters_question_waiting() {
@@ -560,7 +560,7 @@ async fn a_finishing_question_leaves_another_waiters_question_waiting() {
     t.control("confirm", Some(b_step), true, None, None).unwrap();
 }
 
-/// g4.21: stopping while a standalone question waits counts that wait as the user's, not as automation time
+/// Stopping while a standalone question waits counts that wait as the user's, not as automation time
 #[tokio::test]
 async fn stopping_while_a_confirm_waits_counts_it_as_human_wait() {
     let ts = Arc::new(tasks());
@@ -752,7 +752,7 @@ async fn logs_survive_a_restart_and_unfinished_tasks_are_interrupted() {
     drop(ts);
 }
 
-/// g4.15: a log that left steps open (the daemon exited while a tool ran and a confirmation waited) has them stopped
+/// A log that left steps open (the daemon exited while a tool ran and a confirmation waited) has them stopped
 /// before the `interrupted` `done`, so replay and reports show no step still running or waiting
 #[tokio::test]
 async fn restart_stops_the_steps_a_log_left_open() {
@@ -997,7 +997,7 @@ fn the_scope_survives_a_restart() {
     drop(ts);
 }
 
-/// g4.14: an app the user lets the task into after it was opened is recorded in the log, so replay, the report and
+/// An app the user lets the task into after it was opened is recorded in the log, so replay, the report and
 /// the next start all keep the scope the task really had
 #[tokio::test]
 async fn an_approved_app_is_recorded_for_replay_and_restart() {
@@ -1077,7 +1077,7 @@ fn unreadable_logs_are_removed() {
     drop(ts);
 }
 
-/// 07.1: a newer log whose header reads but can't be restored (no id) must not count towards KEEP and cost a valid one
+/// A newer log whose header reads but can't be restored (no id) must not count towards KEEP and cost a valid one
 #[test]
 fn a_newer_log_that_cannot_be_restored_does_not_cost_a_valid_one() {
     let _tmp = tempfile::tempdir().unwrap();
@@ -1117,13 +1117,14 @@ async fn task_log_caps_ordinary_events_but_keeps_task_and_done_by_count() {
         t.step_done(i, true, 1, "ok", None);
     }
     assert!(t.lock().capped);
-    assert_eq!(t.lock().stored_events, 5, "1 task header + 4 ordinary events");
+    assert_eq!(t.lock().stored_events, 6, "1 task header + 4 ordinary events + 1 capped marker");
     t.end(End::Completed, "done");
 
     let sub = t.subscribe().await;
     assert!(sub.ended);
-    assert_eq!(sub.events.len(), 6, "5 stored before cap + mandatory done");
+    assert_eq!(sub.events.len(), 7, "5 stored before cap + 1 capped marker + mandatory done");
     assert_eq!(sub.events.first().unwrap().1.event, "task");
+    assert_eq!(sub.events[5].1.event, "capped");
     assert_eq!(sub.events.last().unwrap().1.event, "done");
     assert_eq!(sub.events.last().unwrap().0, sub.snap_seq, "done carries its real monotonic seq past skipped events");
     assert!(sub.snap_seq > 20);
@@ -1160,7 +1161,8 @@ async fn task_log_caps_ordinary_events_by_bytes_and_still_writes_done() {
     assert!(t.lock().capped);
     let before_done_bytes = t.lock().stored_bytes;
     let before_done_count = t.lock().stored_events;
-    assert!(before_done_bytes <= cap_bytes, "{before_done_bytes} <= {cap_bytes}");
+    // The single mandatory `capped` marker is written once on the transition; ordinary events stay within cap_bytes.
+    assert!(before_done_bytes <= cap_bytes + 128, "{before_done_bytes} <= {cap_bytes} + marker");
     // Once capped, even a tiny ordinary event must not slip in behind skipped events.
     t.step_done(21, true, 1, "tiny", None);
     assert_eq!(t.lock().stored_bytes, before_done_bytes);
@@ -1185,7 +1187,7 @@ async fn task_log_caps_ordinary_events_by_bytes_and_still_writes_done() {
     drop(reloaded);
 }
 
-/// g4.2: past the log cap the question the task waits on is not on disk, so a viewer connecting later gets it (and the
+/// Past the log cap the question the task waits on is not on disk, so a viewer connecting later gets it (and the
 /// current state) in its subscription instead
 #[tokio::test]
 async fn a_subscriber_past_the_log_cap_still_gets_the_open_question() {
@@ -1196,18 +1198,21 @@ async fn a_subscriber_past_the_log_cap_still_gets_the_open_question() {
         t.step_done(i, true, 1, "ok", None);
     }
     assert!(t.lock().capped);
-    assert_eq!(t.lock().log.len(), 3, "task header + 2 ordinary events");
+    assert_eq!(t.lock().log.len(), 4, "task header + 2 ordinary events + 1 capped marker");
     let asked = ask(&ts, &t);
     t.wait_waiting(0).await;
-    assert_eq!(t.lock().log.len(), 3, "the question was not written past the cap");
+    assert_eq!(t.lock().log.len(), 4, "the question was not written past the cap");
     let sub = t.subscribe().await;
     assert!(!sub.ended);
-    let confirm = sub.events.iter().find(|(_, e)| e.event == "confirm").expect("the question is in the snapshot");
+    let confirm_pos =
+        sub.events.iter().position(|(_, e)| e.event == "confirm").expect("the question is in the snapshot");
+    let confirm = &sub.events[confirm_pos];
     assert_eq!(confirm.1.data["action"], "发送消息");
     assert_eq!(confirm.1.data["detail"], "给妈妈");
     assert!(confirm.1.data["step"].as_u64().is_some());
-    let state = sub.events.iter().rev().find(|(_, e)| e.event == "state").expect("the state is in the snapshot");
-    assert_eq!(state.1.data["state"], "waiting");
+    let state_pos = sub.events.iter().rposition(|(_, e)| e.event == "state").expect("the state is in the snapshot");
+    assert!(confirm_pos < state_pos, "confirm must precede state in live_snapshot: {:?}", sub.events);
+    assert_eq!(sub.events[state_pos].1.data["state"], "waiting");
     assert!(sub.events.windows(2).all(|w| w[0].0 < w[1].0), "sequence numbers stay in order: {:?}", sub.events);
     assert_eq!(sub.events.last().unwrap().0, sub.snap_seq);
     // answered: the question is gone for the next one connecting
@@ -1221,7 +1226,39 @@ async fn a_subscriber_past_the_log_cap_still_gets_the_open_question() {
     );
 }
 
-/// g4.17: a task whose log hit its cap says so in `done`, and its report is marked incomplete instead of looking
+/// Reconnecting past the log cap while the user is in `takeover` with an open confirmation must emit `confirm`
+/// BEFORE `state: takeover` so the viewer does not overwrite `takeover` back to `waiting`.
+#[tokio::test]
+async fn a_subscriber_past_the_log_cap_in_takeover_keeps_takeover_over_confirm() {
+    let ts = Arc::new(tasks());
+    let t = open(&ts);
+    t.set_log_limits(3, 16 * 1024 * 1024);
+    for i in 1..=5 {
+        t.step_done(i, true, 1, "ok", None);
+    }
+    assert!(t.lock().capped);
+    let asked = ask(&ts, &t);
+    t.wait_waiting(0).await;
+    t.control("takeover", None, false, None, None).unwrap();
+    assert_eq!(t.info().state, "takeover");
+
+    let sub = t.subscribe().await;
+    let confirm_pos = sub.events.iter().rposition(|(_, e)| e.event == "confirm").expect("confirm present");
+    let state_pos = sub.events.iter().rposition(|(_, e)| e.event == "state").expect("state present");
+    assert!(
+        confirm_pos < state_pos,
+        "confirm must come before state so takeover is not overwritten by waiting: {:?}",
+        sub.events
+    );
+    assert_eq!(sub.events[state_pos].1.data["state"], "takeover");
+    assert!(sub.events.windows(2).all(|w| w[0].0 < w[1].0));
+    assert_eq!(sub.events.last().unwrap().0, sub.snap_seq);
+
+    t.control("confirm", None, true, None, None).unwrap();
+    assert!(matches!(asked.await.unwrap(), Response::Text { .. }));
+}
+
+/// A task whose log hit its cap says so in `done`, and its report is marked incomplete instead of looking
 /// complete
 #[tokio::test]
 async fn a_capped_task_log_replays_and_reports_as_incomplete() {
@@ -1251,6 +1288,51 @@ async fn a_capped_task_log_replays_and_reports_as_incomplete() {
     drop(t);
     ts.shutdown();
     drop(ts);
+}
+
+/// If the daemon crashes after a task hits its byte cap (leaving `valid_bytes < MAX_LOG_BYTES` and no `done` yet),
+/// the persisted `capped` marker ensures restart recovery still stamps `capped: true` on the `interrupted` `done`
+/// event and replay reports the log as incomplete.
+#[tokio::test]
+async fn crash_after_hitting_byte_cap_still_marks_interrupted_done_capped() {
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
+    let ts = Tasks::load(Some(dir.clone()));
+    let t = open(&ts);
+    let initial_bytes = t.lock().stored_bytes;
+    let cap_bytes = initial_bytes + 300;
+    t.set_log_limits(10_000, cap_bytes);
+    let payload = "x".repeat(120);
+    for i in 1..=10 {
+        t.step_done(i, true, 1, &payload, None);
+    }
+    assert!(t.lock().capped);
+    ts.flush();
+    let id = t.id.clone();
+    let file = t.file.clone().unwrap();
+    // Simulate a crash before `done` is written: raw log alone already replays as truncated.
+    assert!(std::fs::metadata(&file).unwrap().len() < crate::MAX_LOG_BYTES);
+    let raw_rep = crate::replay::TaskReplayReport::from_jsonl_file(&file).unwrap();
+    assert!(raw_rep.truncated, "raw crashed log with capped marker must replay as truncated");
+    drop(t);
+    ts.shutdown();
+    drop(ts);
+
+    // Daemon restarts and recovers the interrupted task: `done` must carry `capped: true`.
+    let reloaded = Tasks::load(Some(dir.clone()));
+    let recovered = reloaded.get(&id).expect("recovered task");
+    assert!(recovered.lock().capped, "restored task must remember capped state");
+    let (log, ended) = log_of(&recovered).await;
+    assert!(ended);
+    let done = log.last().unwrap();
+    assert_eq!(done.event, "done");
+    assert_eq!(done.data["outcome"], "interrupted");
+    assert_eq!(done.data["capped"], json!(true), "interrupted done must carry capped: true");
+    let rep = crate::replay::TaskReplayReport::from_jsonl_file(&file).unwrap();
+    assert!(rep.truncated, "recovered report must remain marked incomplete");
+    drop(recovered);
+    reloaded.shutdown();
+    drop(reloaded);
 }
 
 /// Reading the exact file prefix captured under the lock ignores events appended concurrently after the lock is

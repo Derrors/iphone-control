@@ -28,6 +28,14 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - `iphone-control record` now stops and saves cleanly if the phone's video stream parameters change on any frame, and reports accurate durations on very long recordings (#543).
 - `iphone-control sign` now discovers and verifies extensions inside nested `.app` bundles, rejects IPA archives without a single real `.app` directory in `Payload/` (while ignoring macOS `._` sidecar files), and stops a superseded Apple ID login from overwriting a newer login's saved state (#543).
 - Malformed WebDriverAgent replies now return a clear error instead of dropping the request connection or treating a missing value as empty, and are not retried automatically during unlock (#543).
+- Answering one confirmation prompt no longer clears the waiting state while another confirmation prompt is still open (#538).
+- Reconnecting to a long-running task past its log cap now still receives the open confirmation prompt, current state (including takeover), and control mode (#538).
+- Task logs that hit their size or event cap are now marked incomplete in replays and exported HTML reports, including after a daemon crash (#538).
+- Apps approved out of scope during a task are now recorded in the task log and preserved in replays, HTML reports, and after a daemon restart (#538).
+- Steps left open when the daemon restarts are now marked stopped before the interrupted task ends, and stopping a task while waiting on a confirmation prompt counts that time as human wait (#538).
+- Unreadable task logs at startup no longer evict the oldest valid task history (#538).
+- `iphone_batch` now rejects invalid hardware button names and out-of-range swipe or long-press durations before step 1 runs, and stops with a readback error when `when(present)` with an `else` branch encounters an unverified miss (#538).
+- `iphone_confirm` now rejects missing or non-string `action` or `detail` arguments before prompting, and malformed `then_region` arrays fail preflight instead of shifting coordinates (#538).
 
 ## [0.6.4] - 2027-01-02
 

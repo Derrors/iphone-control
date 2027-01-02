@@ -433,7 +433,7 @@ fn swipe_hold_defaults_to_zero() {
     );
 }
 
-/// g4.8: a misspelt button or an impossible gesture duration is refused in any step, before the first one runs
+/// A misspelt button or an impossible gesture duration is refused in any step, before the first one runs
 #[tokio::test]
 async fn batch_preflight_checks_button_names_and_gesture_durations() {
     use tokio::io::AsyncBufReadExt;
@@ -495,7 +495,25 @@ async fn batch_preflight_checks_button_names_and_gesture_durations() {
     assert!(seen.lock().unwrap().is_empty(), "no step may run: {:?}", seen.lock().unwrap());
 }
 
-/// g4.5: a malformed `then_region` is refused before the action it would have taken is sent
+/// The MCP schema enum for `iphone_press_button` matches the shared `Button` definition and passes protocol preflight.
+#[test]
+fn button_schema_enum_matches_shared_button_definition() {
+    let tool = crate::schema::tools().into_iter().find(|t| t.name == "iphone_press_button").expect("tool exists");
+    let schema = serde_json::Value::Object((*tool.input_schema).clone());
+    let enum_vals: Vec<&str> = schema["properties"]["button"]["enum"]
+        .as_array()
+        .expect("button enum")
+        .iter()
+        .map(|v| v.as_str().expect("string"))
+        .collect();
+    assert_eq!(enum_vals, protocol::Button::CANONICAL_NAMES);
+    for &b in protocol::Button::CANONICAL_NAMES {
+        assert!(protocol::Button::parse(b).is_some(), "{b}");
+        assert!(protocol::Request::PressButton { button: b.into() }.check_required_text().is_ok(), "{b}");
+    }
+}
+
+/// A malformed `then_region` is refused before the action it would have taken is sent
 #[tokio::test]
 async fn a_malformed_then_region_sends_nothing() {
     use tokio::io::AsyncBufReadExt;
@@ -3742,8 +3760,8 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
     assert_eq!(seen_rf_app[1].meta.expect_app.as_deref(), Some("com.example.shop"));
     assert_eq!(seen_rf_app.len(), 2, "subsequent tap must not run after read_field app_changed");
 
-    // 7c. `absence_unverified: true` fails closed for `assert(absent, timeout=0)` and for `when` of either polarity,
-    //     since the element may be there (07.2).
+    // 7c. `absence_unverified: true` fails closed for `assert(absent, timeout=0)`, `when(absent)`, and
+    //     `when(present)` with `else_steps`, while leaving `when(present)` without `else_steps` as normal `unmatched`.
     let (res_unv_assert, _) =
         run_batch(json!({"steps": [{"tool": "assert", "text": "Ad", "state": "absent", "timeout": 0}]}), |_| {
             Response::text_data(
@@ -3813,8 +3831,8 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
         },
     )
     .await;
-    // 07.2: the same unverified miss can't answer `when(present)` either, so the else branch's tap must not run
-    assert_eq!(res_unv_when_pres.is_error, Some(true), "when(present) must stop on an unverified miss");
+    // When `else_steps` is present, an unverified miss can't prove absence either, so the else branch must not run.
+    assert_eq!(res_unv_when_pres.is_error, Some(true), "when(present) with else_steps must stop on an unverified miss");
     let sc_uwp = res_unv_when_pres.structured_content.unwrap();
     assert_eq!(sc_uwp["delivery"], "not_sent");
     assert_eq!(sc_uwp["stage"], "readback");
@@ -3822,7 +3840,40 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
     assert_eq!(sc_uwp["batch"]["steps"][0]["status"], "error");
     assert_eq!(sc_uwp["batch"]["failed_step"], 1);
     assert_eq!(sc_uwp["batch"]["skipped_steps"], 2);
-    assert_eq!(seen_unv_when_pres.len(), 1, "neither branch may run when the lookup is unverified");
+    assert_eq!(seen_unv_when_pres.len(), 1, "neither branch may run when else_steps depends on unverified absence");
+
+    // Without `else_steps`, `when(present)` on an incomplete tree stays `unmatched` so optional guards keep working.
+    let (res_unv_when_pres_no_else, seen_unv_when_pres_no_else) = run_batch(
+        json!({
+            "steps": [
+                {
+                    "tool": "when",
+                    "text": "Ad",
+                    "state": "present",
+                    "then_steps": [{"tool": "iphone_tap", "x": 10, "y": 20}]
+                },
+                {"tool": "wait", "seconds": 0}
+            ]
+        }),
+        |_| {
+            Response::text_data(
+                "No element matching Ad (screen tree incomplete or empty; absence unverified)",
+                Outcome { screen_gen: Some(3), ..Default::default() },
+                Some(Data::Element { element: None, absence_unverified: true }),
+            )
+        },
+    )
+    .await;
+    assert_ne!(
+        res_unv_when_pres_no_else.is_error,
+        Some(true),
+        "when(present) without else_steps must stay unmatched on incomplete tree"
+    );
+    let sc_uwp_ne = res_unv_when_pres_no_else.structured_content.unwrap();
+    assert_eq!(sc_uwp_ne["batch"]["steps"][0]["status"], "unmatched");
+    assert_eq!(sc_uwp_ne["batch"]["completed_steps"], 2);
+    assert_eq!(sc_uwp_ne["batch"]["skipped_steps"], 1);
+    assert_eq!(seen_unv_when_pres_no_else.len(), 1);
 
     // 7d. Pure read-only batches with `then: "elements"` must NOT send redundant `Request::Settle` (Must-Fix #4).
     let list_ok = || {

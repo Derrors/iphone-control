@@ -117,44 +117,12 @@ impl Task {
         st.step_timings.entry(step).or_default().merge(delta);
     }
 
-    pub(super) fn emit(&self, st: &mut TaskState, name: &str, data: Value) {
-        // `done` is the last event: readers stop at it (the page, `task events`), and a log replayed later ends there
-        if !st.status.active() && name != "done" {
-            return;
-        }
-        st.next_seq += 1;
-        let seq = st.next_seq;
-        let e = TaskEvent { event: name.into(), data };
-        // `task` (header) and `done` (terminal outcome) are always persisted even after hitting the cap so restart
-        // recovery never misclassifies a finished task as `interrupted` and lagged followers always receive `done`.
-        let essential = matches!(name, "task" | "done");
-        if !essential && st.capped {
-            let _ = self.tx.send((seq, e));
-            return;
-        }
-        let line = encode_line(seq, &e);
+    fn persist_line(&self, st: &mut TaskState, seq: u64, e: TaskEvent, line: String) {
         let line_bytes = line.len() as u64;
-        let over_limit = !essential
-            && (st.stored_events >= st.max_events || st.stored_bytes.saturating_add(line_bytes) > st.max_bytes);
-        if over_limit {
-            st.capped = true;
-            tracing::warn!(
-                "{}",
-                ictl_l10n::log_trf!(
-                    "任务 {} 日志达到上限（{} 条 / {} 字节），后续普通事件不再落盘（保留终态 done）",
-                    "Task {} log reached its limit ({} events / {} bytes); skipping further ordinary events on disk (done is still kept)",
-                    self.id,
-                    st.max_events,
-                    st.max_bytes
-                )
-            );
-            let _ = self.tx.send((seq, e));
-            return;
-        }
         if let Some(f) = self.file.as_deref() {
             if !st.evicted {
                 let generation = self.writer.as_deref().map_or(0, |w| w.current_generation());
-                st.unflushed.push_back(PendingLine { seq, event: e.clone(), line, generation });
+                st.unflushed.push_back(PendingLine { seq, event: e, line, generation });
                 st.stored_events += 1;
                 st.stored_bytes = st.stored_bytes.saturating_add(line_bytes);
                 if !st.writer_queued
@@ -169,10 +137,58 @@ impl Task {
                 }
             }
         } else {
-            st.log.push((seq, e.clone()));
+            st.log.push((seq, e));
             st.stored_events += 1;
             st.stored_bytes = st.stored_bytes.saturating_add(line_bytes);
         }
+    }
+
+    pub(super) fn emit(&self, st: &mut TaskState, name: &str, data: Value) {
+        // `done` is the last event: readers stop at it (the page, `task events`), and a log replayed later ends there
+        if !st.status.active() && name != "done" {
+            return;
+        }
+        let e = TaskEvent { event: name.into(), data };
+        // `task` (header) and `done` (terminal outcome) are always persisted even after hitting the cap so restart
+        // recovery never misclassifies a finished task as `interrupted` and lagged followers always receive `done`.
+        let essential = matches!(name, "task" | "done");
+        if !essential && st.capped {
+            st.next_seq += 1;
+            let _ = self.tx.send((st.next_seq, e));
+            return;
+        }
+        let seq = st.next_seq + 1;
+        let line = encode_line(seq, &e);
+        let line_bytes = line.len() as u64;
+        let over_events = st.stored_events >= st.max_events;
+        let over_bytes = st.stored_bytes.saturating_add(line_bytes) > st.max_bytes;
+        if !essential && (over_events || over_bytes) {
+            st.capped = true;
+            tracing::warn!(
+                "{}",
+                ictl_l10n::log_trf!(
+                    "任务 {} 日志达到上限（{} 条 / {} 字节），后续普通事件不再落盘（保留终态 done）",
+                    "Task {} log reached its limit ({} events / {} bytes); skipping further ordinary events on disk (done is still kept)",
+                    self.id,
+                    st.max_events,
+                    st.max_bytes
+                )
+            );
+            // Persist a single mandatory marker on the transition so crash recovery and replay never lose the
+            // capped state even when the byte cap tripped with `stored_bytes < max_bytes`.
+            st.next_seq += 1;
+            let cap_seq = st.next_seq;
+            let reason = if over_events { "events" } else { "bytes" };
+            let cap_ev = TaskEvent { event: "capped".into(), data: json!({"reason": reason}) };
+            let cap_line = encode_line(cap_seq, &cap_ev);
+            self.persist_line(st, cap_seq, cap_ev.clone(), cap_line);
+            let _ = self.tx.send((cap_seq, cap_ev));
+            st.next_seq += 1;
+            let _ = self.tx.send((st.next_seq, e));
+            return;
+        }
+        st.next_seq = seq;
+        self.persist_line(st, seq, e.clone(), line);
         let _ = self.tx.send((seq, e));
     }
 

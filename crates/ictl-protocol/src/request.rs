@@ -177,9 +177,9 @@ pub const MAX_KEYS: usize = 64;
 /// request could hold the device for a long while
 pub const MAX_GESTURE_SECONDS: f64 = 10.0;
 
-/// A hardware button name: what `ictl_device::hid::Button::parse` takes, hyphenated spellings included
+/// A hardware button name: shared with [`ictl_types::Button::parse`], hyphenated spellings included
 fn is_button_name(button: &str) -> bool {
-    matches!(button, "home" | "lock" | "volume_up" | "volume-up" | "volume_down" | "volume-down")
+    ictl_types::Button::parse(button).is_some()
 }
 
 fn check_gesture_seconds(seconds: f64) -> Result<(), String> {

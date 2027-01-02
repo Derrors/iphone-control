@@ -3122,13 +3122,6 @@ pub(super) fn check_request(req: &Request) -> Result<(), String> {
             )
             .into());
         }
-        Request::PressButton { button } if ictl_device::hid::Button::parse(button).is_none() => {
-            return Err(ictl_l10n::tr!(
-                "button 只能是 home / volume_up / volume_down / lock",
-                "button must be home / volume_up / volume_down / lock"
-            )
-            .into());
-        }
         Request::AppLogs { since_secs, limit, .. } if *since_secs > 3600 || *limit == 0 || *limit > 1000 => {
             return Err(ictl_l10n::tr!(
                 "since 最多 3600 秒,limit 要在 1 到 1000 之间",
@@ -3142,29 +3135,6 @@ pub(super) fn check_request(req: &Request) -> Result<(), String> {
             }
         }
         _ => {}
-    }
-    let seconds = match req {
-        Request::LongPress { seconds, .. } => *seconds,
-        Request::Swipe { seconds, hold, .. } => {
-            if !hold.is_finite() || *hold < 0.0 {
-                return Err(ictl_l10n::trf!("hold 要是不小于 0 的秒数", "hold must be a number of seconds, 0 or more"));
-            }
-            // 按住加移动一共多久：HID 两段都要逐个发采样。seconds 自己的范围下面照常查，负数不能靠 hold 凑过去
-            if seconds.is_finite() && *seconds >= 0.0 && seconds + hold > MAX_GESTURE_SECONDS {
-                return Err(ictl_l10n::trf!(
-                    "seconds 加 hold 不能超过 {MAX_GESTURE_SECONDS} 秒",
-                    "seconds plus hold must be at most {MAX_GESTURE_SECONDS} s"
-                ));
-            }
-            *seconds
-        }
-        _ => return Ok(()),
-    };
-    if !seconds.is_finite() || !(0.0..=MAX_GESTURE_SECONDS).contains(&seconds) {
-        return Err(ictl_l10n::trf!(
-            "seconds 要在 0 到 {MAX_GESTURE_SECONDS} 之间",
-            "seconds must be between 0 and {MAX_GESTURE_SECONDS}"
-        ));
     }
     Ok(())
 }

@@ -304,19 +304,22 @@ struct TaskState {
 }
 
 impl TaskState {
-    /// The current state, mode and open question as events, for a subscriber that missed them: past the log cap
+    /// The open question, current state, and mode as events, for a subscriber that missed them: past the log cap
     /// ordinary events are broadcast only, so a new or lagged follower gets them from here instead of the log.
+    /// `confirm` is emitted before `state` so the viewer's `confirm` handler (which sets `status = 'waiting'`)
+    /// never overwrites a `takeover` (or other active) state on reconnect.
     fn live_snapshot(&mut self) -> Vec<(u64, TaskEvent)> {
         if !self.capped || !self.status.active() {
             return Vec::new();
         }
-        let mut items =
-            vec![("state", json!({"state": self.status.name()})), ("mode", json!({"mode": self.mode.as_str()}))];
+        let mut items = Vec::with_capacity(3);
         if let Some(q) = self.question.clone()
             && self.confirm.as_ref().is_some_and(|(step, _)| q["step"].as_u64() == Some(*step))
         {
             items.push(("confirm", q));
         }
+        items.push(("state", json!({"state": self.status.name()})));
+        items.push(("mode", json!({"mode": self.mode.as_str()})));
         items
             .into_iter()
             .map(|(name, data)| {

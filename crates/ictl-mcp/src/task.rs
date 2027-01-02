@@ -414,7 +414,7 @@ mod tests {
         assert!(confirm(socket, &args).await.is_err());
     }
 
-    /// 07.3: a missing or mistyped `detail` must not be sent as an empty one, or the user approves what they can't see
+    /// A missing or mistyped `detail` must not be sent as an empty one, or the user approves what they can't see
     #[test]
     fn confirm_requires_both_text_arguments() {
         let obj = |v: Value| v.as_object().cloned().unwrap();

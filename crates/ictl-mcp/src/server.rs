@@ -2490,8 +2490,13 @@ impl McpServer {
                             if let Some(g) = &mut guard {
                                 g.fresh = false;
                             }
-                            // an unverified miss can't answer either polarity: the element may be there
-                            if element.is_none() && absence_unverified {
+                            // An unverified miss cannot justify taking an `absent` branch OR an `else` branch on
+                            // `present` (both assert the element is absent). `when(present)` without `else_steps`
+                            // stays `unmatched` so optional guards still work on long incomplete pages.
+                            if element.is_none()
+                                && absence_unverified
+                                && (el_state == batch::ElementState::Absent || !else_steps.is_empty())
+                            {
                                 lines.push(ictl_l10n::trf!(
                                     "{n}. when({}) → 无法确认元素是否存在:{text}",
                                     "{n}. when({}) → element lookup unverified: {text}",

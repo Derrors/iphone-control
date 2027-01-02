@@ -1907,7 +1907,7 @@ fn pinch_tap_method_envelope_and_afc_wire_contracts() {
     );
 }
 
-/// g4.8: button names and gesture durations live in the shared preflight, so the daemon and the MCP batch preflight
+/// Button names and gesture durations live in the shared preflight, so the daemon and the MCP batch preflight
 /// refuse the same requests
 #[test]
 fn button_names_and_gesture_durations_are_checked_shared() {

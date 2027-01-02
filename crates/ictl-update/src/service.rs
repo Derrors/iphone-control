@@ -107,21 +107,32 @@ fn systemctl(args: &[&str]) -> bool {
 
 /// Disables and stops the systemd user `unit`, refusing to go on when the manager can't: an uninstall that
 /// ignored the failure would delete the file of a service still running
-fn disable_now_with(unit: &str, mut run: impl FnMut(&[&str]) -> bool) -> anyhow::Result<()> {
-    ensure!(
-        run(&["disable", "--now", unit]),
-        "{}",
-        ictl_l10n::trf!(
-            "停不了 systemd 用户服务 {unit}，没有删除它的文件",
-            "could not disable and stop the systemd user service {unit}, so its file was not removed"
-        )
-    );
+fn disable_now_with(unit: &str, file: Option<&Path>, mut run: impl FnMut(&[&str]) -> bool) -> anyhow::Result<()> {
+    if !run(&["disable", "--now", unit]) {
+        if let Some(path) = file {
+            let path = path.display();
+            bail!(
+                "{}",
+                ictl_l10n::trf!(
+                    "停不了 systemd 用户服务 {unit}，没有删除 {path}：请在有 systemd 用户会话的终端里重试，或在确认进程已停下后手动删除 {path}",
+                    "could not disable and stop the systemd user service {unit}, so {path} was not removed: retry in a terminal with a systemd user session, or confirm the process has stopped and remove {path} manually"
+                )
+            );
+        }
+        bail!(
+            "{}",
+            ictl_l10n::trf!(
+                "停不了 systemd 用户服务 {unit}：请在有 systemd 用户会话的终端里重试",
+                "could not disable and stop the systemd user service {unit}: retry in a terminal with a systemd user session"
+            )
+        );
+    }
     Ok(())
 }
 
 /// Disables the unit, then removes its file; a reload that fails afterwards is a partial uninstall
 fn disable_and_remove_with(unit: &str, file: &Path, mut run: impl FnMut(&[&str]) -> bool) -> anyhow::Result<()> {
-    disable_now_with(unit, &mut run)?;
+    disable_now_with(unit, Some(file), &mut run)?;
     std::fs::remove_file(file)?;
     let file = file.display();
     ensure!(
@@ -136,7 +147,7 @@ fn disable_and_remove_with(unit: &str, file: &Path, mut run: impl FnMut(&[&str])
 }
 
 fn disable_now(unit: &str) -> anyhow::Result<()> {
-    disable_now_with(unit, systemctl)
+    disable_now_with(unit, None, systemctl)
 }
 
 fn disable_and_remove(unit: &str, file: &Path) -> anyhow::Result<()> {
@@ -1503,13 +1514,7 @@ pub fn instance_stop_checked(name: &str) -> anyhow::Result<()> {
     )
 }
 
-/// Stops a named instance's services and disables them; `true` once both are confirmed stopped. Their files (the
-/// plists, not the templates) are removed only then
-pub fn instance_stop(name: &str) -> bool {
-    instance_stop_checked(name).is_ok()
-}
-
-/// A named instance's service files removed, once [`instance_stop`] confirmed them stopped. The systemd templates
+/// A named instance's service files removed, once [`instance_stop_checked`] confirmed them stopped. The systemd templates
 /// stay while other instances use them
 pub fn instance_remove_files(name: &str, others_left: bool) -> anyhow::Result<()> {
     // a task each on Windows, nothing shared
@@ -1689,8 +1694,11 @@ mod tests {
             calls.push(args.join(" "));
             false
         })
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
         assert!(file.exists(), "file must stay on disable failure: {err}");
+        assert!(err.contains(&file.display().to_string()), "error must name the unit file to remove manually: {err}");
+        assert!(err.contains("systemd"), "error must tell user to retry in a systemd user session: {err}");
         assert_eq!(calls, vec!["disable --now iphone-control-viewer"]);
 
         // 2. `disable --now` succeeds, `daemon-reload` fails -> file removed, error surfaced.

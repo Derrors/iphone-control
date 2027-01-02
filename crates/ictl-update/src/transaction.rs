@@ -1073,12 +1073,17 @@ pub async fn apply(socket: &Path, background: bool, report: super::Report) -> Re
         viewers_up = f.start_viewers().await;
         f.finish(viewers_up)?;
     } else if settled {
+        let was_paused = paused.is_some();
         if !crate::service::resume_viewer_checked(paused) {
             let installed_version = if result.is_ok() { &target_version } else { &old_version };
             if let Err(e) = super::fleet::record_pending_default_viewer(socket, installed_version) {
                 eprintln!("{e:#}");
             }
             viewers_up = false;
+        } else if (was_paused || matches!(service::viewer_find_checked(), Ok(None)))
+            && let Err(e) = super::fleet::clear_pending_default_viewer()
+        {
+            eprintln!("{e:#}");
         }
     } else {
         crate::service::resume_viewer(paused);
@@ -1158,6 +1163,38 @@ async fn resume(store: &Store, host: &impl Services, tx: &Transaction) -> Result
     }
 }
 
+/// Resumes the default viewer after a single-instance transaction recovery settles.
+/// Returns `true` when resumed cleanly or when the viewer service was explicitly uninstalled (`Ok(None)`),
+/// and `false` if restarting failed or inspecting the viewer service returned an error.
+fn recover_single_instance_viewer_with<T>(
+    paused: Option<T>,
+    viewer_was_running: bool,
+    find_viewer: impl FnOnce() -> std::result::Result<Option<T>, String>,
+    resume: impl FnOnce(Option<T>) -> bool,
+) -> bool {
+    if paused.is_some() {
+        resume(paused)
+    } else if viewer_was_running {
+        match find_viewer() {
+            Ok(Some(s)) => resume(Some(s)),
+            // Viewer service was explicitly uninstalled while recovery was pending: nothing left to restore.
+            Ok(None) => true,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    ictl_l10n::trf!(
+                        "默认实例的控制台原来在运行，现在查不了它的服务（{e}）：没有恢复",
+                        "The default instance's viewer was running, and its service can't be checked now ({e}): not started again"
+                    )
+                );
+                false
+            }
+        }
+    } else {
+        true
+    }
+}
+
 pub async fn recover(socket: &Path, scheduled: bool) -> Result<()> {
     let receipt = read_receipt()?;
     let store = Store::open(&receipt.binary_path, receipt_path())?;
@@ -1218,28 +1255,15 @@ pub async fn recover(socket: &Path, scheduled: bool) -> Result<()> {
         // Clear any stray intent/package marker while there is still no fleet record.
         super::fleet::recover(&installed).await?;
         // Single-instance recovery has no fleet record: restart the default viewer if it was paused for the swap
-        // (either just now or before a crash, recorded in `tx.viewer_was_running`). If restarting fails, persist a
-        // viewer-only `Phase::Committed` record without `update-intent` so `update recover` can retry without blocking tasks.
-        let viewer_up = if paused.is_some() {
-            crate::service::resume_viewer_checked(paused)
-        } else if tx.viewer_was_running {
-            match service::viewer_find_checked() {
-                Ok(Some(s)) => crate::service::resume_viewer_checked(Some(s)),
-                other => {
-                    eprintln!(
-                        "{}",
-                        ictl_l10n::trf!(
-                            "默认实例的控制台原来在运行，现在找不到它的服务（{}）：没有恢复",
-                            "The default instance's viewer was running, and its service can't be found now ({}): not started again",
-                            other.err().unwrap_or_else(|| ictl_l10n::tr!("没有装", "not set up").into())
-                        )
-                    );
-                    false
-                }
-            }
-        } else {
-            true
-        };
+        // (either just now or before a crash, recorded in `tx.viewer_was_running`). If the viewer was explicitly
+        // uninstalled (`Ok(None)`), treat it as nothing left to restore; otherwise persist a viewer-only
+        // `Phase::Committed` record without `update-intent` so `update recover` can retry without blocking tasks.
+        let viewer_up = recover_single_instance_viewer_with(
+            paused,
+            tx.viewer_was_running,
+            service::viewer_find_checked,
+            crate::service::resume_viewer_checked,
+        );
         if !viewer_up {
             super::fleet::record_pending_default_viewer(socket, &installed)?;
             bail!(
@@ -1252,7 +1276,15 @@ pub async fn recover(socket: &Path, scheduled: bool) -> Result<()> {
         }
         return Ok(());
     }
-    crate::service::resume_viewer(paused);
+    if paused.is_some() {
+        if crate::service::resume_viewer_checked(paused)
+            && let Err(e) = super::fleet::clear_pending_default_viewer()
+        {
+            eprintln!("{e:#}");
+        }
+    } else {
+        crate::service::resume_viewer(paused);
+    }
     super::fleet::recover(&installed).await
 }
 

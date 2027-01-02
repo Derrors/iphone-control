@@ -245,6 +245,7 @@ def owns_service(path, binary, kind):
     executable = f'"{binary}"' if any(c.isspace() for c in str(binary)) else str(binary)
     return commands == [f"ExecStart={executable} daemon"]
 
+
 def owns_viewer_service(path, binary, kind):
     # Unlike the daemon's file, one that others can write still counts: versions before 0.5.0 wrote it 0664 under
     # umask 0002, and it is only stopped and deleted here, never run or kept.

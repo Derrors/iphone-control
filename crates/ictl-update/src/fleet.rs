@@ -432,6 +432,14 @@ impl Fleet<Real> {
     }
 }
 
+impl Record {
+    /// A single-instance default-viewer-only pending record written when resuming the default viewer failed
+    /// (already committed, no named members, no default daemon to recover).
+    fn is_pending_default_viewer_only(&self) -> bool {
+        self.phase == Phase::Committed && self.members.is_empty() && !self.default_daemon && self.default_viewer
+    }
+}
+
 /// Whether a fleet recovery record currently exists on disk.
 pub(crate) fn has_record() -> bool {
     read_record(&Real.root()).ok().flatten().is_some()
@@ -462,6 +470,22 @@ fn record_pending_default_viewer_with(m: &impl Machine, default_socket: &Path, v
         brew_prefix: None,
     };
     write(&root, RECORD, &serde_json::to_vec_pretty(&record)?)
+}
+
+/// Clears a stale single-instance default-viewer-only record once the default viewer has started again (or been
+/// explicitly uninstalled). Leaves every other kind of fleet recovery record untouched.
+pub(crate) fn clear_pending_default_viewer() -> Result<()> {
+    clear_pending_default_viewer_with(&Real)
+}
+
+fn clear_pending_default_viewer_with(m: &impl Machine) -> Result<()> {
+    let _registry = m.lock_registry()?;
+    let root = m.root();
+    let Some(_lock) = take_lock(&root)? else { return Ok(()) };
+    if read_record(&root)?.is_some_and(|r| r.is_pending_default_viewer_only()) {
+        remove(&root, RECORD)?;
+    }
+    Ok(())
 }
 
 impl<M: Machine> Fleet<M> {
@@ -777,10 +801,12 @@ async fn start_viewers(m: &impl Machine, record: &Record) -> bool {
         }
     }
     // was running, so must be started again: one that can't be found now (its definition gone, the manager not
-    // answering) isn't taken for started
+    // answering) isn't taken for started — except for a single-instance default-viewer-only record when the viewer
+    // service was explicitly uninstalled (`Ok(None)`), which clears the record instead of blocking future updates
     let default_viewer = match m.default_viewer() {
         Ok(Some(v)) => Some(v),
         _ if !record.default_viewer => None,
+        Ok(None) if record.is_pending_default_viewer_only() => None,
         other => {
             eprintln!(
                 "{}",
@@ -913,12 +939,21 @@ async fn recover_with(m: &impl Machine, installed: &str) -> Result<()> {
         }
     }
     // a recorded member removed from the registry meanwhile is reconciled out, under the registry's lock: it
-    // is never started again on its old id, nor a same-name re-add (which gets a new id)
-    let reg = m.registered()?;
-    let kept = record.members.len();
-    record.members.retain(|x| reg.iter().any(|(n, i)| n == &x.name && i == &x.id));
-    if record.members.len() != kept {
-        write(&root, RECORD, &serde_json::to_vec_pretty(&record)?)?;
+    // is never started again on its old id, nor a same-name re-add (which gets a new id). If the registry itself
+    // cannot be read (a damaged `.env` or `.pending` file), still recover the default daemon and clear `update-intent`
+    // while keeping `record.members` intact and skipping named-instance starts.
+    let mut registry_err = None;
+    if !record.members.is_empty() {
+        match m.registered() {
+            Ok(reg) => {
+                let kept = record.members.len();
+                record.members.retain(|x| reg.iter().any(|(n, i)| n == &x.name && i == &x.id));
+                if record.members.len() != kept {
+                    write(&root, RECORD, &serde_json::to_vec_pretty(&record)?)?;
+                }
+            }
+            Err(e) => registry_err = Some(e),
+        }
     }
     // after a package manager's run the default daemon is started again only once it is done: killed in between,
     // the old program may still run as the default instance. It is checked before the intent goes: a daemon that
@@ -940,6 +975,24 @@ async fn recover_with(m: &impl Machine, installed: &str) -> Result<()> {
     }
     // the intent first: until it goes, no instance opens a task, and a viewer restored would find none to run
     remove(&root, INTENT)?;
+    if let Some(re) = registry_err {
+        if let Some(de) = default_err {
+            bail!(
+                "{}",
+                ictl_l10n::trf!(
+                    "默认实例恢复失败，且实例登记读不了，记录留着：默认实例：{de:#}；实例登记：{re:#}。处理后再运行 iphone-control update recover",
+                    "Recovery failed for the default instance and the instance registry couldn't be read, so the record stays: default: {de:#}; registry: {re:#}. Resolve these, then run iphone-control update recover again"
+                )
+            );
+        }
+        bail!(
+            "{}",
+            ictl_l10n::trf!(
+                "实例登记读不了（{re:#}），没有启动命名实例，记录留着：修好后再运行 iphone-control update recover",
+                "The instance registry couldn't be read ({re:#}), so named instances weren't started and the record stays: fix it, then run iphone-control update recover again"
+            )
+        );
+    }
     let named_err = if record.phase != Phase::Intent {
         start_daemons_with(m, &record.members, installed).await.err()
     } else {
@@ -1108,6 +1161,7 @@ mod tests {
         root: PathBuf,
         members: Vec<Member>,
         registered_now: Option<Vec<(String, String)>>,
+        registered_err: Option<String>,
         /// Services running, by their name
         running: RefCell<HashSet<String>>,
         /// Services that don't start
@@ -1159,6 +1213,9 @@ mod tests {
             Ok(self.members.clone())
         }
         fn registered(&self) -> Result<Vec<(String, String)>> {
+            if let Some(err) = &self.registered_err {
+                bail!("{err}");
+            }
             Ok(self
                 .registered_now
                 .clone()
@@ -1729,6 +1786,146 @@ mod tests {
         recover_with(&f, "1.1.0").await.unwrap();
         assert!(f.log.borrow().contains(&"start iphone-control-viewer".to_string()));
         assert!(!tmp.path().join(RECORD).exists());
+    }
+
+    /// A single-instance default-viewer-only pending record clears when the viewer was explicitly uninstalled
+    /// (`Ok(None)`) or after a subsequent single-instance update/recovery starts the viewer, while still failing
+    /// closed on lookup errors (`Err`) and never removing any other kind of fleet record
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pending_default_viewer_record_clears_on_uninstall_or_next_success_without_touching_other_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut f = Fake { root: tmp.path().to_owned(), ..Fake::default() };
+
+        // 1. Viewer service lookup fails (`Err`): record stays.
+        record_pending_default_viewer_with(&f, Path::new("/run/default.sock"), "1.1.0").unwrap();
+        f.default_lookup_fails = true;
+        assert!(recover_with(&f, "1.1.0").await.is_err());
+        assert!(tmp.path().join(RECORD).exists(), "lookup error must keep record");
+
+        // 2. Viewer service explicitly uninstalled (`Ok(None)`): recovery clears record cleanly and unblocks future fleet updates.
+        f.default_lookup_fails = false;
+        f.viewer_absent = true;
+        recover_with(&f, "1.1.0").await.unwrap();
+        assert!(!tmp.path().join(RECORD).exists(), "uninstalled viewer clears viewer-only pending record");
+
+        // 3. Subsequent single-instance update/recovery success clears a stale viewer-only record...
+        record_pending_default_viewer_with(&f, Path::new("/run/default.sock"), "1.1.0").unwrap();
+        assert!(tmp.path().join(RECORD).exists());
+        clear_pending_default_viewer_with(&f).unwrap();
+        assert!(!tmp.path().join(RECORD).exists(), "stale viewer-only record cleared on next success");
+
+        //    ...and unblocks a subsequent named-instance fleet update.
+        let mut f_named = Fake { root: tmp.path().to_owned(), members: vec![member("ipad", 8203)], ..Fake::default() };
+        f_named.answers.borrow_mut().insert(
+            PathBuf::from("/run/ipad.sock"),
+            ("1.1.0".into(), "ipad".into(), "id-ipad".into(), Some("UDID-ipad".into())),
+        );
+        f_named.running.borrow_mut().insert("iphone-control@ipad".into());
+        let fleet = Fleet::begin_with(f_named, Path::new("/run/default.sock"), "1.2.0", false, false)
+            .await
+            .unwrap()
+            .expect("fleet update unblocked once viewer-only record is gone");
+        fleet.finish(true).unwrap();
+        drop(fleet);
+
+        // 4. `clear_pending_default_viewer_with` must NEVER touch records with members, default_daemon, or non-Committed phase.
+        let protected = [
+            Record {
+                phase: Phase::Committed,
+                target: "1.1.0".into(),
+                members: vec![member("ipad", 8203)],
+                default_viewer: true,
+                default_port: default_port(),
+                default_daemon: false,
+                default_socket: Some("/run/default.sock".into()),
+                brew_prefix: None,
+            },
+            Record {
+                phase: Phase::Committed,
+                target: "1.1.0".into(),
+                members: Vec::new(),
+                default_viewer: true,
+                default_port: default_port(),
+                default_daemon: true,
+                default_socket: Some("/run/default.sock".into()),
+                brew_prefix: None,
+            },
+            Record {
+                phase: Phase::Package,
+                target: "1.1.0".into(),
+                members: Vec::new(),
+                default_viewer: true,
+                default_port: default_port(),
+                default_daemon: false,
+                default_socket: Some("/run/default.sock".into()),
+                brew_prefix: None,
+            },
+        ];
+        for (idx, rec) in protected.iter().enumerate() {
+            write(tmp.path(), RECORD, &serde_json::to_vec_pretty(rec).unwrap()).unwrap();
+            clear_pending_default_viewer_with(&f).unwrap();
+            assert!(tmp.path().join(RECORD).exists(), "protected record #{idx} must not be removed");
+            remove(tmp.path(), RECORD).unwrap();
+        }
+    }
+
+    /// A damaged instance registry file during recovery still recovers the default daemon and clears `update-intent`
+    /// (without starting named instances or pruning `record.members`), reports the failing file, and finishes cleanly
+    /// on a retry once the file is fixed
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn registry_read_failure_still_recovers_default_daemon_and_clears_intent() {
+        let (mut f, tmp) = two();
+        f.default_restarts_with = Some("1.1.0".into());
+        f.running.borrow_mut().insert("iphone-control-viewer".into());
+        let mut fleet =
+            Fleet::begin_with(f, Path::new("/run/default.sock"), "1.1.0", true, true).await.unwrap().unwrap();
+        fleet.stop_viewers().await.unwrap();
+        fleet.package(None).unwrap();
+        let Fleet { mut m, _lock: lock, .. } = fleet;
+        drop(lock);
+        m.running.borrow_mut().clear();
+
+        let bad_file = "/cfg/instances/ipad.env";
+        m.registered_err = Some(format!("{bad_file}: ipad.env has no ICTL_SOCKET"));
+        let err = recover_with(&m, "1.1.0").await.unwrap_err().to_string();
+        assert!(err.contains(bad_file), "error must name damaged file: {err}");
+        assert!(err.contains("update recover"), "error must give retry guidance: {err}");
+        assert!(!tmp.path().join(INTENT).exists(), "INTENT must be removed so default tasks aren't blocked");
+        assert!(m.log.borrow().contains(&"restart iphone-control".to_string()), "default daemon must still recover");
+        assert!(
+            !m.log
+                .borrow()
+                .iter()
+                .any(|x| x.starts_with("start iphone-control@") || x.starts_with("start iphone-control-viewer@")),
+            "named instances must not start while registry is unreadable: {:?}",
+            m.log.borrow()
+        );
+        let kept = read_record(tmp.path()).unwrap().expect("RECORD must remain");
+        assert_eq!(kept.phase, Phase::Committed);
+        assert_eq!(kept.members.len(), 2, "members must not be pruned when registry read fails");
+
+        // Fix the registry file and retry recovery: completes cleanly without restarting the default daemon again.
+        m.registered_err = None;
+        for member in &m.members {
+            m.answers.borrow_mut().insert(
+                member.socket.clone(),
+                ("1.1.0".into(), member.name.clone(), member.id.clone(), Some(member.udid.clone())),
+            );
+        }
+        m.viewers.insert(default_port(), ("default".into(), "default".into()));
+        m.viewers.insert(8203, ("ipad".into(), "id-ipad".into()));
+        m.viewers.insert(8204, ("phone".into(), "id-phone".into()));
+        recover_with(&m, "1.1.0").await.unwrap();
+        assert!(!tmp.path().join(RECORD).exists());
+        assert_eq!(
+            m.log.borrow().iter().filter(|x| *x == "restart iphone-control").count(),
+            1,
+            "verified default daemon must not be restarted on retry"
+        );
+        assert!(m.log.borrow().contains(&"start iphone-control@ipad".to_string()));
+        assert!(m.log.borrow().contains(&"start iphone-control@phone".to_string()));
     }
 
     /// Default-daemon failure during package recovery still clears `update-intent` and brings healthy named

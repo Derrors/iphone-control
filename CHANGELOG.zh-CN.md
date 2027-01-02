@@ -28,10 +28,13 @@
 - `iphone-control record` 在手机视频流参数于任意帧发生变化时现在能正常截断并保存录屏，超长录屏的时长统计也不再溢出（#543）。
 - `iphone-control sign` 现在会一并发现并校验嵌套 `.app` 内的扩展，拒绝 `Payload/` 下缺少唯一有效 `.app` 目录的 IPA（同时忽略 macOS 的 `._` 附带文件），并阻止已被取代的 Apple ID 登录覆盖较新登录保存的状态（#543）。
 - WebDriverAgent 返回格式异常的应答时，现在会返回明确的错误，不再让当前请求中断断连或把缺失的返回值当成空值，自动解锁过程中也不会静默重试（#543）。
-- 后台自动更新遇到已跳过的版本时不再先暂停控制台，在 macOS 和 Linux 上都能正确识别路径带空格的空闲 MCP 客户端，并在单实例更新中断或控制台重启失败时保持默认控制台可由 `update recover` 恢复且不阻塞新任务（#540）。
-- `iphone-control update` 与 `iphone-control update recover` 现在会重启经由命令行安装的 Homebrew 后台服务，在包管理器中途失败但可能已替换程序时保留恢复记录，重试恢复时不再重启已核对通过的默认守护进程或拉起已移除的命名实例，默认守护进程恢复失败时也会清理更新锁并先恢复健康的命名实例（#540）。
-- `iphone-control service uninstall`、`service viewer uninstall` 与 `instance remove` 在服务管理器无法确认服务已停下时不再删除服务文件或实例登记（无图形会话或无 systemd 会话时先核实无残留进程和监听后再放行），Linux 下 `instance add` 也会在早期先检查是否存在可用的 systemd 用户会话（#540）。
-- `install.sh` 现在能识别可执行文件路径带空格的 systemd 服务文件，且即使环境或配置中设了 `IPHONE_CONTROL_INSTANCE` 也会固定以默认实例运行更新命令；发布流程也禁止将 Homebrew tap 的公式版本回退（#540）。
+- 后台自动更新遇到之前已跳过的版本时，不再先暂停控制台（#540）。
+- 在 macOS 和 Linux 上更新时，可执行文件或 socket 路径带空格的空闲 MCP 服务不再拦住更新（#540）。
+- 单实例更新中断或默认控制台未能重启时，现在仍可用 `iphone-control update recover` 恢复默认控制台，且不会阻塞新任务（#540）。
+- 升级 Homebrew 安装时，即使没有用 `brew services` 启动，也会重启由 `iphone-control service install` 安装的默认后台服务（#540）。
+- `iphone-control update` 与 `iphone-control update recover` 在包管理器失败但可能已替换程序时会保留恢复记录，重试恢复时不再重启已更新的默认守护进程或拉起已移除的命名实例，某一部分失败时仍会继续恢复其余健康的默认守护进程或命名实例（#540）。
+- `iphone-control service uninstall`、`service viewer uninstall` 与 `instance remove` 在无法确认服务已停下时不再删除服务文件或实例登记；Linux 下 `instance add` 会在改动配置前先检查是否有可用的 systemd 用户会话（#540）。
+- `install.sh` 现在能识别程序路径带空格的 systemd 服务，且即使设了 `IPHONE_CONTROL_INSTANCE` 也会以默认实例运行更新命令（#540）。
 
 ## [0.6.4] - 2027-01-02
 

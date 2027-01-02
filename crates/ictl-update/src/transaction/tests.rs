@@ -631,6 +631,41 @@ fn transaction_json_defaults_viewer_was_running_for_older_journals() {
 }
 
 #[test]
+fn single_instance_viewer_recovery_treats_uninstalled_viewer_as_settled_and_keeps_errors() {
+    // 1. Paused right now: delegates directly to resume (never queries find_viewer).
+    assert!(recover_single_instance_viewer_with(
+        Some("svc"),
+        false,
+        || panic!("find_viewer must not run when paused is Some"),
+        |s| s == Some("svc"),
+    ));
+    assert!(!recover_single_instance_viewer_with(Some("svc"), true, || Ok(None), |_| false));
+
+    // 2. Viewer was paused before a crash (`viewer_was_running == true`):
+    //    - Installed and resumes cleanly -> Ok (true).
+    assert!(recover_single_instance_viewer_with(None, true, || Ok(Some("svc")), |s| s == Some("svc")));
+    //    - Installed but fails to start -> Err (false, caller writes pending record).
+    assert!(!recover_single_instance_viewer_with(None, true, || Ok(Some("svc")), |_| false));
+    //    - Explicitly uninstalled (`Ok(None)`) -> Ok (true, no pending record, no error).
+    assert!(recover_single_instance_viewer_with(
+        None::<&str>,
+        true,
+        || Ok(None),
+        |_| panic!("resume must not run when viewer service is uninstalled"),
+    ));
+    //    - Lookup error (`Err`) -> fail closed (false, caller writes pending record).
+    assert!(!recover_single_instance_viewer_with(None::<&str>, true, || Err("permission denied".into()), |_| true));
+
+    // 3. Viewer was not running -> settled immediately without querying or starting.
+    assert!(recover_single_instance_viewer_with(
+        None::<&str>,
+        false,
+        || panic!("find_viewer must not run when viewer was not running"),
+        |_| panic!("resume must not run when viewer was not running"),
+    ));
+}
+
+#[test]
 fn store_open_and_stage_create_private_dirs_and_refuse_tampered_or_symlink() {
     if unsafe { libc::geteuid() } == 0 {
         return;

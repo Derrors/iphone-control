@@ -520,8 +520,12 @@ pub(super) async fn motion_from_feed(slot: &mut Option<FeedDecoder>, feed: Scree
 async fn run_motion_on_slot(slot: &mut Option<FeedDecoder>) -> Option<bool> {
     let decoder = slot.as_mut()?;
     let (epoch, mut last_seq, mut last_lag, _guard) = decoder.begin_use();
-    let mut deadline = Instant::now() + FIRST_FRAME_TIMEOUT + MOTION_SAMPLE_GAP;
+    // Cap repeated lag-recovery extensions to one fixed wall-clock deadline so a persistently lagging feed cannot
+    // extend the probe indefinitely while holding the device lock. Normal late first frames keep their full 500 ms
+    // headroom below so static VFR screens still survive `media.rs`'s 300 ms PLI cooldown.
+    let lag_give_up = Instant::now() + FIRST_FRAME_TIMEOUT + MOTION_SAMPLE_GAP;
     let first_deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
+    let mut deadline = lag_give_up;
     let mut first: Option<(Instant, Vec<u8>)> = None;
     let mut broken = false;
 
@@ -530,8 +534,11 @@ async fn run_motion_on_slot(slot: &mut Option<FeedDecoder>) -> Option<bool> {
         match decoder.next_frame(epoch, &mut last_seq, wait_until).await {
             NextFrame::Frame(frame) => {
                 if frame.lag_epoch != last_lag {
+                    if frame.at >= lag_give_up || Instant::now() >= lag_give_up {
+                        break None;
+                    }
                     last_lag = frame.lag_epoch;
-                    deadline = deadline.max(frame.at + Duration::from_millis(500));
+                    deadline = deadline.max(frame.at + Duration::from_millis(500)).min(lag_give_up);
                     first = Some((frame.at, frame.thumb));
                     continue;
                 }
@@ -986,6 +993,68 @@ mod tests {
             assert_eq!(poll_once(&mut fut).await, std::task::Poll::Ready(None));
         }
         assert!(slot.is_none());
+        assert!(!ctrl.active.load(Ordering::Acquire));
+    }
+
+    /// A feed that keeps falling behind recovers on a new keyframe every few hundred ms with a new `lag_epoch`: each
+    /// one resets the baseline and must not push the probe out past its fixed deadline while it holds the lock
+    #[tokio::test]
+    async fn motion_on_slot_gives_up_at_its_deadline_under_repeated_lag() {
+        let (mut slot, tx, ctrl) = test_decoder();
+        let ms = Duration::from_millis;
+        let blank = vec![240u8; THUMB_BYTES];
+        let t0 = Instant::now();
+        {
+            let fut = run_motion_on_slot(&mut slot);
+            tokio::pin!(fut);
+            assert!(poll_once(&mut fut).await.is_pending());
+            for (i, lag) in [1usize, 2, 3].into_iter().enumerate() {
+                let at = t0 + ms(350) * (i as u32 + 1);
+                tx.send(Some(DecodedFrame { seq: i as u64 + 1, epoch: 1, lag_epoch: lag, at, thumb: blank.clone() }))
+                    .unwrap();
+                if i < 2 {
+                    assert!(poll_once(&mut fut).await.is_pending(), "lag {lag} is still inside the probe's budget");
+                }
+            }
+            assert_eq!(
+                poll_once(&mut fut).await,
+                std::task::Poll::Ready(None),
+                "a third lag past the probe's fixed deadline must end it with no result"
+            );
+        }
+        assert!(slot.is_some(), "the lagging decoder is healthy and stays warm for the fallback");
+        assert!(!ctrl.active.load(Ordering::Acquire));
+    }
+
+    /// A normal first frame arriving late (near `FIRST_FRAME_TIMEOUT`) must still get its full 500 ms headroom for
+    /// the second frame rather than being truncated to `FIRST_FRAME_TIMEOUT + MOTION_SAMPLE_GAP` (900 ms).
+    #[tokio::test]
+    async fn motion_on_slot_preserves_500ms_headroom_after_late_first_frame() {
+        let (mut slot, tx, ctrl) = test_decoder();
+        let ms = Duration::from_millis;
+        let blank = vec![240u8; THUMB_BYTES];
+        let feeder = tokio::spawn(async move {
+            // First normal frame arrives late at ~650 ms (inside 750 ms first_deadline): deadline extends to ~1150 ms.
+            tokio::time::sleep(ms(650)).await;
+            let _ = tx.send(Some(DecodedFrame {
+                seq: 1,
+                epoch: 1,
+                lag_epoch: 0,
+                at: Instant::now(),
+                thumb: blank.clone(),
+            }));
+            // Second normal frame arrives at ~1000 ms (past 900 ms lag_give_up, inside ~1150 ms headroom).
+            tokio::time::sleep(ms(350)).await;
+            let _ = tx.send(Some(DecodedFrame { seq: 2, epoch: 1, lag_epoch: 0, at: Instant::now(), thumb: blank }));
+        });
+        let verdict = run_motion_on_slot(&mut slot).await;
+        feeder.await.unwrap();
+        assert_eq!(
+            verdict,
+            Some(false),
+            "normal second frame past 900 ms must succeed within the 500 ms post-first-frame headroom"
+        );
+        assert!(slot.is_some());
         assert!(!ctrl.active.load(Ordering::Acquire));
     }
 

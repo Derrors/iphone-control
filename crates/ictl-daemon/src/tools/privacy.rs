@@ -816,6 +816,7 @@ mod tests {
             value: String::new(),
             frame: Rect { x: rect.0, y: rect.1, w: rect.2, h: rect.3 },
             ax_object: None,
+            value_is_placeholder: None,
             children,
         }
     }

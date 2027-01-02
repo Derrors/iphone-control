@@ -400,7 +400,7 @@ fn fresh_guard_cache(g: &Inner) -> Option<(Tree, bool)> {
     if at.elapsed() > GUARD_CACHE_MAX_AGE || tree.incomplete {
         return None;
     }
-    if g.cache.acted_at.is_some_and(|acted| *at < acted) {
+    if !g.cache.after_last_action(*at) {
         return None;
     }
     Some((tree.clone(), is_springboard_tree(tree, g)))

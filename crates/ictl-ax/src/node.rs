@@ -280,13 +280,23 @@ fn shown_value(e: &Element) -> String {
 /// its value is as [`shown_value`] gives it
 fn node(kind: &str, e: &Element, (x, y, w, h): Frame) -> Node {
     let whole = |v: f64| v.round() as i64 as f64;
+    let raw_value = text(&e.value);
+    let raw_placeholder = text(&e.placeholder);
+    let value_is_placeholder = if !raw_value.is_empty() {
+        Some(false)
+    } else if !raw_placeholder.is_empty() {
+        Some(true)
+    } else {
+        None
+    };
     Node {
         kind: kind.to_owned(),
         label: text(&e.label),
         name: text(if e.identifier.is_empty() { &e.label } else { &e.identifier }),
-        value: shown_value(e),
+        value: if raw_value.is_empty() { raw_placeholder } else { raw_value },
         frame: Rect { x: whole(x), y: whole(y), w: whole(w), h: whole(h) },
         ax_object: e.object.map(|o| (o.pid, o.id, o.is_app)),
+        value_is_placeholder,
         children: Vec::new(),
     }
 }
@@ -1219,17 +1229,18 @@ mod tests {
     /// which WDA XML does not carry), while `to_node -> Tree::of -> redacted_for_output` preserves `ax_object` 1:1.
     #[test]
     fn a_tree_written_as_xml_reads_back_the_same() {
-        fn strip_ax_object(n: &mut Node) {
+        fn strip_native_meta(n: &mut Node) {
             n.ax_object = None;
+            n.value_is_placeholder = None;
             for c in &mut n.children {
-                strip_ax_object(c);
+                strip_native_meta(c);
             }
         }
         for (i, (app, overlays, web, front)) in reads().iter().enumerate() {
             let t = to_node(app, overlays, 430.0, 932.0, web, *front);
             let mut without_ax = t.clone();
             for r in &mut without_ax.roots {
-                strip_ax_object(r);
+                strip_native_meta(r);
             }
             assert_eq!(Source::from_xml(&t.to_xml()), without_ax, "read {i}");
         }
@@ -1356,5 +1367,43 @@ mod tests {
         let no_id = Element { identifier: String::new(), ..base };
         assert!(k.unchanged_exact("隐私与安全", &no_id));
         assert!(!k.unchanged_exact("PRIVACY", &no_id));
+    }
+
+    /// Native AX elements carry `value` and `placeholder` separately: a named/labelled empty field showing its
+    /// placeholder matches in unscoped `wait_for`, while a field echoing typed text as a child `StaticText` does not.
+    #[test]
+    fn native_ax_placeholder_vs_typed_echo_in_unscoped_wait() {
+        let screen = ictl_ui::ScreenSize { width: 430.0, height: 932.0 };
+        let app_root = el(10, 1, None, "App", 2, (0.0, 0.0, 430.0, 932.0));
+
+        // 1. Named & labelled empty native TextField showing its placeholder "Email" via child StaticText.
+        let mut ph_field = el(10, 2, Some(0), "Email address", 49, (20.0, 200.0, 390.0, 44.0));
+        ph_field.identifier = "emailField".into();
+        ph_field.placeholder = "Email".into();
+        let ph_child = el(10, 3, Some(1), "Email", 48, (30.0, 205.0, 100.0, 30.0));
+        let ph_src = to_node(&[app_root.clone(), ph_field, ph_child], &[], 430.0, 932.0, &HashSet::new(), false);
+        let ph_tree = ictl_ui::Tree::of(&ph_src, screen);
+        assert_eq!(
+            ph_tree.find_shown_matching(ictl_ui::Selector::text("Email")).len(),
+            1,
+            "real native placeholder on a named/labelled field must still match"
+        );
+
+        // 2. Native SearchField with typed text "Alice" echoed by child StaticText "Alice".
+        let mut typed_field = el(10, 4, Some(0), "Search", 52, (20.0, 200.0, 390.0, 44.0));
+        typed_field.identifier = "searchField".into();
+        typed_field.placeholder = "Search".into();
+        typed_field.value = "Alice".into();
+        let typed_child = el(10, 5, Some(1), "Alice", 48, (30.0, 205.0, 100.0, 30.0));
+        let typed_src = to_node(&[app_root, typed_field, typed_child], &[], 430.0, 932.0, &HashSet::new(), false);
+        let typed_tree = ictl_ui::Tree::of(&typed_src, screen);
+        assert!(
+            typed_tree.find_shown_matching(ictl_ui::Selector::text("Alice")).is_empty(),
+            "typed text echoed by child StaticText must not match unscoped wait"
+        );
+        assert!(
+            typed_tree.scope_unsure(ictl_ui::Selector::text("Alice"), true),
+            "typed echo must stay uncertain for disappearance waits"
+        );
     }
 }

@@ -26,17 +26,36 @@ struct PackageOutcome {
     restarted: bool,
 }
 
+/// What a failed package run left installed: an error after the package manager was invoked may have
+/// replaced the program without the updater knowing — `apt-get` unpacks the new files and then dies during
+/// configuration — while an error before that leaves the program as it was
+#[derive(Debug, PartialEq)]
+enum OnDisk {
+    /// The run didn't fail, or the installed version is still the one the updater runs
+    AsBefore,
+    /// This version is installed now
+    Version(String),
+    /// What is installed can't be told: taken as replaced
+    Unknown,
+}
+
 /// Computes fleet commit/restart parameters from `apply_package`'s outcome.
 fn resolve_package_fleet_plan<'a>(
     result: &Result<PackageOutcome>,
     latest: &'a str,
     current: &'a str,
+    on_disk: &'a OnDisk,
 ) -> (&'a str, bool, bool) {
     match result {
         Ok(PackageOutcome { upgraded: true, restarted: true }) => (latest, true, true),
         // Leave `update-fleet.json` in `Phase::Package` when the default daemon did not confirm restart so a subsequent
         // `update recover` still restarts and verifies it (`fleet::recover_with` checks `Phase::Package`).
         Ok(PackageOutcome { upgraded: true, restarted: false }) => (latest, false, false),
+        // A failed run that may have replaced the program: the record stays for `update recover`, which
+        // restarts the default service once the package manager is healthy again
+        Err(_) if on_disk != &OnDisk::AsBefore => {
+            (if let OnDisk::Version(v) = on_disk { v.as_str() } else { current }, false, false)
+        }
         Ok(PackageOutcome { upgraded: false, .. }) | Err(_) => (current, false, true),
     }
 }
@@ -70,6 +89,24 @@ pub(super) async fn apply(socket: &Path, report: &Report) -> Result<()> {
         .then(|| exe.ancestors().nth(4).and_then(Path::parent).map(Path::to_owned))
         .flatten();
     let mut fleet = Some(super::fleet::Fleet::begin_package(socket, latest, default_viewer).await?);
+    // The default service of this installation, frozen before the package manager runs: `brew services`
+    // knows only the job it wrote itself, so a launch agent or user unit `service install` wrote — pointing at
+    // the Homebrew opt link — is the one to restart when the formula's job doesn't run
+    let default_service = if report.install_method == InstallMethod::Homebrew
+        && fleet.as_ref().is_some_and(|f| f.record.default_daemon)
+    {
+        match crate::service::find_checked().map_err(anyhow::Error::msg) {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(f) = &fleet {
+                    f.finish(true)?;
+                }
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
     // the default instance's viewer too: running, it would keep the exclusive lease from ever being had
     let paused = match super::transaction::pause_viewer(socket).await {
         Ok(p) => p,
@@ -92,7 +129,7 @@ pub(super) async fn apply(socket: &Path, report: &Report) -> Result<()> {
     if let Some(f) = fleet.as_mut() {
         f.package(brew_prefix)?;
     }
-    let result = apply_package(socket, report, exe, latest, &members).await;
+    let result = apply_package(socket, report, exe, latest, &members, default_service.as_ref()).await;
     crate::service::resume_viewer(paused);
     let Some(f) = fleet.as_mut() else {
         let outcome = result?;
@@ -106,10 +143,29 @@ pub(super) async fn apply(socket: &Path, report: &Report) -> Result<()> {
         );
         return Ok(());
     };
+    // A failed run may still have replaced the program — `apt-get` unpacks and then dies during
+    // configuration — so what is installed now decides whether the record is kept for `update recover`
+    let on_disk = match &result {
+        Ok(_) => OnDisk::AsBefore,
+        Err(_) => match install::detect(Some(exe)).version {
+            Some(v) if v == env!("CARGO_PKG_VERSION") => OnDisk::AsBefore,
+            Some(v) => OnDisk::Version(v),
+            None => OnDisk::Unknown,
+        },
+    };
     // Only commit the fleet to `latest` and check named daemons against `latest` when the package manager actually
-    // upgraded the package. If it reported no upgrade (or failed), bring named daemons back on the current version.
+    // upgraded the package. If it reported no upgrade (or failed before replacing anything), bring named daemons
+    // back on the current version.
     let (installed, mark_committed, default_restarted) =
-        resolve_package_fleet_plan(&result, latest, env!("CARGO_PKG_VERSION"));
+        resolve_package_fleet_plan(&result, latest, env!("CARGO_PKG_VERSION"), &on_disk);
+    let result = match (result, &on_disk) {
+        (Err(e), OnDisk::AsBefore) => Err(e),
+        (Err(e), _) => Err(e.context(ictl_l10n::tr!(
+            "包管理器可能已经替换了程序：等它恢复正常后运行 iphone-control update recover",
+            "The package manager may have replaced the program: once it is healthy again, run iphone-control update recover"
+        ))),
+        (ok, _) => ok,
+    };
     if mark_committed {
         f.at(super::fleet::Phase::Committed)?;
     }
@@ -190,6 +246,7 @@ async fn apply_package(
     exe: &Path,
     latest: &str,
     members: &[super::fleet::Member],
+    default: Option<&crate::service::Service>,
 ) -> Result<PackageOutcome> {
     match (report.install_method, report.availability) {
         (InstallMethod::Homebrew, Availability::BrewCheck) => {
@@ -201,19 +258,7 @@ async fn apply_package(
             let brew = install::brew_program(cellar)
                 .context(ictl_l10n::tr!("找不到 Homebrew 程序", "cannot locate the Homebrew executable"))?;
             let upgraded = exclusive_package(members, homebrew(&brew, cellar, tap, latest)).await?;
-            let restarted = if upgraded {
-                let running = brew_service_running(&brew).await;
-                restart(
-                    socket,
-                    latest,
-                    running,
-                    &[brew.as_os_str(), "services".as_ref(), "restart".as_ref(), "iphone-control".as_ref()],
-                    "brew services restart iphone-control",
-                )
-                .await
-            } else {
-                true
-            };
+            let restarted = if upgraded { restart_homebrew(socket, latest, &brew, default).await } else { true };
             Ok(PackageOutcome { upgraded, restarted })
         }
         (InstallMethod::Debian, Availability::Available) => {
@@ -299,6 +344,12 @@ async fn restart_daemon(socket: &Path, version: &str, running: bool, cmd: &[&std
         Ok(s) if s.success() => wait_for_daemon(socket, version, Duration::from_secs(60)).await,
         _ => false,
     };
+    restart_reported(restarted, version, by_hand);
+    restarted
+}
+
+/// Says whether the restart worked, and what to run by hand when it can't be confirmed
+fn restart_reported(restarted: bool, version: &str, by_hand: &str) {
     if restarted {
         println!(
             "{}",
@@ -316,6 +367,55 @@ async fn restart_daemon(socket: &Path, version: &str, running: bool, cmd: &[&std
             )
         );
     }
+}
+
+/// What a Homebrew upgrade must restart: the formula's own `brew services` job, or the default service
+/// this installation's CLI wrote — pointing at the Homebrew opt link, invisible to `brew services info` — when
+/// that one was running. Nothing: neither runs
+#[derive(Debug, PartialEq)]
+enum HomebrewRestart {
+    Formula,
+    Own,
+    Nothing,
+}
+
+fn homebrew_restart(brew_running: bool, default: Option<&crate::service::Service>) -> HomebrewRestart {
+    if brew_running {
+        HomebrewRestart::Formula
+    } else {
+        default.map_or(HomebrewRestart::Nothing, |_| HomebrewRestart::Own)
+    }
+}
+
+/// Restarts the default daemon after a Homebrew upgrade, through the manager that runs it: `brew services
+/// restart` reaches only the job it wrote itself, so the service `service install` wrote is restarted through its
+/// own manager, and only a daemon answering with `latest` counts
+async fn restart_homebrew(socket: &Path, latest: &str, brew: &Path, default: Option<&crate::service::Service>) -> bool {
+    match homebrew_restart(brew_service_running(brew).await, default) {
+        HomebrewRestart::Own => restart_own(socket, latest, default.expect("checked")).await,
+        HomebrewRestart::Formula => {
+            restart(
+                socket,
+                latest,
+                true,
+                &[brew.as_os_str(), "services".as_ref(), "restart".as_ref(), "iphone-control".as_ref()],
+                "brew services restart iphone-control",
+            )
+            .await
+        }
+        HomebrewRestart::Nothing => restart(socket, latest, false, &[], "").await,
+    }
+}
+
+/// The default service `service install` wrote, restarted through its own manager now that the Homebrew link it
+/// starts through points at the new version; only a daemon answering with `version` counts
+async fn restart_own(socket: &Path, version: &str, s: &crate::service::Service) -> bool {
+    println!("{}", ictl_l10n::tr!("正在重启后台服务…", "Restarting the background service…"));
+    let restarted =
+        crate::service::restart(s).is_ok() && wait_for_daemon(socket, version, Duration::from_secs(60)).await;
+    restart_reported(restarted, version, "iphone-control service restart");
+    // the control page's own service runs the old program until it starts again
+    crate::service::restart_viewer_if_running();
     restarted
 }
 
@@ -579,22 +679,68 @@ esac
     #[test]
     fn package_fleet_plan_only_commits_and_targets_latest_when_upgraded() {
         assert_eq!(
-            resolve_package_fleet_plan(&Ok(PackageOutcome { upgraded: true, restarted: true }), "0.4.0", "0.3.8"),
+            resolve_package_fleet_plan(
+                &Ok(PackageOutcome { upgraded: true, restarted: true }),
+                "0.4.0",
+                "0.3.8",
+                &OnDisk::AsBefore
+            ),
             ("0.4.0", true, true)
         );
         assert_eq!(
-            resolve_package_fleet_plan(&Ok(PackageOutcome { upgraded: true, restarted: false }), "0.4.0", "0.3.8"),
+            resolve_package_fleet_plan(
+                &Ok(PackageOutcome { upgraded: true, restarted: false }),
+                "0.4.0",
+                "0.3.8",
+                &OnDisk::AsBefore
+            ),
             ("0.4.0", false, false)
         );
         // Package manager reported nothing upgraded: do NOT mark fleet Committed or require daemons on `latest`.
         assert_eq!(
-            resolve_package_fleet_plan(&Ok(PackageOutcome { upgraded: false, restarted: true }), "0.4.0", "0.3.8"),
+            resolve_package_fleet_plan(
+                &Ok(PackageOutcome { upgraded: false, restarted: true }),
+                "0.4.0",
+                "0.3.8",
+                &OnDisk::AsBefore
+            ),
             ("0.3.8", false, true)
+        );
+        // A failure that left the program as it was: the same, the record can go.
+        assert_eq!(
+            resolve_package_fleet_plan(&Err(anyhow::anyhow!("apt failed")), "0.4.0", "0.3.8", &OnDisk::AsBefore),
+            ("0.3.8", false, true)
+        );
+        // A failed run that had already replaced the program: the record stays in `Phase::Package` for
+        // `update recover`, and the daemons are checked against what is on disk now
+        assert_eq!(
+            resolve_package_fleet_plan(
+                &Err(anyhow::anyhow!("dpkg interrupted")),
+                "0.4.0",
+                "0.3.8",
+                &OnDisk::Version("0.4.0".into())
+            ),
+            ("0.4.0", false, false)
         );
         assert_eq!(
-            resolve_package_fleet_plan(&Err(anyhow::anyhow!("apt failed")), "0.4.0", "0.3.8"),
-            ("0.3.8", false, true)
+            resolve_package_fleet_plan(&Err(anyhow::anyhow!("dpkg interrupted")), "0.4.0", "0.3.8", &OnDisk::Unknown),
+            ("0.3.8", false, false)
         );
+    }
+
+    /// `brew services info` knows only the job `brew services` wrote, so the daemon `service install`
+    /// started (a launch agent pointing at the opt link) is still restarted when the formula's job is idle
+    #[test]
+    fn homebrew_restarts_the_cli_s_own_service_when_the_formula_job_is_idle() {
+        let own = crate::service::Service::Launchd {
+            label: "io.github.derrors.iphone-control".into(),
+            plist: std::path::PathBuf::from("/Users/u/Library/LaunchAgents/io.github.derrors.iphone-control.plist"),
+            ours: true,
+        };
+        assert_eq!(homebrew_restart(false, Some(&own)), HomebrewRestart::Own, "the CLI's service runs it");
+        assert_eq!(homebrew_restart(true, Some(&own)), HomebrewRestart::Formula, "the formula's job runs it");
+        assert_eq!(homebrew_restart(true, None), HomebrewRestart::Formula);
+        assert_eq!(homebrew_restart(false, None), HomebrewRestart::Nothing, "nothing runs");
     }
 
     #[cfg(target_os = "linux")]

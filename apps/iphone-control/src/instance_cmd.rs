@@ -332,6 +332,7 @@ async fn add(
         )
     );
     check_anisette(&root)?;
+    crate::service::check_instance_manager()?;
     let scan = instance::scan(&registry)?;
     if scan.registered.iter().any(|r| r.name == name) {
         bail!("{}", ictl_l10n::trf!("已经有实例 {name}", "There is an instance {name} already"));
@@ -438,23 +439,24 @@ async fn add(
     };
     if let Err(e) = started {
         eprintln!("{e:#}");
-        if crate::service::instance_stop(name) {
-            let left = instance::scan(&registry).map(|s| s.registered.len() > 1).unwrap_or(true);
-            let _ = crate::service::instance_remove_files(name, left);
-            let _ = std::fs::remove_file(registry.join(format!("{name}.env")));
+        if let Err(stop_err) = crate::service::instance_stop_checked(name) {
+            eprintln!("{stop_err:#}");
             bail!(
                 "{}",
                 ictl_l10n::trf!(
-                    "{name} 没起来，已撤回登记；默认实例仍固定在 {current}",
-                    "{name} didn't come up and its registration was taken back; the default instance stays pinned to {current}"
+                    "{name} 没起来，服务也没能停下，登记留着：查看后用 instance remove {name}",
+                    "{name} didn't come up and its services couldn't be stopped, so the registration stays: look into it, then instance remove {name}"
                 )
             );
         }
+        let left = instance::scan(&registry).map(|s| s.registered.len() > 1).unwrap_or(true);
+        let _ = crate::service::instance_remove_files(name, left);
+        let _ = std::fs::remove_file(registry.join(format!("{name}.env")));
         bail!(
             "{}",
             ictl_l10n::trf!(
-                "{name} 没起来，服务也没能停下，登记留着：查看后用 instance remove {name}",
-                "{name} didn't come up and its services couldn't be stopped, so the registration stays: look into it, then instance remove {name}"
+                "{name} 没起来，已撤回登记；默认实例仍固定在 {current}",
+                "{name} didn't come up and its registration was taken back; the default instance stays pinned to {current}"
             )
         );
     }
@@ -581,15 +583,7 @@ async fn remove(name: &str, purge: bool) -> anyhow::Result<()> {
         println!("{}", ictl_l10n::trf!("已清掉 {name} 没做完的添加", "Cleared {name}'s unfinished add"));
         return Ok(());
     };
-    if !crate::service::instance_stop(name) {
-        bail!(
-            "{}",
-            ictl_l10n::trf!(
-                "{name} 的服务没能停下，登记留着",
-                "{name}'s services couldn't be stopped, so its registration stays"
-            )
-        );
-    }
+    crate::service::instance_stop_checked(name)?;
     // stopped for sure: its daemon's lifecycle lock held here (a daemon started by hand, or stuck answering
     // nothing, still holds it), and kept until the registration and its directory are gone
     let root_dir = ictl_daemon::Config::from_env(&ictl_protocol::default_data_dir()).root;

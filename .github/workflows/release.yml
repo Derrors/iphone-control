@@ -408,6 +408,11 @@ jobs:
           printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/tap && chmod 600 ~/.ssh/tap
           export GIT_SSH_COMMAND="ssh -i ~/.ssh/tap -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
           git clone "git@github.com:${ICTL_UPDATE_TAP%/*}/homebrew-${ICTL_UPDATE_TAP#*/}.git" tap
+          decision=$(python3 packaging/release.py homebrew-check "$GITHUB_REF_NAME" tap/Formula/iphone-control.rb)
+          if [ "$decision" = skip ]; then
+            echo "Tap already has this or a newer release; skipping formula update."
+            exit 0
+          fi
           mkdir -p tap/Formula && cp iphone-control.rb tap/Formula/iphone-control.rb
           cd tap
           git config user.name "github-actions[bot]"

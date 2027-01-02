@@ -2,6 +2,8 @@
 //! executable. Commit metadata after two healthy snapshots; an unconfirmed swap restores the
 //! original file. Each rename is synced before the next step.
 use ictl_fs::unixfs::{MetadataExt, OpenOptionsExt};
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -37,6 +39,10 @@ struct Transaction {
     old: Receipt,
     new: Receipt,
     was_running: bool,
+    /// Whether the default instance's control-page service was stopped for this swap and must be restarted after
+    /// recovery (without writing `update-intent` for single-instance updates).
+    #[serde(default)]
+    viewer_was_running: bool,
     phase: Phase,
 }
 
@@ -304,7 +310,7 @@ fn check_windows_clients(
         let known = daemon == Some(*pid) || *pid == self_pid || allowed.contains(pid);
         let managed_supervisor =
             supervisors.contains(pid) && command_words(args).take(2).eq(["service", "run"]) && owns_pid(*pid);
-        if !known && !idles_without_lease(args) && !managed_supervisor {
+        if !known && !windows_idles_without_lease(args) && !managed_supervisor {
             return Err(busy(*pid));
         }
     }
@@ -369,6 +375,25 @@ fn check_clients(
     busy_client(std::str::from_utf8(&output.stdout)?, ictl_fs::unixfs::geteuid(), daemon, &allowed, process_args)
 }
 
+/// Outcome of reading a Unix process's OS argument boundaries.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum ProcessArgs {
+    /// Exact `argv[0..]` read from the kernel.
+    Args(Vec<OsString>),
+    /// The process already exited between enumeration and inspection (`ESRCH` / `/proc/<pid>` gone).
+    Exited,
+    /// The process may still be running, but its arguments could not be read (permission, buffer limit, malformed).
+    Unavailable,
+}
+
+#[cfg(unix)]
+fn process_exited(pid: u32) -> bool {
+    libc::c_int::try_from(pid).is_ok_and(|p| {
+        (unsafe { libc::kill(p, 0) }) < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    })
+}
+
 /// The `ps -A -o uid=,pid=,comm=` lines of `uid` that are an iphone-control process this update can't go past
 #[cfg(unix)]
 fn busy_client(
@@ -376,7 +401,7 @@ fn busy_client(
     uid: u32,
     daemon: Option<u32>,
     allowed: &[u32],
-    args_of: impl Fn(u32) -> Option<String>,
+    args_of: impl Fn(u32) -> ProcessArgs,
 ) -> Result<()> {
     for line in ps.lines() {
         let mut parts = line.split_whitespace();
@@ -395,34 +420,215 @@ fn busy_client(
             continue;
         }
         // an MCP server of this version holds the lease only during a tool call, which the exclusive lease already
-        // waited for; idle, it just reconnects to the new daemon on the next call
-        if args_of(pid).is_some_and(|a| idles_without_lease(&a)) {
-            continue;
+        // waited for; idle, it just reconnects to the new daemon on the next call. A process that exited since `ps`
+        // ran is no longer busy; one that is still alive whose args can't be read stays conservatively busy.
+        match args_of(pid) {
+            ProcessArgs::Exited => continue,
+            ProcessArgs::Args(a) if idles_without_lease(&a) => continue,
+            ProcessArgs::Args(_) | ProcessArgs::Unavailable => return Err(busy(pid)),
         }
-        return Err(busy(pid));
     }
     Ok(())
 }
 
-/// The command line of `pid` (`ps -o args=`), if it can be read
+/// Splits Linux `/proc/<pid>/cmdline` bytes on NUL terminators while keeping interior empty arguments intact.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn parse_proc_cmdline(bytes: &[u8]) -> Option<Vec<OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let trimmed = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let args = trimmed.split(|&b| b == 0).map(|arg| OsString::from_vec(arg.to_vec())).collect::<Vec<_>>();
+    if args.first().is_none_or(|a| a.is_empty()) {
+        return None;
+    }
+    Some(args)
+}
+
+/// Parses a macOS `CTL_KERN` / `KERN_PROCARGS2` buffer into `argv[0..argc]`:
+/// `argc (native i32) || exec_path\0 || 0+ alignment NULs || argv[0]\0 ... argv[argc-1]\0 || envp...`.
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn parse_kern_procargs2(bytes: &[u8]) -> Option<Vec<OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let argc = i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    let argc = usize::try_from(argc).ok()?;
+    let mut pos = 4usize;
+    let exec_end = bytes.get(pos..)?.iter().position(|&b| b == 0)?;
+    pos += exec_end + 1;
+    while bytes.get(pos) == Some(&0) {
+        pos += 1;
+    }
+    let mut args = Vec::with_capacity(argc.min(64));
+    for _ in 0..argc {
+        let rest = bytes.get(pos..)?;
+        let len = rest.iter().position(|&b| b == 0)?;
+        args.push(OsString::from_vec(rest[..len].to_vec()));
+        pos += len + 1;
+    }
+    if args.first().is_none_or(|a| a.is_empty()) {
+        return None;
+    }
+    Some(args)
+}
+
+/// The argument boundaries of `pid`'s command line; distinguishes an exited process from an unreadable live one.
+#[cfg(target_os = "linux")]
+fn process_args(pid: u32) -> ProcessArgs {
+    match fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(bytes) => match parse_proc_cmdline(&bytes) {
+            Some(args) => ProcessArgs::Args(args),
+            None if process_exited(pid) => ProcessArgs::Exited,
+            None => ProcessArgs::Unavailable,
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => ProcessArgs::Exited,
+        Err(_) if process_exited(pid) => ProcessArgs::Exited,
+        Err(_) => ProcessArgs::Unavailable,
+    }
+}
+
+/// The argument boundaries of `pid`'s command line via macOS `KERN_PROCARGS2`, distinguishing exited vs unreadable.
+#[cfg(target_os = "macos")]
+fn process_args(pid: u32) -> ProcessArgs {
+    let Ok(raw_pid) = libc::c_int::try_from(pid) else {
+        return ProcessArgs::Unavailable;
+    };
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, raw_pid];
+    let mut size: libc::size_t = 0;
+    if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0) } != 0
+        || size < 4
+    {
+        return if process_exited(pid) { ProcessArgs::Exited } else { ProcessArgs::Unavailable };
+    }
+    let mut buf = vec![0u8; size];
+    for _ in 0..2 {
+        let mut len = buf.len();
+        let rc =
+            unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
+        if rc == 0 {
+            buf.truncate(len);
+            return match parse_kern_procargs2(&buf) {
+                Some(args) => ProcessArgs::Args(args),
+                None if process_exited(pid) => ProcessArgs::Exited,
+                None => ProcessArgs::Unavailable,
+            };
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::ENOMEM) {
+            return if process_exited(pid) { ProcessArgs::Exited } else { ProcessArgs::Unavailable };
+        }
+        let Some(new_len) = buf.len().checked_mul(2) else {
+            return ProcessArgs::Unavailable;
+        };
+        if new_len > 4 * 1024 * 1024 {
+            return ProcessArgs::Unavailable;
+        }
+        buf.resize(new_len, 0);
+    }
+    ProcessArgs::Unavailable
+}
+
+/// There is no portable Unix interface for these argument boundaries; conservatively keep live clients as busy.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn process_args(pid: u32) -> ProcessArgs {
+    if process_exited(pid) { ProcessArgs::Exited } else { ProcessArgs::Unavailable }
+}
+
+/// Whether `args` targets the named instance `name` via `--instance <name>` or `--instance=<name>` before the subcommand.
 #[cfg(unix)]
-fn process_args(pid: u32) -> Option<String> {
-    let out = std::process::Command::new("ps")
-        .args(["-o", "args=", "-p", &pid.to_string()])
-        .env("LC_ALL", "C")
-        .output()
-        .ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+fn args_target_instance(args: &[OsString], name: &str) -> bool {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let Some(s) = arg.to_str() else { return false };
+        if s == "--instance" {
+            return iter.next().and_then(|v| v.to_str()) == Some(name);
+        }
+        if let Some(v) = s.strip_prefix("--instance=") {
+            return v == name;
+        }
+        if ["--data-dir", "--socket"].contains(&s) {
+            if iter.next().is_none() {
+                return false;
+            }
+        } else if ["--data-dir=", "--socket="].iter().any(|p| s.starts_with(p)) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    false
 }
 
-/// `iphone-control [--data-dir D] [--socket S] [--instance N] mcp …`: the MCP server, which from this version on takes
-/// the maintenance lease for each tool call only. Older ones hold it for their whole life, so they never get this far
-fn idles_without_lease(args: &str) -> bool {
-    command_words(args).next() == Some("mcp")
+/// Checks whether any `iphone-control` process of the current user is running for named instance `name`.
+/// Returns `Some(true)` if one is found, `Some(false)` if none is running, or `None` if enumeration/inspection failed.
+#[cfg(unix)]
+pub(crate) fn instance_process_running(name: &str) -> Option<bool> {
+    let output =
+        std::process::Command::new("ps").args(["-A", "-o", "uid=,pid=,comm="]).env("LC_ALL", "C").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let ps = std::str::from_utf8(&output.stdout).ok()?;
+    instance_process_in_ps(ps, ictl_fs::unixfs::geteuid(), std::process::id(), name, process_args)
 }
 
-/// The words of a command line from the command on, after the program and the global options. What is in quotes, as
-/// Windows gives a path with spaces, is one word
+#[cfg(unix)]
+fn instance_process_in_ps(
+    ps: &str,
+    uid: u32,
+    self_pid: u32,
+    name: &str,
+    args_of: impl Fn(u32) -> ProcessArgs,
+) -> Option<bool> {
+    for line in ps.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next().and_then(|s| s.parse::<u32>().ok()) != Some(uid) {
+            continue;
+        }
+        let pid = parts.next().and_then(|s| s.parse::<u32>().ok())?;
+        if pid == self_pid {
+            continue;
+        }
+        let command = parts.collect::<Vec<_>>().join(" ");
+        if !Path::new(&command).file_name().is_some_and(|s| s == "iphone-control") {
+            continue;
+        }
+        match args_of(pid) {
+            ProcessArgs::Exited => continue,
+            ProcessArgs::Unavailable => return None,
+            ProcessArgs::Args(args) if args_target_instance(&args, name) => return Some(true),
+            ProcessArgs::Args(_) => {}
+        }
+    }
+    Some(false)
+}
+
+/// `iphone-control [--data-dir D] [--socket S] [--instance N] mcp …`, using OS argument boundaries so paths with
+/// spaces remain one argument
+#[cfg(unix)]
+fn idles_without_lease(args: &[OsString]) -> bool {
+    let mut args = args.iter().skip(1);
+    while let Some(arg) = args.next() {
+        let Some(arg) = arg.to_str() else { return false };
+        if ["--data-dir", "--socket", "--instance"].contains(&arg) {
+            if args.next().is_none() {
+                return false;
+            }
+        } else if ["--data-dir=", "--socket=", "--instance="].iter().any(|prefix| arg.starts_with(prefix)) {
+            continue;
+        } else {
+            return arg == "mcp";
+        }
+    }
+    false
+}
+
+/// Words after the executable and global options; Windows supplies a quoted command-line string
+#[cfg(any(windows, test))]
 fn command_words(args: &str) -> impl Iterator<Item = &str> {
     let mut quoted = false;
     let mut words = args
@@ -440,6 +646,16 @@ fn command_words(args: &str) -> impl Iterator<Item = &str> {
         }
     }
     words
+}
+
+#[cfg(any(windows, test))]
+fn windows_idles_without_lease(args: &str) -> bool {
+    command_words(args).next() == Some("mcp")
+}
+
+#[cfg(all(windows, test))]
+fn idles_without_lease(args: &str) -> bool {
+    windows_idles_without_lease(args)
 }
 
 impl Host<'_> {
@@ -620,6 +836,7 @@ async fn replace(
     new: Receipt,
     candidate: &Path,
     auto: bool,
+    viewer_was_running: bool,
 ) -> Result<()> {
     let activity = async {
         let lease = host.exclusive()?;
@@ -658,7 +875,7 @@ async fn replace(
     );
     host.mark_pending(&store.journal())?;
     store.link(&store.binary, &store.dir.join(RECOVERY))?;
-    let mut tx = Transaction { old, new, was_running: running, phase: Phase::Prepared };
+    let mut tx = Transaction { old, new, was_running: running, viewer_was_running, phase: Phase::Prepared };
     write_json(&store.journal(), &tx)?;
 
     let swap = async {
@@ -720,6 +937,10 @@ pub(super) fn eligible(old: &str, new: &str, automatic: bool) -> Result<()> {
     Ok(())
 }
 
+fn suppressed_background_version(background: bool, suppressed: Option<&str>, version: &str) -> bool {
+    background && suppressed == Some(version)
+}
+
 fn managed(receipt: &Receipt) -> Result<(Store, Service)> {
     validate_receipt(receipt, &std::env::current_exe()?)?;
     ensure!(
@@ -769,6 +990,10 @@ pub async fn apply(socket: &Path, background: bool, report: super::Report) -> Re
     let version =
         report.available_version.context(ictl_l10n::tr!("没有可用的正式版", "no stable release is available"))?;
     eligible(&receipt.version, &version, background)?;
+    let suppressed = if background { outcome(&store.binary)?.and_then(|o| o.suppressed_version) } else { None };
+    if suppressed_background_version(background, suppressed.as_deref(), &version) {
+        return Ok(());
+    }
     // with named instances, all of them go through the update (`fleet`): the intent first, every instance's tasks
     // checked, their services stopped, their daemons part of the transaction, the viewers started again as they were
     let default_viewer = crate::service::viewer_find().is_some_and(|s| crate::service::running(&s));
@@ -791,6 +1016,8 @@ pub async fn apply(socket: &Path, background: bool, report: super::Report) -> Re
         None => Ok(()),
     };
     let old_version = receipt.version.clone();
+    let target_version = version.clone();
+    let viewer_was_running = paused.is_some();
     let result = async {
         stopped?;
         if background {
@@ -798,15 +1025,6 @@ pub async fn apply(socket: &Path, background: bool, report: super::Report) -> Re
                 matches!(report.policy, super::Policy::AutoPatch),
                 "{}",
                 ictl_l10n::tr!("自动安装已关闭", "automatic installation is disabled")
-            );
-            let suppressed = outcome(&store.binary)?.and_then(|o| o.suppressed_version);
-            ensure!(
-                suppressed.as_ref() != Some(&version),
-                "{}",
-                ictl_l10n::trf!(
-                    "{version} 不再自动重试；要重试，运行 iphone-control update",
-                    "automatic retry suppressed for {version}; run iphone-control update to retry"
-                )
             );
             // An always-open client may stay busy for days. The lease here is deliberately
             // short-lived; replacement reacquires it and rechecks identity after download.
@@ -830,7 +1048,7 @@ pub async fn apply(socket: &Path, background: bool, report: super::Report) -> Re
                 }
             };
             let next = Receipt { version, sha256: digest(&candidate)?, ..receipt.clone() };
-            replace(&store, &host, receipt, next, &candidate, background).await
+            replace(&store, &host, receipt, next, &candidate, background, viewer_was_running).await
         }
         .await;
         let _ = fs::remove_dir_all(&stage);
@@ -849,11 +1067,26 @@ pub async fn apply(socket: &Path, background: bool, report: super::Report) -> Re
             eprintln!("{e:#}");
         }
     }
-    crate::service::resume_viewer(paused);
     let mut viewers_up = true;
     if let Some(f) = fleet.as_ref().filter(|_| settled) {
+        crate::service::resume_viewer(paused);
         viewers_up = f.start_viewers().await;
         f.finish(viewers_up)?;
+    } else if settled {
+        let was_paused = paused.is_some();
+        if !crate::service::resume_viewer_checked(paused) {
+            let installed_version = if result.is_ok() { &target_version } else { &old_version };
+            if let Err(e) = super::fleet::record_pending_default_viewer(socket, installed_version) {
+                eprintln!("{e:#}");
+            }
+            viewers_up = false;
+        } else if (was_paused || matches!(service::viewer_find_checked(), Ok(None)))
+            && let Err(e) = super::fleet::clear_pending_default_viewer()
+        {
+            eprintln!("{e:#}");
+        }
+    } else {
+        crate::service::resume_viewer(paused);
     }
     result?;
     ensure!(
@@ -930,6 +1163,38 @@ async fn resume(store: &Store, host: &impl Services, tx: &Transaction) -> Result
     }
 }
 
+/// Resumes the default viewer after a single-instance transaction recovery settles.
+/// Returns `true` when resumed cleanly or when the viewer service was explicitly uninstalled (`Ok(None)`),
+/// and `false` if restarting failed or inspecting the viewer service returned an error.
+fn recover_single_instance_viewer_with<T>(
+    paused: Option<T>,
+    viewer_was_running: bool,
+    find_viewer: impl FnOnce() -> std::result::Result<Option<T>, String>,
+    resume: impl FnOnce(Option<T>) -> bool,
+) -> bool {
+    if paused.is_some() {
+        resume(paused)
+    } else if viewer_was_running {
+        match find_viewer() {
+            Ok(Some(s)) => resume(Some(s)),
+            // Viewer service was explicitly uninstalled while recovery was pending: nothing left to restore.
+            Ok(None) => true,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    ictl_l10n::trf!(
+                        "默认实例的控制台原来在运行，现在查不了它的服务（{e}）：没有恢复",
+                        "The default instance's viewer was running, and its service can't be checked now ({e}): not started again"
+                    )
+                );
+                false
+            }
+        }
+    } else {
+        true
+    }
+}
+
 pub async fn recover(socket: &Path, scheduled: bool) -> Result<()> {
     let receipt = read_receipt()?;
     let store = Store::open(&receipt.binary_path, receipt_path())?;
@@ -980,10 +1245,47 @@ pub async fn recover(socket: &Path, scheduled: bool) -> Result<()> {
         resume(&store, &host, &tx).await
     }
     .await;
-    crate::service::resume_viewer(paused);
-    result?;
+    if result.is_err() {
+        crate::service::resume_viewer(paused);
+        return result;
+    }
     drop(store);
-    super::fleet::recover(&read_receipt()?.version).await
+    let installed = read_receipt()?.version;
+    if !super::fleet::has_record() {
+        // Clear any stray intent/package marker while there is still no fleet record.
+        super::fleet::recover(&installed).await?;
+        // Single-instance recovery has no fleet record: restart the default viewer if it was paused for the swap
+        // (either just now or before a crash, recorded in `tx.viewer_was_running`). If the viewer was explicitly
+        // uninstalled (`Ok(None)`), treat it as nothing left to restore; otherwise persist a viewer-only
+        // `Phase::Committed` record without `update-intent` so `update recover` can retry without blocking tasks.
+        let viewer_up = recover_single_instance_viewer_with(
+            paused,
+            tx.viewer_was_running,
+            service::viewer_find_checked,
+            crate::service::resume_viewer_checked,
+        );
+        if !viewer_up {
+            super::fleet::record_pending_default_viewer(socket, &installed)?;
+            bail!(
+                "{}",
+                ictl_l10n::tr!(
+                    "程序已恢复，但默认实例的控制台未能恢复运行：查看上方输出后运行 iphone-control update recover",
+                    "The program was recovered, but the default instance's viewer failed to start again: check the output above and run iphone-control update recover"
+                )
+            );
+        }
+        return Ok(());
+    }
+    if paused.is_some() {
+        if crate::service::resume_viewer_checked(paused)
+            && let Err(e) = super::fleet::clear_pending_default_viewer()
+        {
+            eprintln!("{e:#}");
+        }
+    } else {
+        crate::service::resume_viewer(paused);
+    }
+    super::fleet::recover(&installed).await
 }
 
 #[cfg(all(test, unix))]

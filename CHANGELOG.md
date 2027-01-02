@@ -28,6 +28,13 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - `iphone-control record` now stops and saves cleanly if the phone's video stream parameters change on any frame, and reports accurate durations on very long recordings (#543).
 - `iphone-control sign` now discovers and verifies extensions inside nested `.app` bundles, rejects IPA archives without a single real `.app` directory in `Payload/` (while ignoring macOS `._` sidecar files), and stops a superseded Apple ID login from overwriting a newer login's saved state (#543).
 - Malformed WebDriverAgent replies now return a clear error instead of dropping the request connection or treating a missing value as empty, and are not retried automatically during unlock (#543).
+- Background auto-updates now skip a previously suppressed version before pausing the control page (#540).
+- Updates on macOS and Linux now allow idle MCP servers whose executable or socket path contains spaces to stay open without blocking the update (#540).
+- Single-instance updates now keep the default control page recoverable with `iphone-control update recover` if restarting it fails or an update is interrupted, without blocking new tasks (#540).
+- Upgrading a Homebrew installation now restarts a default background service installed by `iphone-control service install` even when `brew services` is not running it (#540).
+- `iphone-control update` and `iphone-control update recover` now preserve recovery state if a failed package upgrade may already have replaced the program, avoid restarting an already updated default daemon or starting removed named instances, and still recover healthy named instances or the default daemon when another part fails (#540).
+- `iphone-control service uninstall`, `service viewer uninstall`, and `instance remove` now keep the unit file or instance registration if the service manager cannot confirm the service stopped, and `instance add` checks for a systemd user session on Linux before making changes (#540).
+- `install.sh` now recognizes systemd services whose binary path contains spaces and always runs updater commands against the default instance even when `IPHONE_CONTROL_INSTANCE` is set (#540).
 - Answering one confirmation prompt no longer clears the waiting state while another confirmation prompt is still open (#538).
 - Reconnecting to a long-running task past its log cap now still receives the open confirmation prompt, current state (including takeover), and control mode (#538).
 - Task logs that hit their size or event cap are now marked incomplete in replays and exported HTML reports, including after a daemon crash (#538).

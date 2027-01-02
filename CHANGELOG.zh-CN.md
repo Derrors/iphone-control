@@ -28,6 +28,13 @@
 - `iphone-control record` 在手机视频流参数于任意帧发生变化时现在能正常截断并保存录屏，超长录屏的时长统计也不再溢出（#543）。
 - `iphone-control sign` 现在会一并发现并校验嵌套 `.app` 内的扩展，拒绝 `Payload/` 下缺少唯一有效 `.app` 目录的 IPA（同时忽略 macOS 的 `._` 附带文件），并阻止已被取代的 Apple ID 登录覆盖较新登录保存的状态（#543）。
 - WebDriverAgent 返回格式异常的应答时，现在会返回明确的错误，不再让当前请求中断断连或把缺失的返回值当成空值，自动解锁过程中也不会静默重试（#543）。
+- 后台自动更新遇到之前已跳过的版本时，不再先暂停控制台（#540）。
+- 在 macOS 和 Linux 上更新时，可执行文件或 socket 路径带空格的空闲 MCP 服务不再拦住更新（#540）。
+- 单实例更新中断或默认控制台未能重启时，现在仍可用 `iphone-control update recover` 恢复默认控制台，且不会阻塞新任务（#540）。
+- 升级 Homebrew 安装时，即使没有用 `brew services` 启动，也会重启由 `iphone-control service install` 安装的默认后台服务（#540）。
+- `iphone-control update` 与 `iphone-control update recover` 在包管理器失败但可能已替换程序时会保留恢复记录，重试恢复时不再重启已更新的默认守护进程或拉起已移除的命名实例，某一部分失败时仍会继续恢复其余健康的默认守护进程或命名实例（#540）。
+- `iphone-control service uninstall`、`service viewer uninstall` 与 `instance remove` 在无法确认服务已停下时不再删除服务文件或实例登记；Linux 下 `instance add` 会在改动配置前先检查是否有可用的 systemd 用户会话（#540）。
+- `install.sh` 现在能识别程序路径带空格的 systemd 服务，且即使设了 `IPHONE_CONTROL_INSTANCE` 也会以默认实例运行更新命令（#540）。
 - 并发等待确认时，回答完其中一个确认弹窗不再把另一个仍在等待的确认状态改回运行中（#538）。
 - 长时间运行的任务超过日志上限后，控制台重连现在仍能收到当前待确认弹窗、实时状态（含接管状态）与控制模式（#538）。
 - 达到条数或字节上限的任务日志，现在在重放和导出的 HTML 报告中都会标明日志不完整，进程崩溃重启后也不会漏标（#538）。

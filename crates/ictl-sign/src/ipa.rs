@@ -60,6 +60,10 @@ pub fn find_app(payload: &Path) -> io::Result<PathBuf> {
         if !path.extension().is_some_and(|e| e == "app") {
             continue;
         }
+        // Ignore macOS AppleDouble resource-fork sidecar files (`._Foo.app`) created by Finder/zip.
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("._")) {
+            continue;
+        }
         if !std::fs::symlink_metadata(&path)?.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -259,7 +263,8 @@ mod tests {
         let payload = tmp.path().join("Payload");
         std::fs::create_dir_all(payload.join("Runner.app")).unwrap();
         std::fs::write(payload.join("README.txt"), b"x").unwrap();
-        assert_eq!(find_app(&payload).unwrap(), payload.join("Runner.app"), "other entries are ignored");
+        std::fs::write(payload.join("._Runner.app"), b"macos appledouble").unwrap();
+        assert_eq!(find_app(&payload).unwrap(), payload.join("Runner.app"), "sidecars and ._ files are ignored");
 
         // a second top-level app: which one to sign is ambiguous
         std::fs::create_dir_all(payload.join("OldRunner.app")).unwrap();

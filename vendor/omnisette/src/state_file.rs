@@ -109,6 +109,12 @@ pub async fn commit_state(dir: &Path, state: &AnisetteState) -> Result<Vec<u8>, 
     write_returning_bytes(dir, state)
 }
 
+/// Same as [`commit_state`] when the caller already holds [`StateLock`] from [`hold`], keeping one
+/// serialization and atomic-write implementation between `omnisette` and `ictl-sign`.
+pub fn commit_state_locked(dir: &Path, _lock: &StateLock, state: &AnisetteState) -> Result<Vec<u8>, AnisetteError> {
+    write_returning_bytes(dir, state)
+}
+
 /// Held while the state is read, provisioned and written
 pub struct StateLock(#[allow(dead_code)] File);
 

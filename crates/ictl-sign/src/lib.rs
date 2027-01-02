@@ -82,9 +82,9 @@ pub enum SignError {
     /// a configuration error, never a transient network glitch or an expired Apple ID session
     #[error("{}", ictl_l10n::trf!("Anisette 自定义 CA 证书配置无效（请检查 ICTL_ANISETTE_CA）：{0}", "Invalid custom CA certificate for Anisette (check ICTL_ANISETTE_CA): {0}", .0))]
     AnisetteCaInvalid(String),
-    /// While this login waited (for a verification code), the same Apple ID was signed in again elsewhere, or the
-    /// anisette state changed: its result isn't written over the newer one
-    #[error("{}", ictl_l10n::tr!("等待验证码期间，同一个 Apple ID 在别处（另一个命令或实例）重新登录过，或者 Anisette 状态变了：这次登录的结果没有写入，以免覆盖更新的凭据；需要的话重新登录", "While this login waited for the verification code, the same Apple ID was signed in again elsewhere (another command or instance), or the anisette state changed: this login's result wasn't written, so the newer credentials aren't overwritten; sign in again if needed"))]
+    /// While this login was in progress (before or during 2FA), the same Apple ID was signed in again elsewhere,
+    /// or the anisette state changed: its result isn't written over the newer one
+    #[error("{}", ictl_l10n::tr!("登录期间，同一个 Apple ID 在别处（另一个命令或实例）重新登录过，或者 Anisette 状态变了：这次登录的结果没有写入，以免覆盖更新的状态或凭据；需要的话重新登录", "While this login was in progress, the same Apple ID was signed in again elsewhere (another command or instance), or the anisette state changed: this login's result wasn't written, so the newer state or credentials aren't overwritten; sign in again if needed"))]
     LoginSuperseded,
     #[error("{}", ictl_l10n::trf!("签名失败：{0}", "Signing failed: {0}", .0))]
     Codesign(ictl_l10n::Text),

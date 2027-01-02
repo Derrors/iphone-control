@@ -170,14 +170,13 @@ impl AccountDir {
         // the account lock, then the state's (the order everything takes them in): another login can't commit its own
         // candidate or credentials between this comparison and the write
         let _lock = self.lock().await?;
-        let _state = omnisette::state_file::hold(&self.dir).await.map_err(|e| SignError::Transient(e.to_string()))?;
+        let state_lock =
+            omnisette::state_file::hold(&self.dir).await.map_err(|e| SignError::Transient(e.to_string()))?;
         if self.credentials_of(email)? != *credentials || self.anisette_identity()? != *state_used {
             return Err(SignError::LoginSuperseded);
         }
-        // the same bytes `omnisette::state_file::commit_state` writes, but under the lock already held above
-        let mut bytes = Vec::new();
-        plist::to_writer_xml(&mut bytes, state).map_err(|e| SignError::Transient(e.to_string()))?;
-        ictl_fs::write_atomic(&self.dir, omnisette::state_file::STATE_FILE, &bytes, 0o600)?;
+        let bytes = omnisette::state_file::commit_state_locked(&self.dir, &state_lock, state)
+            .map_err(|e| SignError::Transient(e.to_string()))?;
         crate::restrict_tree(&self.dir)?;
         Ok(StateIdentity { origin: OriginCheck::Known, digest: Some(hex(&Sha256::digest(&bytes))) })
     }

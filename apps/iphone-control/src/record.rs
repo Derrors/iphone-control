@@ -991,7 +991,7 @@ mod tests {
         }
     }
 
-    /// g5.8: an output that isn't a regular file (a FIFO with no reader) is refused before anything opens it, so the
+    /// An output that isn't a regular file (a FIFO with no reader) is refused before anything opens it, so the
     /// runtime thread never blocks on it; a file already at the path is replaced by a fresh private one instead of
     /// being truncated and chmodded in place (a hard link's other name keeps its bytes and its mode)
     #[cfg(unix)]

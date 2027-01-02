@@ -2120,7 +2120,7 @@ mod tests {
         server.abort();
     }
 
-    /// 4.16: a hidden re-handshake whose `initialize` comes back as a JSON-RPC error inside an HTTP 200 (a matching
+    /// A hidden re-handshake whose `initialize` comes back as a JSON-RPC error inside an HTTP 200 (a matching
     /// id, no session id, no protocol version) — sent as a JSON body or as an SSE event — is a failed handshake:
     /// nothing is sent on it, the old shared session stays, and the next 404 tries a handshake again
     #[tokio::test]

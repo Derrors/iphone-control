@@ -733,7 +733,7 @@ mod tests {
         assert!(r.unset.contains(&env::URL.to_string()));
     }
 
-    /// 10.2: `mcp --local` takes neither URL nor CA from a named instance's own settings either; its other
+    /// `mcp --local` takes neither URL nor CA from a named instance's own settings either; its other
     /// settings still apply
     #[test]
     fn local_mcp_ignores_the_url_and_ca_of_a_named_instance_too() {

@@ -195,6 +195,7 @@ pub async fn run(
         TaskAction::List(TaskListArgs { json }) => return list(socket, json).await,
         TaskAction::Events(TaskIdArgs { id }) => {
             let mut s = protocol::task_events(socket, &id).await.map_err(anyhow::Error::msg)?;
+            let mut finished = false;
             // a stream that breaks is an error, not the end: exiting 0 here would look like the whole task
             while let Some(e) = s.next_event().await.with_context(|| {
                 ictl_l10n::trf!(
@@ -202,7 +203,17 @@ pub async fn run(
                     "Reading the event stream of task {id} failed (the connection broke, or the data is incomplete)"
                 )
             })? {
+                finished = e.event == "done";
                 println!("{}", serde_json::to_string(&e)?);
+            }
+            if !finished {
+                bail!(
+                    "{}",
+                    ictl_l10n::trf!(
+                        "任务 {id} 的事件流在结束事件之前断了",
+                        "The event stream of task {id} ended before its end event"
+                    )
+                );
             }
             return Ok(());
         }
@@ -311,6 +322,30 @@ fn print_list(tasks: Vec<protocol::TaskInfo>, json: bool) -> anyhow::Result<()> 
     Ok(())
 }
 
+async fn stream_remote_events(r: &remote::Remote, id: &str) -> anyhow::Result<()> {
+    let mut events = r.events(id).await?;
+    let mut finished = false;
+    while let Some(e) = events.next().await.with_context(|| {
+        ictl_l10n::trf!(
+            "读取远端任务 {id} 的事件流出错（连接断了或数据不完整）",
+            "Reading the remote event stream of task {id} failed (the connection broke, or the data is incomplete)"
+        )
+    })? {
+        finished = e.event == "done";
+        println!("{}", serde_json::to_string(&e)?);
+    }
+    if !finished {
+        bail!(
+            "{}",
+            ictl_l10n::trf!(
+                "远端任务 {id} 的事件流在结束事件之前断了",
+                "The remote event stream of task {id} ended before its end event"
+            )
+        );
+    }
+    Ok(())
+}
+
 /// Every subcommand through another machine's viewer: the login (`IPHONE_CONTROL_VIEWER_TOKEN`) for all of them but
 /// `finish`, which is the task's own (its token). In a command `task run --url` started the login isn't there, so
 /// the agent can't pause or confirm its own task, as on this machine
@@ -338,13 +373,7 @@ async fn run_remote(url: &str, ca: Option<&Path>, action: TaskAction) -> anyhow:
             return run_command(&Backend::Remote(r), title, &owner, &apps, mode.into(), None, &command).await;
         }
         TaskAction::List(TaskListArgs { json }) => return print_list(r.list().await?, json),
-        TaskAction::Events(TaskIdArgs { id }) => {
-            let mut events = r.events(&id).await?;
-            while let Some(e) = events.next().await? {
-                println!("{}", serde_json::to_string(&e)?);
-            }
-            return Ok(());
-        }
+        TaskAction::Events(TaskIdArgs { id }) => return stream_remote_events(&r, &id).await,
         TaskAction::Replay(TaskReplayArgs { id, json }) => {
             let report = load_remote_replay(&r, &id).await?;
             return print_replay(&report, json);
@@ -456,9 +485,13 @@ impl Backend<'_> {
     fn env(&self) -> Vec<(&'static str, String)> {
         match self {
             Self::Local(socket) => {
-                // the child must talk to the same daemon this task was opened on; the parent's instance selection
-                // must not change under it (an explicit --socket wins over an instance named in the settings file)
-                local_child_env(socket, std::env::var(ictl_protocol::env::INSTANCE).ok().as_deref())
+                // Keep the child on the same daemon this task opened on without setting `ICTL_SOCKET` when using the
+                // default socket (so `--instance X` inside the child never hits a managed-key conflict).
+                local_child_env(
+                    socket,
+                    &ictl_protocol::default_socket(),
+                    std::env::var(ictl_protocol::env::INSTANCE).ok().as_deref(),
+                )
             }
             Self::Remote(r) => r.env(),
         }
@@ -987,12 +1020,17 @@ fn strip_task_child_env(cmd: &mut tokio::process::Command, env_keys: impl IntoIt
     }
 }
 
-/// What a local task child's environment gets besides its token: the socket the task was opened on (so `task
-/// finish`, the agent's MCP server and everything else below the command reach that daemon), and — when the parent
-/// isn't a named instance (whose registration the child keeps as it is) — `default`, so an instance named in the
-/// settings file can't change what the child resolves to: an explicit `--socket` wins over it, as for the parent
-fn local_child_env(socket: &Path, parent_instance: Option<&str>) -> Vec<(&'static str, String)> {
-    let mut env = vec![(ictl_protocol::env::SOCKET, socket.to_string_lossy().into_owned())];
+/// What a local task child's environment gets besides its token:
+/// - `ICTL_SOCKET` only when `socket` differs from `default_socket` (so normal default-instance tasks don't inject
+///   `ICTL_SOCKET` and break `iphone-control --instance X` inside the child, while explicit custom `--socket` tasks
+///   still reach the same daemon).
+/// - `IPHONE_CONTROL_INSTANCE=default` when the parent isn't a named instance, so an instance named in the shared
+///   settings file can't hijack the child (while `--instance X` on the child's CLI still overrides it cleanly).
+fn local_child_env(socket: &Path, default_socket: &Path, parent_instance: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut env = Vec::new();
+    if !ictl_fs::same_path(socket, default_socket) {
+        env.push((ictl_protocol::env::SOCKET, socket.to_string_lossy().into_owned()));
+    }
     if parent_instance.map(str::is_empty).unwrap_or(true) {
         env.push((ictl_protocol::env::INSTANCE, ictl_protocol::instance::DEFAULT.to_owned()));
     }
@@ -1351,30 +1389,74 @@ mod tests {
         assert!(removed.contains(&secret_lower), "{removed:?}");
         assert!(!removed.contains(&"PATH".to_owned()), "{removed:?}");
     }
-    /// g5.5: a local task child keeps the socket its task was opened on, so `task finish` and the agent's MCP
-    /// server reach the same daemon; and the instance selection doesn't change under it
+    /// A local task child keeps the custom socket its task opened on and stays on `default`, while a default-socket
+    /// task omits `ICTL_SOCKET` so running `--instance X` inside the child never hits a managed-key conflict.
     #[test]
     fn a_local_task_child_keeps_the_socket_and_the_instance_selection() {
-        let sock = Path::new("/home/u/other/ctl.sock");
-        let env = local_child_env(sock, None);
-        assert!(env.iter().any(|(k, v)| *k == ictl_protocol::env::SOCKET && v == "/home/u/other/ctl.sock"), "{env:?}");
+        let default_sock = ictl_protocol::default_socket();
+        let custom_sock = Path::new("/home/u/other/ctl.sock");
+
+        // 1. Default socket: Backend::Local::env() sets INSTANCE=default and omits ICTL_SOCKET, so `--instance ipad`
+        //    resolves cleanly without an environment conflict.
+        let default_env = local_child_env(&default_sock, &default_sock, None);
         assert!(
-            env.iter().any(|(k, v)| *k == ictl_protocol::env::INSTANCE && v == ictl_protocol::instance::DEFAULT),
-            "an explicit socket wins over an instance named in the settings file: {env:?}"
+            !default_env.iter().any(|(k, _)| *k == ictl_protocol::env::SOCKET),
+            "default socket must not inject ICTL_SOCKET into task child: {default_env:?}"
         );
-        let named = local_child_env(sock, Some("ipad"));
         assert!(
-            named.iter().any(|(k, v)| *k == ictl_protocol::env::SOCKET && v == "/home/u/other/ctl.sock"),
-            "{named:?}"
+            default_env
+                .iter()
+                .any(|(k, v)| *k == ictl_protocol::env::INSTANCE && v == ictl_protocol::instance::DEFAULT),
+            "{default_env:?}"
         );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = ictl_fs::normalize_path(tmp.path());
+        let reg = ictl_protocol::instance::Registered {
+            name: "ipad".into(),
+            managed: ictl_protocol::instance::Managed {
+                socket: base.join("ipad.sock"),
+                data_dir: base.join("ipad-data"),
+                udid: "00008020-00BB00BB00BB00BB".into(),
+                port: 8203,
+                id: "3f2a".into(),
+            },
+            settings: Vec::new(),
+        };
+        std::fs::write(tmp.path().join("ipad.env"), ictl_protocol::instance::render(&reg).unwrap()).unwrap();
+        let lookup = |k: &str| default_env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        let resolved_ipad = ictl_protocol::instance::resolve(
+            &ictl_protocol::instance::Invocation { instance: Some("ipad".into()), ..Default::default() },
+            &[],
+            &lookup,
+            &|| Ok(tmp.path().to_path_buf()),
+        )
+        .expect("--instance ipad inside default-socket task child must not conflict");
+        assert_eq!(resolved_ipad.name.as_deref(), Some("ipad"));
+        let resolved_default = ictl_protocol::instance::resolve(
+            &ictl_protocol::instance::Invocation::default(),
+            &[(ictl_protocol::env::INSTANCE.to_owned(), "ipad".to_owned())],
+            &lookup,
+            &|| Ok(tmp.path().to_path_buf()),
+        )
+        .expect("default child stays on default even if shared env names ipad");
+        assert_eq!(resolved_default.name, None);
+
+        // 2. Explicit custom socket: Backend::Local::env() propagates ICTL_SOCKET + INSTANCE=default.
+        let custom_env = Backend::Local(custom_sock).env();
+        assert!(
+            custom_env.iter().any(|(k, v)| *k == ictl_protocol::env::SOCKET && v == "/home/u/other/ctl.sock"),
+            "{custom_env:?}"
+        );
+        let named = local_child_env(custom_sock, &default_sock, Some("ipad"));
         assert!(
             !named.iter().any(|(k, _)| *k == ictl_protocol::env::INSTANCE),
             "a named parent's registration stays in force: {named:?}"
         );
     }
 
-    /// g5.16: a task event stream that breaks partway (or ends without `done`) is an error, not the end of the task:
-    /// `task events` exits non-zero, and replay/export don't take the half stream for a complete report
+    /// A task event stream (local or remote) that breaks partway or ends without `done` is an error, not the end of
+    /// the task: `task events` exits non-zero, and replay/export don't take the half stream for a complete report.
     #[tokio::test]
     async fn a_broken_event_stream_is_an_error_not_the_end_of_the_task() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -1390,15 +1472,19 @@ mod tests {
         let hello = serde_json::to_string(&protocol::Response::text("streaming")).unwrap() + "\n";
 
         let server = tokio::spawn(async move {
-            // 1. header, then half a line and a closed connection
-            // 2. header, then a clean close at a line boundary (no `done`)
-            // 3. header and `done`: the whole task
-            // 4. `task events`: header, then half a line and a closed connection
+            // 1. drain_local_events: half line
+            // 2. drain_local_events: clean close without `done`
+            // 3. drain_local_events: complete stream with `done`
+            // 4. local `task events`: half line
+            // 5. local `task events`: clean close without `done`
+            // 6. local `task events`: complete stream with `done`
             let tails = [
                 format!("{header}\n{{\"t\":2,\"ev"),
                 format!("{header}\n"),
                 format!("{header}\n{done}\n"),
                 format!("{header}\n{{\"t\":2,\"ev"),
+                format!("{header}\n"),
+                format!("{header}\n{done}\n"),
             ];
             for tail in tails {
                 let Ok((mut peer, _)) = listener.accept().await else { break };
@@ -1421,6 +1507,60 @@ mod tests {
         let err =
             run(&socket, tmp.path(), None, None, TaskAction::Events(TaskIdArgs { id: "t1".into() })).await.unwrap_err();
         assert!(format!("{err:#}").contains("t1"), "{err:#}");
+        let err =
+            run(&socket, tmp.path(), None, None, TaskAction::Events(TaskIdArgs { id: "t1".into() })).await.unwrap_err();
+        assert!(format!("{err:#}").contains("t1"), "clean close without done must fail: {err:#}");
+        run(&socket, tmp.path(), None, None, TaskAction::Events(TaskIdArgs { id: "t1".into() })).await.unwrap();
         server.await.unwrap();
+
+        // Remote `task events --url`: cut chunked transfer, clean close without `done`, and complete stream with `done`.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", http.local_addr().unwrap());
+        let remote_srv = tokio::spawn(async move {
+            let accept_req = async |l: &tokio::net::TcpListener| {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut head = [0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut s, &mut head).await;
+                s
+            };
+            // 1. Cut chunked SSE (no terminating 0 chunk)
+            let mut s = accept_req(&http).await;
+            let body = b"event: task\ndata: {\"id\":\"t1\"}\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+            s.write_all(body).await.unwrap();
+            s.write_all(b"\r\n").await.unwrap();
+            drop(s);
+
+            // 2. Clean close after `task`, before `done`
+            let mut s = accept_req(&http).await;
+            let body = b"event: task\ndata: {\"id\":\"t1\"}\n\n";
+            let resp =
+                format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n", body.len());
+            s.write_all(resp.as_bytes()).await.unwrap();
+            s.write_all(body).await.unwrap();
+            drop(s);
+
+            // 3. Complete stream ending in `done`
+            let mut s = accept_req(&http).await;
+            let body = b"event: task\ndata: {\"id\":\"t1\"}\n\nevent: done\ndata: {\"ok\":true,\"stopped\":false,\"outcome\":\"completed\"}\n\n";
+            let resp =
+                format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n", body.len());
+            s.write_all(resp.as_bytes()).await.unwrap();
+            s.write_all(body).await.unwrap();
+            drop(s);
+        });
+        let r = remote::Remote::new(&url, None, Some("tok".into())).unwrap();
+        let err = stream_remote_events(&r, "t1").await.unwrap_err();
+        assert!(format!("{err:#}").contains("t1"), "cut remote stream must fail: {err:#}");
+        let err = stream_remote_events(&r, "t1").await.unwrap_err();
+        assert!(format!("{err:#}").contains("t1"), "remote stream without done must fail: {err:#}");
+        stream_remote_events(&r, "t1").await.unwrap();
+        remote_srv.await.unwrap();
     }
 }

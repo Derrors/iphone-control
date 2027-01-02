@@ -207,6 +207,62 @@ pub(crate) async fn login(data_dir: &Path, email: Option<String>) -> anyhow::Res
     Ok(())
 }
 
+pub(crate) fn clear_passcode_for(data_dir: &Path, d: &ictl_device::DeviceInfo) -> anyhow::Result<()> {
+    let cfg = ictl_daemon::Config::from_env(data_dir);
+    cfg.clear_passcode(&d.udid)?;
+    println!(
+        "{}",
+        ictl_l10n::trf!(
+            "已删除 {} 的锁屏密码，这台的自动解锁关闭。",
+            "Deleted the passcode of {}, auto-unlock is off for it.",
+            ictl_daemon::core::device_label(d)
+        )
+    );
+    Ok(())
+}
+
+pub(crate) fn set_passcode_for(data_dir: &Path, d: &ictl_device::DeviceInfo) -> anyhow::Result<()> {
+    let cfg = ictl_daemon::Config::from_env(data_dir);
+    println!("{}", ictl_l10n::trf!("设备：{}", "Device: {}", ictl_daemon::core::device_label(d)));
+    println!(
+        "{}",
+        ictl_l10n::tr!(
+            "自动解锁：锁屏后，MCP 操作前会用这个密码解锁手机。",
+            "Auto-unlock: when the phone is locked, MCP actions use this passcode to unlock it first."
+        )
+    );
+    println!(
+        "{}",
+        ictl_l10n::tr!(
+            "风险：能登录这台机器、或能调用这个 MCP 的人，都能解锁你的手机。",
+            "Risk: anyone who can log in to this machine or call this MCP server can unlock your phone."
+        )
+    );
+    println!(
+        "{}",
+        ictl_l10n::tr!(
+            "保护：每按一位都核对；整串输完仍锁着就停用自动解锁并推送通知，不会累计输错。只支持纯数字。",
+            "Safeguards: every digit is checked; if the phone is still locked after the whole passcode, auto-unlock is disabled and a notification is sent, so wrong attempts don't pile up. Numeric passcodes only."
+        )
+    );
+    let p = read_secret(ictl_l10n::tr!("锁屏密码(输入不显示): ", "Passcode (hidden): "))?;
+    if p.len() < 4 || !p.bytes().all(|b| b.is_ascii_digit()) {
+        bail!(
+            "{}",
+            ictl_l10n::tr!("只支持 4 位以上的纯数字密码", "Only numeric passcodes with 4 or more digits are supported")
+        );
+    }
+    cfg.write_passcode(&d.udid, &p)?;
+    println!(
+        "{}",
+        ictl_l10n::tr!(
+            "已保存（只用于这台设备）。别忘了在手机上把「自动锁定」从「永不」改回较短时间。",
+            "Saved (for this device only). Remember to set Auto-Lock on the phone back from “Never” to a shorter time."
+        )
+    );
+    Ok(())
+}
+
 pub(crate) async fn passcode(data_dir: &Path, socket: &Path, action: PasscodeAction) -> anyhow::Result<()> {
     let cfg = ictl_daemon::Config::from_env(data_dir);
     match action {
@@ -222,58 +278,11 @@ pub(crate) async fn passcode(data_dir: &Path, socket: &Path, action: PasscodeAct
         }
         PasscodeAction::Clear { device, .. } => {
             let d = target_device(socket, data_dir, device.as_deref()).await?;
-            cfg.clear_passcode(&d.udid)?;
-            println!(
-                "{}",
-                ictl_l10n::trf!(
-                    "已删除 {} 的锁屏密码，这台的自动解锁关闭。",
-                    "Deleted the passcode of {}, auto-unlock is off for it.",
-                    ictl_daemon::core::device_label(&d)
-                )
-            );
+            clear_passcode_for(data_dir, &d)?;
         }
         PasscodeAction::Set { device } => {
             let d = target_device(socket, data_dir, device.as_deref()).await?;
-            println!("{}", ictl_l10n::trf!("设备：{}", "Device: {}", ictl_daemon::core::device_label(&d)));
-            println!(
-                "{}",
-                ictl_l10n::tr!(
-                    "自动解锁：锁屏后，MCP 操作前会用这个密码解锁手机。",
-                    "Auto-unlock: when the phone is locked, MCP actions use this passcode to unlock it first."
-                )
-            );
-            println!(
-                "{}",
-                ictl_l10n::tr!(
-                    "风险：能登录这台机器、或能调用这个 MCP 的人，都能解锁你的手机。",
-                    "Risk: anyone who can log in to this machine or call this MCP server can unlock your phone."
-                )
-            );
-            println!(
-                "{}",
-                ictl_l10n::tr!(
-                    "保护：每按一位都核对；整串输完仍锁着就停用自动解锁并推送通知，不会累计输错。只支持纯数字。",
-                    "Safeguards: every digit is checked; if the phone is still locked after the whole passcode, auto-unlock is disabled and a notification is sent, so wrong attempts don't pile up. Numeric passcodes only."
-                )
-            );
-            let p = read_secret(ictl_l10n::tr!("锁屏密码(输入不显示): ", "Passcode (hidden): "))?;
-            if p.len() < 4 || !p.bytes().all(|b| b.is_ascii_digit()) {
-                bail!(
-                    "{}",
-                    ictl_l10n::tr!(
-                        "只支持 4 位以上的纯数字密码",
-                        "Only numeric passcodes with 4 or more digits are supported"
-                    )
-                );
-            }
-            cfg.write_passcode(&d.udid, &p)?;
-            println!(
-                "{}",
-                ictl_l10n::tr!(
-                    "已保存（只用于这台设备）。别忘了在手机上把「自动锁定」从「永不」改回较短时间。",
-                    "Saved (for this device only). Remember to set Auto-Lock on the phone back from “Never” to a shorter time."
-                )
-            );
+            set_passcode_for(data_dir, &d)?;
         }
     }
     Ok(())

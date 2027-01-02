@@ -456,15 +456,17 @@ async fn reinstall_service(cli: &Cli) -> anyhow::Result<()> {
     }
 }
 
-/// The choice as an action: it names the device resolved at the start of the setup by UDID. It must not be
-/// re-selected: a `select` in another terminal must not move the target while the prompt is open
-fn passcode_action(what: usize, udid: &str) -> Option<crate::PasscodeAction> {
+/// Applies the guide's passcode choice directly to the already-resolved `device` without re-resolving through
+/// connected devices: keeps disconnected pinned devices working while preventing a concurrent `select` from moving
+/// the target while the prompt is open.
+fn apply_passcode_choice(data_dir: &Path, device: &ictl_device::DeviceInfo, what: usize) -> anyhow::Result<()> {
     match what {
-        1 => Some(crate::PasscodeAction::Set { device: Some(udid.to_owned()) }),
-        2 => Some(crate::PasscodeAction::Clear { device: Some(udid.to_owned()), all: false }),
-        _ => None,
+        1 => crate::account::set_passcode_for(data_dir, device),
+        2 => crate::account::clear_passcode_for(data_dir, device),
+        _ => Ok(()),
     }
 }
+
 async fn passcode(cli: &Cli, force: bool) -> anyhow::Result<()> {
     let cfg = ictl_daemon::Config::from_env(&cli.data_dir);
     let device = crate::client::target_device(&cli.socket, &cli.data_dir, None).await?;
@@ -495,11 +497,7 @@ async fn passcode(cli: &Cli, force: bool) -> anyhow::Result<()> {
     } else {
         0
     };
-    if let Some(action) = passcode_action(what, &device.udid) {
-        crate::passcode(&cli.data_dir, &cli.socket, action).await
-    } else {
-        Ok(())
-    }
+    apply_passcode_choice(&cli.data_dir, &device, what)
 }
 
 /// Asks for a notification channel. Returns whether the file changed, and the settings to test if there are any
@@ -820,29 +818,75 @@ mod tests {
         drop(f);
         assert!(!ictl_fs::win_acl::make_private(&cfg).unwrap());
     }
-    /// g5.12: the passcode choice names the device resolved at the start of the setup, so a `select` in another
-    /// terminal can't move the target while the prompt is open
-    #[test]
-    fn the_passcode_choice_names_the_resolved_device() {
-        let udid = "00008130-00000000000000AA";
-        for (what, want_clear) in [(1, false), (2, true)] {
-            match passcode_action(what, udid).expect("set/clear") {
-                crate::PasscodeAction::Set { device } => {
-                    assert_eq!((want_clear, device), (false, Some(udid.to_owned())))
-                }
-                crate::PasscodeAction::Clear { device, all } => {
-                    assert_eq!((want_clear, device, all), (true, Some(udid.to_owned()), false))
-                }
-            }
-        }
-        assert!(passcode_action(0, udid).is_none(), "keeping it changes nothing");
+    /// The guide's passcode action operates directly on the device resolved before the prompt: works even when a
+    /// pinned phone is disconnected (no `resolve_device` lookup) and ignores any concurrent `select` switch.
+    #[tokio::test]
+    async fn the_passcode_choice_names_the_resolved_device() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+        let sock = dir.path().join("ctl.sock");
+        let listener = ictl_protocol::ipc::Listener::bind(&sock).unwrap();
+        let pinned_udid = "00008130-00000000000000AA";
+        let other_udid = "00008130-00000000000000BB";
+        let snap = serde_json::json!({
+            "version": "0.6.4", "state": {"state": "absent"}, "device": null, "pinned": pinned_udid,
+            "persisted": {}, "auto_unlock": false, "unlock_disabled": false, "notify_configured": false, "log_tail": []
+        });
+        let reply = serde_json::to_string(&ictl_protocol::Response::text(snap.to_string())).unwrap() + "\n";
+        let srv = tokio::spawn(async move {
+            let Ok((mut peer, _)) = listener.accept().await else { return };
+            let mut line = String::new();
+            let _ = tokio::io::BufReader::new(&mut peer).read_line(&mut line).await;
+            let _ = peer.write_all(reply.as_bytes()).await;
+        });
+
+        let cfg = ictl_daemon::Config::from_env(dir.path());
+        cfg.write_passcode(pinned_udid, "123456").unwrap();
+        cfg.write_passcode(other_udid, "654321").unwrap();
+
+        // Resolving a disconnected pinned phone succeeds, and applying Clear (`2`) clears ONLY that phone without
+        // re-querying connected devices or touching any other phone's passcode.
+        let device = crate::client::target_device(&sock, dir.path(), None).await.unwrap();
+        assert_eq!(device.udid, pinned_udid);
+        srv.await.unwrap();
+
+        apply_passcode_choice(dir.path(), &device, 0).unwrap();
+        assert!(cfg.has_passcode(pinned_udid), "keeping it changes nothing");
+
+        apply_passcode_choice(dir.path(), &device, 2).unwrap();
+        assert!(!cfg.has_passcode(pinned_udid), "cleared the resolved disconnected pinned phone");
+        assert!(cfg.has_passcode(other_udid), "other phone's passcode is untouched");
     }
 
-    /// g5.22: a terminal is required before setup touches a device: piped input must not change devices
-    #[test]
-    fn the_terminal_guard_refuses_piped_input() {
+    /// A terminal is required before named-instance setup touches a device: piped input must fail before connecting
+    /// to any daemon socket.
+    #[tokio::test]
+    async fn the_terminal_guard_refuses_piped_input() {
+        use clap::Parser;
+        if std::env::var_os("ICTL_TEST_NAMED_SETUP_PIPE").is_some() {
+            let cli = Cli::parse_from(["iphone-control", "--socket", "/nonexistent/ictl.sock", "setup"]);
+            let err = named_setup_inner(&cli).await.unwrap_err();
+            eprintln!("NAMED_SETUP_ERR={err}");
+            assert!(
+                err.to_string().contains("终端") || err.to_string().to_lowercase().contains("terminal"),
+                "expected terminal guard error, got: {err}"
+            );
+            return;
+        }
         assert!(need_terminal_if(false).is_ok());
-        let err = need_terminal_if(true).unwrap_err();
-        assert!(err.to_string().contains("终端") || err.to_string().to_lowercase().contains("terminal"), "{err}");
+        assert!(need_terminal_if(true).is_err());
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "guide::tests::the_terminal_guard_refuses_piped_input"])
+            .env("ICTL_TEST_NAMED_SETUP_PIPE", "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

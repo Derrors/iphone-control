@@ -8,11 +8,39 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### Fixes
 
+- Starting an AI task from the control page now fails instead of running on another phone if the controlled device switched before the page refreshed (#537).
+- On the control page, finishing a text input no longer clears a newer draft you started typing or text for another phone, while still clearing delivered text after a feed reconnect (#537).
+- The control page's app-scope button now enables and disables automatically as a phone connects or disconnects without reloading the page (#537).
+- The control page now attaches to an AI task that opened elsewhere even if its announcement arrived just before the previous task finished (#537).
+- Read-only logins on the control page no longer show mutating task control buttons on the guard or run bar, and cannot send task control requests (#537).
+- Dry-run rehearsal badges and task control modes on the control page now survive a page reload (#537).
+- Exporting a task report from the control page now fails with a message when the task's record is incomplete, instead of downloading a report with steps missing (#537).
+- Filling a secret on iOS 27 and later no longer wipes what was already on the phone's clipboard before pasting, and keeps the user's newer clipboard copy if it changed during a paste (#544).
+- Waiting for text right after a tap inside `iphone_batch` (with `reuse_elements`) or after running a page script now checks the updated screen instead of matching elements from before the action (#544).
+- Replacing text now stops instead of typing into another field or pressing Return if focus moves away (#544).
+- Scrolling to tap or collect items now rechecks system alerts and banners before acting or reporting a match, without blocking taps on long pages (#544).
+- Waiting for text on screen no longer mistakes text you just typed into a search field for a loaded result on iOS 27 and later, while still matching field placeholders (#544).
+- Pinching in landscape without WebDriverAgent no longer rejects valid coordinates outside the portrait width (#544).
+- Ending an app on iOS 27 and later now reports an unconfirmed error if the app has not exited within the wait instead of claiming it was terminated (#544).
+- Tapping a partially covered element no longer rounds its tap point onto the covering alert or bar, and inspecting a point covered by the keyboard no longer names the button underneath it (#544).
+- Narrow, tall cropped screenshots now report an accurate coordinate scale so tapping elements near the bottom of the crop hits the right spot, and oversized interlaced PNG or JPEG images are rejected before decoding (#543).
+- The control page's live view now recovers reliably after a slow connection or stalled catch-up without losing the final still screen, playing frames under the wrong stream configuration, or restarting the encoder indefinitely (#543).
+- `iphone-control record` now stops and saves cleanly if the phone's video stream parameters change on any frame, and reports accurate durations on very long recordings (#543).
+- `iphone-control sign` now discovers and verifies extensions inside nested `.app` bundles, rejects IPA archives without a single real `.app` directory in `Payload/` (while ignoring macOS `._` sidecar files), and stops a superseded Apple ID login from overwriting a newer login's saved state (#543).
+- Malformed WebDriverAgent replies now return a clear error instead of dropping the request connection or treating a missing value as empty, and are not retried automatically during unlock (#543).
+
+## [0.6.4] - 2027-01-02
+
+Fixes file transfers that lost or left behind files, `element-at` on the home screen, control page startup, uninstalling, and auto-unlock in ten more system languages.
+
+### Fixes
+
 - `iphone-control element-at` on the home screen no longer names the icon next to the one at the point (iOS 27 and later) (#531).
 - A cancelled or failed push no longer deletes the file that was already on the phone (#530).
 - The control page starts again when its settings are left blank in `~/.config/iphone-control/env` (#530).
 - `install.sh --uninstall` also stops and removes the control page's service, and refuses while named instances it runs exist (#530).
 - Stopping `iphone-control push` or `pull` with Ctrl-C no longer leaves a copy of the file in the data directory; copies left by a killed or crashed command are removed by a later `push` or `pull` (#533).
+- Auto-unlock recognizes the passcode field with a 4- or 6-digit passcode when the iPhone is set to Bengali, Finnish, Hebrew, Hindi, Hungarian, Kazakh, Malayalam, Odia, Punjabi or Turkish (iOS 27 and later), and in Hebrew and Arabic on iOS 26 (#535).
 
 ## [0.6.3] - 2027-01-01
 
@@ -855,7 +883,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.6.3...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.6.4...HEAD
+[0.6.4]: https://github.com/Derrors/iphone-control/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/Derrors/iphone-control/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/Derrors/iphone-control/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/Derrors/iphone-control/compare/v0.6.0...v0.6.1

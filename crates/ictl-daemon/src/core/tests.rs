@@ -704,6 +704,87 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
     drop(g);
 }
 
+/// A tap sequence that sent no tap is `NotSent`, fails at preflight and leaves `screen_gen` alone: WDA down with no
+/// HID fallback is classified like a plain tap's refusal, not as an unknown outcome that moved the screen on
+#[tokio::test]
+async fn a_tap_sequence_that_sent_nothing_reports_not_sent_and_keeps_screen_gen() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::for_test(dir.path());
+    cfg.ios_backend = crate::config::IosBackend::Wda;
+    let d = TestDaemon::from_parts(Daemon::new(cfg), dir);
+    {
+        let mut g = d.inner.lock().await;
+        let ep = ictl_device::Endpoint {
+            udid: "SEQ-UNAVAIL".into(),
+            device_id: 2,
+            link: ictl_device::Link::Usb,
+            network_address: None,
+        };
+        g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+        g.conn.info = Some(ictl_device::DeviceInfo {
+            udid: ep.udid.clone(),
+            name: "Old iPhone".into(),
+            product_type: "iPhone14,2".into(),
+            product_version: "18.5".into(),
+        });
+        g.conn.state = DeviceState::WdaStarting { last_error: None };
+        g.cache.unlocked_at = Some(Instant::now());
+    }
+    let req = Request::TapSequence { points: vec![(200.0, 400.0)] };
+    let g_before = d.inner.lock().await.screen_gen;
+    let resp = ictl_l10n::scope(ictl_l10n::Lang::En, d.handle(req.clone(), Instant::now(), CallCtx::default())).await;
+    assert_eq!(resp.delivery(&req), crate::protocol::Delivery::NotSent, "no tap went out: {resp:?}");
+    assert_eq!(resp.failure_stage(), Some(crate::protocol::FailureStage::Preflight), "{resp:?}");
+    assert!(matches!(&resp, Response::Error { message, .. } if message.contains("WDA unavailable")), "{resp:?}");
+    assert_eq!(d.inner.lock().await.screen_gen, g_before, "no tap was sent, so the screen did not move on");
+}
+
+/// An HID-only pinch in landscape measures the rotation first and validates against the oriented screen: a center
+/// beyond the saved portrait width is a valid pinch on the landscape screen, not a preflight refusal
+#[tokio::test]
+async fn hid_only_pinch_in_landscape_validates_against_the_measured_oriented_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::for_test(dir.path());
+    cfg.ios_backend = crate::config::IosBackend::Wda; // WDA down on iOS 27 -> HID fallback only
+    cfg.screen_fallback = Some(ScreenSize { width: 430.0, height: 932.0 });
+    let d = TestDaemon::from_parts(Daemon::new(cfg), dir);
+    *d.test_interface_rotation.lock().unwrap() = Some(Arc::new(|| Some(Rotation::TopToRight)));
+    let mut g = d.inner.lock().await;
+    g.conn.state = DeviceState::Ready;
+    g.conn.info = Some(ictl_device::DeviceInfo {
+        udid: "HID-LANDSCAPE".into(),
+        name: "iPhone".into(),
+        product_type: "iPhone16,2".into(),
+        product_version: "27.2.1".into(),
+    });
+    g.cache.unlocked_at = Some(Instant::now());
+    let err = d
+        .pinch(
+            &mut g,
+            600.0,
+            215.0,
+            2.0,
+            0.0,
+            350,
+            None,
+            crate::tools::PrivacyCtx::default(),
+            ictl_tasks::SensitivePermit::test_permit(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            crate::error::Error::Action {
+                delivery: crate::protocol::Delivery::NotSent,
+                stage: crate::protocol::FailureStage::Connect,
+                ..
+            }
+        ),
+        "the pinch plan must validate on 932x430 and get as far as opening the HID session: {err:?}"
+    );
+}
+
 /// A background check (the page's status and alert polls) gives way: it doesn't wait for the device lock, nor
 /// start while an action waits for it; without the flag the same request waits as before
 #[tokio::test]
@@ -1581,6 +1662,58 @@ async fn observe_rotation_without_display_sample_invalidates_stale_view_and_touc
     .await
     .unwrap_err();
     assert!(err_start.to_string().contains("画面"), "stale view id must be rejected on start: {err_start}");
+}
+
+/// A screen size a background read recorded and is still saving (the read preempted at the disk write) has
+/// already invalidated the old view token, bumped the screen generation and retired the drag's finger, so the next
+/// Move carrying the previous view token is refused instead of going on with the old geometry
+#[tokio::test]
+async fn a_screen_size_preempted_while_saving_leaves_no_old_view_or_drag() {
+    let d = test_daemon("preempted-screen-size");
+    let old = ScreenSize { width: 393.0, height: 852.0 };
+    let new = ScreenSize { width: 430.0, height: 932.0 };
+    let mut g = d.inner.lock().await;
+    assert!(
+        d.record_display_sample(&mut g, Some(old), Some(Rotation::Portrait), false, RotationSource::SpringBoard).await
+    );
+    let view = g.dev.display.as_ref().unwrap().id.clone();
+    let gen_before = g.screen_gen;
+    g.session.hid.touch_rotation = Some(Rotation::Portrait);
+    g.session.hid.touch_device_id = Some(8);
+    assert!(g.persisted.record_screen("PHONE-A", new));
+    // preempted at the publish's first await: the future is polled once (the size is recorded, the disk write is
+    // not waited for) and then dropped
+    {
+        use std::future::Future as _;
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let fut = d.publish_new_screen_size(&mut g, new.portrait());
+        tokio::pin!(fut);
+        let _ = fut.as_mut().poll(&mut cx);
+    }
+    assert!(g.dev.display.is_none(), "the old view token must be invalidated");
+    assert_eq!(g.screen_gen, gen_before + 1);
+    assert!(
+        g.session.hid.touch_rotation.is_none() && g.session.hid.touch_device_id.is_none(),
+        "the drag's finger must be retired"
+    );
+    let err_move = ictl_l10n::scope(
+        ictl_l10n::Lang::Zh,
+        d.touch(
+            &mut g,
+            crate::protocol::TouchPhase::Move,
+            20.,
+            50.,
+            Some(&view),
+            crate::tools::PrivacyCtx::default(),
+            ictl_tasks::SensitivePermit::test_permit(),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err_move, Response::Error { message, retry_as_gesture: false, .. } if message.contains("画面")),
+        "a Move carrying the previous view token must be refused: {err_move:?}"
+    );
 }
 
 #[tokio::test]
@@ -3190,6 +3323,44 @@ fn assert_preflight_not_sent(resp: &Response) {
         }
         other => panic!("expected preflight NotSent error, got {other:?}"),
     }
+}
+
+/// A successful WebEval can move controls without changing apps; a cached element tree must not survive it.
+#[tokio::test]
+async fn successful_web_eval_invalidates_cached_element_tree() {
+    const UDID: &str = "00008130-00WEB00000000002";
+    let d = daemon_with_ready_device("web-eval-invalidates-ui-cache", UDID).await;
+    {
+        let mut g = d.inner.lock().await;
+        g.cache.elements = Some((Instant::now(), ictl_ui::Tree::default()));
+    }
+    *d.test_web_eval.lock().unwrap() = Some(crate::core::TestWebBackend {
+        list_pages: Arc::new(|| {
+            Ok(sample_web_apps_and_pages(
+                "com.apple.mobilesafari",
+                "Safari",
+                "PID:812",
+                1,
+                "Home",
+                "https://example.test",
+            ))
+        }),
+        evaluate: Arc::new(|_, _, _| Ok(ictl_webinspector::Eval::Value(Some(serde_json::json!("changed"))))),
+    });
+
+    let response = d
+        .handle(
+            Request::WebEval {
+                target: "PID:812/1".into(),
+                expression: "document.body.append('x')".into(),
+                timeout_ms: 5000,
+            },
+            Instant::now(),
+            CallCtx::default(),
+        )
+        .await;
+    assert!(matches!(response, Response::Text { .. }), "{response:?}");
+    assert!(d.inner.lock().await.cache.elements.is_none(), "the prior page's coordinates must be discarded");
 }
 
 /// B1-1 & D31: while a scoped `WebEval` waits for interactive user confirmation (single prompt folding the out-of-scope

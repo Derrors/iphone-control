@@ -128,6 +128,32 @@ pub(crate) fn update_display_geometry(
     true
 }
 
+/// What [`commit_display`] committed: whether the published display geometry changed, and whether a finger was down
+/// (its HID session still has to be closed by [`close_hid`], which awaits the phone)
+pub(crate) fn commit_display(g: &mut Inner, sample: Option<(ScreenSize, Rotation)>) -> (bool, bool) {
+    let had_display = g.dev.display.is_some();
+    g.dev.display_verified_at = sample.map(|_| Instant::now());
+    if !update_display_geometry(&mut g.dev.display, sample) {
+        return (false, false);
+    }
+    // Only bump screen_gen when an already-measured display geometry changes or clears;
+    // initial lazy measurement (`None -> Some(...)`) observes the unchanged screen.
+    if had_display {
+        g.bump_screen_gen();
+    }
+    // the touch is retired here, without awaiting the phone: a drag's next Move/Up must be refused as soon as the
+    // display changed, even when the read that noticed it is preempted before the HID session is closed
+    let touch = g.session.hid.touch_rotation.is_some();
+    if touch {
+        g.session.hid.clear_active();
+    } else if let Some((size, _)) = sample
+        && let Some(hid) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid)
+    {
+        hid.screen = size;
+    }
+    (true, touch)
+}
+
 /// What is known about the device being controlled. Replaced as a whole when that device goes away or changes
 /// ([`Daemon::forget_device`]), so a new field can't be left holding the previous device's value.
 ///
@@ -607,6 +633,9 @@ pub(crate) struct SessionCaches {
     pub repeats: crate::tools::Repeats,
     /// 最近一个操作开始的时间：原生控制等界面稳定时，从这之后的推送算起
     pub acted_at: Option<Instant>,
+    /// When the last action finished going out: a tree cached before it was read while the action was still being
+    /// sent, so it is of the screen before that action (see [`Self::after_last_action`])
+    pub acted_sent_at: Option<Instant>,
     /// Native control with `IPHONE_CONTROL_TAP_KNOWN`: the last read of the app in front. Unlike `elements` it
     /// outlives the actions that follow: a tap by text whose target is in it, and checks out alone and on top, goes by
     /// it instead of reading the screen (`known_target`). Forgotten when another app is launched or a URL opened
@@ -631,6 +660,14 @@ impl SessionCaches {
     /// Resets every session-scoped cache field to its default empty state.
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Whether a tree read at `at` can be taken as the screen as it is after the last action. An action reads the
+    /// screen it taps by name before it sends anything: that tree is newer than `acted_at` and still of the screen
+    /// before the action, so it is only good for a reuse the caller asked for by `max_age_ms`, not for an implicit
+    /// post-action wait.
+    pub(crate) fn after_last_action(&self, at: Instant) -> bool {
+        self.acted_at.is_none_or(|acted| at >= acted) && self.acted_sent_at.is_none_or(|sent| at >= sent)
     }
 }
 
@@ -1581,24 +1618,11 @@ impl Daemon {
     }
 
     pub(crate) async fn update_display(&self, g: &mut Inner, sample: Option<(ScreenSize, Rotation)>) -> bool {
-        let had_display = g.dev.display.is_some();
-        g.dev.display_verified_at = sample.map(|_| Instant::now());
-        if !update_display_geometry(&mut g.dev.display, sample) {
-            return false;
-        }
-        // Only bump screen_gen when an already-measured display geometry changes or clears;
-        // initial lazy measurement (`None -> Some(...)`) observes the unchanged screen.
-        if had_display {
-            g.bump_screen_gen();
-        }
-        if g.session.hid.touch_rotation.is_some() {
+        let (changed, touch) = commit_display(g, sample);
+        if touch {
             close_hid(g).await;
-        } else if let Some((size, _)) = sample
-            && let Some(hid) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid)
-        {
-            hid.screen = size;
         }
-        true
+        changed
     }
 
     /// Clears the active WDA session, its published MJPEG route, measured display state,

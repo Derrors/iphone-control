@@ -201,7 +201,7 @@ impl<T: Transport> WdaClient<T> {
     }
 
     pub(super) async fn get(&self, path: &str) -> Result<Value> {
-        Ok(self.call("GET", path, None, DEFAULT_TIMEOUT).await?["value"].take())
+        reply_value(self.call("GET", path, None, DEFAULT_TIMEOUT).await?)
     }
 
     pub(super) async fn session_id(&mut self) -> Result<String> {
@@ -280,7 +280,7 @@ impl<T: Transport> WdaClient<T> {
                     self.forget_session();
                     return Err(e);
                 }
-                other => return other.map(|mut v| v["value"].take()),
+                other => return other.and_then(reply_value),
             }
         }
         unreachable!()
@@ -342,4 +342,20 @@ impl<T: Transport> WdaClient<T> {
         self.idle_mode = IdleMode::Normal;
         Ok(())
     }
+}
+
+/// The `value` member of a WDA reply. A reply that isn't a JSON object carrying one (a transport answering 200 with
+/// `[]`) is a protocol error; `Value`'s mutable index would panic on it. `{"value":null}` stays a valid no-result.
+fn reply_value(mut reply: Value) -> Result<Value> {
+    if let Some(value) = reply.get_mut("value") {
+        return Ok(value.take());
+    }
+    let shown: String = reply.to_string().chars().take(64).collect();
+    Err(WdaError::Remote {
+        kind: "protocol".into(),
+        message: ictl_l10n::trf!(
+            "WDA 的应答不是带 value 的 JSON 对象：{shown}",
+            "WDA replied with something other than a JSON object with value: {shown}"
+        ),
+    })
 }

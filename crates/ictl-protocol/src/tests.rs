@@ -494,6 +494,7 @@ fn all_request_variant_samples() -> Vec<Request> {
             owner: "claude".into(),
             apps: vec!["com.apple.Preferences".into()],
             mode: ControlMode::Drive,
+            udid: None,
         },
         Request::TaskEvents { id: "t1".into() },
         Request::TaskList,

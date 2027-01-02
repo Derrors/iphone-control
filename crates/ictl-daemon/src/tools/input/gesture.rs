@@ -150,11 +150,11 @@ impl Daemon {
                     ));
                 }
                 Err(WdaError::Unavailable(_)) if then.has_hid() => then == After::Native,
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(Error::wda_input(e)),
             },
             Route::Native => true,
             Route::Hid => false,
-            Route::Unavailable => return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into()),
+            Route::Unavailable => return Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref()))),
         };
         let pts = points.to_vec();
         self.hid_do_rotated(g, measured, move |h| {
@@ -471,15 +471,21 @@ impl Daemon {
             Some(rot) => rot.orient(base_screen.portrait()),
             None => base_screen,
         };
-        let wda_plan = ictl_protocol::PinchPlan::compute((x, y), oriented_screen, scale, rotation_deg, duration_ms)
-            .map_err(|e| Error::preflight(e.to_string()))?;
 
         let native = match self.route(g) {
-            Route::Wda { client: w, then } => match w.pinch(&wda_plan).await {
-                Ok(()) => return Ok(ictl_l10n::trf!("已双指操作 {desc}", "Pinched {desc}")),
-                Err(WdaError::Unavailable(_)) if view.is_none() && then.has_hid() => then == After::Native,
-                Err(e) => return Err(Error::wda_input(e)),
-            },
+            Route::Wda { client: w, then } => {
+                // Only WDA has a plan on the saved (portrait) size: the HID route measures the rotation first and
+                // validates against the oriented screen it got, so a landscape center beyond the portrait width is
+                // no preflight error there
+                let wda_plan =
+                    ictl_protocol::PinchPlan::compute((x, y), oriented_screen, scale, rotation_deg, duration_ms)
+                        .map_err(|e| Error::preflight(e.to_string()))?;
+                match w.pinch(&wda_plan).await {
+                    Ok(()) => return Ok(ictl_l10n::trf!("已双指操作 {desc}", "Pinched {desc}")),
+                    Err(WdaError::Unavailable(_)) if view.is_none() && then.has_hid() => then == After::Native,
+                    Err(e) => return Err(Error::wda_input(e)),
+                }
+            }
             Route::Native => true,
             Route::Hid if view.is_none() => false,
             Route::Hid | Route::Unavailable => {

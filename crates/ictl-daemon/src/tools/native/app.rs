@@ -357,7 +357,7 @@ mod tests {
         }
     }
 
-    /// `02.3`: a process still in the list when the wait runs out is not reported as ended, only one seen gone is
+    /// A process still in the list when the wait runs out is not reported as ended, only one seen gone is
     #[tokio::test]
     async fn a_process_that_outlives_the_deadline_is_not_reported_ended() {
         let deadline = Instant::now() + Duration::from_millis(20);

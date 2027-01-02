@@ -101,7 +101,7 @@ impl Daemon {
                         });
                     }
                     if reason != ScrollStop::Interrupted {
-                        let found = matched.is_some() && !tree.incomplete;
+                        let found = matched.is_some() && !tree.overlays_incomplete;
                         let row_limit = rows.len() == limit;
                         reason = final_stop_reason(reason, found, row_limit, final_end, scrolls == scan.max_scrolls);
                     }
@@ -517,6 +517,20 @@ mod tests {
             ScrollStop::Found,
             "a match still visible after overlays are attached remains Found"
         );
+        // Long app tree hitting ElementLimit (`incomplete = true`, `overlays_incomplete = false`) still keeps Found,
+        // whereas incomplete overlays (`overlays_incomplete = true`) must not report Found.
+        let mut long_app = tree.clone();
+        long_app.incomplete = true;
+        long_app.overlays_incomplete = false;
+        let long_found =
+            visible_match(&visible_page(&long_app, true), "相机").is_some() && !long_app.overlays_incomplete;
+        assert_eq!(final_stop_reason(app_only_found, long_found, false, false, false), ScrollStop::Found);
+        let mut cut_overlays = tree;
+        cut_overlays.incomplete = true;
+        cut_overlays.overlays_incomplete = true;
+        let cut_found =
+            visible_match(&visible_page(&cut_overlays, true), "相机").is_some() && !cut_overlays.overlays_incomplete;
+        assert_eq!(final_stop_reason(app_only_found, cut_found, false, false, false), ScrollStop::Unknown);
     }
 
     #[test]

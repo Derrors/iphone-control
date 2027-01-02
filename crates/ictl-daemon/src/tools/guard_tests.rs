@@ -847,7 +847,7 @@ async fn wait_for_reuses_fresh_element_cache_and_populates_cache_on_fresh_read()
     }
 }
 
-/// `g1.14`: a tap by name with no cached tree reads its target during the tap, after `acted_at`. That tree is of
+/// A tap by name with no cached tree reads its target during the tap, after `acted_at`. That tree is of
 /// the screen before the tap, so an immediate zero-timeout wait must read the page the tap opened.
 #[tokio::test]
 async fn a_tree_read_inside_a_tap_is_not_taken_as_the_screen_after_it() {
@@ -2781,6 +2781,7 @@ async fn tap_element_method_ax_wda_preflight_refusal_and_native_sensitive_permit
             value: String::new(),
             frame: Rect { x: 0.0, y: 0.0, w: 430.0, h: 932.0 },
             ax_object: Some((42, 1, true)),
+            value_is_placeholder: None,
             children: vec![
                 Node {
                     kind: "Button".into(),
@@ -2789,6 +2790,7 @@ async fn tap_element_method_ax_wda_preflight_refusal_and_native_sensitive_permit
                     value: String::new(),
                     frame: Rect { x: 20.0, y: 800.0, w: 90.0, h: 50.0 },
                     ax_object: Some((42, 1001, false)),
+                    value_is_placeholder: None,
                     children: vec![],
                 },
                 Node {
@@ -2798,6 +2800,7 @@ async fn tap_element_method_ax_wda_preflight_refusal_and_native_sensitive_permit
                     value: String::new(),
                     frame: Rect { x: 140.0, y: 500.0, w: 150.0, h: 50.0 },
                     ax_object: Some((42, 2002, false)),
+                    value_is_placeholder: None,
                     children: vec![],
                 },
                 Node {
@@ -2807,6 +2810,7 @@ async fn tap_element_method_ax_wda_preflight_refusal_and_native_sensitive_permit
                     value: String::new(),
                     frame: Rect { x: 100.0, y: 300.0, w: 120.0, h: 44.0 },
                     ax_object: Some((42, 3003, false)),
+                    value_is_placeholder: None,
                     children: vec![],
                 },
                 Node {
@@ -2816,6 +2820,7 @@ async fn tap_element_method_ax_wda_preflight_refusal_and_native_sensitive_permit
                     value: String::new(),
                     frame: Rect { x: 10.0, y: 280.0, w: 200.0, h: 44.0 },
                     ax_object: Some((42, 5005, false)),
+                    value_is_placeholder: None,
                     children: vec![],
                 },
                 Node {
@@ -2825,6 +2830,7 @@ async fn tap_element_method_ax_wda_preflight_refusal_and_native_sensitive_permit
                     value: String::new(),
                     frame: Rect { x: 50.0, y: 260.0, w: 330.0, h: 150.0 },
                     ax_object: Some((99, 4004, false)),
+                    value_is_placeholder: None,
                     children: vec![],
                 },
             ],
@@ -4857,7 +4863,7 @@ async fn fill_secret_unknown_foreground_fails_closed_and_shutdown_scrubs_secret_
     assert!(d_scrub.inner.lock().await.dev.pending_paste.is_none());
 }
 
-/// `01.1`: a task's background read that gave way to an action (`Data::Busy`) read nothing, so it must not count as
+/// A task's background read that gave way to an action (`Data::Busy`) read nothing, so it must not count as
 /// the observation the task owes after a handback.
 #[tokio::test]
 async fn a_preempted_background_read_does_not_clear_the_tasks_recheck() {

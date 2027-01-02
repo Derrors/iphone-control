@@ -1664,7 +1664,7 @@ async fn observe_rotation_without_display_sample_invalidates_stale_view_and_touc
     assert!(err_start.to_string().contains("画面"), "stale view id must be rejected on start: {err_start}");
 }
 
-/// `g1.18`: a screen size a background read recorded and is still saving (the read preempted at the disk write) has
+/// A screen size a background read recorded and is still saving (the read preempted at the disk write) has
 /// already invalidated the old view token, bumped the screen generation and retired the drag's finger, so the next
 /// Move carrying the previous view token is refused instead of going on with the old geometry
 #[tokio::test]

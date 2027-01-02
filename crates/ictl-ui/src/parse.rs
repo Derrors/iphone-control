@@ -152,6 +152,7 @@ struct Open {
     in_web: bool,
     in_status_bar: bool,
     kind: String,
+    value_is_placeholder: Option<bool>,
     kept: Option<usize>,
     blocker: Option<usize>,
     container: Option<usize>,
@@ -297,6 +298,7 @@ impl Walk {
         let kind_for_children = kind.clone();
         let mut elided = false;
         let mut input_echo = false;
+        let mut typed_echo = false;
         let kept = text.filter(|text| {
             let noise = !onscreen
                 || (scr.w >= sw && scr.h >= sh)
@@ -318,8 +320,14 @@ impl Walk {
                         && (kind == "Image" || a.label.contains(text.as_str()))
                 });
             if kind == "StaticText" {
-                let mut fields = stack.iter().filter(|o| EDITABLE.contains(&o.kind.as_str()));
-                input_echo = fields.any(|o| o.kept.is_some_and(|i| tree.elements[i].value == *text));
+                for o in stack.iter().filter(|o| EDITABLE.contains(&o.kind.as_str())) {
+                    if o.kept.is_some_and(|i| tree.elements[i].value == *text) {
+                        input_echo = true;
+                        if o.value_is_placeholder == Some(false) {
+                            typed_echo = true;
+                        }
+                    }
+                }
                 elided = duplicate && !input_echo;
             }
             !duplicate
@@ -333,6 +341,7 @@ impl Walk {
                 parent: parent.map_or(0, |o| o.start),
                 app_child: parent.is_some_and(|o| o.kind == "Application"),
                 input_echo,
+                typed_echo,
                 kind,
                 label,
                 name,
@@ -375,6 +384,7 @@ impl Walk {
             modal,
             group,
             kind: kind_for_children,
+            value_is_placeholder: node.value_is_placeholder,
             offset,
             in_web,
             in_status_bar,

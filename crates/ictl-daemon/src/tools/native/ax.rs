@@ -1219,6 +1219,8 @@ pub(super) async fn run_with_overlays_or<Ops: OverlaysOrOps>(
     if !has_overlay && !sb_changed {
         if !s.overlays_complete {
             apply_ax_completeness(&mut prev, &s);
+        } else {
+            prev.overlays_incomplete = false;
         }
         return Ok(prev);
     }
@@ -1452,6 +1454,7 @@ pub(in crate::tools) fn apply_ax_completeness(tree: &mut Tree, s: &ictl_device::
         tree.app_bundle = Some(SPRINGBOARD.to_owned());
     }
     tree.incomplete |= !s.app_complete || !s.overlays_complete;
+    tree.overlays_incomplete = !s.overlays_complete;
     if tree.incomplete_reason.is_none() {
         tree.incomplete_reason = s
             .app_cutoff

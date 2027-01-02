@@ -1191,14 +1191,16 @@ fn nested_input_echo_is_neither_a_wait_result_nor_a_scope_title() {
     assert_eq!(tree.find_shown_matching(Selector { text: "Save", within: Some("Search"), ..sheet }).len(), 1);
 }
 
-/// Without a scope, the StaticText a search field echoes its typed text with is no wait result either: a matching
-/// echo alone is only uncertainty, not a result
+/// Without a scope, a StaticText echoing typed text (proven via `placeholderValue` or native AX placeholder metadata)
+/// is no wait result: it stays uncertain. Real placeholders on fields with or without `name`/`label` still match, and
+/// WDA trees without `placeholderValue` preserve #411 so named/labelled placeholders never time out.
 #[test]
 fn unscoped_wait_does_not_accept_a_search_term_echoed_by_top_level_children() {
-    let tree = parse_tree(
+    // 1. Confirmed typed echo (`placeholderValue` differs from `value`): rejected & uncertain in unscoped wait.
+    let typed = parse_tree(
         r#"<Application x="0" y="0" width="430" height="932">
             <Sheet x="10" y="180" width="410" height="400">
-                <SearchField label="Search" value="Alice" x="20" y="200" width="390" height="40">
+                <SearchField label="Search" placeholderValue="Search" value="Alice" x="20" y="200" width="390" height="40">
                     <StaticText label="Alice" x="35" y="210" width="80" height="20"/>
                 </SearchField>
                 <Button label="Save" x="200" y="420" width="140" height="44"/>
@@ -1207,13 +1209,35 @@ fn unscoped_wait_does_not_accept_a_search_term_echoed_by_top_level_children() {
         SCREEN,
     );
     for text in ["Alice", "ali"] {
-        assert!(tree.find_shown_matching(Selector::text(text)).is_empty(), "{text} echoed is no result");
-        assert!(tree.scope_unsure(Selector::text(text), true), "{text} echoed must stay uncertain");
+        assert!(typed.find_shown_matching(Selector::text(text)).is_empty(), "{text} echoed is no result");
+        assert!(typed.scope_unsure(Selector::text(text), true), "{text} echoed must stay uncertain");
     }
     // the field's own label and a real result still count
-    assert_eq!(tree.find_shown_matching(Selector::text("Search")).len(), 1);
-    assert_eq!(tree.find_shown_matching(Selector::text("Save")).len(), 1);
-    assert!(!tree.scope_unsure(Selector::text("Save"), true));
+    assert_eq!(typed.find_shown_matching(Selector::text("Search")).len(), 1);
+    assert_eq!(typed.find_shown_matching(Selector::text("Save")).len(), 1);
+    assert!(!typed.scope_unsure(Selector::text("Save"), true));
+
+    // 2. Named/labelled field showing its real placeholder (`placeholderValue == value`): MUST match in unscoped wait.
+    let labelled_ph = parse_tree(
+        r#"<Application x="0" y="0" width="430" height="932">
+            <TextField name="emailField" label="Email address" placeholderValue="Email" value="Email" x="20" y="200" width="390" height="44">
+                <StaticText label="Email" x="35" y="210" width="80" height="20"/>
+            </TextField>
+        </Application>"#,
+        SCREEN,
+    );
+    assert_eq!(labelled_ph.find_shown_matching(Selector::text("Email")).len(), 1);
+
+    // 3. WDA XML without `placeholderValue` (excluded by SOURCE_EXCLUDED): named field placeholder MUST still match.
+    let named_no_attr = parse_tree(
+        r#"<Application x="0" y="0" width="430" height="932">
+            <TextField name="emailField" value="Email" x="20" y="200" width="390" height="44">
+                <StaticText label="Email" x="35" y="210" width="80" height="20"/>
+            </TextField>
+        </Application>"#,
+        SCREEN,
+    );
+    assert_eq!(named_no_attr.find_shown_matching(Selector::text("Email")).len(), 1);
 }
 
 #[test]

@@ -242,7 +242,7 @@ pub(super) enum ScrollSettleOutcome {
     /// The selector names a container (`within` / `within_kind`) and no fresh full read confirmed the target still
     /// sits in the same one: a reused list cell keeps its button while its title changes, so nothing is tapped.
     ScopeUnverified,
-    /// The app tree or its SpringBoard overlays were incomplete even after a fresh full read.
+    /// SpringBoard overlays were incomplete even after a fresh full read.
     OverlaysIncomplete,
 }
 /// Injectable I/O operations for [`settle_scrolled_target_for`] so production code and unit tests share one state machine.
@@ -372,9 +372,9 @@ async fn settle_scrolled_target_for<Ops: ScrollSettleOps>(
     }
     if !has_overlays {
         if let Some(updated) = ops.attach_overlays(tree.clone()).await {
-            if updated.incomplete {
+            if updated.overlays_incomplete {
                 match ops.read_full_tree().await {
-                    Ok(full) if !full.incomplete => {
+                    Ok(full) if !full.overlays_incomplete => {
                         tree = full;
                         full_tree_read = true;
                     }
@@ -388,7 +388,7 @@ async fn settle_scrolled_target_for<Ops: ScrollSettleOps>(
             return ScrollSettleOutcome::OverlaysUnavailable(err);
         } else {
             match ops.read_full_tree().await {
-                Ok(full) if !full.incomplete => {
+                Ok(full) if !full.overlays_incomplete => {
                     tree = full;
                     full_tree_read = true;
                 }
@@ -397,7 +397,7 @@ async fn settle_scrolled_target_for<Ops: ScrollSettleOps>(
             }
         }
     }
-    if tree.incomplete {
+    if tree.overlays_incomplete {
         return ScrollSettleOutcome::OverlaysIncomplete;
     }
     ScrollSettleOutcome::Ready { tree, verify_foreground: started_overlay_free && !full_tree_read }

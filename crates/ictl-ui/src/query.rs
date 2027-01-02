@@ -638,23 +638,16 @@ fn search<'a>(
         if !shown {
             return (match_text(pool.collect(), sel, shown), false);
         }
-        // What is typed into a field is echoed by its StaticText child too: that echo alone is no wait result, only
-        // uncertainty (as in the scoped path). An empty field with no label of its own shows its placeholder that way,
-        // which is text on screen
-        let (echoes, rest): (Vec<_>, Vec<_>) = pool.partition(|e| e.input_echo);
+        // When real placeholder metadata proves a nested StaticText is echoing typed input (native iOS 27+ AX or
+        // XML with `placeholderValue`), don't accept it as an unscoped wait result; keep it uncertain instead.
+        // When placeholder metadata is absent (WDA `/source` excludes `placeholderValue`), keep #411 behavior so
+        // placeholders on named/labelled fields still match.
+        let (typed_echoes, rest): (Vec<_>, Vec<_>) = pool.partition(|e| e.typed_echo);
         let found = match_text(rest, sel, shown);
         if !found.is_empty() {
             return (found, false);
         }
-        let echoed = match_text(echoes, sel, shown);
-        if echoed.is_empty() {
-            return (Vec::new(), false);
-        }
-        let (placeholder, _): (Vec<_>, Vec<_>) = echoed.into_iter().partition(|e| is_placeholder_echo(e, elements));
-        if !placeholder.is_empty() {
-            return (placeholder, false);
-        }
-        return (Vec::new(), true);
+        return (Vec::new(), !match_text(typed_echoes, sel, shown).is_empty());
     }
     let scopes = resolve_scopes(elements, tree, sel, shown);
     let screen = tree.and_then(|t| t.screen);
@@ -716,20 +709,6 @@ fn match_text<'a>(pool: Vec<&'a Element>, sel: Selector<'_>, shown: bool) -> Vec
     }
     let t = sel.text.to_lowercase();
     pool.into_iter().filter(|e| if shown { shown_contains(e, &t) } else { e.contains_text(&t) }).collect()
-}
-
-/// Whether `echo` is the text a field shows because its value is its placeholder: the editable field it is inside has
-/// no label or identifier of its own, so the value it echoes is all the field says. A field with its own label
-/// echoes what was typed into it instead
-fn is_placeholder_echo(echo: &Element, elements: &[Element]) -> bool {
-    let text = [&echo.label, &echo.name, &echo.value].into_iter().find(|t| !t.is_empty());
-    elements.iter().any(|f| {
-        EDITABLE.contains(&f.kind.as_str())
-            && span_contains(f.span, echo.span)
-            && f.label.is_empty()
-            && f.name.is_empty()
-            && text.is_some_and(|t| *t == f.value)
-    })
 }
 
 /// 类型/标签/名字/值里包含 `text` 的元素（不区分大小写）。列元素时筛选用，可以按类型筛（如 `SearchField`）

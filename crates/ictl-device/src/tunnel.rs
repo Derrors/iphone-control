@@ -137,7 +137,14 @@ async fn write_back(
 /// Whether a readback that didn't match our text is still our own write: only the pasteboard's change count rising
 /// by exactly our one write proves nobody copied something else meanwhile.
 fn readback_is_our_write(saved_change_count: Option<i64>, written_change_count: Option<i64>) -> bool {
-    matches!((saved_change_count, written_change_count), (Some(before), Some(after)) if after == before + 1)
+    matches!((saved_change_count, written_change_count), (Some(before), Some(after)) if after == before.saturating_add(1))
+}
+
+/// Whether a secret-paste readback mismatch must still scrub the pasteboard: fail closed and scrub in every case
+/// except when `change_count` positively proves another write superseded ours (rose by more than our single write,
+/// empirically +1 per write on iOS 27).
+fn should_scrub_secret_mismatch(saved_change_count: Option<i64>, written_change_count: Option<i64>) -> bool {
+    !matches!((saved_change_count, written_change_count), (Some(before), Some(after)) if after > before.saturating_add(1))
 }
 
 /// 一条活着的隧道。HID、截图、cryptexd 都经它访问 RSD 服务；丢掉它隧道就断了。
@@ -591,8 +598,9 @@ impl Tunnel {
     /// 1. Snapshots prior pasteboard items (`saved`).
     /// 2. Writes `secret` (held in an RAII zeroizing guard), verifies readback, and immediately volatile-zeros
     ///    all local copies (`ours`, `written.text`, `written.items`).
-    /// 3. On any write/readback/verify/`Cmd-V` failure, immediately scrubs the device pasteboard with
-    ///    `saved.unwrap_or(&[])` and strips `secret` from any error message.
+    /// 3. On any write/readback/`Cmd-V` failure, immediately scrubs the device pasteboard with `saved.unwrap_or(&[])`
+    ///    (falling back to `&[]` if restoring saved items fails) and strips `secret` from any error message; on a
+    ///    readback mismatch, scrubs fail-closed unless `change_count` positively proves a newer copy superseded ours.
     /// 4. Always returns a [`PendingRestore`] (even when the prior clipboard was empty or unreadable, using `&[]`
     ///    as the restore payload) so [`Self::scrub_pasteboard`] always clears the secret after paste completes.
     pub async fn paste_secret(&mut self, secret: &str) -> Result<PendingRestore> {
@@ -642,9 +650,13 @@ impl Tunnel {
             zeroize_pasteboard_items(&mut items);
         }
         if !matched {
-            // 剪贴板已经是别人刚复制的内容（不是我们写的密钥）时不动它，密钥已经不在了
-            if readback_is_our_write(saved_count, change_count) {
-                let _ = write_back(pasteboard, adapter, handshake, saved.as_deref().unwrap_or(&[])).await;
+            // 密钥路径失败关闭：只有 change_count 明确证明期间有别人写入了更新的内容（> saved_count + 1）才不覆盖；
+            // 其余情况（初读失败、计数缺失、计数未超过 +1 等）一律清理，避免密钥残留在手机剪贴板
+            if should_scrub_secret_mismatch(saved_count, change_count) {
+                let res = write_back(pasteboard, adapter, handshake, saved.as_deref().unwrap_or(&[])).await;
+                if matches!(res, ClipboardRestore::Failed(_)) && saved.as_ref().is_some_and(|s| !s.is_empty()) {
+                    let _ = write_back(pasteboard, adapter, handshake, &[]).await;
+                }
             }
             return Err(DeviceError::PasteNotSent(ictl_l10n::text!(
                 "密钥写进剪贴板后读回来对不上，没有粘贴",
@@ -1198,7 +1210,8 @@ mod tests {
     }
 
     /// The clipboard holds A, our write puts B, the user copies C before the readback: C reads back as someone
-    /// else's, so A is not written back over it. Only a phone-side rewrite of our own write may be rolled back.
+    /// else's, so A is not written back over it. For plain paste, only a confirmed single-write change (+1) is rolled
+    /// back; for secret paste, every uncertain case (missing initial/readback count or <= +1) fails closed and scrubs.
     #[test]
     fn an_old_clipboard_is_not_written_back_over_someone_elses_copy() {
         // change counts: reading A (5), our write of B (6), the user's copy of C (7)
@@ -1208,5 +1221,14 @@ mod tests {
         assert!(!readback_is_our_write(Some(5), Some(5)));
         assert!(!readback_is_our_write(None, Some(6)), "no change count when the saved clipboard was read: unproven");
         assert!(!readback_is_our_write(Some(5), None), "the readback gave no change count: unproven");
+
+        // Secret paste fails closed: only a proven newer write (> before + 1) skips scrubbing.
+        assert!(!should_scrub_secret_mismatch(Some(5), Some(7)), "proven newer user copy C skips scrub");
+        assert!(!should_scrub_secret_mismatch(Some(5), Some(8)), "multiple newer user copies skip scrub");
+        assert!(should_scrub_secret_mismatch(Some(5), Some(6)), "single write mismatch must scrub secret");
+        assert!(should_scrub_secret_mismatch(Some(5), Some(5)), "unchanged count mismatch still scrubs fail-closed");
+        assert!(should_scrub_secret_mismatch(None, Some(6)), "missing initial count must still scrub secret");
+        assert!(should_scrub_secret_mismatch(Some(5), None), "missing readback count must still scrub secret");
+        assert!(should_scrub_secret_mismatch(None, None), "both counts missing must still scrub secret");
     }
 }

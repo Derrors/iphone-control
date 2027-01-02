@@ -295,16 +295,14 @@ pub(super) async fn wda_replace<T: ictl_wda::http::Transport>(
             })?;
         }
         if !text.is_empty() {
-            if !still_focused(w, &field).await {
+            // Only re-check focus when `w.clear` ran above (clearing can move/dismiss focus); when `old` was already
+            // empty, `focused_field` just confirmed focus right before this block.
+            if !old.is_empty() && !still_focused(w, &field).await {
                 let message = ictl_l10n::trf!(
                     "{gone}，输入新文字前焦点已离开这个输入框{not_submitted}；截图确认",
                     "{gone}, and the field lost focus before the new text was typed{not_submitted}; check with a screenshot"
                 );
-                return Err(Failed(if old.is_empty() {
-                    Error::action(Delivery::NotSent, FailureStage::Readback, message)
-                } else {
-                    Error::action(Delivery::Unknown, FailureStage::Send, message)
-                }));
+                return Err(Failed(Error::action(Delivery::Unknown, FailureStage::Send, message)));
             }
             w.keys(text).await.map_err(|e| {
                 let message = ictl_l10n::trf!(

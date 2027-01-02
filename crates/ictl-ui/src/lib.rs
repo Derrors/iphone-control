@@ -65,6 +65,9 @@ pub struct Node {
     pub frame: Rect,
     /// Native `remoteAXService` object reference `(pid, object_id, is_app)` when built from iOS 27+ AX; `None` for WDA.
     pub ax_object: Option<(i64, u64, bool)>,
+    /// Whether `value` is the field's placeholder (`Some(true)`), real typed/non-placeholder value (`Some(false)`),
+    /// or unknown (`None`, when WDA `/source` excludes `placeholderValue`).
+    pub value_is_placeholder: Option<bool>,
     pub children: Vec<Node>,
 }
 
@@ -130,6 +133,9 @@ pub struct Element {
     app_child: bool,
     /// A field may also publish its current value as a StaticText child.
     input_echo: bool,
+    /// True when `input_echo` is positively known (via real AX placeholder or XML `placeholderValue`) to echo typed
+    /// input rather than a placeholder.
+    typed_echo: bool,
     /// 在哪一层，判断谁能盖住它（见 [`Tree::tap_point`]）
     layer: Layer,
     /// 最近的栏、键盘、弹窗、面板祖先（含自己）的序号；0 = 没有。同一个栏/弹窗里的东西互相不算盖住
@@ -209,6 +215,9 @@ pub struct Tree {
     pub locked_cover: bool,
     /// Some nodes may not have been observed. Missing text on this tree does not prove absence.
     pub incomplete: bool,
+    /// SpringBoard's overlay layer (alerts, banners, paste prompts) was not read in full; distinct from `incomplete`,
+    /// which is also set when a long app tree hits the element or depth cap while overlays are complete.
+    pub overlays_incomplete: bool,
     /// Why [`Self::incomplete`] was set, when known (for example native AX element limit or timeout)
     pub incomplete_reason: Option<IncompleteReason>,
     /// Oriented screen dimensions in points when this tree was parsed
@@ -255,6 +264,7 @@ impl Tree {
             loading: self.loading,
             locked_cover: self.locked_cover,
             incomplete: self.incomplete,
+            overlays_incomplete: self.overlays_incomplete,
             incomplete_reason: self.incomplete_reason,
             screen: self.screen,
             app_pid: self.app_pid,

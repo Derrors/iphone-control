@@ -229,7 +229,7 @@ fn replacing_text_requires_one_readable_focused_field() {
     assert_eq!(focused_text_field(&screen).map(|f| f.value.as_str()), None);
 }
 
-/// `g1.7`: when the keys of a replacement moved the focus on to another field, the paste fallback must not select all
+/// When the keys of a replacement moved the focus on to another field, the paste fallback must not select all
 /// and paste into that field: the original field is only confirmed as the paste's target while it still has the
 /// focus of the app in front
 #[test]

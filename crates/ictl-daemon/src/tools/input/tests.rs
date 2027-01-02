@@ -463,7 +463,7 @@ async fn wda_replace_empty_field_mismatch_does_not_claim_old_text_was_deleted() 
     assert!(e.contains("输入框原本是空的") && !e.contains("原来的文字已经删掉了"), "{e}");
 }
 
-/// `02.1`: a replacement must not send its untargeted keys (the new text, a repair key, Return) into whichever field
+/// A replacement must not send its untargeted keys (the new text, a repair key, Return) into whichever field
 /// took the focus over while the old text was being replaced
 #[tokio::test]
 async fn a_replacement_sends_nothing_untargeted_once_the_focus_has_moved() {
@@ -492,7 +492,7 @@ async fn a_replacement_sends_nothing_untargeted_once_the_focus_has_moved() {
     assert!(f.0.into_inner().unwrap().keys.is_empty(), "nothing may be sent to the field that took the focus");
 }
 
-/// `02.2`: an insertion that overlaps itself still verifies (appending "aba" to "ab" reads "ababa"), while text that
+/// An insertion that overlaps itself still verifies (appending "aba" to "ab" reads "ababa"), while text that
 /// isn't exactly the requested insertion still doesn't
 #[test]
 fn newly_typed_sees_an_insertion_that_overlaps_itself() {
@@ -1366,6 +1366,7 @@ async fn incomplete_overlay_attachment_retries_full_tree_and_refuses_a_second_cu
     let pace = (Duration::from_millis(1), Duration::from_millis(300));
     let mut cutoff = settings_at(831.0);
     cutoff.incomplete = true;
+    cutoff.overlays_incomplete = true;
 
     let mut still_cut_off = MockScrollSettleOps {
         probe_result: SingleProbe::AtRest,
@@ -1384,6 +1385,7 @@ async fn incomplete_overlay_attachment_retries_full_tree_and_refuses_a_second_cu
         overlay_result: Some({
             let mut tree = settings_at(831.0);
             tree.incomplete = true;
+            tree.overlays_incomplete = true;
             tree
         }),
         full_reads: [Some(settings_at(831.0))].into(),
@@ -1394,7 +1396,34 @@ async fn incomplete_overlay_attachment_retries_full_tree_and_refuses_a_second_cu
     else {
         panic!("a complete full read after an incomplete overlay attachment must recover safely");
     };
-    assert!(!tree.incomplete);
+    assert!(!tree.overlays_incomplete);
     assert!(!verify_foreground, "the fresh complete read confirms the final context");
     assert_eq!(recovered.events, vec!["probe_single", "attach_overlays", "read_full_tree"]);
+}
+
+/// A long page whose app element tree hit the walk cap (`incomplete = true`), while SpringBoard overlays were read
+/// in full (`overlays_incomplete = false`), must still allow tapping the settled target without retrying or refusing.
+#[tokio::test]
+async fn app_tree_cutoff_with_complete_overlays_still_allows_scroll_tap() {
+    let sel = elements::Selector::text("隐私与安全");
+    let pace = (Duration::from_millis(1), Duration::from_millis(300));
+    let mut long_app = settings_at(831.0);
+    long_app.incomplete = true;
+    long_app.overlays_incomplete = false;
+    long_app.incomplete_reason = Some(elements::IncompleteReason::ElementLimit);
+
+    let mut ops = MockScrollSettleOps {
+        probe_result: SingleProbe::AtRest,
+        overlay_result: Some(long_app.clone()),
+        full_reads: Default::default(),
+        events: Vec::new(),
+    };
+    let ScrollSettleOutcome::Ready { tree, verify_foreground } =
+        settle_scrolled_target(long_app, false, true, (sel, 0), pace, &mut ops).await
+    else {
+        panic!("an app-only tree cutoff with complete overlays must still be Ready to tap");
+    };
+    assert!(tree.incomplete && !tree.overlays_incomplete);
+    assert!(verify_foreground);
+    assert_eq!(ops.events, vec!["probe_single", "attach_overlays"]);
 }

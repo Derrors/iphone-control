@@ -1045,11 +1045,14 @@ impl Daemon {
                     let keys_sent = matches!(key_res, ReplaceKeys::FallbackPaste);
                     async {
                         // Keys that didn't read back may have moved the focus on: select all and paste there would
-                        // overwrite the text of the field that took it, so the original one is confirmed focused first
-                        if keys_sent
+                        // overwrite the text of the field that took it, so the original one is confirmed focused first,
+                        // and the same snapshot is reused as `before` for the paste fallback.
+                        let before = if keys_sent
                             && let Some(app) = app
                         {
-                            let screen = self.ax_snapshot(g, self.ax_wait(), true).await?;
+                            let screen = self.ax_snapshot(g, self.ax_wait(), true).await.map_err(|e| {
+                                Error::action(Delivery::Sent, FailureStage::Send, e)
+                            })?;
                             if !replacement_target_focused(&screen, app, target)
                                 || self.snapshot_tree(g, &screen).await?.alert().is_some()
                             {
@@ -1058,16 +1061,18 @@ impl Daemon {
                                     "The original field lost focus (or an alert came up) after the key replacement, so nothing more was selected or pasted; inspect the screen"
                                 )));
                             }
-                        }
-                        let before = match before {
-                            Some(b) => b,
-                            None => self.ax_snapshot(g, self.ax_wait(), false).await.map_err(|e| {
-                                if keys_sent {
-                                    Error::action(Delivery::Sent, FailureStage::Send, e)
-                                } else {
-                                    Error::preflight(e)
-                                }
-                            })?,
+                            screen
+                        } else {
+                            match before {
+                                Some(b) => b,
+                                None => self.ax_snapshot(g, self.ax_wait(), false).await.map_err(|e| {
+                                    if keys_sent {
+                                        Error::action(Delivery::Sent, FailureStage::Send, e)
+                                    } else {
+                                        Error::preflight(e)
+                                    }
+                                })?,
+                            }
                         };
                         self.hid_do(g, |h| Box::pin(h.select_all())).await?;
                         let seen = if text.is_empty() {
@@ -2063,7 +2068,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
 
-    /// `g1.16`: the cleanup before a native secret fill only puts back an earlier paste's saved clipboard; the phone's
+    /// The cleanup before a native secret fill only puts back an earlier paste's saved clipboard; the phone's
     /// own clipboard is never wiped to make room for a secret that may not go out.
     #[tokio::test]
     async fn secret_fill_cleanup_before_the_send_leaves_the_phones_clipboard_alone() {

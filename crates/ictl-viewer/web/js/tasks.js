@@ -114,6 +114,7 @@ function finish(task, status, summary) {
   S.expanded.delete(task.id);  // 完成后步骤自动收起，用户可以手动展开
   renderAll(); scrollConvo();
   show(status === 'success' ? tr('AI 任务已完成') : status === 'failed' ? tr('AI 任务没有完成') : tr('AI 任务已停止'), status === 'failed' ? 'err' : null);
+  if (typeof reconcileTaskList === 'function') reconcileTaskList();
 }
 
 /* ---------- AI 任务：真实接口 ---------- */
@@ -206,7 +207,7 @@ async function streamClosed(task, id, tries = 0, es = task.es) {
   }
   if (!ACTIVE.includes(task.status) || task.remoteId !== id || (es && task.es !== es)) return;
   if (list.some(x => x.id === id)) follow(task, id);
-  else { lostTask(task, LOST_STREAM()); renderAll(); }
+  else { lostTask(task, LOST_STREAM()); renderAll(); if (typeof reconcileTaskList === 'function') reconcileTaskList(); }
 }
 /* 页面已经跟不上的任务（守护进程不记得了，或者没连上服务） */
 function lostTask(t, summary = tr('页面刷新时这个任务还在执行，刷新后页面不再跟踪它的进度。')) {
@@ -220,8 +221,13 @@ function lostTask(t, summary = tr('页面刷新时这个任务还在执行，刷
 /* 正在进行、但这个页面还没跟着的任务（页面刷新过，或者是在别处开的）：接上，事件会从头重放。
  * 任务列表随 /api/info 的轮询一起来（loadInfo 在 wantsTasks() 时带 tasks=1），不再单独轮询 */
 let adopting = false;
+// a task list that arrived while this page followed its own task: the daemon dedupes the unchanged one, so it may never come again
+let pendingTaskList = null;
 function wantsTasks() {
   return S.mode === 'live' && !adopting && (S.tasks.some(t => t.reattach) || !activeTask());
+}
+function reconcileTaskList() {
+  if (pendingTaskList && wantsTasks()) { const list = pendingTaskList; pendingTaskList = null; adoptTask(list); }
 }
 async function adoptTask(given) {
   if (!wantsTasks()) return;
@@ -239,7 +245,7 @@ async function adoptTask(given) {
     follow(task, t.id);
     renderAll(); scrollConvo();
     show(isExternal(task) ? tr('接上了一个正在进行的外部任务') : tr('接上了一个正在进行的 AI 任务'));
-  } catch { /* 下一轮再看 */ } finally { adopting = false; }
+  } catch { /* 下一轮再看 */ } finally { adopting = false; if (typeof reconcileTaskList === 'function') reconcileTaskList(); }
 }
 function setTaskMode(mode) {
   const t = activeTask();
@@ -251,6 +257,7 @@ function setTaskMode(mode) {
 }
 // 真实任务只由事件流更新状态、结束步骤和关闭连接。请求失败时动作可能已经送达，继续跟踪，不重发。
 async function liveControl(task, action, body = {}) {
+  if (S.readOnly) { show(tr('只读登录：只能看，不能操作'), 'warn'); return; }
   if (task.pendingControl && (action !== 'stop' || task.pendingControl === 'stop')) return;
   task.pendingControl = action;
   renderAll();
@@ -631,12 +638,16 @@ function renderRunbar() {
   if (!t) { bar.hidden = true; bar.innerHTML = ''; }
   else {
     const st = taskStatus(t.status), curMode = t.mode || 'drive', b = [];
-    if (t.status === 'running') b.push(btn('pause', tr('暂停'), 'pause'), btn('takeover', tr('接管'), 'cursor'));
-    if (t.status === 'paused') b.push(btn('resume', tr('继续'), 'play', 'btn-primary'), btn('takeover', tr('接管'), 'cursor'));
-    if (t.status === 'takeover') b.push(btn('handback', tr('交还 AI'), 'play', 'btn-primary'));
+    if (!S.readOnly) {
+      if (t.status === 'running') b.push(btn('pause', tr('暂停'), 'pause'), btn('takeover', tr('接管'), 'cursor'));
+      if (t.status === 'paused') b.push(btn('resume', tr('继续'), 'play', 'btn-primary'), btn('takeover', tr('接管'), 'cursor'));
+      if (t.status === 'takeover') b.push(btn('handback', tr('交还 AI'), 'play', 'btn-primary'));
+    }
     if (t.status === 'waiting' || (t.status === 'takeover' && pendingConfirm(t))) b.push(btn('goto-confirm', tr('去确认'), 'arrow', t.status === 'waiting' ? 'btn-primary' : ''));
-    if (t.status === 'waiting') b.push(btn('takeover', tr('接管'), 'cursor'));
-    b.push(btn('stop', t.pendingControl === 'stop' ? tr('正在停止…') : tr('停止'), 'stop', 'btn-danger'));
+    if (!S.readOnly) {
+      if (t.status === 'waiting') b.push(btn('takeover', tr('接管'), 'cursor'));
+      b.push(btn('stop', t.pendingControl === 'stop' ? tr('正在停止…') : tr('停止'), 'stop', 'btn-danger'));
+    }
     const modeBtns = ['drive', 'dry_run', 'guide', 'read_only'].map(m => {
       const info = taskMode(m);
       return `<button type="button" data-action="set-mode" data-mode="${m}" data-focus="rc-mode-${m}" aria-pressed="${curMode === m}">${esc(info.label)}</button>`;
@@ -667,7 +678,7 @@ function renderGuard() {
   const t = activeTask(), g = $('#guard');
   // 提示条和按键工具条占同一个位置、同样高度：AI 操作时换成提示条，设备画面尺寸保持不变
   const dock = $('#dock'), handback = $('#dock-handback');
-  handback.hidden = !(t && t.status === 'takeover');
+  handback.hidden = !(t && t.status === 'takeover') || S.readOnly;
   handback.disabled = !!t?.pendingControl;
   const nonDriveRunning = t && t.status === 'running' && t.mode && t.mode !== 'drive';
   if (!t || t.status === 'takeover' || nonDriveRunning) {
@@ -686,8 +697,10 @@ function renderGuard() {
     takeover: { tone: 'user', ic: 'cursor', title: tr('你在接管'), sub: tr('AI 已暂停。交还后它会先重新看一遍屏幕。'), btns: [['handback', tr('交还 AI'), 'play']] }
   }[t.status];
   g.className = `guard glass tone-${cfg.tone}`;
+  // 只读登录只能去确认详情，不给接管、继续这类会改任务的按钮
+  const btns = S.readOnly ? cfg.btns.filter(([a]) => a === 'goto-confirm') : cfg.btns;
   g.innerHTML = `<span class="t-${cfg.tone}">${icon(cfg.ic, cfg.ic === 'loader' ? 'spin' : '')}</span><div class="guard-text"><span class="guard-title od-truncate">${cfg.title}</span><span class="guard-sub od-truncate">${cfg.sub}</span></div>
-    <div class="od-row od-fixed">${cfg.btns.map(([a, l, i]) => `<button type="button" class="btn btn-sm" data-action="${a}" data-focus="guard-${a}">${icon(i)}<span>${l}</span></button>`).join('')}</div>`;
+    ${btns.length ? `<div class="od-row od-fixed">${btns.map(([a, l, i]) => `<button type="button" class="btn btn-sm" data-action="${a}" data-focus="guard-${a}">${icon(i)}<span>${l}</span></button>`).join('')}</div>` : ''}`;
   if (t.pendingControl) $$('button', g).forEach(b => { b.disabled = true; });
   g.hidden = false;
   frame.dataset.ctl = 'ai';

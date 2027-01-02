@@ -444,13 +444,23 @@ impl Daemon {
         tracing::info!("Screen size of {udid} is now {}x{} (display in use)", size.width, size.height);
         let changed = g.persisted.record_screen(&udid, size);
         if changed {
-            g.persisted.save_async(self.cfg.state_file()).await;
-            self.update_display(g, None).await;
-            if let Some(hid) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid) {
-                hid.screen = size.portrait();
-            }
+            self.publish_new_screen_size(g, size.portrait()).await;
         }
         changed
+    }
+
+    /// Publishes a screen size that `g.persisted.record_screen` just changed: the old view is invalidated, the
+    /// screen generation bumped, an open HID session rescaled or the finger of an active drag retired, all before the
+    /// first await, so a read preempted while the size is saved still leaves nothing of the old geometry in use.
+    /// Only stopping the HID session of an active drag awaits the phone
+    pub(crate) async fn publish_new_screen_size(&self, g: &mut Inner, size: ScreenSize) {
+        let (_, touch) = crate::core::commit_display(g, None);
+        if touch {
+            crate::core::close_hid(g).await;
+        } else if let Some(hid) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid) {
+            hid.screen = size;
+        }
+        g.persisted.save_async(self.cfg.state_file()).await;
     }
 
     /// Refreshes which display the open tunnel targets (cached on single-display phones and within `DISPLAY_TTL` on

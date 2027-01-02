@@ -144,40 +144,23 @@ fn typed_kind(e: &Element) -> &'static str {
 /// The lock screen's passcode field. Its value holds two numbers, how many digits were entered and how many there are,
 /// in either order: 「共6位数，已输入2位」, "0 of 6 values entered", "0 valeur saisie sur 6", "0 von 6 Werten eingegeben".
 /// Known words in the label or the value say so; with none (a language not listed), a 4- or 6-digit total still does
-/// when words stand between the numbers: a field showing a time, a fraction or a decimal ("6:00", "2/4", "1.6") is
-/// no passcode field, and taking it for one made the screen read as locked
+/// when words stand between the numbers, or when the label is one of [`PASSCODE_LABELS`] (languages that put none
+/// there): a field showing a time, a fraction or a decimal ("6:00", "2/4", "1.6") is no passcode field, and taking it
+/// for one made the screen read as locked
 fn is_passcode_field(e: &Element) -> bool {
-    let runs = digit_runs(&e.value);
-    let [(a, _), (b, sep)] = runs[..] else { return false };
-    let total = a.max(b);
-    if total == 0 {
-        return false;
-    }
+    let Some((total, _)) = ictl_ui::parse_passcode_value(&e.value) else { return false };
     let label = e.label.to_lowercase();
     let value = e.value.to_lowercase();
     PASSCODE_LABEL_WORDS.iter().any(|w| label.contains(w))
         || PASSCODE_VALUE_WORDS.iter().any(|w| value.contains(w))
-        || (matches!(total, 4 | 6) && sep.chars().any(char::is_alphabetic))
+        || (matches!(total, 4 | 6) && (words_between_numbers(&e.value) || PASSCODE_LABELS.contains(&e.label.trim())))
 }
 
-/// The numbers in `s`, each with the text before it (since the previous number)
-fn digit_runs(s: &str) -> Vec<(u32, &str)> {
-    let mut out = Vec::new();
-    let (mut after, mut i) = (0, 0);
-    let b = s.as_bytes();
-    while i < b.len() {
-        if b[i].is_ascii_digit() {
-            let start = i;
-            while i < b.len() && b[i].is_ascii_digit() {
-                i += 1;
-            }
-            out.push((s[start..i].parse().unwrap_or(u32::MAX), &s[after..start]));
-            after = i;
-        } else {
-            i += 1;
-        }
-    }
-    out
+/// Whether letters stand between the first two numbers in `s`
+fn words_between_numbers(s: &str) -> bool {
+    let digit = |c: char| c.is_ascii_digit();
+    let rest = s.trim_start_matches(|c| !digit(c)).trim_start_matches(digit);
+    rest.find(digit).is_some_and(|next| rest[..next].chars().any(char::is_alphabetic))
 }
 
 /// Words in the passcode field's label (lowercase): 「密码栏」, "Passcode field", "Champ de code"
@@ -185,6 +168,21 @@ const PASSCODE_LABEL_WORDS: [&str; 3] = ["密码", "passcode", "champ de code"];
 
 /// Words in the passcode field's value (lowercase)
 const PASSCODE_VALUE_WORDS: [&str; 7] = ["位", "passcode", "digit", "entered", "saisie", "eingegeben", "introducido"];
+
+/// The passcode field's whole label in languages whose value has no words between the numbers ("0/6 arvoa syötetty"),
+/// and in Hebrew, which writes 1 and 2 as words. From iOS 27.3.1's strings, not read from phones
+const PASSCODE_LABELS: [&str; 10] = [
+    "পাসকোড লেখার ফিল্ড",     // Bengali
+    "Pääsykoodikenttä",    // Finnish
+    "שדה קוד הגישה",       // Hebrew
+    "पासकोड का स्थान",      // Hindi
+    "Jelkódmező",          // Hungarian
+    "Құпиякод өрісі",      // Kazakh
+    "പാസ്കോഡ് ഫീൽഡ്",          // Malayalam
+    "ପାସ୍\u{200c}କୋଡ୍ କ୍ଷେତ୍ର", // Odia
+    "ਪਾਸਕੋਡ ਖੇਤਰ",           // Punjabi
+    "Parola alanı",        // Turkish
+];
 
 /// At least this many one-character elements make a process the keyboard
 const KEYBOARD_KEYS: usize = 8;
@@ -282,13 +280,23 @@ fn shown_value(e: &Element) -> String {
 /// its value is as [`shown_value`] gives it
 fn node(kind: &str, e: &Element, (x, y, w, h): Frame) -> Node {
     let whole = |v: f64| v.round() as i64 as f64;
+    let raw_value = text(&e.value);
+    let raw_placeholder = text(&e.placeholder);
+    let value_is_placeholder = if !raw_value.is_empty() {
+        Some(false)
+    } else if !raw_placeholder.is_empty() {
+        Some(true)
+    } else {
+        None
+    };
     Node {
         kind: kind.to_owned(),
         label: text(&e.label),
         name: text(if e.identifier.is_empty() { &e.label } else { &e.identifier }),
-        value: shown_value(e),
+        value: if raw_value.is_empty() { raw_placeholder } else { raw_value },
         frame: Rect { x: whole(x), y: whole(y), w: whole(w), h: whole(h) },
         ax_object: e.object.map(|o| (o.pid, o.id, o.is_app)),
+        value_is_placeholder,
         children: Vec::new(),
     }
 }
@@ -1035,10 +1043,34 @@ mod tests {
         for v in ["6:00", "2/4", "1.6", "4-6", "06:04"] {
             assert_eq!(kind(&field(v)), "TextField", "{v}");
         }
+        // a label known only as a whole needs a passcode's total, and is not looked for inside another label
+        let finnish = |label: &str, value: &str| kind(&Element { label: label.into(), ..field(value) });
+        assert_eq!(finnish("Pääsykoodikenttä", "0/6 arvoa syötetty"), "SecureTextField");
+        assert_eq!(finnish("Pääsykoodikenttä", "12/34"), "TextField");
+        assert_eq!(finnish("Pääsykoodikenttä", "6:00 7"), "TextField");
+        assert_eq!(finnish("Uusi pääsykoodikenttä", "2/4"), "TextField");
         // untyped, a text field by its traits
         let untyped =
             Element { traits: trait_bit::TEXT_FIELD, value: "共6位数，已输入1位".into(), ..Default::default() };
         assert_eq!(kind(&untyped), "SecureTextField");
+    }
+
+    /// Every language of iOS 27, 4 and 6 digits, at every step of typing it (#471)
+    #[test]
+    fn the_passcode_field_is_known_in_every_language() {
+        let fixture = include_str!("../../ictl-ui/tests/fixtures/passcode-fields-ios27.tsv");
+        let mut read = 0;
+        for line in fixture.lines().filter(|l| !l.starts_with('#')) {
+            let [language, label, _total, values @ ..] = &line.split('\t').collect::<Vec<_>>()[..] else {
+                panic!("{line}")
+            };
+            for value in values {
+                let e = Element { xc_type: 49, label: (*label).into(), value: (*value).into(), ..Default::default() };
+                assert_eq!(kind(&e), "SecureTextField", "{language}: {value}");
+                read += 1;
+            }
+        }
+        assert_eq!(read, 58 * (5 + 7));
     }
 
     #[test]
@@ -1197,17 +1229,18 @@ mod tests {
     /// which WDA XML does not carry), while `to_node -> Tree::of -> redacted_for_output` preserves `ax_object` 1:1.
     #[test]
     fn a_tree_written_as_xml_reads_back_the_same() {
-        fn strip_ax_object(n: &mut Node) {
+        fn strip_native_meta(n: &mut Node) {
             n.ax_object = None;
+            n.value_is_placeholder = None;
             for c in &mut n.children {
-                strip_ax_object(c);
+                strip_native_meta(c);
             }
         }
         for (i, (app, overlays, web, front)) in reads().iter().enumerate() {
             let t = to_node(app, overlays, 430.0, 932.0, web, *front);
             let mut without_ax = t.clone();
             for r in &mut without_ax.roots {
-                strip_ax_object(r);
+                strip_native_meta(r);
             }
             assert_eq!(Source::from_xml(&t.to_xml()), without_ax, "read {i}");
         }
@@ -1334,5 +1367,43 @@ mod tests {
         let no_id = Element { identifier: String::new(), ..base };
         assert!(k.unchanged_exact("隐私与安全", &no_id));
         assert!(!k.unchanged_exact("PRIVACY", &no_id));
+    }
+
+    /// Native AX elements carry `value` and `placeholder` separately: a named/labelled empty field showing its
+    /// placeholder matches in unscoped `wait_for`, while a field echoing typed text as a child `StaticText` does not.
+    #[test]
+    fn native_ax_placeholder_vs_typed_echo_in_unscoped_wait() {
+        let screen = ictl_ui::ScreenSize { width: 430.0, height: 932.0 };
+        let app_root = el(10, 1, None, "App", 2, (0.0, 0.0, 430.0, 932.0));
+
+        // 1. Named & labelled empty native TextField showing its placeholder "Email" via child StaticText.
+        let mut ph_field = el(10, 2, Some(0), "Email address", 49, (20.0, 200.0, 390.0, 44.0));
+        ph_field.identifier = "emailField".into();
+        ph_field.placeholder = "Email".into();
+        let ph_child = el(10, 3, Some(1), "Email", 48, (30.0, 205.0, 100.0, 30.0));
+        let ph_src = to_node(&[app_root.clone(), ph_field, ph_child], &[], 430.0, 932.0, &HashSet::new(), false);
+        let ph_tree = ictl_ui::Tree::of(&ph_src, screen);
+        assert_eq!(
+            ph_tree.find_shown_matching(ictl_ui::Selector::text("Email")).len(),
+            1,
+            "real native placeholder on a named/labelled field must still match"
+        );
+
+        // 2. Native SearchField with typed text "Alice" echoed by child StaticText "Alice".
+        let mut typed_field = el(10, 4, Some(0), "Search", 52, (20.0, 200.0, 390.0, 44.0));
+        typed_field.identifier = "searchField".into();
+        typed_field.placeholder = "Search".into();
+        typed_field.value = "Alice".into();
+        let typed_child = el(10, 5, Some(1), "Alice", 48, (30.0, 205.0, 100.0, 30.0));
+        let typed_src = to_node(&[app_root, typed_field, typed_child], &[], 430.0, 932.0, &HashSet::new(), false);
+        let typed_tree = ictl_ui::Tree::of(&typed_src, screen);
+        assert!(
+            typed_tree.find_shown_matching(ictl_ui::Selector::text("Alice")).is_empty(),
+            "typed text echoed by child StaticText must not match unscoped wait"
+        );
+        assert!(
+            typed_tree.scope_unsure(ictl_ui::Selector::text("Alice"), true),
+            "typed echo must stay uncertain for disappearance waits"
+        );
     }
 }

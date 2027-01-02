@@ -175,8 +175,10 @@ impl Tree {
         } else {
             first.name.clone()
         };
-        match points.into_iter().find(|p| cover(*p).is_none()) {
-            Some(p) => TapPoint::Moved { at: (p.0.round(), p.1.round()), by },
+        // the point is rounded before it is tested: a candidate that rounds onto the covering control, or out of
+        // what is visible of the element, is skipped for the next one
+        match points.into_iter().map(|p| (p.0.round(), p.1.round())).find(|p| v.contains(*p) && cover(*p).is_none()) {
+            Some(p) => TapPoint::Moved { at: p, by },
             None => TapPoint::Covered { by },
         }
     }
@@ -633,7 +635,19 @@ fn search<'a>(
 ) -> (Vec<&'a Element>, bool) {
     let pool = elements.iter().filter(|e| sel.matches_structure(e));
     if !sel.has_scope() {
-        return (match_text(pool.collect(), sel, shown), false);
+        if !shown {
+            return (match_text(pool.collect(), sel, shown), false);
+        }
+        // When real placeholder metadata proves a nested StaticText is echoing typed input (native iOS 27+ AX or
+        // XML with `placeholderValue`), don't accept it as an unscoped wait result; keep it uncertain instead.
+        // When placeholder metadata is absent (WDA `/source` excludes `placeholderValue`), keep #411 behavior so
+        // placeholders on named/labelled fields still match.
+        let (typed_echoes, rest): (Vec<_>, Vec<_>) = pool.partition(|e| e.typed_echo);
+        let found = match_text(rest, sel, shown);
+        if !found.is_empty() {
+            return (found, false);
+        }
+        return (Vec::new(), !match_text(typed_echoes, sel, shown).is_empty());
     }
     let scopes = resolve_scopes(elements, tree, sel, shown);
     let screen = tree.and_then(|t| t.screen);
@@ -758,7 +772,13 @@ pub fn find_shown_matching<'a>(elements: &'a [Element], sel: Selector<'_>) -> Ve
 /// than 35% of `tree.screen` (when screen dimensions are known). Sorted from smallest area outward, breaking ties by
 /// the latest element in tree order (drawn on top).
 pub fn elements_at(tree: &Tree, x: f64, y: f64) -> Vec<&Element> {
-    let max_area = tree.screen.map(|s| s.width * s.height * 0.35);
+    elements_at_upto(tree, x, y, Some(0.35))
+}
+
+/// [`elements_at`] with its area cap given as the share of `tree.screen` an element may cover (`None`: no cap, so a
+/// fallback hit test still finds a full-screen view)
+pub fn elements_at_upto(tree: &Tree, x: f64, y: f64, max_area_share: Option<f64>) -> Vec<&Element> {
+    let max_area = max_area_share.and_then(|share| tree.screen.map(|s| s.width * s.height * share));
     let mut hits: Vec<(f64, usize, &Element)> = tree
         .elements
         .iter()

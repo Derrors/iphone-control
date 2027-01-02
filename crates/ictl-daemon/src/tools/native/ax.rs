@@ -631,11 +631,9 @@ impl Daemon {
                 if let Some(udid) = g.conn.device().map(|d| d.udid.clone())
                     && g.persisted.record_screen(&udid, r.portrait())
                 {
-                    g.persisted.save_async(self.cfg.state_file()).await;
-                    self.update_display(g, None).await;
-                    if let Some(hid) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid) {
-                        hid.screen = r.portrait();
-                    }
+                    // committed in memory before the disk write: a read preempted while the size is saved must not
+                    // leave the old view token, screen generation or an old drag's HID scaling in place
+                    self.publish_new_screen_size(g, r.portrait()).await;
                 }
                 r
             }
@@ -1063,7 +1061,7 @@ impl Daemon {
         if !disappeared
             && let Some((at, cached)) = g.cache.elements.as_ref()
             && at.elapsed() <= WAIT_CACHE_MAX_AGE
-            && g.cache.acted_at.is_none_or(|acted| *at >= acted)
+            && g.cache.after_last_action(*at)
             && !cached.incomplete
         {
             let match_tree = if privacy_active { cached.redacted_for_output() } else { cached.clone() };
@@ -1221,6 +1219,8 @@ pub(super) async fn run_with_overlays_or<Ops: OverlaysOrOps>(
     if !has_overlay && !sb_changed {
         if !s.overlays_complete {
             apply_ax_completeness(&mut prev, &s);
+        } else {
+            prev.overlays_incomplete = false;
         }
         return Ok(prev);
     }
@@ -1454,6 +1454,7 @@ pub(in crate::tools) fn apply_ax_completeness(tree: &mut Tree, s: &ictl_device::
         tree.app_bundle = Some(SPRINGBOARD.to_owned());
     }
     tree.incomplete |= !s.app_complete || !s.overlays_complete;
+    tree.overlays_incomplete = !s.overlays_complete;
     if tree.incomplete_reason.is_none() {
         tree.incomplete_reason = s
             .app_cutoff

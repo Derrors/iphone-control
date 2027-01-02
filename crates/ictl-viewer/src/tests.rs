@@ -3712,64 +3712,81 @@ async fn viewer_task_mcp_session_survives_ordinary_churn_and_closes_when_task_en
     daemon.abort();
 }
 
-/// A single transient TaskCheck transport failure (the daemon closing without answering) must be answered
-/// retryably and must not record the task's token as a tombstone: the task's MCP sessions stay usable, and the
-/// same lease and token restore service.
+/// Distinguishes transient `TaskCheck` transport failures from explicit daemon rejections:
+/// 1. A single transport drop returns retryable `503` without closing or tombstoning the task's active MCP session.
+/// 2. Repeated transport failures still count toward `task_failures`, returning `429` before connecting to the daemon
+///    socket once the cap is reached (preserving control-socket flood protection while leaving Bearer login usable).
+/// 3. An explicit daemon rejection still closes the task's MCP sessions, writes a tombstone, and returns `401`.
 #[tokio::test]
 async fn one_transient_task_check_failure_keeps_the_task_sessions_usable() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
     let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
 
-    // The first TaskCheck for `tok-1` hits a transport failure: the daemon closes the connection without answering.
-    let attempts = Arc::new(AtomicUsize::new(0));
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let drop_next_tok1 = Arc::new(AtomicBool::new(false));
+    let reject_tok_ended = Arc::new(AtomicBool::new(false));
     let daemon = tokio::spawn({
-        let attempts = attempts.clone();
+        let accepts = accepts.clone();
+        let drop_next_tok1 = drop_next_tok1.clone();
+        let reject_tok_ended = reject_tok_ended.clone();
         async move {
             while let Ok((mut peer, _)) = listener.accept().await {
+                accepts.fetch_add(1, Ordering::SeqCst);
                 let mut line = String::new();
                 if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
                     continue;
                 }
                 let req: Value = serde_json::from_str(&line).unwrap();
-                if req["op"] == "task_check" && req["task"] == "tok-1" && attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                    drop(peer);
-                    continue;
+                if req["op"] == "task_check" {
+                    let tok = req["task"].as_str().unwrap_or("");
+                    if tok == "drop-always" || (tok == "tok-1" && drop_next_tok1.swap(false, Ordering::SeqCst)) {
+                        drop(peer);
+                        continue;
+                    }
+                    let reply = match tok {
+                        "tok-1" => Response::text("task-1"),
+                        "tok-ended" if !reject_tok_ended.load(Ordering::SeqCst) => Response::text("task-ended"),
+                        _ => Response::error("unknown task"),
+                    };
+                    let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+                } else {
+                    let reply = Response::text("ok");
+                    let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
                 }
-                let reply = match req["op"].as_str() {
-                    Some("task_check") => Response::text("task-1"),
-                    _ => Response::text("ok"),
-                };
-                let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
             }
         }
     });
 
     let owner_tok = "owner-t5-tok".to_owned();
-    let (svc, store, sessions) = ictl_mcp::http_service_with_sessions(socket.clone(), None, 3);
-    let mut ctx = test_ctx(temp.path(), &socket);
-    ctx.auth = Some(auth::Auth::fixed(
-        vec![auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: owner_tok.clone(), created: 0 }],
-        8202,
-    ));
-    ctx.mcp = Some(svc);
-    ctx.mcp_principals = Some(store);
-    ctx.mcp_sessions = Some(sessions.clone());
-    let ctx = Arc::new(ctx);
+    let make_ctx = || {
+        let (svc, store, sessions) = ictl_mcp::http_service_with_sessions(socket.clone(), None, 8);
+        let mut ctx = test_ctx(temp.path(), &socket);
+        ctx.auth = Some(auth::Auth::fixed(
+            vec![auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: owner_tok.clone(), created: 0 }],
+            8202,
+        ));
+        ctx.mcp = Some(svc);
+        ctx.mcp_principals = Some(store);
+        ctx.mcp_sessions = Some(sessions.clone());
+        (Arc::new(ctx), sessions)
+    };
 
     let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
     let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
-    let task_req = |extra: &str, body: &str| {
+    let req_with = |auth_hdr: &str, extra: &str, body: &str| {
         format!(
             "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
-             Accept: application/json, text/event-stream\r\nIphone-Control-Task-Token: tok-1\r\n{extra}\
+             Accept: application/json, text/event-stream\r\n{auth_hdr}{extra}\
              Content-Length: {}\r\n\r\n{body}",
             body.len()
         )
     };
+    let task_req =
+        |tok: &str, extra: &str, body: &str| req_with(&format!("Iphone-Control-Task-Token: {tok}\r\n"), extra, body);
     let extract_sid = |resp: &str| {
         resp.lines()
             .find_map(|l| {
@@ -3779,18 +3796,84 @@ async fn one_transient_task_check_failure_keeps_the_task_sessions_usable() {
             .expect("mcp-session-id header")
     };
 
-    // 1. The transient transport failure is answered retryably (503), not as a wrong token.
-    let first = exchange(&ctx, task_req("", init)).await;
-    assert!(first.starts_with("HTTP/1.1 503"), "a transport failure is retryable: {first}");
+    // 1. Live session + single transient disconnect: 503, active session stays open, no tombstone.
+    let (ctx1, sessions1) = make_ctx();
+    let opened = exchange(&ctx1, task_req("tok-1", "", init)).await;
+    assert!(opened.starts_with("HTTP/1.1 200"), "{opened}");
+    let sid = extract_sid(&opened);
+    let session_hdr = format!("Mcp-Session-Id: {sid}\r\nMcp-Protocol-Version: 2025-06-18\r\n");
 
-    // 2. Same lease + token: once the daemon answers again, a session opens and stays open (a tombstone would
-    //    have closed it immediately).
-    let second = exchange(&ctx, task_req("", init)).await;
-    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
-    let sid = extract_sid(&second);
-    let list_resp =
-        exchange(&ctx, task_req(&format!("Mcp-Session-Id: {sid}\r\nMcp-Protocol-Version: 2025-06-18\r\n"), list)).await;
-    assert!(list_resp.starts_with("HTTP/1.1 200"), "the task's session must still be usable: {list_resp}");
+    drop_next_tok1.store(true, Ordering::SeqCst);
+    let transient = exchange(&ctx1, task_req("tok-1", &session_hdr, list)).await;
+    assert!(transient.starts_with("HTTP/1.1 503"), "a transport failure is retryable: {transient}");
+    assert_eq!(sessions1.active_count().await, 1, "active task session must not be closed on transport error");
+
+    let recovered = exchange(&ctx1, task_req("tok-1", &session_hdr, list)).await;
+    assert!(
+        recovered.starts_with("HTTP/1.1 200"),
+        "existing task session must remain usable after recovery: {recovered}"
+    );
+    let second_open = exchange(&ctx1, task_req("tok-1", "", init)).await;
+    assert!(
+        second_open.starts_with("HTTP/1.1 200"),
+        "no tombstone may block reconnecting same task token: {second_open}"
+    );
+
+    // 2. Repeated transport failures still fill `task_failures`; once capped, requests get 429 before dialing socket.
+    let (ctx2, _) = make_ctx();
+    accepts.store(0, Ordering::SeqCst);
+    for i in 0..20 {
+        let r = exchange(&ctx2, task_req("drop-always", "", init)).await;
+        assert!(r.starts_with("HTTP/1.1 503"), "transport attempt {i} under limit should be 503: {r}");
+    }
+    assert_eq!(accepts.load(Ordering::SeqCst), 20);
+    let limited_bad = exchange(&ctx2, task_req("drop-always", "", init)).await;
+    assert!(limited_bad.starts_with("HTTP/1.1 429"), "21st transport failure must be 429: {limited_bad}");
+    let limited_good = exchange(&ctx2, task_req("tok-1", "", init)).await;
+    assert!(
+        limited_good.starts_with("HTTP/1.1 429"),
+        "capped task gate must block before dialing socket: {limited_good}"
+    );
+    assert_eq!(accepts.load(Ordering::SeqCst), 20, "rate-limited task requests must not connect to daemon socket");
+    let ok_bearer = exchange(&ctx2, req_with(&format!("Authorization: Bearer {owner_tok}\r\n"), "", init)).await;
+    assert!(ok_bearer.starts_with("HTTP/1.1 200"), "valid Bearer login must remain usable: {ok_bearer}");
+
+    // 3. Explicit daemon rejection behaves like main: closes the task's MCP session, tombstones it, and returns 401.
+    let (ctx3, sessions3) = make_ctx();
+    let ended_open = exchange(&ctx3, task_req("tok-ended", "", init)).await;
+    assert!(ended_open.starts_with("HTTP/1.1 200"), "{ended_open}");
+    let ended_sid = extract_sid(&ended_open);
+    assert_eq!(sessions3.active_count().await, 1);
+
+    reject_tok_ended.store(true, Ordering::SeqCst);
+    let rejected = exchange(&ctx3, task_req("tok-ended", "", init)).await;
+    assert!(rejected.starts_with("HTTP/1.1 401"), "explicit daemon rejection must be 401: {rejected}");
+    assert_eq!(sessions3.active_count().await, 0, "explicit rejection must close active task MCP sessions");
+
+    // Even if the daemon later answered ok for the same token, the tombstone keeps new bindings rejected.
+    reject_tok_ended.store(false, Ordering::SeqCst);
+    let stale_reuse = exchange(
+        &ctx3,
+        req_with(
+            &format!("Authorization: Bearer {owner_tok}\r\n"),
+            &format!("Mcp-Session-Id: {ended_sid}\r\nMcp-Protocol-Version: 2025-06-18\r\n"),
+            list,
+        ),
+    )
+    .await;
+    assert!(stale_reuse.starts_with("HTTP/1.1 404"), "closed task session must be gone: {stale_reuse}");
+    let rebound = exchange(&ctx3, task_req("tok-ended", "", init)).await;
+    assert!(rebound.starts_with("HTTP/1.1 200"), "{rebound}");
+    let rebound_sid = extract_sid(&rebound);
+    let rebound_check = exchange(
+        &ctx3,
+        task_req("tok-ended", &format!("Mcp-Session-Id: {rebound_sid}\r\nMcp-Protocol-Version: 2025-06-18\r\n"), list),
+    )
+    .await;
+    assert!(
+        rebound_check.starts_with("HTTP/1.1 404"),
+        "tombstoned task token must close newly bound session: {rebound_check}"
+    );
 
     daemon.abort();
 }

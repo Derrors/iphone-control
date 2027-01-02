@@ -417,8 +417,10 @@ async fn login_gate(
         if v == Verdict::Limited || a.task_token_limited() {
             v = Verdict::Limited;
         } else {
-            // A transport failure is not a confirmed ended/unknown task: answer retryably without closing the
-            // task's MCP sessions or counting the token wrong.
+            // Distinguish daemon-side rejection from transport failures by return type (`Ok(_)` vs `Err(io::Error)`):
+            // a transport failure does not close active MCP sessions or tombstone the task token, while still counting
+            // toward the task-token rate limit so floods against a down/restarting/slow daemon still trip 429 before
+            // exhausting the daemon control socket.
             match protocol::as_task(
                 Some(t.to_owned()),
                 None,
@@ -429,7 +431,13 @@ async fn login_gate(
                 Ok(protocol::Response::Text { text, .. }) => {
                     return Ok(Pass { who: None, agent: true, task_id: Some(text) });
                 }
-                Err(_) => return Err(Box::new(reply(503, "text/plain", "service unavailable"))),
+                Err(_) => {
+                    if a.task_token_failed() == Verdict::Limited {
+                        v = Verdict::Limited;
+                    } else {
+                        return Err(Box::new(reply(503, "text/plain", "service unavailable")));
+                    }
+                }
                 Ok(_) => {
                     ctx.close_task_mcp_sessions(None, Some(t)).await;
                     v = a.task_token_failed();

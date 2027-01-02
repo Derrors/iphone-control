@@ -28,6 +28,9 @@ const MAX_APP_LEN: usize = 200;
 const MAX_AGENT_LINE: usize = 1024 * 1024;
 /// Maximum time to drain buffered stdout lines after the agent leader exits (a grandchild may keep stdout open).
 const STDOUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+/// Additional bounded window to finish locally parsing already-buffered stdout lines (without sending `TaskNote` RPCs)
+/// after a slow note timed out during post-exit drain, so trailing `result` summary/error lines are not dropped.
+const STDOUT_PARSE_GRACE: Duration = Duration::from_millis(500);
 /// Maximum time to wait for stderr EOF after the agent leader exits (a grandchild may keep the pipe open).
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -639,12 +642,12 @@ impl Agents {
             STDOUT_DRAIN_TIMEOUT,
             STDERR_DRAIN_TIMEOUT,
             lease_done,
-            |line| {
+            |line, send_note| {
                 let parsed = serde_json::from_slice::<Value>(&line).ok().and_then(|v| parse_line(backend, &v));
                 let note = match parsed {
                     Some(Out::Thought(t)) => {
                         last_text = Some(t.clone());
-                        Some(t)
+                        send_note.then_some(t)
                     }
                     Some(Out::Summary(t)) => {
                         summary = Some(t);
@@ -801,9 +804,45 @@ async fn wait_lease_done(lease: &mut protocol::TaskStream) {
 /// - once stdout reaches EOF the stdout branch is disabled, but `child.wait()` and the lease keep being polled, so
 ///   a stop still reaches a leader that is alive but silent;
 /// - drains buffered stdout and stderr lines after leader exit within bounded timeouts (unless externally stopped);
+///   if a slow `TaskNote` RPC hits the drain deadline, stops sending further notes (`send_note = false`) while
+///   continuing to parse already-buffered lines within [`STDOUT_PARSE_GRACE`] so trailing `result` lines are preserved;
 /// - unconditionally tears down any surviving process-group members (`any_left` -> `stop_and_wait`) on all exit paths.
 async fn drive_agent_child<F, Fut, L>(
     mut child: tokio::process::Child,
+    pid: Option<u32>,
+    waited: &mut bool,
+    stdout_drain_timeout: Duration,
+    stderr_drain_timeout: Duration,
+    lease_done: L,
+    on_stdout_line: F,
+) -> anyhow::Result<ChildRun>
+where
+    F: FnMut(Vec<u8>, bool) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+    L: std::future::Future<Output = ()> + Unpin,
+{
+    let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no stdout"))?;
+    let stderr = child.stderr.take().ok_or_else(|| anyhow::anyhow!("no stderr"))?;
+    let wait_fut = std::pin::pin!(child.wait());
+    drive_agent_io(
+        stdout,
+        stderr,
+        wait_fut,
+        pid,
+        waited,
+        stdout_drain_timeout,
+        stderr_drain_timeout,
+        lease_done,
+        on_stdout_line,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_agent_io<R1, R2, W, F, Fut, L>(
+    stdout: R1,
+    stderr: R2,
+    mut wait_fut: W,
     pid: Option<u32>,
     waited: &mut bool,
     stdout_drain_timeout: Duration,
@@ -812,12 +851,13 @@ async fn drive_agent_child<F, Fut, L>(
     mut on_stdout_line: F,
 ) -> anyhow::Result<ChildRun>
 where
-    F: FnMut(Vec<u8>) -> Fut,
+    R1: tokio::io::AsyncRead + Unpin,
+    R2: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: std::future::Future<Output = std::io::Result<std::process::ExitStatus>> + Unpin,
+    F: FnMut(Vec<u8>, bool) -> Fut,
     Fut: std::future::Future<Output = ()>,
     L: std::future::Future<Output = ()> + Unpin,
 {
-    let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no stdout"))?;
-    let stderr = child.stderr.take().ok_or_else(|| anyhow::anyhow!("no stderr"))?;
     let mut errs = tokio::spawn(async move {
         let mut tail: Vec<String> = Vec::new();
         // by bytes like stdout: stopping at a line that isn't UTF-8 would leave the pipe full and the agent stuck
@@ -842,12 +882,14 @@ where
                     stdout_eof = true;
                     continue;
                 };
-                on_stdout_line(line).await;
+                on_stdout_line(line, true).await;
             }
             // Watch leader exit alongside stdout so a grandchild holding stdout open cannot hang the loop.
-            s = child.wait() => {
+            // Mark `waited` only after `wait` succeeds so a wait error still lets `Running::drop` stop the group.
+            s = &mut wait_fut => {
+                let s = s?;
                 *waited = true;
-                break s?;
+                break s;
             }
             // The task ended elsewhere (stopped, interrupted) or the daemon went away: stop the agent group too.
             () = &mut lease_done, if !ended => {
@@ -863,14 +905,23 @@ where
     // drain remaining stdout within a bounded deadline unless the task was already stopped externally.
     let mut stdout_timed_out = false;
     if !stdout_eof && !ended {
-        let deadline = tokio::time::Instant::now() + stdout_drain_timeout;
+        let mut deadline = tokio::time::Instant::now() + stdout_drain_timeout;
+        let mut notes_timed_out = false;
         loop {
             match tokio::time::timeout_at(deadline, reader.next_line()).await {
                 Ok(Ok(Some(line))) => {
-                    // The callback (a TaskNote RPC) is bounded by the same deadline: a slow daemon can't stretch the drain.
-                    if tokio::time::timeout_at(deadline, on_stdout_line(line)).await.is_err() {
+                    if notes_timed_out {
+                        // A slow note RPC already hit the drain deadline: keep parsing already-buffered lines locally
+                        // (so a trailing `result` summary or `is_error: true` is preserved) without sending notes.
+                        if tokio::time::timeout_at(deadline, on_stdout_line(line, false)).await.is_err() {
+                            break;
+                        }
+                    } else if tokio::time::timeout_at(deadline, on_stdout_line(line, true)).await.is_err() {
+                        // The callback (a TaskNote RPC) is bounded by the drain deadline: stop sending notes, then
+                        // switch to a bounded local-parse grace window for the remaining buffered lines.
                         stdout_timed_out = true;
-                        break;
+                        notes_timed_out = true;
+                        deadline = tokio::time::Instant::now() + STDOUT_PARSE_GRACE;
                     }
                 }
                 Ok(Ok(None)) | Ok(Err(_)) => break,
@@ -1735,7 +1786,7 @@ mod tests {
                 Duration::from_millis(150),
                 Duration::from_millis(150),
                 std::pin::pin!(std::future::pending()),
-                |line| {
+                |line, _| {
                     lines.push(String::from_utf8_lossy(&line).into_owned());
                     async {}
                 },
@@ -1791,7 +1842,7 @@ mod tests {
                 Duration::from_millis(150),
                 Duration::from_millis(150),
                 std::pin::pin!(std::future::pending()),
-                |line| {
+                |line, _| {
                     lines.push(String::from_utf8_lossy(&line).into_owned());
                     async {}
                 },
@@ -1836,7 +1887,7 @@ mod tests {
                 Duration::from_millis(150),
                 Duration::from_millis(150),
                 std::pin::pin!(tokio::time::sleep(Duration::from_millis(300))),
-                |_| async {},
+                |_, _| async {},
             ),
         )
         .await
@@ -1847,7 +1898,7 @@ mod tests {
     }
 
     /// The post-exit stdout drain is bounded by one shared deadline, including the line callbacks (a TaskNote RPC):
-    /// buffered lines whose forwarding is slow past the deadline are skipped, and process-group cleanup still runs.
+    /// a slow note RPC is cut off at the deadline, and process-group cleanup still runs.
     #[tokio::test]
     async fn a_slow_stdout_drain_callback_is_bounded_by_the_drain_deadline() {
         let (prog, args): (&str, Vec<&str>) = if cfg!(windows) {
@@ -1875,12 +1926,12 @@ mod tests {
                 Duration::from_millis(150),
                 Duration::from_millis(150),
                 std::pin::pin!(std::future::pending()),
-                |line| {
+                |line, send_note| {
                     let l = String::from_utf8_lossy(&line).into_owned();
                     lines.lock().unwrap().push(l.clone());
                     async move {
                         // Only the post-exit line simulates a slow TaskNote RPC: far longer than the drain deadline
-                        if l.contains("drain") {
+                        if send_note && l.contains("drain") {
                             tokio::time::sleep(Duration::from_millis(1000)).await;
                         }
                     }
@@ -1894,6 +1945,335 @@ mod tests {
         assert!(run.status.success());
         let got = lines.lock().unwrap().clone();
         assert!(!got.is_empty(), "buffered stdout must be read: {got:?}");
+    }
+
+    /// Reader that stays pending until `released` is set (after `wait_fut` resolves), then serves `buf` directly so
+    /// tests deterministically exercise the post-exit stdout drain path.
+    struct PostExitReader {
+        released: Arc<std::sync::atomic::AtomicBool>,
+        buf: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl tokio::io::AsyncRead for PostExitReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            out: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            use std::io::Read;
+            if !self.released.load(std::sync::atomic::Ordering::Acquire) {
+                return std::task::Poll::Pending;
+            }
+            let n = self.buf.read(out.initialize_unfilled())?;
+            out.advance(n);
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn success_exit_status() -> std::process::ExitStatus {
+        let mut cmd = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/c", "exit 0"]);
+            c
+        } else {
+            let mut c = tokio::process::Command::new("sh");
+            c.args(["-c", "exit 0"]);
+            c
+        };
+        cmd.status().await.unwrap()
+    }
+
+    /// When a slow `TaskNote` RPC hits the post-exit drain deadline, the runner must stop sending further notes yet
+    /// keep reading and locally parsing all remaining buffered lines so the trailing `result` summary is preserved.
+    #[tokio::test]
+    async fn a_slow_stdout_drain_note_still_parses_many_buffered_lines_and_trailing_result() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let ok_status = success_exit_status().await;
+        let mut payload = Vec::new();
+        payload
+            .extend_from_slice(br#"{"type":"assistant","message":{"content":[{"type":"text","text":"slow-note"}]}}"#);
+        payload.push(b'\n');
+        for i in 0..300 {
+            payload.extend_from_slice(
+                format!(r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"step-{i}"}}]}}}}"#)
+                    .as_bytes(),
+            );
+            payload.push(b'\n');
+        }
+        payload.extend_from_slice(br#"{"type":"result","is_error":false,"result":"final summary"}"#);
+        payload.push(b'\n');
+
+        // Repeat multiple rounds to verify stability across scheduling variations.
+        for round in 0..5 {
+            let released = Arc::new(AtomicBool::new(false));
+            let stdout = PostExitReader { released: released.clone(), buf: std::io::Cursor::new(payload.clone()) };
+            let stderr = tokio::io::empty();
+            let wait_fut = std::pin::pin!({
+                let released = released.clone();
+                async move {
+                    released.store(true, Ordering::Release);
+                    Ok(ok_status)
+                }
+            });
+            let mut waited = false;
+            let notes_attempted = Arc::new(AtomicUsize::new(0));
+            let mut parsed_count = 0usize;
+            let (mut summary, mut failure, mut last_text) = (None, None, None);
+
+            let run = tokio::time::timeout(
+                Duration::from_secs(2),
+                drive_agent_io(
+                    stdout,
+                    stderr,
+                    wait_fut,
+                    None,
+                    &mut waited,
+                    Duration::from_millis(80),
+                    Duration::from_millis(150),
+                    std::pin::pin!(std::future::pending()),
+                    |line, send_note| {
+                        parsed_count += 1;
+                        let parsed =
+                            serde_json::from_slice::<Value>(&line).ok().and_then(|v| parse_line(Backend::Claude, &v));
+                        let note = match parsed {
+                            Some(Out::Thought(t)) => {
+                                last_text = Some(t.clone());
+                                send_note.then_some(t)
+                            }
+                            Some(Out::Summary(t)) => {
+                                summary = Some(t);
+                                None
+                            }
+                            Some(Out::Failure(t)) => {
+                                failure = Some(t);
+                                None
+                            }
+                            None => None,
+                        };
+                        let notes_attempted = notes_attempted.clone();
+                        async move {
+                            if note.is_some() {
+                                notes_attempted.fetch_add(1, Ordering::SeqCst);
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                            }
+                        }
+                    },
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: drain exceeded bound"))
+            .unwrap();
+
+            assert!(waited);
+            assert!(run.status.success());
+            assert_eq!(notes_attempted.load(Ordering::SeqCst), 1, "round {round}: only the first slow note may run");
+            assert_eq!(parsed_count, 302, "round {round}: all buffered lines must be parsed");
+            assert_eq!(summary.as_deref(), Some("final summary"), "round {round}: trailing result must not be dropped");
+            assert_eq!(failure, None);
+            assert_eq!(last_text.as_deref(), Some("step-299"));
+        }
+
+        // Also exercise a real OS pipe + child process (`drive_agent_child`) on Unix.
+        #[cfg(unix)]
+        {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"(sleep 0.05; printf '{"type":"assistant","message":{"content":[{"type":"text","text":"slow"}]}}\n'; i=0; while [ $i -lt 200 ]; do printf '{"type":"assistant","message":{"content":[{"type":"text","text":"p-%d"}]}}\n' "$i"; i=$((i+1)); done; printf '{"type":"result","is_error":false,"result":"pipe summary"}\n') &"#,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+            let child = cmd.spawn().unwrap();
+            let pid = child.id();
+            let mut waited = false;
+            let notes_attempted = Arc::new(AtomicUsize::new(0));
+            let (mut summary, mut failure) = (None, None);
+            let run = tokio::time::timeout(
+                Duration::from_secs(3),
+                drive_agent_child(
+                    child,
+                    pid,
+                    &mut waited,
+                    Duration::from_millis(150),
+                    Duration::from_millis(150),
+                    std::pin::pin!(std::future::pending()),
+                    |line, send_note| {
+                        let parsed =
+                            serde_json::from_slice::<Value>(&line).ok().and_then(|v| parse_line(Backend::Claude, &v));
+                        let note = match parsed {
+                            Some(Out::Thought(t)) => send_note.then_some(t),
+                            Some(Out::Summary(t)) => {
+                                summary = Some(t);
+                                None
+                            }
+                            Some(Out::Failure(t)) => {
+                                failure = Some(t);
+                                None
+                            }
+                            None => None,
+                        };
+                        let notes_attempted = notes_attempted.clone();
+                        async move {
+                            if note.is_some() {
+                                notes_attempted.fetch_add(1, Ordering::SeqCst);
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                            }
+                        }
+                    },
+                ),
+            )
+            .await
+            .expect("real pipe drain must finish within bound")
+            .unwrap();
+            assert!(waited);
+            assert!(run.status.success());
+            assert_eq!(notes_attempted.load(Ordering::SeqCst), 1);
+            assert_eq!(summary.as_deref(), Some("pipe summary"));
+            assert_eq!(failure, None);
+        }
+    }
+
+    /// A trailing `result` with `is_error: true` buffered behind a slow `TaskNote` and many lines must still be parsed
+    /// so an agent exiting 0 with an error result is never misreported as successful.
+    #[tokio::test]
+    async fn a_slow_stdout_drain_note_still_parses_trailing_error_result() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let ok_status = success_exit_status().await;
+        let mut payload = Vec::new();
+        payload
+            .extend_from_slice(br#"{"type":"assistant","message":{"content":[{"type":"text","text":"slow-note"}]}}"#);
+        payload.push(b'\n');
+        for i in 0..200 {
+            payload.extend_from_slice(
+                format!(r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"m-{i}"}}]}}}}"#)
+                    .as_bytes(),
+            );
+            payload.push(b'\n');
+        }
+        payload.extend_from_slice(br#"{"type":"result","is_error":true,"result":"tool failed"}"#);
+        payload.push(b'\n');
+
+        let released = Arc::new(AtomicBool::new(false));
+        let stdout = PostExitReader { released: released.clone(), buf: std::io::Cursor::new(payload) };
+        let wait_fut = std::pin::pin!({
+            let released = released.clone();
+            async move {
+                released.store(true, Ordering::Release);
+                Ok(ok_status)
+            }
+        });
+        let mut waited = false;
+        let notes_attempted = Arc::new(AtomicUsize::new(0));
+        let mut failure = None;
+
+        let run = tokio::time::timeout(
+            Duration::from_secs(2),
+            drive_agent_io(
+                stdout,
+                tokio::io::empty(),
+                wait_fut,
+                None,
+                &mut waited,
+                Duration::from_millis(80),
+                Duration::from_millis(150),
+                std::pin::pin!(std::future::pending()),
+                |line, send_note| {
+                    let parsed =
+                        serde_json::from_slice::<Value>(&line).ok().and_then(|v| parse_line(Backend::Claude, &v));
+                    let note = match parsed {
+                        Some(Out::Thought(t)) => send_note.then_some(t),
+                        Some(Out::Failure(t)) => {
+                            failure = Some(t);
+                            None
+                        }
+                        _ => None,
+                    };
+                    let notes_attempted = notes_attempted.clone();
+                    async move {
+                        if note.is_some() {
+                            notes_attempted.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    }
+                },
+            ),
+        )
+        .await
+        .expect("drain must stay within bound")
+        .unwrap();
+
+        assert!(waited);
+        assert!(run.status.success(), "leader exited 0");
+        assert_eq!(notes_attempted.load(Ordering::SeqCst), 1);
+        assert_eq!(failure.as_deref(), Some("tool failed"), "is_error: true result must be captured");
+        let ok = run.status.success() && failure.is_none();
+        assert!(!ok, "is_error: true must not be treated as success");
+    }
+
+    /// If `child.wait()` returns an error, `*waited` must remain `false` so `Running::drop` still stops the process
+    /// group instead of assuming the leader was already reaped.
+    #[tokio::test]
+    async fn a_child_wait_error_leaves_waited_false() {
+        let mut waited = false;
+        let (_hold_out, out_r) = tokio::io::duplex(64);
+        let err = drive_agent_io(
+            out_r,
+            tokio::io::empty(),
+            std::pin::pin!(std::future::ready(Err(std::io::Error::other("simulated wait failure")))),
+            None,
+            &mut waited,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            std::pin::pin!(std::future::pending()),
+            |_, _| async {},
+        )
+        .await;
+        assert!(err.is_err(), "wait error must propagate");
+        assert!(!waited, "waited must stay false when wait fails");
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let agents = Agents::new_in(Path::new("/nonexistent/ctl.sock"), dir.path()).unwrap();
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args(["-c", "exec sleep 30"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .process_group(0)
+                .kill_on_drop(true);
+            let mut child = cmd.spawn().unwrap();
+            let pid = child.id().unwrap();
+            agents.running.lock().unwrap().insert(pid);
+            {
+                let mut running = Running { agents: &agents, pid: Some(pid), waited: false };
+                let (_hold_out2, out_r2) = tokio::io::duplex(64);
+                let res = drive_agent_io(
+                    out_r2,
+                    tokio::io::empty(),
+                    std::pin::pin!(std::future::ready(Err(std::io::Error::other("simulated wait failure")))),
+                    Some(pid),
+                    &mut running.waited,
+                    Duration::from_millis(50),
+                    Duration::from_millis(50),
+                    std::pin::pin!(std::future::pending()),
+                    |_, _| async {},
+                )
+                .await;
+                assert!(res.is_err());
+                assert!(!running.waited, "Running.waited must stay false so Drop stops the process group");
+            }
+            // `Running::drop` signaled the process group because `waited == false`; reaping must succeed quickly.
+            tokio::time::timeout(Duration::from_secs(3), child.wait())
+                .await
+                .expect("Running::drop must stop the unreaped process group when wait failed")
+                .unwrap();
+        }
     }
     #[test]
     fn strip_agent_env_removes_allow_secret_handles_and_secret_prefix_keys() {

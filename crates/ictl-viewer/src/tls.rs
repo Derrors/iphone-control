@@ -134,10 +134,10 @@ struct Serving {
     /// The bundle's (modified, length, inode) it was loaded from
     stamp: Option<(SystemTime, u64, u64)>,
     tried: std::time::Instant,
-    /// When a hot-resign attempt failed (e.g. read-only disk), throttle subsequent retries to `RELOAD_EVERY`.
+    /// When a hot-resign or renewal attempt failed (e.g. read-only disk), throttle subsequent retries to `RELOAD_EVERY`.
     resign_failed_at: Option<std::time::Instant>,
-    /// When the leaf served here re-signs: `not_after` minus `RENEW_DAYS`
-    renew_at: Option<SystemTime>,
+    /// Unix seconds when the made leaf enters its renewal window (`not_after - RENEW_DAYS`)
+    renew_at: Option<u64>,
 }
 
 /// Why a refresh replaced the leaf served
@@ -196,8 +196,18 @@ impl Tls {
         access: Option<crate::lan::Access>,
         tried: std::time::Instant,
     ) -> anyhow::Result<Self> {
+        Self::made_at_wall(data_dir, names, access, tried, now())
+    }
+
+    fn made_at_wall(
+        data_dir: &Path,
+        names: &[String],
+        access: Option<crate::lan::Access>,
+        tried: std::time::Instant,
+        wall: u64,
+    ) -> anyhow::Result<Self> {
         let dir = data_dir.join(DIR);
-        let out = ensure_made(data_dir, names, now())?;
+        let out = ensure_made(data_dir, names, wall)?;
         let bundle = dir.join(BUNDLE);
         let (acceptor, fingerprint) = acceptor(&out.bundle_pem, &out.bundle_pem, &bundle)?;
         let serving = Serving {
@@ -232,79 +242,83 @@ impl Tls {
     }
 
     /// Refreshes the served leaf certificate: hot-resigns under the local root CA when `access` discovered a new
-    /// local IPv4 address not yet in the served leaf's SANs, or reloads `bundle.pem` written by another viewer.
-    /// Offloads blocking filesystem/crypto work to a blocking thread so async workers never stall.
+    /// local IPv4 address not yet in the served leaf's SANs, renews when the leaf enters `RENEW_DAYS`, or reloads
+    /// `bundle.pem` written by another viewer. Offloads blocking filesystem/crypto work to a blocking thread so async
+    /// workers never stall.
     async fn reload(&self, local_ip: Option<IpAddr>) {
         self.reload_at(std::time::Instant::now(), local_ip).await;
     }
 
     async fn reload_at(&self, at: std::time::Instant, local_ip: Option<IpAddr>) {
+        self.reload_at_wall(at, local_ip, now()).await;
+    }
+
+    async fn reload_at_wall(&self, at: std::time::Instant, local_ip: Option<IpAddr>, wall: u64) {
         let (Some(data_dir), Some(bundle)) = (self.data_dir.clone(), self.bundle.clone()) else { return };
         let live_names = self.access.as_ref().map(|a| a.names_for_tls(local_ip));
-        let should_run = |s: &Serving| -> (bool, bool) {
+        let should_run = |s: &Serving| -> (bool, bool, bool) {
             let missing_name = live_names.as_ref().is_some_and(|ns| ns.iter().any(|n| !s.names.contains(n)));
+            let renewal_due = s.renew_at.is_some_and(|due| wall >= due);
             let throttled =
                 s.resign_failed_at.is_some_and(|failed_at| at.saturating_duration_since(failed_at) < RELOAD_EVERY);
-            let renewal_due = !throttled && s.renew_at.is_some_and(|due| SystemTime::now() >= due);
-            let want_resign = missing_name && !throttled;
-            let want_reload = renewal_due || (!missing_name && at.saturating_duration_since(s.tried) >= RELOAD_EVERY);
-            (want_resign, want_reload)
+            let want_resign = (missing_name || renewal_due) && !throttled;
+            let want_reload = !missing_name && !renewal_due && at.saturating_duration_since(s.tried) >= RELOAD_EVERY;
+            (want_resign, want_reload, missing_name)
         };
         {
             let s = self.serving.read().unwrap_or_else(|p| p.into_inner());
-            let (want_resign, want_reload) = should_run(&s);
+            let (want_resign, want_reload, _) = should_run(&s);
             if !want_resign && !want_reload {
                 return;
             }
         }
         let _single_flight = self.refresh_lock.lock().await;
-        let (want_resign, prev_stamp, renewal_due, serving_names) = {
+        let (want_resign, missing_name, prev_stamp, serving_names) = {
             let s = self.serving.read().unwrap_or_else(|p| p.into_inner());
-            let (want_resign, want_reload) = should_run(&s);
+            let (want_resign, want_reload, missing_name) = should_run(&s);
             if !want_resign && !want_reload {
                 return;
             }
-            let renewal_due = s.renew_at.is_some_and(|due| SystemTime::now() >= due);
-            (want_resign, s.stamp, renewal_due, s.names.clone())
+            (want_resign, missing_name, s.stamp, s.names.clone())
         };
         let bundle_for_log = bundle.clone();
         let loaded = if want_resign {
-            let wanted = live_names.unwrap_or_default();
+            let mut wanted = serving_names;
+            if let Some(ns) = live_names {
+                for n in ns {
+                    if !wanted.contains(&n) {
+                        wanted.push(n);
+                    }
+                }
+            }
             tokio::task::spawn_blocking(move || {
-                let out = ensure_made(&data_dir, &wanted, now())?;
+                // `ensure_made` locks `viewer-tls.lock` and reuses `bundle.pem` as-is if another viewer already
+                // renewed or extended it, only re-signing when `b.covers(&wanted, &ca, wall)` is false.
+                let out = ensure_made(&data_dir, &wanted, wall)?;
                 let (acc, fp) = acceptor(&out.bundle_pem, &out.bundle_pem, &bundle)?;
+                let why = if !out.resigned {
+                    Resigned::Reload
+                } else if missing_name {
+                    Resigned::Lan
+                } else {
+                    Resigned::Renew
+                };
                 Ok::<_, anyhow::Error>(Some((
                     acc,
                     fp,
                     Some(out.ca_fingerprint),
                     out.names,
                     stamp(&bundle),
-                    Resigned::Lan,
+                    why,
                     leaf_renew_at(&out.bundle_pem),
                 )))
             })
             .await
         } else {
-            let live = live_names.clone();
             tokio::task::spawn_blocking(move || {
                 let now_stamp = stamp(&bundle);
                 if now_stamp == prev_stamp {
-                    let pem = std::fs::read(&bundle).ok();
-                    // Stamp unchanged: skip unless the made leaf entered its renewal window.
-                    if pem.as_deref().is_none_or(|p| leaf_renew_at(p).is_none_or(|due| SystemTime::now() < due)) {
-                        return Ok(None);
-                    }
-                    let out = ensure_made(&data_dir, &live.unwrap_or(serving_names), now())?;
-                    let (acc, fp) = acceptor(&out.bundle_pem, &out.bundle_pem, &bundle)?;
-                    return Ok(Some((
-                        acc,
-                        fp,
-                        Some(out.ca_fingerprint),
-                        out.names,
-                        stamp(&bundle),
-                        Resigned::Renew,
-                        leaf_renew_at(&out.bundle_pem),
-                    )));
+                    return Ok(None);
                 }
                 let pem = std::fs::read(&bundle).map_err(anyhow::Error::from)?;
                 let parsed = Bundle::parse(&pem);
@@ -366,13 +380,13 @@ impl Tls {
             }
             Ok(Ok(None)) => {}
             Ok(Err(e)) => {
-                if want_resign || renewal_due {
+                if want_resign {
                     s.resign_failed_at = Some(at);
                 }
-                tracing::warn!("{}: {e}", bundle_for_log.display());
+                tracing::warn!("{}: {e:#}", bundle_for_log.display());
             }
             Err(e) => {
-                if want_resign || renewal_due {
+                if want_resign {
                     s.resign_failed_at = Some(at);
                 }
                 tracing::warn!("TLS bundle reload task failed: {e}");
@@ -431,10 +445,10 @@ fn stamp(p: &Path) -> Option<(SystemTime, u64, u64)> {
     Some((m.modified().ok()?, m.len(), ictl_fs::unixfs::open_file_id(&f).ok()?.1))
 }
 
-/// When the made leaf in `pem` re-signs: its `not_after` minus `RENEW_DAYS`
-fn leaf_renew_at(pem: &[u8]) -> Option<SystemTime> {
+/// Unix seconds when the made leaf in `pem` enters its renewal window (`not_after - RENEW_DAYS`).
+fn leaf_renew_at(pem: &[u8]) -> Option<u64> {
     let not_after = Bundle::parse(pem)?.made.not_after;
-    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(not_after.saturating_sub(RENEW_DAYS * DAY)))
+    Some(not_after.saturating_sub(RENEW_DAYS * DAY))
 }
 
 /// The fingerprint of the leaf certificate served here, if there is one (for `service status`)
@@ -563,8 +577,8 @@ fn ensure_ca(dir: &Path, now: u64) -> anyhow::Result<CaBundle> {
         Err(e) => {
             return Err(anyhow::Error::new(e)).with_context(|| {
                 ictl_l10n::trf!(
-                    "读不了本机根 CA {}，这次不重建，以免换掉已有的根",
-                    "The local root CA {} cannot be read; keeping it rather than replacing it",
+                    "读不了本机根 CA {}，拒绝重建以免换掉已有的根证书；请先检查文件权限、属主或磁盘状态；若确认要重新生成，可删除该文件后再重启控制台（重新生成后，浏览器和远端 --ca 都需要重新信任新的 cert.pem）",
+                    "Cannot read local root CA {}; refusing to replace it so existing trust stays intact. Check file permissions, ownership, or disk access first; if you want to generate a new root CA instead, delete this file and restart the viewer (browsers and remote --ca clients will need to re-trust the new cert.pem)",
                     ca_f.display()
                 )
             });
@@ -656,6 +670,8 @@ struct MadeOutput {
     bundle_pem: Vec<u8>,
     names: Vec<String>,
     ca_fingerprint: String,
+    /// `true` if `ensure_made` signed and persisted a new leaf bundle, `false` if it reused an already-valid one.
+    resigned: bool,
 }
 
 /// Ensures the persistent local root CA (`ca.pem`), a CA-signed leaf certificate chain (`bundle.pem`) covering `names`,
@@ -678,7 +694,12 @@ fn ensure_made(data_dir: &Path, names: &[String], now: u64) -> anyhow::Result<Ma
         && acceptor(&pem, &pem, &bundle_f).is_ok()
     {
         export_ca_and_cleanup_legacy(&dir, &ca)?;
-        return Ok(MadeOutput { bundle_pem: pem, names: b.made.names.clone(), ca_fingerprint: ca.fingerprint });
+        return Ok(MadeOutput {
+            bundle_pem: pem,
+            names: b.made.names.clone(),
+            ca_fingerprint: ca.fingerprint,
+            resigned: false,
+        });
     }
     // Preserve previously covered names across SAN growth and one-way upgrade from legacy `names.json` / old bundles.
     let mut all: Vec<String> =
@@ -730,7 +751,7 @@ fn ensure_made(data_dir: &Path, names: &[String], now: u64) -> anyhow::Result<Ma
     let pem = b.render()?;
     ictl_fs::write_atomic_path_existing(&bundle_f, &pem, 0o600)?;
     export_ca_and_cleanup_legacy(&dir, &ca)?;
-    Ok(MadeOutput { bundle_pem: pem, names: all, ca_fingerprint: ca.fingerprint })
+    Ok(MadeOutput { bundle_pem: pem, names: all, ca_fingerprint: ca.fingerprint, resigned: true })
 }
 
 /// Exports the persistent local root CA to `cert.pem` (0644, for remote `--ca` and browsers) and actively deletes
@@ -1288,52 +1309,160 @@ mod tests {
         assert_eq!(a.fingerprint(), third.fingerprint(), "broken bundle keeps previous certificate");
     }
 
-    /// A long-lived viewer whose made leaf enters the `RENEW_DAYS` window (simulated wall clock) re-signs it on the
-    /// next refresh even though the `bundle.pem` stamp is unchanged, under the unchanged local root CA.
+    /// Runtime leaf renewal under the unchanged local root CA:
+    /// - A leaf with 31 days left at startup is NOT re-signed at startup or while > `RENEW_DAYS` remain;
+    /// - Once the wall clock enters `RENEW_DAYS` (<= 30 days left) with no new IPv4 and an unchanged `bundle.pem`
+    ///   stamp, the viewer re-signs the leaf under the unchanged root CA;
+    /// - If another viewer already renewed `bundle.pem`, this viewer adopts it without re-signing or rewriting disk;
+    /// - Failed renewal attempts are throttled by `resign_failed_at` while keeping the previous in-memory cert;
+    /// - User-provided certificates (`Tls::from_files`) are completely unaffected.
     #[tokio::test]
     async fn a_made_leaf_is_renewed_when_its_renewal_window_is_reached() {
         let t0 = std::time::Instant::now();
+        let t_start = now();
+        let t_due = t_start + DAY;
+
+        let make_31_day_leaf = |tmp: &Path| -> (String, String) {
+            let init = Tls::made_at_wall(tmp, &names(&["localhost"]), None, t0, t_start).unwrap();
+            let dir = tmp.join(DIR);
+            let mut b = Bundle::parse(&std::fs::read(dir.join(BUNDLE)).unwrap()).unwrap();
+            b.made.not_after = t_start + (RENEW_DAYS + 1) * DAY;
+            ictl_fs::write_atomic_path_existing(&dir.join(BUNDLE), &b.render().unwrap(), 0o600).unwrap();
+            (init.fingerprint(), init.ca_fingerprint().unwrap())
+        };
+
+        // 1. 31 days left at startup -> stays untouched at startup & at 30.5 days -> renews at <= 30 days (no new IP).
         let tmp = tempfile::tempdir().unwrap();
-        let a = Tls::made_at(tmp.path(), &names(&["localhost"]), None, t0).unwrap();
-        let before = a.fingerprint();
+        let (before, ca_fp) = make_31_day_leaf(tmp.path());
         let dir = tmp.path().join(DIR);
-        // The same leaf reported with 15 days left (< RENEW_DAYS): a wall clock that has reached the window.
-        let mut b = Bundle::parse(&std::fs::read(dir.join(BUNDLE)).unwrap()).unwrap();
-        b.made.not_after = now() + (RENEW_DAYS / 2) * DAY;
-        ictl_fs::write_atomic_path_existing(&dir.join(BUNDLE), &b.render().unwrap(), 0o600).unwrap();
-        a.reload_at(t0 + RELOAD_EVERY, None).await;
-        assert_eq!(a.fingerprint(), before, "a plain reload of the same file");
-        a.reload_at(t0 + RELOAD_EVERY * 2, None).await;
-        assert_ne!(a.fingerprint(), before, "re-signed once the remaining validity is under RENEW_DAYS");
+        let a = Tls::made_at_wall(tmp.path(), &names(&["localhost"]), None, t0, t_start).unwrap();
+        assert_eq!(a.fingerprint(), before, "31 days left at startup must not re-sign");
+        assert_eq!(a.ca_fingerprint().as_deref(), Some(ca_fp.as_str()));
+
+        let stamp_before = stamp(&dir.join(BUNDLE));
+        a.reload_at_wall(t0 + RELOAD_EVERY, None, t_start + DAY / 2).await;
+        assert_eq!(a.fingerprint(), before, "30.5 days left must still keep the existing leaf");
+        assert_eq!(stamp(&dir.join(BUNDLE)), stamp_before, "bundle must not be rewritten before RENEW_DAYS");
+
+        a.reload_at_wall(t0 + RELOAD_EVERY * 2, None, t_due).await;
+        assert_ne!(a.fingerprint(), before, "must re-sign once remaining validity enters RENEW_DAYS (<= 30 days)");
+        assert_eq!(a.ca_fingerprint().as_deref(), Some(ca_fp.as_str()), "root CA must stay unchanged");
         let renewed = Bundle::parse(&std::fs::read(dir.join(BUNDLE)).unwrap()).unwrap();
-        assert!(renewed.made.not_after > now() + RENEW_DAYS * DAY, "the renewed leaf is fresh");
+        assert!(renewed.made.not_after > t_due + RENEW_DAYS * DAY, "the renewed leaf must be fresh");
+
         let fresh = a.fingerprint();
-        a.reload_at(t0 + RELOAD_EVERY * 3, None).await;
-        assert_eq!(a.fingerprint(), fresh, "a stamp-unchanged reload keeps the fresh leaf");
+        let fresh_stamp = stamp(&dir.join(BUNDLE));
+        a.reload_at_wall(t0 + RELOAD_EVERY * 3, None, t_due).await;
+        assert_eq!(a.fingerprint(), fresh, "subsequent reload keeps the fresh leaf");
+        assert_eq!(stamp(&dir.join(BUNDLE)), fresh_stamp, "fresh leaf must not be re-signed again");
+
+        // 2. Another viewer already renewed `bundle.pem`: adopt it directly without signing a second time.
+        let tmp2 = tempfile::tempdir().unwrap();
+        make_31_day_leaf(tmp2.path());
+        let dir2 = tmp2.path().join(DIR);
+        let v1 = Tls::made_at_wall(tmp2.path(), &names(&["localhost"]), None, t0, t_start).unwrap();
+        let v2 = Tls::made_at_wall(tmp2.path(), &names(&["localhost"]), None, t0, t_start).unwrap();
+        v2.reload_at_wall(t0 + RELOAD_EVERY, None, t_due).await;
+        let bundle_after_v2 = std::fs::read(dir2.join(BUNDLE)).unwrap();
+        let stamp_after_v2 = stamp(&dir2.join(BUNDLE));
+        v1.reload_at_wall(t0 + RELOAD_EVERY, None, t_due).await;
+        assert_eq!(v1.fingerprint(), v2.fingerprint(), "v1 must adopt the leaf v2 already renewed");
+        assert_eq!(std::fs::read(dir2.join(BUNDLE)).unwrap(), bundle_after_v2, "v1 must not re-sign over v2's bundle");
+        assert_eq!(stamp(&dir2.join(BUNDLE)), stamp_after_v2, "v1 must leave v2's bundle file untouched");
+
+        // 3. Failed renewal is throttled by `resign_failed_at` and keeps serving the previous in-memory cert.
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp3 = tempfile::tempdir().unwrap();
+            let (before3, _) = make_31_day_leaf(tmp3.path());
+            let dir3 = tmp3.path().join(DIR);
+            let ca3 = dir3.join(CA_BUNDLE);
+            let v3 = Tls::made_at_wall(tmp3.path(), &names(&["localhost"]), None, t0, t_start).unwrap();
+            std::fs::set_permissions(&ca3, std::fs::Permissions::from_mode(0o000)).unwrap();
+            v3.reload_at_wall(t0 + RELOAD_EVERY, None, t_due).await;
+            assert_eq!(v3.fingerprint(), before3, "failed renewal must keep the previous in-memory certificate");
+            std::fs::set_permissions(&ca3, std::fs::Permissions::from_mode(0o600)).unwrap();
+            // Within RELOAD_EVERY of the failure: throttled, so it does not retry yet even after ca.pem recovers.
+            v3.reload_at_wall(t0 + RELOAD_EVERY + Duration::from_millis(100), None, t_due).await;
+            assert_eq!(v3.fingerprint(), before3, "failed renewal retry must be throttled for RELOAD_EVERY");
+            // Once RELOAD_EVERY elapses: retries and renews cleanly.
+            v3.reload_at_wall(t0 + RELOAD_EVERY * 2, None, t_due).await;
+            assert_ne!(v3.fingerprint(), before3, "renewal must succeed once throttle window elapses");
+        }
+
+        // 4. User-provided certificates (`Tls::from_files`) are completely unaffected.
+        let tmp4 = tempfile::tempdir().unwrap();
+        let (user_cert, user_key) = self_signed_pem(&["localhost"]);
+        let cert_path = tmp4.path().join("user-cert.pem");
+        let key_path = tmp4.path().join("user-key.pem");
+        std::fs::write(&cert_path, &user_cert).unwrap();
+        std::fs::write(&key_path, &user_key).unwrap();
+        let user_tls = Tls::from_files(&cert_path, &key_path).unwrap();
+        let user_fp = user_tls.fingerprint();
+        user_tls.reload_at_wall(t0 + RELOAD_EVERY * 10, None, t_start + 10_000 * DAY).await;
+        assert_eq!(user_tls.fingerprint(), user_fp, "user-provided cert must never be replaced");
+        assert_eq!(std::fs::read(&cert_path).unwrap(), user_cert, "user cert file must stay untouched");
     }
 
-    /// A transient read error on an existing `ca.pem` propagates instead of minting a replacement root CA, leaving
-    /// every file intact until the read succeeds again.
+    /// A read error on an existing regular `ca.pem` (`chmod 000`, where POSIX `rename` into the writable parent dir
+    /// would otherwise overwrite and destroy the trusted root CA) must fail with recovery guidance instead of minting
+    /// a replacement root CA, leaving every file intact until the permissions recover.
+    #[cfg(unix)]
     #[test]
     fn an_unreadable_ca_is_kept_and_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join(DIR);
+        let ca_path = dir.join(CA_BUNDLE);
         let a = Tls::made(tmp.path(), &names(&["localhost"])).unwrap();
-        let bundle_a = std::fs::read(dir.join(BUNDLE)).unwrap();
-        // Simulate a one-off read error: the name is there but unreadable (a directory where the file should be).
-        let backup = dir.join("ca.bak");
-        std::fs::rename(dir.join(CA_BUNDLE), &backup).unwrap();
-        std::fs::create_dir(dir.join(CA_BUNDLE)).unwrap();
-        let err = ensure_made(tmp.path(), &names(&["localhost"]), now());
-        assert!(err.is_err(), "a read error must not silently mint a new root CA");
-        assert!(dir.join(CA_BUNDLE).is_dir(), "the unreadable CA is left as-is");
-        assert_eq!(std::fs::read(dir.join(BUNDLE)).unwrap(), bundle_a, "the leaf bundle is untouched");
-        // The disk recovers: the same CA is read back and nothing is re-minted.
-        std::fs::remove_dir(dir.join(CA_BUNDLE)).unwrap();
-        std::fs::rename(&backup, dir.join(CA_BUNDLE)).unwrap();
+        let ca_before = std::fs::read(&ca_path).unwrap();
+        let bundle_before = std::fs::read(dir.join(BUNDLE)).unwrap();
+
+        std::fs::set_permissions(&ca_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let err_en =
+            ictl_l10n::with_lang(ictl_l10n::Lang::En, || ensure_made(tmp.path(), &names(&["localhost"]), now()))
+                .err()
+                .expect("chmod 000 ca.pem must fail instead of silently replacing root CA");
+        let err_zh =
+            ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || ensure_made(tmp.path(), &names(&["localhost"]), now()))
+                .err()
+                .expect("chmod 000 ca.pem must fail in zh too");
+        let mode_after = std::fs::metadata(&ca_path).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(&ca_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert_eq!(mode_after, 0o000, "ca.pem must not be overwritten by atomic rename");
+        assert_eq!(std::fs::read(&ca_path).unwrap(), ca_before, "ca.pem bytes must stay intact");
+        assert_eq!(std::fs::read(dir.join(BUNDLE)).unwrap(), bundle_before, "bundle.pem must stay untouched");
+
+        let msg_en = format!("{err_en:#}");
+        assert!(msg_en.contains(&ca_path.display().to_string()), "EN error must include ca.pem path: {msg_en}");
+        let perm_pos = msg_en.find("permissions").expect("EN error must suggest checking permissions first");
+        let del_pos = msg_en.find("delete").expect("EN error must explain delete-and-restart fallback");
+        assert!(perm_pos < del_pos, "permissions guidance must come before delete fallback: {msg_en}");
+        assert!(
+            msg_en.contains("cert.pem") && msg_en.contains("re-trust"),
+            "EN error must warn about re-trusting: {msg_en}"
+        );
+
+        let msg_zh = format!("{err_zh:#}");
+        assert!(msg_zh.contains(&ca_path.display().to_string()), "ZH error must include ca.pem path: {msg_zh}");
+        let perm_pos_zh = msg_zh.find("权限").expect("ZH error must suggest checking permissions first");
+        let del_pos_zh = msg_zh.find("删除").expect("ZH error must explain delete-and-restart fallback");
+        assert!(perm_pos_zh < del_pos_zh, "ZH permissions guidance must come before delete fallback: {msg_zh}");
+        assert!(
+            msg_zh.contains("cert.pem") && msg_zh.contains("重新信任"),
+            "ZH error must warn about re-trusting: {msg_zh}"
+        );
+
+        // Once permissions recover, the exact same root CA and leaf bundle are reused without re-minting.
         let ok = ensure_made(tmp.path(), &names(&["localhost"]), now()).unwrap();
-        assert_eq!(ok.ca_fingerprint, a.ca_fingerprint().unwrap(), "the same root CA");
-        assert_eq!(std::fs::read(dir.join(BUNDLE)).unwrap(), bundle_a, "the same leaf bundle");
+        assert_eq!(ok.ca_fingerprint, a.ca_fingerprint().unwrap(), "the same root CA must be kept");
+        assert!(!ok.resigned, "existing valid leaf bundle must be reused");
+        assert_eq!(std::fs::read(dir.join(BUNDLE)).unwrap(), bundle_before, "the same leaf bundle");
     }
 
     /// B7 (Q3-A) acceptance test: with production TTLs (`REFRESH_TTL = 15s`, `MISS_REFRESH_MIN = 2s`), when the host

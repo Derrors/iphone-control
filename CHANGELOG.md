@@ -52,6 +52,12 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - `iphone-control record`, `diagnose`, and `task export` now reject non-regular output paths such as FIFOs or device files, and `record` writes to a fresh private file instead of modifying an existing hard link in place (#542).
 - `iphone-control task events`, `task replay`, and `task export` now report an error when a local or remote event stream breaks or ends before the task finishes (#542).
 - Remote SSE event framing no longer rejects events at the size limit when their blank-line separator is split across chunks, and the remote MCP bridge no longer treats a JSON-RPC error during `initialize` as a rebuilt session (#542).
+- The control page's self-signed HTTPS leaf certificate now renews automatically once it enters the 30-day renewal window even without restarting the viewer or seeing a new LAN IP, reusing a certificate already renewed by another viewer (#536).
+- When the local root CA file (`viewer-tls/ca.pem`) cannot be read, the control page now refuses to replace it silently (keeping the in-memory certificate during a reload, or failing startup with recovery instructions) so browsers and remote `--ca` clients do not lose trust (#536).
+- Adding, renewing, or removing a login token while the control page is starting up no longer leaves the control page stuck on the older token list until another change or restart (#536).
+- A transient disconnect while checking a remote AI task's token now returns `503 Service Unavailable` instead of closing the task's active MCP sessions permanently, while still enforcing the rate limit against repeated failures (#536).
+- Stopping an AI task now still terminates an agent process that closed its stdout early while staying alive (#536).
+- Slow status-note forwarding after an AI agent exits can no longer stall process-group cleanup past the drain timeout, while still parsing remaining buffered output so the final summary or error result is not lost (#536).
 
 ## [0.6.4] - 2027-01-02
 

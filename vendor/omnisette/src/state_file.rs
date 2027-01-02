@@ -102,10 +102,10 @@ pub async fn discard(dir: &Path) -> Result<(), AnisetteError> {
     Ok(())
 }
 
-/// Atomically replaces the state in `dir` with an already-provisioned `state` under `state.lock`,
-/// returning the exact XML plist bytes written so callers can record its digest without a second read.
-pub async fn commit_state(dir: &Path, state: &AnisetteState) -> Result<Vec<u8>, AnisetteError> {
-    let _lock = lock(dir).await?;
+/// Atomically replaces the state in `dir` with an already-provisioned `state` while the caller holds
+/// [`StateLock`] from [`hold`], returning the exact XML plist bytes written so callers can record its digest
+/// without a second read.
+pub fn commit_state_locked(dir: &Path, _lock: &StateLock, state: &AnisetteState) -> Result<Vec<u8>, AnisetteError> {
     write_returning_bytes(dir, state)
 }
 

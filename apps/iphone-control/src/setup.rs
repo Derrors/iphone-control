@@ -8,7 +8,7 @@ use ictl_protocol::Request;
 
 use crate::Cli;
 use crate::account::login;
-use crate::client::{account_dir, ask, devices_dir, print_text, snapshot, target_device};
+use crate::client::{account_dir, ask, devices_dir, print_text_expecting, snapshot, target_device};
 use ictl_protocol::{Response, SetupStepKind};
 
 /// 每隔 `every` 检查一次，直到 `check` 返回 true 或超时
@@ -165,7 +165,17 @@ pub(crate) async fn pair_cmd(
         anyhow::anyhow!("{}", ictl_l10n::tr!("配对等待超时时间过大", "The pairing wait timeout is too large"))
     })?;
     let socket = &cli.socket;
-    let target = target_device(socket, &cli.data_dir, device).await?;
+    let target = if wait {
+        // --wait: the deadline bounds the lookup too, not only the pairing wait
+        tokio::time::timeout_at(deadline, target_device(socket, &cli.data_dir, device)).await.map_err(|_| {
+            anyhow::anyhow!(
+                "{}",
+                ictl_l10n::trf!("{} 秒内没完成配对", "Pairing not completed within {} seconds", timeout.as_secs())
+            )
+        })??
+    } else {
+        target_device(socket, &cli.data_dir, device).await?
+    };
     println!("{}", ictl_l10n::trf!("  手机 {}", "  Phone {}", ictl_daemon::core::device_label(&target)));
 
     let mut step = |kind| setup_step(socket, &cli.data_dir, &target.udid, kind);
@@ -316,21 +326,7 @@ pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<String> {
     }
     // already on the phone, signed by this Apple ID, and not about to expire: running the guide again doesn't re-sign
     // (the daemon re-signs by itself before it expires)
-    let left = snapshot(socket).await.ok().and_then(|s| match s.device_profile {
-        ictl_daemon::core::DeviceProfile::Expires(_) => s.device_profile.left(&s.persisted),
-        _ => None,
-    });
-    match left.filter(|l| *l > Duration::from_secs(2 * 86400)) {
-        Some(l) => println!(
-            "{}",
-            ictl_l10n::trf!(
-                "  已签名安装，描述文件还剩 {} 天，到期前会自动重签",
-                "  Already signed and installed, the profile has {} days left and is re-signed automatically before it expires",
-                l.as_secs() / 86400
-            )
-        ),
-        None => print_text(socket, Request::Resign { force: true }).await?,
-    }
+    resign_if_needed(socket, &device.udid).await?;
 
     println!("{}", ictl_l10n::tr!("[6/6] 等待 WDA 启动", "[6/6] Waiting for WDA to start"));
     let ready_now = snapshot(socket).await.is_ok_and(|s| snapshot_ready_for(&s, &device.udid));
@@ -449,9 +445,33 @@ async fn native_setup(socket: &Path, udid: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Re-signs WDA for `udid` unless the daemon already reports a profile for that exact device with more than 2 days left.
+async fn resign_if_needed(socket: &Path, udid: &str) -> anyhow::Result<()> {
+    let left =
+        snapshot(socket).await.ok().filter(|s| snapshot_device_is(s, udid)).and_then(|s| match s.device_profile {
+            ictl_daemon::core::DeviceProfile::Expires(_) => s.device_profile.left(&s.persisted),
+            _ => None,
+        });
+    match left.filter(|l| *l > Duration::from_secs(2 * 86400)) {
+        Some(l) => {
+            println!(
+                "{}",
+                ictl_l10n::trf!(
+                    "  已签名安装，描述文件还剩 {} 天，到期前会自动重签",
+                    "  Already signed and installed, the profile has {} days left and is re-signed automatically before it expires",
+                    l.as_secs() / 86400
+                )
+            );
+            Ok(())
+        }
+        None => print_text_expecting(socket, Request::Resign { force: true }, Some(udid)).await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
 
     fn snapshot_with(state: ictl_daemon::machine::DeviceState, udid: Option<&str>) -> ictl_protocol::DaemonSnapshot {
         let mut s: ictl_protocol::DaemonSnapshot =
@@ -637,5 +657,91 @@ mod tests {
         .await;
         assert_eq!(outcome.unwrap(), PairOutcome::Pending);
         assert!(started.elapsed() >= Duration::from_millis(20));
+    }
+    /// `resign_if_needed` ignores a profile belonging to another device, sends `expect_udid` on forced resign, skips
+    /// resigning when the same device has a long-lived profile, and propagates daemon errors.
+    #[tokio::test]
+    async fn a_forced_resign_carries_the_expected_udid_and_propagates_daemon_errors() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+        let sock = dir.path().join("ctl.sock");
+        let listener = ictl_protocol::ipc::Listener::bind(&sock).unwrap();
+        let target = "00008130-00000000000000AA";
+        let other = "00008130-00000000000000BB";
+        let far_future =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 6 * 86400;
+        let snap_for = |u: &str| {
+            serde_json::json!({
+                "version": "0.6.4",
+                "state": {"state": "ready"},
+                "device": {"udid": u, "name": "iPhone", "product_type": "iPhone16,2", "product_version": "27.3"},
+                "persisted": {"profile_expires": far_future},
+                "device_profile": {"Expires": far_future},
+                "auto_unlock": false, "unlock_disabled": false, "notify_configured": false, "log_tail": []
+            })
+            .to_string()
+        };
+        let snap_other = snap_for(other);
+        let snap_target = snap_for(target);
+
+        let server = tokio::spawn(async move {
+            // Case 1: snapshot is for `other` (with 6 days left) -> must NOT skip resign; sends Resign with EXPECT_UDID=target.
+            let (conn, _) = listener.accept().await.unwrap();
+            let mut conn = tokio::io::BufReader::new(conn);
+            let mut line = String::new();
+            conn.read_line(&mut line).await.unwrap();
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["op"], "daemon");
+            let reply = serde_json::to_string(&Response::text(snap_other)).unwrap() + "\n";
+            conn.get_mut().write_all(reply.as_bytes()).await.unwrap();
+
+            let (conn, _) = listener.accept().await.unwrap();
+            let mut conn = tokio::io::BufReader::new(conn);
+            let mut line = String::new();
+            conn.read_line(&mut line).await.unwrap();
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["op"], "resign");
+            assert_eq!(req[ictl_protocol::EXPECT_UDID], target);
+            let reply =
+                serde_json::to_string(&Response::error("the daemon controls another phone now")).unwrap() + "\n";
+            conn.get_mut().write_all(reply.as_bytes()).await.unwrap();
+
+            // Case 2: snapshot is for `target` with 6 days left -> skips resign (no second request arrives).
+            let (conn, _) = listener.accept().await.unwrap();
+            let mut conn = tokio::io::BufReader::new(conn);
+            let mut line = String::new();
+            conn.read_line(&mut line).await.unwrap();
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["op"], "daemon");
+            let reply = serde_json::to_string(&Response::text(snap_target)).unwrap() + "\n";
+            conn.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        });
+
+        let err = resign_if_needed(&sock, target).await.unwrap_err();
+        assert!(err.to_string().contains("another phone"), "{err}");
+        resign_if_needed(&sock, target).await.unwrap();
+        server.await.unwrap();
+    }
+
+    /// `pair --wait --timeout` bounds the initial device lookup too: a daemon that accepts connections but
+    /// never answers the snapshot hits the requested pairing timeout, not the per-request 180 s
+    #[tokio::test]
+    async fn pair_wait_binds_the_lookup_to_the_deadline_when_the_daemon_stays_silent() {
+        let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+        let sock = dir.path().join("ctl.sock");
+        let listener = ictl_protocol::ipc::Listener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let (conn, _) = listener.accept().await.unwrap();
+            // silent: the connection stays open with no reply
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            drop(conn);
+        });
+        let cli = Cli::parse_from(["iphone-control", "--socket", sock.to_str().unwrap(), "pair"]);
+        let started = std::time::Instant::now();
+        let err = pair_cmd(&cli, None, true, Some(1)).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("1 秒内没完成配对") || msg.contains("Pairing not completed within 1 seconds"), "{msg}");
+        assert!(started.elapsed() < Duration::from_secs(10), "the lookup must not wait out the per-request 180 s");
+        server.abort();
     }
 }

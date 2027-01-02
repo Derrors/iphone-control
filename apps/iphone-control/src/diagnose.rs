@@ -215,6 +215,18 @@ pub(crate) fn validate_output_path(path: &Path) -> anyhow::Result<(PathBuf, Stri
                 )
             );
         }
+        // anything else that isn't a regular file (a FIFO, a socket, a device): opening one can block for ever or
+        // write where the path doesn't say. Recording makes its own private file of an existing one instead
+        Ok(meta) if !meta.is_file() => {
+            bail!(
+                "{}",
+                ictl_l10n::trf!(
+                    "输出路径不是普通文件（{}）：请指定一个普通文件路径",
+                    "The output path isn't a regular file ({}): pass a regular file path",
+                    path.display()
+                )
+            );
+        }
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| path.display().to_string()),
@@ -879,6 +891,11 @@ mod tests {
             let link = dir.path().join("link.tar.gz");
             std::os::unix::fs::symlink(dir.path().join("real.tar.gz"), &link).unwrap();
             assert!(validate_output_path(&link).is_err());
+            let fifo = dir.path().join("diag.fifo");
+            let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            assert!(validate_output_path(&fifo).is_err(), "FIFO output must be rejected");
+            assert!(validate_output_path(Path::new("/dev/null")).is_err(), "character device must be rejected");
         }
     }
 

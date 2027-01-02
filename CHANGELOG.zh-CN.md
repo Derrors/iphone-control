@@ -43,6 +43,15 @@
 - 守护进程启动加载历史任务时，损坏的新日志不再挤掉最旧的有效任务记录（#538）。
 - `iphone_batch` 现在会在第 1 步执行前就拒绝无效硬件按键名和越界的滑动/长按时长；带 `else` 分支的 `when(present)` 遇到无法确认不存在的画面时也会停止并报错（#538）。
 - `iphone_confirm` 缺少或传入非字符串 `action` / `detail` 时现在会在弹窗前拒绝；格式错误的 `then_region` 数组也会在预检失败，不再移位拼出坐标（#538）。
+- `iphone-control setup` 现在把强制重签 WDA 和锁屏密码改动绑定到开始时选定的手机（离线已固定设备同样可用），并对命名实例的 `setup` 拒绝管道输入（#542）。
+- `iphone-control pair --wait --timeout` 现在把初始设备查询也纳入指定的超时时间，不再在守护进程无响应时卡满 3 分钟（#542）。
+- `iphone-control instance add` 现在会在预约或固定设备前先校验设备 UDID、拒绝端口 `0` 或被占用端口，并在 `--resume` 时复核原预约未被删除或替换（#542）。
+- 在 `--instance` 下运行 `instance list` 或 `status --all` 时，默认实例行不再错显示命名实例的控制台端口；以默认实例运行时仍会采用进程环境里的 `IPHONE_CONTROL_VIEWER_PORT`（#542）。
+- `iphone-control mcp --local` 现在同样会忽略命名实例配置文件里的远端地址和 CA 设置（#542）。
+- 使用自定义 `--socket` 运行 `iphone-control task run` 时，子进程命令会继续连向同一守护进程与实例；默认实例任务的子进程不再注入 `ICTL_SOCKET`，在其中使用 `--instance` 不会冲突（#542）。
+- `iphone-control record`、`diagnose` 与 `task export` 现在会拒绝 FIFO 或设备文件等非普通文件输出路径，`record` 覆盖已有路径时会创建新的私密文件，不再原地改写硬链接（#542）。
+- 本地或远端任务事件流中途断开、截断或未收到结束事件时，`task events`、`task replay` 与 `task export` 现在都会报错，不再当作正常结束（#542）。
+- 远端 SSE 事件在空行分隔符跨分片时不再误报超长；远端 MCP 桥接在重新握手收到 HTTP 200 JSON-RPC 错误时也不再当作成功建好会话（#542）。
 
 ## [0.6.4] - 2027-01-02
 

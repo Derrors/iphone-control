@@ -4333,7 +4333,8 @@ async fn export_task_refuses_truncated_event_streams_and_logs() {
                         apps: vec![],
                         mode: protocol::ControlMode::Drive,
                     };
-                    let list = vec![info("cut00000001"), info("fall00000002"), info("nodone00000003")];
+                    let list =
+                        vec![info("cut00000001"), info("fall00000002"), info("nodone00000003"), info("badline00004")];
                     let r = Response::text(serde_json::to_string(&list).unwrap());
                     let _ = peer.write_all(format!("{}\n", serde_json::to_string(&r).unwrap()).as_bytes()).await;
                 }
@@ -4341,12 +4342,21 @@ async fn export_task_refuses_truncated_event_streams_and_logs() {
                     // task header plus a few steps, then the connection dies before `done`
                     let id = req["id"].as_str().unwrap_or("cut00000001");
                     let mut out = format!("{}\n", serde_json::to_string(&Response::text("streaming")).unwrap());
-                    for ev in [
-                        json!({"event":"task","data":{"id":id,"title":"Export","owner":"claude","udid":"U","started":1000,"apps":[]}}),
-                        json!({"event":"step","data":{"id":1,"tool":"iphone_tap","args":{"x":1,"y":2},"status":"ok","ms":50}}),
-                        json!({"event":"step","data":{"id":2,"tool":"iphone_tap","args":{"x":3,"y":4},"status":"running"}}),
-                    ] {
-                        out.push_str(&format!("{ev}\n"));
+                    if id == "badline00004" {
+                        // A corrupt JSON line before `done` must fail `next_event()` instead of being skipped.
+                        out.push_str(&format!(
+                            "{}\n{{corrupt json line\n{}\n",
+                            json!({"event":"task","data":{"id":id,"title":"Export","owner":"claude","udid":"U","started":1000,"apps":[]}}),
+                            json!({"event":"done","data":{"ok":true,"stopped":false,"outcome":"completed","summary":"done","ended":2000}})
+                        ));
+                    } else {
+                        for ev in [
+                            json!({"event":"task","data":{"id":id,"title":"Export","owner":"claude","udid":"U","started":1000,"apps":[]}}),
+                            json!({"event":"step","data":{"id":1,"tool":"iphone_tap","args":{"x":1,"y":2},"status":"ok","ms":50}}),
+                            json!({"event":"step","data":{"id":2,"tool":"iphone_tap","args":{"x":3,"y":4},"status":"running"}}),
+                        ] {
+                            out.push_str(&format!("{ev}\n"));
+                        }
                     }
                     let _ = peer.write_all(out.as_bytes()).await;
                     // the peer drops at the end of this iteration: EOF without `done`
@@ -4395,6 +4405,14 @@ async fn export_task_refuses_truncated_event_streams_and_logs() {
     assert!(nodone_resp.starts_with("HTTP/1.1 502"), "{nodone_resp}");
     let (_, nodone_body) = nodone_resp.split_once("\r\n\r\n").unwrap();
     assert!(nodone_body.contains("terminal event"), "explains the unfinished log: {nodone_body}");
+
+    // 4. Corrupt JSON line mid-stream (even though `done` follows) fails `next_event()` instead of silently skipping.
+    let bad_resp =
+        exchange(&ctx, get_export("badline00004", &format!("Authorization: Bearer {op_tok}\r\nX-Ictl-Lang: en\r\n")))
+            .await;
+    assert!(bad_resp.starts_with("HTTP/1.1 502"), "{bad_resp}");
+    let (_, bad_body) = bad_resp.split_once("\r\n\r\n").unwrap();
+    assert!(bad_body.contains("ended early"), "explains the corrupt stream: {bad_body}");
 
     daemon_task.abort();
 }

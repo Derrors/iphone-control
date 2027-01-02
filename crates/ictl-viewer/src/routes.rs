@@ -237,7 +237,7 @@ async fn export_task(ctx: &Arc<Ctx>, raw_id: &str) -> Reply {
         if let Ok(mut stream) = protocol::task_events(&ctx.socket, &id).await {
             let mut events = Vec::new();
             let drained = tokio::time::timeout(EXPORT_STREAM_TIMEOUT, async {
-                while let Some(ev) = stream.next().await {
+                while let Some(ev) = stream.next_event().await.map_err(|_| 499u16)? {
                     if events.len() >= ictl_tasks::replay::MAX_REPLAY_EVENTS {
                         return Err(413u16);
                     }

@@ -14,7 +14,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - The control page now attaches to an AI task that opened elsewhere even if its announcement arrived just before the previous task finished (#537).
 - Read-only logins on the control page no longer show mutating task control buttons on the guard or run bar, and cannot send task control requests (#537).
 - Dry-run rehearsal badges and task control modes on the control page now survive a page reload (#537).
-- Task event streams no longer drop split events across heartbeats, and exporting a task report from the control page now refuses an interrupted stream or unfinished log instead of downloading an incomplete report (#537).
+- Exporting a task report from the control page now fails with a message when the task's record is incomplete, instead of downloading a report with steps missing (#537).
 
 ## [0.6.4] - 2027-01-02
 

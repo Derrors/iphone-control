@@ -207,7 +207,7 @@ async function streamClosed(task, id, tries = 0, es = task.es) {
   }
   if (!ACTIVE.includes(task.status) || task.remoteId !== id || (es && task.es !== es)) return;
   if (list.some(x => x.id === id)) follow(task, id);
-  else { lostTask(task, LOST_STREAM()); renderAll(); }
+  else { lostTask(task, LOST_STREAM()); renderAll(); if (typeof reconcileTaskList === 'function') reconcileTaskList(); }
 }
 /* 页面已经跟不上的任务（守护进程不记得了，或者没连上服务） */
 function lostTask(t, summary = tr('页面刷新时这个任务还在执行，刷新后页面不再跟踪它的进度。')) {
@@ -638,12 +638,16 @@ function renderRunbar() {
   if (!t) { bar.hidden = true; bar.innerHTML = ''; }
   else {
     const st = taskStatus(t.status), curMode = t.mode || 'drive', b = [];
-    if (t.status === 'running') b.push(btn('pause', tr('暂停'), 'pause'), btn('takeover', tr('接管'), 'cursor'));
-    if (t.status === 'paused') b.push(btn('resume', tr('继续'), 'play', 'btn-primary'), btn('takeover', tr('接管'), 'cursor'));
-    if (t.status === 'takeover') b.push(btn('handback', tr('交还 AI'), 'play', 'btn-primary'));
+    if (!S.readOnly) {
+      if (t.status === 'running') b.push(btn('pause', tr('暂停'), 'pause'), btn('takeover', tr('接管'), 'cursor'));
+      if (t.status === 'paused') b.push(btn('resume', tr('继续'), 'play', 'btn-primary'), btn('takeover', tr('接管'), 'cursor'));
+      if (t.status === 'takeover') b.push(btn('handback', tr('交还 AI'), 'play', 'btn-primary'));
+    }
     if (t.status === 'waiting' || (t.status === 'takeover' && pendingConfirm(t))) b.push(btn('goto-confirm', tr('去确认'), 'arrow', t.status === 'waiting' ? 'btn-primary' : ''));
-    if (t.status === 'waiting') b.push(btn('takeover', tr('接管'), 'cursor'));
-    b.push(btn('stop', t.pendingControl === 'stop' ? tr('正在停止…') : tr('停止'), 'stop', 'btn-danger'));
+    if (!S.readOnly) {
+      if (t.status === 'waiting') b.push(btn('takeover', tr('接管'), 'cursor'));
+      b.push(btn('stop', t.pendingControl === 'stop' ? tr('正在停止…') : tr('停止'), 'stop', 'btn-danger'));
+    }
     const modeBtns = ['drive', 'dry_run', 'guide', 'read_only'].map(m => {
       const info = taskMode(m);
       return `<button type="button" data-action="set-mode" data-mode="${m}" data-focus="rc-mode-${m}" aria-pressed="${curMode === m}">${esc(info.label)}</button>`;
@@ -674,7 +678,7 @@ function renderGuard() {
   const t = activeTask(), g = $('#guard');
   // 提示条和按键工具条占同一个位置、同样高度：AI 操作时换成提示条，设备画面尺寸保持不变
   const dock = $('#dock'), handback = $('#dock-handback');
-  handback.hidden = !(t && t.status === 'takeover');
+  handback.hidden = !(t && t.status === 'takeover') || S.readOnly;
   handback.disabled = !!t?.pendingControl;
   const nonDriveRunning = t && t.status === 'running' && t.mode && t.mode !== 'drive';
   if (!t || t.status === 'takeover' || nonDriveRunning) {

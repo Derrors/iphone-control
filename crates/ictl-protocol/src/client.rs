@@ -490,33 +490,13 @@ pub struct TaskStream {
 
 impl TaskStream {
     /// The next event; `None` when the task ended (after its `done`) or the daemon went away.
-    /// If this future is dropped mid-read, the partial line is kept for the next call.
+    /// If this future is dropped mid-read, the partial line stays in `self.pending` for the next call.
     pub async fn next(&mut self) -> Option<TaskEvent> {
         loop {
-            let buf = std::mem::take(&mut self.pending);
-            let mut prefix = LinePrefix { restore: &mut self.pending, buf };
-            let line = match read_line_bounded_into(&mut prefix.buf, &mut self.reader, MAX_REPLY_LINE).await {
-                Ok(line) => line?,
-                Err(_) => return None,
-            };
+            let line = read_line_bounded_into(&mut self.pending, &mut self.reader, MAX_REPLY_LINE).await.ok()??;
             if let Ok(e) = serde_json::from_str(&line) {
                 return Some(e);
             }
-        }
-    }
-}
-
-/// Restores a partially read line to the stream when the owning [`TaskStream::next`] read is dropped
-/// before it completes (heartbeat `select`), so the next read resumes the same line.
-struct LinePrefix<'a> {
-    restore: &'a mut Vec<u8>,
-    buf: Vec<u8>,
-}
-
-impl Drop for LinePrefix<'_> {
-    fn drop(&mut self) {
-        if !self.buf.is_empty() {
-            self.restore.extend_from_slice(&self.buf);
         }
     }
 }

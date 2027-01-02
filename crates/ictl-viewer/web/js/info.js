@@ -2,9 +2,14 @@ function applyInfo(v) {
   const wasOffline = !!S.daemonOffline;
   S.daemonOffline = null;
   const udid = v.udid || null;
+  const wasReadOnly = !!S.readOnly;
   S.login = v.login || null; S.readOnly = S.login?.role === 'view';
   document.documentElement.toggleAttribute('data-readonly', S.readOnly);
   if (S.readOnly) $('#readonly-note').textContent = `${tr('只读登录')}（${S.login.name}）${tr('：能看画面、设备状态和任务，不能操作手机，也不能开始、暂停或确认任务。')}`;
+  if (wasReadOnly !== S.readOnly) {
+    if (typeof renderGuard === 'function') renderGuard();
+    if (typeof renderRunbar === 'function') renderRunbar();
+  }
   const prevVideo = S.video;
   S.video = v.video || null; S.deviceVideo = !!v.device_video;
   S.size = v.width > 0 && v.height > 0 ? { w: v.width, h: v.height } : null;
@@ -284,6 +289,7 @@ async function loadInfo() {
 let stateEvents = null, stateEventsOpen = false;
 function stopStateEvents() {
   stateEventsOpen = false;
+  if (typeof pendingTaskList !== 'undefined') pendingTaskList = null;
   if (stateEvents) { try { stateEvents.close(); } catch {} stateEvents = null; }
 }
 function startStateEvents() {
@@ -321,7 +327,10 @@ function startStateEvents() {
   es.addEventListener('tasks', e => {
     if (stateEvents !== es) return;
     const v = parse(e);
-    if (Array.isArray(v)) { if (wantsTasks()) adoptTask(v); else pendingTaskList = v; }
+    if (Array.isArray(v)) {
+      if (wantsTasks()) { pendingTaskList = null; adoptTask(v); }
+      else pendingTaskList = v;
+    }
   });
   es.addEventListener('annotate', e => {
     if (stateEvents !== es) return;
@@ -329,6 +338,7 @@ function startStateEvents() {
   });
   es.addEventListener('offline', e => {
     if (stateEvents !== es) return;
+    if (typeof pendingTaskList !== 'undefined') pendingTaskList = null;
     if (typeof clearAnnotations === 'function') clearAnnotations();
     const v = parse(e); if (v) applyDaemonOffline(v);
   });

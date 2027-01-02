@@ -190,9 +190,9 @@ test('a read-only login sets data-readonly and blocks actions, tasks, say, and w
   assert.equal(page.doc.documentElement.hasAttribute('data-readonly'), false);
 });
 
-// A read-only login following a paused AI task: the guard must not offer takeover/resume (requests that would
-// always 403) and liveControl must not send anything; navigation to the confirmation stays available.
-test('a read-only login gets no mutating guard buttons and sends no control request', async () => {
+// A read-only login following an AI task: neither the guard nor the runbar may offer mutating buttons
+// (pause/resume/takeover/handback/stop) and liveControl must not send anything; navigation to confirmation stays.
+test('a read-only login gets no mutating guard or runbar buttons and sends no control request', async () => {
   const page = bootViewer({
     secureContext: false,
     fetch: url => {
@@ -217,23 +217,43 @@ test('a read-only login gets no mutating guard buttons and sends no control requ
   });
   assert.equal(page.S.readOnly, true);
 
-  const task = { id: 't1', status: 'paused', source: 'live', agent: 'claude', remoteId: 'abc', steps: [], pendingControl: null };
+  const mutating = ['pause', 'resume', 'takeover', 'handback', 'stop', 'set-mode'];
+  const assertNoMutating = (html, where) => {
+    for (const action of mutating) {
+      assert.ok(!html.includes(`data-action="${action}"`), `${where} must not render ${action} for read-only login`);
+    }
+  };
+
+  const task = { id: 't1', status: 'running', source: 'live', agent: 'claude', remoteId: 'abc', steps: [], pendingControl: null };
   page.S.tasks.push(task);
+
+  for (const status of ['running', 'paused', 'takeover']) {
+    task.status = status;
+    page.ctx.renderGuard();
+    page.ctx.renderRunbar();
+    assertNoMutating(page.el('guard').innerHTML, `guard(${status})`);
+    assertNoMutating(page.el('runbar').innerHTML, `runbar(${status})`);
+    if (status === 'takeover') {
+      assert.equal(page.el('dock-handback').hidden, true, 'dock handback stays hidden for read-only login');
+    }
+  }
+  task.status = 'paused';
   page.ctx.renderGuard();
   assert.equal(page.el('guard').hidden, false, 'the guard bar still shows for the followed task');
-  assert.ok(!page.el('guard').innerHTML.includes('data-action="takeover"'), 'no take-over button for a read-only login');
-  assert.ok(!page.el('guard').innerHTML.includes('data-action="resume"'), 'no resume button for a read-only login');
 
   task.status = 'waiting';
   page.ctx.renderGuard();
-  assert.ok(page.el('guard').innerHTML.includes('data-action="goto-confirm"'), 'navigation to the confirmation stays available');
-  assert.ok(!page.el('guard').innerHTML.includes('data-action="takeover"'), 'waiting state still offers no take-over');
+  page.ctx.renderRunbar();
+  assert.ok(page.el('guard').innerHTML.includes('data-action="goto-confirm"'), 'guard navigation to confirmation stays available');
+  assert.ok(page.el('runbar').innerHTML.includes('data-action="goto-confirm"'), 'runbar navigation to confirmation stays available');
+  assertNoMutating(page.el('guard').innerHTML, 'guard(waiting)');
+  assertNoMutating(page.el('runbar').innerHTML, 'runbar(waiting)');
 
   task.status = 'paused';
   await page.ctx.liveControl(task, 'resume');
   assert.equal(sent.length, 0, 'liveControl must not send any request in read-only mode');
 
-  // Switching to an operate login restores the buttons and the requests.
+  // Switching to an operate login automatically restores both guard and runbar buttons and requests.
   page.applyInfo({
     udid: 'PHONE-GUARD',
     state: 'Ready',
@@ -244,9 +264,11 @@ test('a read-only login gets no mutating guard buttons and sends no control requ
     login: { name: 'owner', role: 'operate' },
   });
   assert.equal(page.S.readOnly, false);
-  page.ctx.renderGuard();
-  assert.ok(page.el('guard').innerHTML.includes('data-action="resume"'), 'resume returns for an operate login');
-  assert.ok(page.el('guard').innerHTML.includes('data-action="takeover"'), 'take-over returns for an operate login');
+  assert.ok(page.el('guard').innerHTML.includes('data-action="resume"'), 'resume returns in guard for operate login');
+  assert.ok(page.el('guard').innerHTML.includes('data-action="takeover"'), 'take-over returns in guard for operate login');
+  assert.ok(page.el('runbar').innerHTML.includes('data-action="resume"'), 'resume returns in runbar for operate login');
+  assert.ok(page.el('runbar').innerHTML.includes('data-action="takeover"'), 'take-over returns in runbar for operate login');
+  assert.ok(page.el('runbar').innerHTML.includes('data-action="stop"'), 'stop returns in runbar for operate login');
   await page.ctx.liveControl(task, 'resume');
   assert.deepEqual(sent, ['/api/agent/tasks/abc/resume']);
 });

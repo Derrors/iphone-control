@@ -446,9 +446,11 @@ async function typeText(submit) {
   const text = typeEl.value;
   if (!text && !submit) { show(tr('先输入要打到设备上的文字'), 'err'); typeEl.focus(); return; }
   if (S.mode === 'live') {
-    const epoch = feedEpoch;
-    // 迟到的成功不能抹掉期间改过的输入，或另一台设备的草稿
-    if ((await act('/api/type', { text, submit }, true)).ok && epoch === feedEpoch && typeEl.value === text) typeEl.value = '';
+    const udid = S.udid?.toUpperCase() ?? null;
+    // 迟到的成功不能抹掉期间改过的输入，或切到另一台设备后的草稿；画面重连/切后台不改设备，照常清空
+    if ((await act('/api/type', { text, submit }, true)).ok && S.mode === 'live' && (S.udid?.toUpperCase() ?? null) === udid && typeEl.value === text) {
+      typeEl.value = '';
+    }
     return;
   }
   const r = demoType(text, submit);

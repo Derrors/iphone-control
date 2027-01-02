@@ -94,6 +94,9 @@ pub struct Agents {
     tokens: PathBuf,
     /// The process groups of the agents running now ([`Self::stop_all`])
     running: std::sync::Mutex<std::collections::HashSet<u32>>,
+    /// Test-only agent binary override so HTTP route tests don't depend on `PATH`
+    #[cfg(test)]
+    fake_program: Option<PathBuf>,
 }
 
 /// Takes an agent's process group off [`Agents::running`] when its run ends. A run that ends before the agent was
@@ -449,6 +452,23 @@ impl Agents {
             workdir: sub_dir(&private, "work")?,
             tokens,
             running: Default::default(),
+            #[cfg(test)]
+            fake_program: None,
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_in_with_fake_program(socket: &Path, base: &Path, program: PathBuf) -> anyhow::Result<Arc<Self>> {
+        let private = private_dir(base)?;
+        let tokens = sub_dir(&private, "tokens")?;
+        clear_stale_tokens(&tokens);
+        Ok(Arc::new(Self {
+            exe: std::env::current_exe()?,
+            socket: socket.to_path_buf(),
+            workdir: sub_dir(&private, "work")?,
+            tokens,
+            running: Default::default(),
+            fake_program: Some(program),
         }))
     }
 
@@ -493,7 +513,11 @@ impl Agents {
         let Some(backend) = Backend::parse(backend) else {
             return Err(ictl_l10n::trf!("不认识的 agent「{backend}」", "Unknown agent “{backend}”"));
         };
-        let Some(program) = backend.find() else {
+        #[cfg(test)]
+        let found = self.fake_program.clone().or_else(|| backend.find());
+        #[cfg(not(test))]
+        let found = backend.find();
+        let Some(program) = found else {
             return Err(ictl_l10n::trf!(
                 "这台机器上没有找到 {}（PATH 里没有 {}）",
                 "{} isn't installed on this machine ({} isn't on PATH)",

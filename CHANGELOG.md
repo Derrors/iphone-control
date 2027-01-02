@@ -6,6 +6,16 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### Fixes
+
+- Starting an AI task from the control page now fails instead of running on another phone if the controlled device switched before the page refreshed (#537).
+- On the control page, finishing a text input no longer clears a newer draft you started typing or text for another phone, while still clearing delivered text after a feed reconnect (#537).
+- The control page's app-scope button now enables and disables automatically as a phone connects or disconnects without reloading the page (#537).
+- The control page now attaches to an AI task that opened elsewhere even if its announcement arrived just before the previous task finished (#537).
+- Read-only logins on the control page no longer show mutating task control buttons on the guard or run bar, and cannot send task control requests (#537).
+- Dry-run rehearsal badges and task control modes on the control page now survive a page reload (#537).
+- Task event streams no longer drop split events across heartbeats, and exporting a task report from the control page now refuses an interrupted stream or unfinished log instead of downloading an incomplete report (#537).
+
 ## [0.6.4] - 2027-01-02
 
 Fixes file transfers that lost or left behind files, `element-at` on the home screen, control page startup, uninstalling, and auto-unlock in ten more system languages.

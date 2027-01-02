@@ -292,10 +292,11 @@ pub(super) async fn open_task(ctx: &Ctx, head: &Head, b: &Value, by: &str) -> Re
         },
         _ => return json_reply(400, &json!({"ok": false, "message": "mode must be a string"})),
     };
-    let (opened, mut lease) = match protocol::open_task_with_mode(&ctx.socket, title, owner, &apps, mode, None).await {
-        Ok(o) => o,
-        Err(m) => return json_reply(409, &json!({"ok": false, "message": m})),
-    };
+    let (opened, mut lease) =
+        match protocol::open_task_with_mode(&ctx.socket, title, owner, &apps, mode, head.device.as_deref()).await {
+            Ok(o) => o,
+            Err(m) => return json_reply(409, &json!({"ok": false, "message": m})),
+        };
     let first =
         format!("event: opened\ndata: {}\n\n", json!({"id": opened.id, "token": opened.token, "mode": mode.as_str()}));
     let lang = head.lang;

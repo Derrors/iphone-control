@@ -4231,10 +4231,9 @@ async fn task_export_enforces_auth_active_conflict_redaction_csp_language_and_no
     daemon_task.abort();
 }
 
-/// g4.13: the SSE heartbeat wins the `select!` while the task-event read is waiting for the rest of a
-/// line the daemon sent in two reads. The dropped read used to lose its already-read bytes, so the next
-/// read started mid-line and silently skipped the whole event (e.g. a confirmation). The partial bytes
-/// must survive the dropped read; the event must arrive on the next `next()`.
+/// When the SSE heartbeat wins `select!` while the task-event read is waiting for the rest of a line the
+/// daemon sent in two writes, the partial bytes must stay in `TaskStream` so the next `next()` yields the
+/// whole event instead of skipping it as invalid JSON.
 #[tokio::test]
 async fn task_stream_heartbeat_drop_keeps_partial_line() {
     let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
@@ -4283,8 +4282,8 @@ async fn task_stream_heartbeat_drop_keeps_partial_line() {
     assert_eq!(ev.data["state"], "waiting");
 }
 
-/// g4.12: exporting a task whose event stream ends before the terminal `done` (a daemon restart cut the
-/// connection) must not answer 200 with a "finished" report. A complete local log still rescues the
+/// Exporting a task whose event stream ends before the terminal `done` (a daemon restart cut the
+/// connection) must not answer 200 with an incomplete report. A complete local log still rescues the
 /// export; a local log that itself lacks `done` is refused, not attached.
 #[tokio::test]
 async fn export_task_refuses_truncated_event_streams_and_logs() {
@@ -4339,9 +4338,11 @@ async fn export_task_refuses_truncated_event_streams_and_logs() {
                     let _ = peer.write_all(format!("{}\n", serde_json::to_string(&r).unwrap()).as_bytes()).await;
                 }
                 Some("task_events") => {
-                    // header plus a few steps, then the connection dies before `done`
+                    // task header plus a few steps, then the connection dies before `done`
+                    let id = req["id"].as_str().unwrap_or("cut00000001");
                     let mut out = format!("{}\n", serde_json::to_string(&Response::text("streaming")).unwrap());
                     for ev in [
+                        json!({"event":"task","data":{"id":id,"title":"Export","owner":"claude","udid":"U","started":1000,"apps":[]}}),
                         json!({"event":"step","data":{"id":1,"tool":"iphone_tap","args":{"x":1,"y":2},"status":"ok","ms":50}}),
                         json!({"event":"step","data":{"id":2,"tool":"iphone_tap","args":{"x":3,"y":4},"status":"running"}}),
                     ] {
@@ -4398,8 +4399,8 @@ async fn export_task_refuses_truncated_event_streams_and_logs() {
     daemon_task.abort();
 }
 
-/// 06.3: the viewer forwards the page's selected device with `task_open` so the daemon can refuse a task
-/// that would bind to another phone after a device switch. No selection keeps the request `udid`-less.
+/// The protocol client forwards the selected device on `task_open` when provided, and omits `udid`
+/// when no device is specified.
 #[tokio::test]
 async fn task_open_carries_the_selected_device_on_the_wire() {
     use tokio::io::BufReader;
@@ -4438,6 +4439,75 @@ async fn task_open_carries_the_selected_device_on_the_wire() {
     assert_eq!(err, "captured");
     let req = got_rx.try_recv().expect("the daemon saw the request");
     assert!(req.get("udid").is_none(), "no selection: no udid field on the wire");
+
+    daemon_task.abort();
+}
+
+/// `POST /api/agent/tasks` (via `actions::post`) and `POST /api/agent/tasks/open` (via `stream::open_task`)
+/// forward `X-Ictl-Device` down to `task_open.udid`, and omit `udid` when the header is absent.
+#[tokio::test]
+async fn post_agent_tasks_forwards_x_ictl_device_header_to_task_open() {
+    use tokio::io::BufReader;
+
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let daemon = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+    let (got_tx, mut got_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let daemon_task = tokio::spawn(async move {
+        while let Ok((mut peer, _)) = daemon.accept().await {
+            let mut line = String::new();
+            if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let _ = got_tx.send(req);
+            let r = Response::error("captured-by-daemon");
+            let _ = peer.write_all(format!("{}\n", serde_json::to_string(&r).unwrap()).as_bytes()).await;
+        }
+    });
+
+    let op_tok = "o".repeat(64);
+    let mut ctx = test_ctx(temp.path(), &socket);
+    ctx.port = 8204;
+    ctx.agents =
+        agent::Agents::new_in_with_fake_program(&socket, temp.path(), temp.path().join("fake-claude")).unwrap();
+    ctx.auth = Some(auth::Auth::fixed(
+        vec![auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: op_tok.clone(), created: 0 }],
+        8204,
+    ));
+    let ctx = Arc::new(ctx);
+
+    let post_req = |path: &str, body: &str, device_hdr: Option<&str>| {
+        let dev = device_hdr.map(|d| format!("X-Ictl-Device: {d}\r\n")).unwrap_or_default();
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:8204\r\nAuthorization: Bearer {op_tok}\r\nContent-Type: application/json\r\n{dev}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+
+    // 1. POST /api/agent/tasks with X-Ictl-Device forwards udid through actions::post -> Agents -> task_open.
+    let body = r#"{"prompt":"open settings","agent":"claude"}"#;
+    let resp = exchange(&ctx, post_req("/api/agent/tasks", body, Some("PHONE-A"))).await;
+    assert!(resp.starts_with("HTTP/1.1 409"), "{resp}");
+    assert!(resp.contains("captured-by-daemon"), "{resp}");
+    let req = got_rx.try_recv().expect("daemon received task_open from /api/agent/tasks");
+    assert_eq!(req["op"], "task_open");
+    assert_eq!(req["udid"], "PHONE-A");
+
+    // 2. POST /api/agent/tasks without X-Ictl-Device omits udid.
+    let resp = exchange(&ctx, post_req("/api/agent/tasks", body, None)).await;
+    assert!(resp.starts_with("HTTP/1.1 409"), "{resp}");
+    let req = got_rx.try_recv().expect("daemon received task_open without device header");
+    assert_eq!(req["op"], "task_open");
+    assert!(req.get("udid").is_none(), "expected no udid when header omitted: {req}");
+
+    // 3. POST /api/agent/tasks/open with X-Ictl-Device also forwards udid.
+    let open_body = r#"{"title":"remote task","owner":"cli"}"#;
+    let resp = exchange(&ctx, post_req("/api/agent/tasks/open", open_body, Some("PHONE-B"))).await;
+    assert!(resp.starts_with("HTTP/1.1 409"), "{resp}");
+    let req = got_rx.try_recv().expect("daemon received task_open from /api/agent/tasks/open");
+    assert_eq!(req["op"], "task_open");
+    assert_eq!(req["udid"], "PHONE-B");
 
     daemon_task.abort();
 }

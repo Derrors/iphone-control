@@ -210,9 +210,9 @@ test('the Apps tab refreshes on the new ready endpoint and ignores the old respo
   assert.deepEqual(S.apps, ['new']);
 });
 
-test('a delayed typing success never erases a newer draft or another phone\'s field', async () => {
+test('a delayed typing success never erases a newer draft or another phone\'s field, but still clears after a feed reconnect', async () => {
   const mk = () => {
-    const S = { mode: 'live', udid: 'phone' };
+    const S = { mode: 'live', udid: 'PHONE-A' };
     const typeEl = { value: 'first', focus: noop };
     let release;
     const gate = new Promise(r => { release = r; });
@@ -223,8 +223,9 @@ test('a delayed typing success never erases a newer draft or another phone\'s fi
       async act(path, body) { sent.push(body.text); await gate; return { ok: true }; },
     };
     const { typeText } = handlers(['typeText'], context);
-    return { typeEl, sent, context, typeText, release };
+    return { S, typeEl, sent, context, typeText, release };
   };
+  // 1. User edited the input while /api/type was in flight: keep the new draft.
   const t1 = mk();
   const inFlight = t1.typeText(false);
   t1.typeEl.value = 'second';
@@ -232,15 +233,35 @@ test('a delayed typing success never erases a newer draft or another phone\'s fi
   await inFlight;
   assert.equal(t1.typeEl.value, 'second', 'a late success leaves the re-typed draft');
   assert.deepEqual(t1.sent, ['first'], 'only the first text was sent');
+
+  // 2. Switched to another phone (or phone disconnected) while /api/type was in flight: keep the field untouched.
   const t2 = mk();
-  const stale = t2.typeText(false);
-  t2.context.feedEpoch = 2;
+  const switched = t2.typeText(false);
+  t2.S.udid = 'PHONE-B';
   t2.release();
-  await stale;
-  assert.equal(t2.typeEl.value, 'first', 'a reply from an old feed does not touch the field');
+  await switched;
+  assert.equal(t2.typeEl.value, 'first', 'a reply for the previous phone does not clear another phone\'s field');
+
+  const t2b = mk();
+  const unplugged = t2b.typeText(false);
+  t2b.S.udid = null;
+  t2b.release();
+  await unplugged;
+  assert.equal(t2b.typeEl.value, 'first', 'a reply after disconnect does not touch the field');
+
+  // 3. Video feed reconnected / tab returned from >12s background on the SAME phone (feedEpoch changed): still clear.
   const t3 = mk();
-  const clean = t3.typeText(false);
+  const reconnected = t3.typeText(false);
+  t3.context.feedEpoch = 5;
+  t3.S.udid = 'phone-a';
   t3.release();
+  await reconnected;
+  assert.equal(t3.typeEl.value, '', 'a video reconnect on the same phone still clears the delivered text');
+
+  // 4. Clean unchanged case: cleared.
+  const t4 = mk();
+  const clean = t4.typeText(false);
+  t4.release();
   await clean;
-  assert.equal(t3.typeEl.value, '', 'an unchanged field is still cleared');
+  assert.equal(t4.typeEl.value, '', 'an unchanged field is still cleared');
 });

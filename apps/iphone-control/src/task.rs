@@ -1583,8 +1583,10 @@ mod tests {
             // 2. Clean close after `task`, before `done`
             let mut s = accept_req(&http).await;
             let body = b"event: task\ndata: {\"id\":\"t1\"}\n\n";
-            let resp =
-                format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n", body.len());
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+                body.len()
+            );
             s.write_all(resp.as_bytes()).await.unwrap();
             s.write_all(body).await.unwrap();
             drop(s);
@@ -1592,11 +1594,44 @@ mod tests {
             // 3. Complete stream ending in `done`
             let mut s = accept_req(&http).await;
             let body = b"event: task\ndata: {\"id\":\"t1\"}\n\nevent: done\ndata: {\"ok\":true,\"stopped\":false,\"outcome\":\"completed\"}\n\n";
-            let resp =
-                format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n", body.len());
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+                body.len()
+            );
             s.write_all(resp.as_bytes()).await.unwrap();
             s.write_all(body).await.unwrap();
             drop(s);
+
+            // 4. `load_remote_replay`: list -> completed task, then events cleanly closed without `done`
+            let list_body = serde_json::json!({
+                "tasks": [{
+                    "id": "t1", "title": "Remote", "owner": "cli", "udid": "U",
+                    "state": "completed", "started": 1000, "ended": 2000, "steps": 1, "apps": [], "mode": "drive"
+                }]
+            })
+            .to_string();
+            for ev_body in [
+                b"event: task\ndata: {\"id\":\"t1\",\"title\":\"Remote\",\"owner\":\"cli\",\"udid\":\"U\",\"started\":1000,\"apps\":[]}\n\n".as_slice(),
+                b"event: task\ndata: {\"id\":\"t1\",\"title\":\"Remote\",\"owner\":\"cli\",\"udid\":\"U\",\"started\":1000,\"apps\":[]}\n\nevent: done\ndata: {\"ok\":true,\"stopped\":false,\"outcome\":\"completed\",\"ended\":2000}\n\n".as_slice(),
+            ] {
+                let mut s = accept_req(&http).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+                    list_body.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+                s.write_all(list_body.as_bytes()).await.unwrap();
+                drop(s);
+
+                let mut s = accept_req(&http).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+                    ev_body.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+                s.write_all(ev_body).await.unwrap();
+                drop(s);
+            }
         });
         let r = remote::Remote::new(&url, None, Some("tok".into())).unwrap();
         let err = stream_remote_events(&r, "t1").await.unwrap_err();
@@ -1604,6 +1639,12 @@ mod tests {
         let err = stream_remote_events(&r, "t1").await.unwrap_err();
         assert!(format!("{err:#}").contains("t1"), "remote stream without done must fail: {err:#}");
         stream_remote_events(&r, "t1").await.unwrap();
+
+        let err = load_remote_replay(&r, "t1").await.unwrap_err().to_string();
+        assert!(err.contains("结束事件") || err.contains("end event"), "remote replay without done must fail: {err}");
+        let rep = load_remote_replay(&r, "t1").await.unwrap();
+        assert_eq!(rep.task.id, "t1");
+        assert_eq!(rep.task.state, "completed");
         remote_srv.await.unwrap();
     }
 }

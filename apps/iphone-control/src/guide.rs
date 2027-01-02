@@ -865,11 +865,22 @@ mod tests {
     async fn the_terminal_guard_refuses_piped_input() {
         use clap::Parser;
         if std::env::var_os("ICTL_TEST_NAMED_SETUP_PIPE").is_some() {
-            let cli = Cli::parse_from(["iphone-control", "--socket", "/nonexistent/ictl.sock", "setup"]);
-            let err = named_setup(&cli).await.unwrap_err();
-            eprintln!("NAMED_SETUP_ERR={err}");
+            let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+            let sock = dir.path().join("ctl.sock");
+            let listener = ictl_protocol::ipc::Listener::bind(&sock).unwrap();
+            let touched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let touched_bg = touched.clone();
+            let srv = tokio::spawn(async move {
+                if listener.accept().await.is_ok() {
+                    touched_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+            let cli = Cli::parse_from(["iphone-control", "--socket", sock.to_str().unwrap(), "setup"]);
+            let err = named_setup(&cli).await.unwrap_err().to_string();
+            srv.abort();
+            assert!(!touched.load(std::sync::atomic::Ordering::SeqCst), "piped named_setup must not touch daemon");
             assert!(
-                err.to_string().contains("终端") || err.to_string().to_lowercase().contains("terminal"),
+                err.contains("设置要在终端里交互完成") || err.contains("Setup is interactive"),
                 "expected terminal guard error, got: {err}"
             );
             return;

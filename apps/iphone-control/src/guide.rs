@@ -866,7 +866,7 @@ mod tests {
         use clap::Parser;
         if std::env::var_os("ICTL_TEST_NAMED_SETUP_PIPE").is_some() {
             let cli = Cli::parse_from(["iphone-control", "--socket", "/nonexistent/ictl.sock", "setup"]);
-            let err = named_setup_inner(&cli).await.unwrap_err();
+            let err = named_setup(&cli).await.unwrap_err();
             eprintln!("NAMED_SETUP_ERR={err}");
             assert!(
                 err.to_string().contains("终端") || err.to_string().to_lowercase().contains("terminal"),

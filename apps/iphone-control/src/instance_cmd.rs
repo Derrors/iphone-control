@@ -850,8 +850,12 @@ mod tests {
             "default instance port refused"
         );
         assert!(pick_port(Some(8201), &[8201]).is_err(), "another instance has it");
-        let held = std::net::TcpListener::bind(("127.0.0.1", 8202)).unwrap();
-        assert!(plan_add(root, "tablet", udid, Some(8202), None, &Scan::default(), DEFAULT_PORT).is_err(), "occupied");
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let held_port = held.local_addr().unwrap().port();
+        assert!(
+            plan_add(root, "tablet", udid, Some(held_port), None, &Scan::default(), DEFAULT_PORT).is_err(),
+            "occupied"
+        );
         drop(held);
     }
 
@@ -924,5 +928,32 @@ mod tests {
         let rows = build_list_rows(Path::new("/run/default.sock"), 9000, &Scan::default());
         assert_eq!(rows[0].0, instance::DEFAULT);
         assert_eq!(rows[0].3, 9000);
+
+        // End-to-end check of `default_port(named)` with real `XDG_CONFIG_HOME` and process env in an isolated child.
+        if std::env::var_os("ICTL_TEST_DEFAULT_PORT_CHILD").is_some() {
+            assert_eq!(default_port(Some("ipad")), 8205, "named instance ignores process env port");
+            assert_eq!(default_port(None), 9001, "default instance honors process env port");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("iphone-control");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("env"), "IPHONE_CONTROL_VIEWER_PORT=8205\n").unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "instance_cmd::tests::the_default_row_keeps_the_default_viewer_port_under_a_named_instance",
+            ])
+            .env("ICTL_TEST_DEFAULT_PORT_CHILD", "1")
+            .env("XDG_CONFIG_HOME", tmp.path())
+            .env(ictl_protocol::env::VIEWER_PORT, "9001")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

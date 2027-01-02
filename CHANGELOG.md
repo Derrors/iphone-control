@@ -43,6 +43,15 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - Unreadable task logs at startup no longer evict the oldest valid task history (#538).
 - `iphone_batch` now rejects invalid hardware button names and out-of-range swipe or long-press durations before step 1 runs, and stops with a readback error when `when(present)` with an `else` branch encounters an unverified miss (#538).
 - `iphone_confirm` now rejects missing or non-string `action` or `detail` arguments before prompting, and malformed `then_region` arrays fail preflight instead of shifting coordinates (#538).
+- `iphone-control setup` now binds forced WebDriverAgent re-signing and passcode changes to the phone chosen at the start (including disconnected pinned phones), and refuses piped input for named instances (#542).
+- `iphone-control pair --wait --timeout` now bounds the initial device lookup to the requested timeout instead of waiting up to three minutes when the daemon does not reply (#542).
+- `iphone-control instance add` now validates the target UDID, rejects port `0` or taken ports, and rechecks `--resume` reservations before reserving or pinning a device (#542).
+- `iphone-control instance list` and `status --all` now keep the default instance's own control-page port under `--instance` while still honoring `IPHONE_CONTROL_VIEWER_PORT` in the default environment (#542).
+- `iphone-control mcp --local` now ignores remote URL and CA settings from a named instance's config file (#542).
+- `iphone-control task run` now keeps child commands on the same daemon and instance when using a custom `--socket` without breaking `--instance` inside default-instance tasks (#542).
+- `iphone-control record`, `diagnose`, and `task export` now reject non-regular output paths such as FIFOs or device files, and `record` writes to a fresh private file instead of modifying an existing hard link in place (#542).
+- `iphone-control task events`, `task replay`, and `task export` now report an error when a local or remote event stream breaks or ends before the task finishes (#542).
+- Remote SSE event framing no longer rejects events at the size limit when their blank-line separator is split across chunks, and the remote MCP bridge no longer treats a JSON-RPC error during `initialize` as a rebuilt session (#542).
 
 ## [0.6.4] - 2027-01-02
 

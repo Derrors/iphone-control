@@ -675,8 +675,8 @@ mod tests {
                 "version": "0.6.4",
                 "state": {"state": "ready"},
                 "device": {"udid": u, "name": "iPhone", "product_type": "iPhone16,2", "product_version": "27.3"},
-                "persisted": {"profile_expires_at": far_future},
-                "device_profile": {"expires": far_future},
+                "persisted": {"profile_expires": far_future},
+                "device_profile": {"Expires": far_future},
                 "auto_unlock": false, "unlock_disabled": false, "notify_configured": false, "log_tail": []
             })
             .to_string()
@@ -691,7 +691,7 @@ mod tests {
             let mut line = String::new();
             conn.read_line(&mut line).await.unwrap();
             let req: serde_json::Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(req["op"], "snapshot");
+            assert_eq!(req["op"], "daemon");
             let reply = serde_json::to_string(&Response::text(snap_other)).unwrap() + "\n";
             conn.get_mut().write_all(reply.as_bytes()).await.unwrap();
 
@@ -712,7 +712,7 @@ mod tests {
             let mut line = String::new();
             conn.read_line(&mut line).await.unwrap();
             let req: serde_json::Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(req["op"], "snapshot");
+            assert_eq!(req["op"], "daemon");
             let reply = serde_json::to_string(&Response::text(snap_target)).unwrap() + "\n";
             conn.get_mut().write_all(reply.as_bytes()).await.unwrap();
         });

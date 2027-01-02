@@ -852,11 +852,11 @@ mod tests {
         srv.await.unwrap();
 
         apply_passcode_choice(dir.path(), &device, 0).unwrap();
-        assert!(cfg.has_passcode(pinned_udid), "keeping it changes nothing");
+        assert!(cfg.passcode_file_for(pinned_udid).is_file(), "keeping it changes nothing");
 
         apply_passcode_choice(dir.path(), &device, 2).unwrap();
-        assert!(!cfg.has_passcode(pinned_udid), "cleared the resolved disconnected pinned phone");
-        assert!(cfg.has_passcode(other_udid), "other phone's passcode is untouched");
+        assert!(!cfg.passcode_file_for(pinned_udid).is_file(), "cleared the resolved disconnected pinned phone");
+        assert!(cfg.passcode_file_for(other_udid).is_file(), "other phone's passcode is untouched");
     }
 
     /// A terminal is required before named-instance setup touches a device: piped input must fail before connecting

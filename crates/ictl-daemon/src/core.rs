@@ -558,10 +558,10 @@ pub(crate) struct SessionState {
     /// at a handoff, an unplug or `wifi off`), not an earlier daemon's exit. Said differently when cleared
     pub hid_lost_here: HashSet<String>,
     /// One or more fingers left down by a HID session lost with its connection (their release never arrived), by
-    /// phone, in HID coordinates `(identity, x, y)`: their gesture is finished when the next session opens
-    /// ([`ictl_device::HidSession::finish_contacts`]).
+    /// phone (upper-case UDID), in HID coordinates `(identity, x, y)`: their gesture is finished when the next session
+    /// opens ([`ictl_device::HidSession::finish_contacts`]).
     /// Cross-session ledger: survives [`HidState::reset`] and [`Daemon::forget_device`].
-    pub lost_contact: Option<LostContacts>,
+    pub lost_contact: HashMap<String, LostContacts>,
     /// 原生控制：无障碍会话最近一次使用的时间；空闲超过 [`crate::supervise::AX_IDLE`] 就关掉
     pub ax_used: Option<Instant>,
     /// Control pages watching the screen media stream (`screen.rs`): while there are any, the HID session (which owns
@@ -572,8 +572,9 @@ pub(crate) struct SessionState {
     pub low_bandwidth_viewers: usize,
 }
 
-/// Device UDID and confirmed HID contacts `(identity, x, y)` left down when a HID session dropped unexpectedly.
-pub(crate) type LostContacts = (String, Vec<(u8, u16, u16)>);
+/// Pending confirmed HID contacts `(identity, x, y)` left down by a lost session, by phone (upper-case UDID): their
+/// gesture is finished when that phone's next session opens ([`ictl_device::HidSession::finish_contacts`]).
+pub(crate) type LostContacts = Vec<(u8, u16, u16)>;
 
 /// Short-lived screen, observation, unlock-TTL, and sparse-app caches invalidated together on session teardown,
 /// wireless sleep, or app uninstall ([`Self::reset`]).
@@ -637,12 +638,24 @@ impl SessionCaches {
 /// Background signing health, automatic re-signing cadence, and notification deduplication.
 pub(crate) struct UpkeepState {
     pub dedup: Dedup,
+    /// Device-scoped outstanding UI Automation PIN prompts, keyed by uppercase UDID.
+    pub pin_notifications: HashSet<String>,
     /// 各设备证书自愈冷却截止时刻（按大写 UDID，换设备、重插也记着）：拿到确定结论（证书健康或决定重签）后冷却
     /// [`crate::supervise::resign::CERT_HEAL_EVERY`]，联网查不到时短冷却 [`crate::supervise::resign::CERT_HEAL_RETRY_AFTER_UNKNOWN`]
     pub cert_heals: HashMap<String, Instant>,
     /// 本机的签名证书还在不在团队里，和查的时间（会话检查、自动重签前联网查；doctor 显示它，不在持锁时联网）
     pub own_cert: Option<(Instant, bool)>,
     pub next_resign: Instant,
+}
+
+impl UpkeepState {
+    pub(crate) fn pin_waiting(&mut self, udid: &str) -> bool {
+        self.pin_notifications.insert(udid.to_ascii_uppercase())
+    }
+
+    pub(crate) fn pin_recovered(&mut self, udid: &str) -> bool {
+        self.pin_notifications.remove(&udid.to_ascii_uppercase())
+    }
 }
 
 pub(crate) struct Inner {
@@ -1027,26 +1040,24 @@ pub(crate) fn hid_closed(g: &mut Inner, confirmed: bool, contacts: Vec<(u8, u16,
                 g.session.hid_orphans.entry(key.clone()).or_default();
                 g.session.hid_lost_here.insert(key.clone());
                 if !contacts.is_empty() {
-                    g.session.lost_contact = Some((key, contacts));
+                    g.session.lost_contact.insert(key, contacts);
                 }
                 return;
             }
             g.session.hid_orphans.remove(&key);
             g.session.hid_lost_here.remove(&key);
         }
-        crate::hidmark::remove_path(&p);
+        if let (Some(dir), Some(udid)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) {
+            crate::hidmark::remove_matching(dir, udid);
+        } else {
+            crate::hidmark::remove_path(&p);
+        }
     }
 }
 
 /// The fingers a lost session left down on `udid` ([`SessionState::lost_contact`]), taken
 pub(crate) fn take_lost_contacts(g: &mut Inner, udid: &str) -> Vec<(u8, u16, u16)> {
-    let Some((u, _)) = g.session.lost_contact.as_ref() else {
-        return Vec::new();
-    };
-    if !u.eq_ignore_ascii_case(udid) {
-        return Vec::new();
-    }
-    g.session.lost_contact.take().map(|(_, c)| c).unwrap_or_default()
+    g.session.lost_contact.remove(&udid.to_ascii_uppercase()).unwrap_or_default()
 }
 
 /// Closes only the CoreDevice tunnel (stopping HID media first) without touching WDA session state or waking
@@ -1238,7 +1249,7 @@ impl Daemon {
                 hid: HidState::default(),
                 hid_orphans: crate::hidmark::left_over(&cfg.hid_marker_dir()),
                 hid_lost_here: HashSet::new(),
-                lost_contact: None,
+                lost_contact: Default::default(),
                 ax_used: None,
                 screen_viewers: 0,
                 low_bandwidth_viewers: 0,
@@ -1246,6 +1257,7 @@ impl Daemon {
             cache: SessionCaches::default(),
             upkeep: UpkeepState {
                 dedup: Dedup::default(),
+                pin_notifications: HashSet::new(),
                 cert_heals: HashMap::new(),
                 own_cert: None,
                 // 启动一分钟后再做第一次重签检查和会话验证，先让设备就绪
@@ -1424,7 +1436,11 @@ impl Daemon {
     }
 
     pub(crate) fn notify(&self, g: &mut Inner, e: Event) {
-        if !g.upkeep.dedup.should_send(&e, Instant::now()) {
+        let should_send = match &e {
+            Event::NeedsAutomationPin => g.conn.device().is_some_and(|d| g.upkeep.pin_waiting(&d.udid)),
+            _ => g.upkeep.dedup.should_send(&e, Instant::now()),
+        };
+        if !should_send {
             return;
         }
         // 通知和事件日志按守护进程自己的语言：触发它的可能是另一种语言的请求（例如自动解锁失败）

@@ -537,8 +537,7 @@ impl Daemon {
             g.session.wda_misses.reset();
             self.sample_display_with(g, false, true, yield_to_foreground).await;
             if g.conn.state != DeviceState::Ready {
-                if g.conn.state == DeviceState::NeedsAutomationPin || g.upkeep.dedup.was_sent("pin") {
-                    g.upkeep.dedup.clear("pin");
+                if g.conn.device().map(|d| d.udid.clone()).is_some_and(|udid| g.upkeep.pin_recovered(&udid)) {
                     self.notify(g, Event::WdaRecovered);
                 }
                 self.set_state(g, DeviceState::Ready);
@@ -621,13 +620,16 @@ impl Daemon {
         }
         // a gesture left down by the lost session is finished in the session the next action uses, not in this one
         // that closes at once: the phone swallows the first gesture of each new session until it is
-        let lost = g.session.lost_contact.take();
+        let key = udid.to_ascii_uppercase();
+        let lost = g.session.lost_contact.remove(&key);
         // Explicitly open a full media stream before stopping so a leftover "viewed remotely" Dynamic Island pill
         // from a crashed daemon clears identically even when `IPHONE_CONTROL_MEDIA_MODE=audio_only`.
         let rate = crate::tools::video_bitrate(g);
         let opened = Box::pin(self.hid_at(g, rate)).await.map(|_| ());
-        if g.session.lost_contact.is_none() {
-            g.session.lost_contact = lost;
+        if !g.session.lost_contact.contains_key(&key)
+            && let Some(lost) = lost
+        {
+            g.session.lost_contact.insert(key, lost);
         }
         match opened {
             Ok(()) => {

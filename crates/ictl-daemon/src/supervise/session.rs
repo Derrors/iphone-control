@@ -30,7 +30,8 @@ const FIRST_AFTER: Duration = Duration::from_secs(90);
 const STATE_FILE: &str = "session-check.json";
 /// Claimed notifications kept
 const CLAIMS_KEPT: usize = 16;
-
+/// A stored due time beyond the next interval plus this allowance likely came from a forward clock jump.
+const FUTURE_SKEW_ALLOWANCE: Duration = Duration::from_secs(5 * 60);
 /// The shared state of the checks
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CheckState {
@@ -98,6 +99,14 @@ impl CheckState {
         true
     }
 }
+fn correct_future_due(st: &mut CheckState, now: u64, every: Duration) -> bool {
+    let latest_plausible = now.saturating_add(every.as_secs()).saturating_add(FUTURE_SKEW_ALLOWANCE.as_secs());
+    if st.due <= latest_plausible {
+        return false;
+    }
+    st.due = now;
+    true
+}
 
 /// The leader's lock, if no one else holds it
 fn try_lead(path: &Path) -> Option<ictl_fs::FileLock> {
@@ -143,10 +152,20 @@ impl Daemon {
         if !self.may_lead().await {
             return None;
         }
-        let lead = lead.or_else(|| try_lead(&self.cfg.account_check_lock()))?;
+        let mut lead = Some(lead.or_else(|| try_lead(&self.cfg.account_check_lock()))?);
         let dir = self.cfg.account_dir();
         let mut st = CheckState::load(&dir);
-        if now_secs() < st.due {
+        let now = now_secs();
+        if correct_future_due(&mut st, now, self.cfg.session_check) {
+            let (saved, guards) = st.save_async_with(&dir, lead.take()?).await;
+            if let Err(e) = saved {
+                tracing::warn!("correcting the session check's future due time failed: {e}");
+                return guards;
+            }
+            lead = guards;
+        }
+        let lead = lead?;
+        if now < st.due {
             return Some(lead);
         }
         // an update under way: not run this round, still due
@@ -473,5 +492,21 @@ mod tests {
             let _after = wait_for_unlock(|| try_lead(&lead_path)).await;
             assert_eq!(CheckState::load(&dir).round, 9);
         }
+    }
+    #[tokio::test]
+    async fn a_clock_rollback_resets_and_persists_an_implausible_future_due_time() {
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().to_path_buf();
+        let now = now_secs();
+        let every = Duration::from_secs(24 * 3600);
+        let mut st = CheckState { due: now.saturating_add(30 * 24 * 3600), ..Default::default() };
+        assert!(correct_future_due(&mut st, now, every));
+        assert_eq!(st.due, now);
+        let (saved, _) = st.save_async_with(&dir, ()).await;
+        saved.unwrap();
+        assert_eq!(CheckState::load(&dir).due, now, "a new leader must see the corrected deadline");
+
+        let mut plausible = CheckState { due: now + every.as_secs(), ..Default::default() };
+        assert!(!correct_future_due(&mut plausible, now, every), "normal schedule remains intact");
     }
 }

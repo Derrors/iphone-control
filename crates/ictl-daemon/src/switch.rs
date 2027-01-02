@@ -181,6 +181,7 @@ impl Daemon {
             }
             let was_pinned = g.persisted.selected_udid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&target.udid));
             self.persist_selection(&mut g, &target.udid).await?;
+            self.publish(&g);
             if !was_pinned {
                 let target_log = ictl_l10n::in_own_lang(|| device_label(&target));
                 self.log.log(&ictl_l10n::log_trf!(
@@ -194,17 +195,18 @@ impl Daemon {
             ));
         }
         // Require holding the target's lease before short-circuiting: after a restart with a persisted
-        // `selected_udid`, another instance may have taken the lease while the device was offline.
+        // `selected_udid`, another instance may have taken the lease while the device was offline. A sleeping or
+        // detached phone still attached to this instance (its lease kept) is that same one: no second lease taken.
         let same_offline = !was_online
-            && g.conn.device().is_none()
             && g.conn.lease().is_some_and(|l| l.is_for(&target.udid))
-            && g.persisted.selected_udid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&target.udid));
+            && g.conn.device().is_none_or(|d| d.udid.eq_ignore_ascii_case(&target.udid));
         if same_offline {
             if left(gone) {
                 return Err(cancelled());
             }
             self.persist_selection(&mut g, &target.udid).await?;
             self.sync_discovery(&g);
+            self.publish(&g);
             return Ok(ictl_l10n::trf!(
                 "已经选定 {label}（当前离线），之后固定控制这台；设备上线后会自动接管",
                 "Already selected {label} (currently offline); it stays selected from now on and will take over once online"
@@ -222,11 +224,9 @@ impl Daemon {
             return Err(ictl_l10n::tr!("设备刚刚断开了", "the device just disconnected").into());
         }
         let from_log = ictl_l10n::in_own_lang(|| current_device_label(&g));
-        let (mut g, switch_guard) = if g.conn.device().is_some() {
+        let (mut g, switch_guard) = {
             let (g, sg) = self.drain_old(g).await?;
             (g, Some(sg))
-        } else {
-            (g, None)
         };
         // 7. the caller still there, the registry again, then the selection on disk: otherwise back to the old device
         //    (prepared again by the next round, its lease still held)
@@ -335,6 +335,7 @@ impl Daemon {
         }
         // moved on even when it was selected already: the token confirmed is spent
         self.selection_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.publish(&g);
         Ok(self.selection_token())
     }
 
@@ -389,10 +390,11 @@ impl Daemon {
             self.offline(g).await;
             g.conn.missing = None;
             self.offline_lease(g);
-            self.publish(g);
             self.wake.notify_one();
         }
+        // no missing session to retire: the snapshot still names the device selected before
         self.selection_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.publish(g);
         Ok(match g.conn.info.as_ref().filter(|_| g.conn.device().is_some()) {
             Some(i) => ictl_l10n::trf!("已改回自动选;正在控制 {},它断开时换成别的接着的设备", "Back to automatic; controlling {}, switches to another connected device when it disconnects", device_label(i)),
             None if g.conn.connected.is_empty() => ictl_l10n::tr!("已改回自动选;现在没接设备,接上后自动控制它", "Back to automatic; no device connected now, it takes over the next one plugged in").into(),
@@ -1880,6 +1882,141 @@ mod tests {
             assert!(lock.conn.handoff_backoff.is_none());
             assert_eq!(lock.conn.list_errors, 0);
             drop(lock);
+        })
+        .await;
+    }
+
+    /// 01.2: the old device's detached session still holds its lease and its long work: the switch to another device
+    /// drains and goes back, and nothing of it is kept
+    #[tokio::test]
+    async fn a_switch_goes_back_while_work_on_the_detached_old_device_goes_on() {
+        local(async {
+            let d = controlling_a("switch-busy-detached").await;
+            let resign = d.gate.admit(Some(crate::admission::Long::Resign)).unwrap();
+            {
+                let mut g = d.inner.lock().await;
+                d.let_go(&mut g).await;
+                g.conn.connected = vec![usb(B, 2)];
+                assert!(g.conn.device().is_none(), "A was detached");
+                assert!(!free(&d, A), "its work still holds the lease");
+            }
+            let e = d.select(B, &mut None).await.unwrap_err().to_string();
+            assert!(e.contains(crate::admission::Long::Resign.describe()), "{e}");
+            assert!(free(&d, B), "the new lease was let go");
+            let selected = d.inner.lock().await.persisted.selected_udid.clone();
+            assert_eq!(selected, None, "nothing selected");
+            drop(resign);
+            d.select(B, &mut None).await.unwrap();
+            let now = d.inner.lock().await.conn.device().map(|dev| dev.udid.clone());
+            assert_eq!(now.as_deref(), Some(B));
+        })
+        .await;
+    }
+
+    /// g1.3: a selection change is in the published snapshot as the answer comes back, with no supervision tick
+    /// in between: `select auto`, `select <device>`, and `pin_current`
+    #[tokio::test]
+    async fn a_selection_change_is_in_the_snapshot_at_once() {
+        local(async {
+            let d = controlling_a("snapshot-selection").await;
+            let snap = || async {
+                match d.handle(crate::protocol::Request::Daemon, std::time::Instant::now(), Default::default()).await {
+                    crate::protocol::Response::Text { text, .. } => {
+                        serde_json::from_str::<crate::core::Snapshot>(&text).unwrap()
+                    }
+                    r => panic!("{r:?}"),
+                }
+            };
+            {
+                let mut g = d.inner.lock().await;
+                g.persisted.selected_udid = Some(A.into());
+                d.publish(&g);
+            }
+            assert_eq!(snap().await.pinned.as_deref(), Some(A));
+            // a connected phone, nothing missing: back to automatic
+            d.select("auto", &mut None).await.unwrap();
+            assert_eq!(snap().await.pinned, None, "select auto must be in the snapshot at once");
+            // the device controlled already
+            d.select(A, &mut None).await.unwrap();
+            assert_eq!(snap().await.pinned.as_deref(), Some(A), "select <device> must be in the snapshot at once");
+            // `instance add`'s compare-and-set, the selection already written
+            d.select("auto", &mut None).await.unwrap();
+            let token = d.selection_token();
+            d.pin_current(A, &token).await.unwrap();
+            assert_eq!(snap().await.pinned.as_deref(), Some(A), "pin_current must be in the snapshot at once");
+        })
+        .await;
+    }
+
+    /// g1.12: pinning the phone automatic selection holds (asleep in its grace window, or detached after it) writes
+    /// the pin without asking for the lease it already has
+    #[tokio::test]
+    async fn pinning_the_automatically_held_sleeping_phone_takes_no_second_lease() {
+        local(async {
+            let d = crate::core::tests::test_daemon("pin-sleeping-auto");
+            {
+                let mut g = d.inner.lock().await;
+                g.conn.connected = vec![usb(A, 1)];
+                let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, d.holder(&g)).unwrap() else { panic!("free") };
+                d.took(&mut g, l);
+                g.conn.set_device_for_test(Some(Device::from_endpoint(&usb(A, 1))));
+                g.persisted.set_wifi(A, true);
+                g.conn.missing = Some(crate::devices::Missing {
+                    udid: A.into(),
+                    link: Link::Wifi,
+                    since: std::time::Instant::now(),
+                    was_ready: true,
+                });
+                g.conn.connected.clear();
+            }
+            // in the grace window: the sleeping phone is still this instance's, its lease kept
+            let said = d.select(A, &mut None).await.unwrap();
+            assert!(said.contains(A), "{said}");
+            {
+                let g = d.inner.lock().await;
+                assert_eq!(g.persisted.selected_udid.as_deref(), Some(A));
+                assert!(g.conn.lease().is_some_and(|l| l.is_for(A)));
+            }
+            // after it: the daemon detached it, keeping `missing` and its lease; auto still selected
+            {
+                let mut g = d.inner.lock().await;
+                g.persisted.selected_udid = None;
+                g.conn.set_device_for_test(None);
+            }
+            let said = d.select(A, &mut None).await.unwrap();
+            assert!(said.contains(A), "{said}");
+            let g = d.inner.lock().await;
+            assert_eq!(g.persisted.selected_udid.as_deref(), Some(A));
+            assert!(g.conn.lease().is_some_and(|l| l.is_for(A)), "the same lease, not a second one");
+            drop(g);
+            assert!(!free(&d, A));
+        })
+        .await;
+    }
+
+    /// g1.11: the only connected phone is held for a moment by a probe: the round waits for the retry it scheduled
+    /// instead of cancelling it and reporting the phone offline until the next tick
+    #[tokio::test]
+    async fn a_probe_held_only_phone_keeps_its_retry_and_wakes_before_the_next_tick() {
+        local(async {
+            let d = crate::core::tests::test_daemon("probe-held-only-phone");
+            let mut g = d.inner.lock().await;
+            g.conn.connected = vec![usb(A, 1)];
+            let notified = d.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let Claim::Got(probe) = try_claim(&d.cfg.devices_dir(), A, Holder::probe("probe")).unwrap() else {
+                panic!("free")
+            };
+            assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Held));
+            drop(g);
+            drop(probe);
+            tokio::time::timeout(std::time::Duration::from_secs(2), notified)
+                .await
+                .expect("the retry must wake supervision well before the next tick");
+            assert!(!free(&d, A), "the retry took the lease");
+            let mut g = d.inner.lock().await;
+            assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Device(u) if u.udid == A));
         })
         .await;
     }

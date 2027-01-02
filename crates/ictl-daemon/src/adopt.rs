@@ -239,9 +239,10 @@ pub fn consume_intents(dir: &Path, udid: &str, record: Option<Record>) -> io::Re
         if !e.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
-        let intent: Option<Intent> =
-            ictl_fs::read_no_follow(&e.path()).ok().and_then(|b| serde_json::from_slice(&b).ok());
-        if let (Some(i), Some(r)) = (intent, &record) {
+        let intent: Intent = serde_json::from_slice(&ictl_fs::read_no_follow(&e.path())?)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if let Some(r) = &record {
+            let i = intent;
             end |= i.generation == r.generation
                 && i.pid == r.pid
                 && i.bundle == r.bundle
@@ -537,5 +538,19 @@ mod tests {
         symlink(&outside_intent, wide.join("CC.intent-evil-1.json")).unwrap();
         let unchanged = consume_intents(&wide, "CC", Some(rec_cc.clone())).unwrap().unwrap();
         assert!(!unchanged.cleanup_pending, "symlink intent must not be followed");
+    }
+
+    #[test]
+    fn an_unreadable_intent_is_not_deleted_or_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("adopt");
+        write(&dir, "aa", rec(10)).unwrap();
+        let path = dir.join("AA.intent-stop-1.json");
+        std::fs::write(&path, b"{").unwrap();
+        assert_eq!(
+            consume_intents(&dir, "AA", read(&dir, "AA").unwrap()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(path.exists(), "failed intent must remain available for retry");
     }
 }

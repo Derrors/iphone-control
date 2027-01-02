@@ -5,7 +5,7 @@
 //! (`crate::adopt`): switching to another device and back, or another instance taking the device over, attaches to it
 //! again.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ictl_device::Tunnel;
 
@@ -68,14 +68,51 @@ pub(crate) enum Same {
 
 /// The process listed now (`executable`, `started` as the phone gives them) against the one recorded
 pub(crate) fn same_process(executable: Option<&str>, started: Option<&str>, rec_exe: &str, rec_started: &str) -> Same {
-    if executable != Some(rec_exe) {
-        return Same::Other;
+    match executable {
+        // the pid is in the list but its path isn't: not known which process it is
+        Some("") => return Same::Unknown,
+        None => return Same::Other,
+        Some(e) if e == rec_exe => {}
+        Some(_) => return Same::Other,
     }
     match started {
         None => Same::Unknown,
         Some(s) if s == rec_started => Same::Yes,
         Some(_) => Same::Other,
     }
+}
+
+/// Whether the process list shows `pid` gone or taken by another executable: a path the phone doesn't give
+/// proves nothing, so it doesn't confirm the end
+fn left_the_list(procs: &[(u64, String)], pid: u64, current: &str) -> bool {
+    match executable_of(procs, pid) {
+        None => true,
+        Some(now) => !now.is_empty() && now != current,
+    }
+}
+
+trait ProcessList {
+    async fn process_list(&mut self) -> Result<Vec<(u64, String)>, ictl_device::DeviceError>;
+}
+
+impl ProcessList for Tunnel {
+    async fn process_list(&mut self) -> Result<Vec<(u64, String)>, ictl_device::DeviceError> {
+        Tunnel::processes(self).await
+    }
+}
+
+async fn wait_until_left<P: ProcessList>(t: &mut P, pid: u64, current: &str, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    tokio::time::timeout_at(deadline, async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if t.process_list().await.is_ok_and(|p| left_the_list(&p, pid, current)) {
+                return true;
+            }
+        }
+    })
+    .await
+    .unwrap_or(false)
 }
 
 // A legacy PID can be recognized as the main executable of a WDA bundle installed on this phone.
@@ -122,6 +159,14 @@ pub(crate) async fn stop(device: &ictl_device::Device, t: &mut Tunnel, pid: u64,
         Err(e) => return StoppedWda::Failed(pid, e.to_string()),
     };
     let Some(current) = executable_of(&procs, pid) else { return StoppedWda::NotRunning(pid) };
+    // a pid listed without its path isn't another process: not known which one it is, so nothing is ended
+    if current.is_empty() {
+        let why = ictl_l10n::tr!(
+            "手机没给出这个进程的路径，认不出是不是记录里的那个：不结束，记录留着",
+            "the phone didn't give this process's path, so it can't be told whether it is the one recorded: not ended, the record stays"
+        );
+        return StoppedWda::Failed(pid, why.to_string());
+    }
     if matches!(expect, Expect::Legacy) {
         let apps = match device.list_apps(false).await {
             Ok(apps) => apps,
@@ -160,19 +205,17 @@ pub(crate) async fn stop(device: &ictl_device::Device, t: &mut Tunnel, pid: u64,
     if let Err(e) = t.signal(pid, 9).await {
         return StoppedWda::Failed(pid, e.to_string());
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        if t.processes().await.is_ok_and(|p| executable_of(&p, pid).as_deref() != Some(current.as_str())) {
-            return StoppedWda::Ended(pid);
-        }
-        if Instant::now() >= deadline {
-            return StoppedWda::Failed(
-                pid,
-                ictl_l10n::tr!("发了 SIGKILL，2 秒后还在运行", "still running 2 s after SIGKILL").to_string(),
-            );
-        }
+    if wait_until_left(t, pid, &current, Duration::from_secs(2)).await {
+        return StoppedWda::Ended(pid);
     }
+    StoppedWda::Failed(
+        pid,
+        ictl_l10n::tr!(
+            "发了 SIGKILL，但 2 秒内没能确认进程已退出；清理记录已保留",
+            "sent SIGKILL, but could not confirm the process exited within 2 s; kept the cleanup record"
+        )
+        .to_string(),
+    )
 }
 
 /// For `service stop` and `uninstall`, with the daemon stopped: ends the background WDAs this instance recorded
@@ -312,6 +355,22 @@ pub async fn end_recorded(cfg: &Config) -> Vec<(String, StoppedWda)> {
 mod tests {
     use super::*;
 
+    struct SlowProcessList;
+
+    impl ProcessList for SlowProcessList {
+        async fn process_list(&mut self) -> Result<Vec<(u64, String)>, ictl_device::DeviceError> {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_post_signal_process_list_is_bounded_by_the_deadline() {
+        let started = tokio::time::Instant::now();
+        assert!(!wait_until_left(&mut SlowProcessList, 17, "/wda", Duration::from_millis(250)).await);
+        assert!(started.elapsed() < Duration::from_secs(2), "post-signal read exceeded its deadline");
+    }
+
     /// A start the phone doesn't give (a missing entry, an empty list) isn't another start: not known, the process is
     /// neither ended nor forgotten; another start or executable is another process
     #[test]
@@ -322,6 +381,22 @@ mod tests {
         assert_eq!(same_process(Some(exe), Some("2.0"), exe, "1.5"), Same::Other);
         assert_eq!(same_process(Some("/Applications/X.app/X"), None, exe, "1.5"), Same::Other);
         assert_eq!(same_process(None, Some("1.5"), exe, "1.5"), Same::Other);
+    }
+
+    /// A pid the phone lists without its path isn't another process and isn't proof that it ended: neither ended
+    /// nor forgotten, and the same holds after the signal
+    #[test]
+    fn a_missing_path_isn_t_another_process() {
+        let exe = "/private/var/containers/Bundle/Application/X/WebDriverAgentRunner-Runner.app/R";
+        assert_eq!(same_process(Some(""), Some("1.5"), exe, "1.5"), Same::Unknown);
+        assert_eq!(executable_of(&[(17, String::new())], 17).as_deref(), Some(""));
+        // the phone still lists that pid with the same path: it didn't go
+        assert!(!left_the_list(&[(17, exe.into())], 17, exe));
+        // listed without a path: no proof either way
+        assert!(!left_the_list(&[(17, String::new())], 17, exe));
+        // gone from the list, or another executable now holds that pid
+        assert!(left_the_list(&[], 17, exe));
+        assert!(left_the_list(&[(17, "/Applications/X.app/X".into())], 17, exe));
     }
 
     #[test]

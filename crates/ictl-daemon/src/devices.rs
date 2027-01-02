@@ -113,10 +113,11 @@ impl CachedInfo {
         if self.retry_at.is_some_and(|retry| now < retry) {
             return false;
         }
+        // a version that doesn't parse as a number (lockdown can answer `unknown`) is no version
         if self
             .value
             .as_ref()
-            .is_some_and(|i| !i.name.is_empty() && !i.product_type.is_empty() && !i.product_version.is_empty())
+            .is_some_and(|i| !i.name.is_empty() && !i.product_type.is_empty() && i.major_version() != 0)
         {
             return false;
         }
@@ -267,7 +268,7 @@ impl Daemon {
     /// taken) may have spent it without getting there
     pub(crate) async fn read_leased(&self, g: &mut Inner, d: &Endpoint) {
         let cached = g.conn.infos.entry(d.udid.clone()).or_default();
-        if cached.value.as_ref().is_some_and(|i| !i.product_version.is_empty()) {
+        if cached.value.as_ref().is_some_and(|i| i.major_version() != 0) {
             return;
         }
         // A Wi-Fi probe uses the selected session's retry/identity state. Before selection
@@ -648,6 +649,25 @@ mod tests {
         let info = cached.value.as_ref().unwrap();
         assert_eq!((&*info.name, &*info.product_version), ("Tablet", "27.0"));
         cached.refresh(start + 3 * METADATA_RETRY, async { panic!("retried complete metadata") }).await;
+    }
+
+    /// A `ProductVersion` lockdown can't parse as a number (`unknown`) leaves the phone in `Preparing`, so it
+    /// counts as missing: the details are read again after the retry delay, on the same attachment
+    #[tokio::test]
+    async fn a_malformed_version_is_read_again_like_a_missing_one() {
+        let start = Instant::now();
+        let mut cached = CachedInfo::default();
+        let mut bad = dev("A", "Phone");
+        bad.product_version = "unknown".into();
+        cached.refresh(start, async { Some(bad) }).await;
+        assert_eq!(cached.value.as_ref().unwrap().major_version(), 0);
+        cached
+            .refresh(start + Duration::from_secs(10), async { panic!("retried the malformed version too soon") })
+            .await;
+        cached.refresh(start + METADATA_RETRY, async { Some(dev("A", "Phone")) }).await;
+        let info = cached.value.as_ref().unwrap();
+        assert_eq!(info.product_version, "27.0");
+        cached.refresh(start + 2 * METADATA_RETRY, async { panic!("retried complete metadata") }).await;
     }
 
     #[test]

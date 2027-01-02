@@ -369,8 +369,10 @@ async fn dropping_an_unconfirmed_hid_session_keeps_its_recovery_marker() {
     close_tunnel_only(&mut g).await;
     assert!(marker.is_file());
     g.session.hid.marker = Some(marker.clone());
+    std::fs::write(d.cfg.hid_marker_dir().join("phone"), b"").unwrap();
     hid_closed(&mut g, true, Vec::new());
     assert!(!marker.exists() && !g.session.hid_orphans.contains_key("PHONE"));
+    assert!(crate::hidmark::left_over(&d.cfg.hid_marker_dir()).is_empty(), "successful recovery removes legacy casing");
 }
 
 #[test]
@@ -410,12 +412,28 @@ async fn a_gesture_a_lost_session_left_down_is_finished_on_that_phone_only() {
     // stopped properly: its release went with it, nothing to finish; no longer this daemon's leftover
     g.session.hid.marker = crate::hidmark::mark(&dir_m, "PHONE");
     hid_closed(&mut g, true, vec![(0, 1, 2)]);
-    assert!(g.session.lost_contact.is_none());
+    assert!(g.session.lost_contact.is_empty());
     assert!(!g.session.hid_lost_here.contains("PHONE") && !g.session.hid_orphans.contains_key("PHONE"));
     // lost with no finger down: nothing to finish
     g.session.hid.marker = crate::hidmark::mark(&dir_m, "PHONE");
     hid_closed(&mut g, false, Vec::new());
-    assert!(g.session.lost_contact.is_none());
+    assert!(g.session.lost_contact.is_empty());
+}
+
+/// Two phones losing a HID session each keep their own fingers down: the second loss must not overwrite the first, and
+/// each is finished on its own phone
+#[tokio::test]
+async fn a_lost_gesture_is_kept_per_phone_across_two_losses() {
+    let d = test_daemon("hid-lost-contact-two-phones");
+    let mut g = d.inner.lock().await;
+    let dir_m = d.cfg.hid_marker_dir();
+    g.session.hid.marker = crate::hidmark::mark(&dir_m, "PHONE-A");
+    hid_closed(&mut g, false, vec![(0, 100, 200)]);
+    g.session.hid.marker = crate::hidmark::mark(&dir_m, "PHONE-B");
+    hid_closed(&mut g, false, vec![(1, 300, 400)]);
+    assert_eq!(take_lost_contacts(&mut g, "phone-a"), vec![(0, 100, 200)], "A's gesture is still there after B's loss");
+    assert_eq!(take_lost_contacts(&mut g, "PHONE-B"), vec![(1, 300, 400)], "B's gesture is there for B");
+    assert!(g.session.lost_contact.is_empty(), "finished once each");
 }
 
 #[tokio::test]
@@ -1630,7 +1648,7 @@ async fn session_caches_and_hid_state_reset_cleanly_while_preserving_recovery_le
     // Populate cross-session recovery ledger (must survive close_hid, drop_session, and forget_device)
     g.session.hid_orphans.insert("PHONE-A".into(), 1);
     g.session.hid_lost_here.insert("PHONE-A".into());
-    g.session.lost_contact = Some(("PHONE-A".into(), vec![(0, 12, 34)]));
+    g.session.lost_contact.insert("PHONE-A".into(), vec![(0, 12, 34)]);
 
     // Populate device-scoped PerDevice fields (must survive drop_session, cleared on forget_device)
     g.dev.last_lock = Some(now);
@@ -1644,7 +1662,7 @@ async fn session_caches_and_hid_state_reset_cleanly_while_preserving_recovery_le
     assert!(g.session.hid.used.is_none());
     assert!(g.session.hid.closed_at.is_some());
     assert!(g.cache.unlocked_at.is_some() && g.cache.sparse_pid.is_some() && g.cache.seen.thumb.is_some());
-    assert!(g.session.hid_orphans.contains_key("PHONE-A") && g.session.lost_contact.is_some());
+    assert!(g.session.hid_orphans.contains_key("PHONE-A") && g.session.lost_contact.contains_key("PHONE-A"));
 
     // 2. drop_session resets every SessionCaches field + HidState::closed_at while keeping recovery ledger & PerDevice
     g.session.hid.used = Some(now);
@@ -1664,7 +1682,7 @@ async fn session_caches_and_hid_state_reset_cleanly_while_preserving_recovery_le
     assert!(g.session.hid.used.is_none() && g.session.hid.closed_at.is_none());
     assert!(g.session.hid.touch_rotation.is_none() && g.session.hid.touch_device_id.is_none());
     assert!(g.session.hid_orphans.contains_key("PHONE-A") && g.session.hid_lost_here.contains("PHONE-A"));
-    assert_eq!(g.session.lost_contact, Some(("PHONE-A".into(), vec![(0, 12, 34)])));
+    assert_eq!(g.session.lost_contact.get("PHONE-A").map(Vec::as_slice), Some([(0, 12, 34)].as_slice()));
     assert!(g.dev.last_lock.is_some());
     assert_eq!(g.dev.bundles.get(42).map(String::as_str), Some("com.example.app"));
     assert_eq!(g.dev.last_rotation().map(|(_, r)| r), Some(Rotation::TopToRight));
@@ -1675,7 +1693,7 @@ async fn session_caches_and_hid_state_reset_cleanly_while_preserving_recovery_le
     assert!(g.dev.bundles.get(42).is_none());
     assert!(g.dev.last_rotation().is_none());
     assert!(g.session.hid_orphans.contains_key("PHONE-A") && g.session.hid_lost_here.contains("PHONE-A"));
-    assert_eq!(g.session.lost_contact, Some(("PHONE-A".into(), vec![(0, 12, 34)])));
+    assert_eq!(g.session.lost_contact.get("PHONE-A").map(Vec::as_slice), Some([(0, 12, 34)].as_slice()));
 }
 
 /// 批量执行要求的设备不是正在控制的那台（例如拔线后改控了另一台）：不执行
@@ -4809,4 +4827,68 @@ async fn daemon_complete_gate_flushes_on_early_reject_and_avoids_auto_step_confi
             }
         })
         .await;
+}
+
+/// g1.6: a save of state.json whose caller was preempted while the write was under way still finishes before a later
+/// save of the same file: the older snapshot never lands over the newer selection
+#[tokio::test]
+async fn a_preempted_state_save_cannot_overwrite_a_later_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.json");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let release = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    *super::persist::SAVE_STALL.lock().unwrap() =
+        Some(super::persist::SaveStall { path: path.clone(), entered: tx, release: release.clone() });
+    let mut old = Persisted::default();
+    old.selected_udid = Some("OLD".into());
+    let mut new = Persisted::default();
+    new.selected_udid = Some("NEW".into());
+    let first = tokio::spawn({
+        let path = path.clone();
+        let old = old.clone();
+        async move { old.try_save_async(path).await }
+    });
+    // the first write is under way, stalled before its rename
+    tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(10)).unwrap()).await.unwrap();
+    // the caller goes away (a background read preempted by a foreground request): its write goes on
+    first.abort();
+    let _ = first.await;
+    let second = tokio::spawn({
+        let path = path.clone();
+        let new = new.clone();
+        async move { new.try_save_async(path).await }
+    });
+    // time for a second save to land if it did not wait for the first one's turn
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    second.await.unwrap().unwrap();
+    // the preempted write is done too by now: it must not have landed over the newer one
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        Persisted::load(&path).selected_udid.as_deref(),
+        Some("NEW"),
+        "the older snapshot must not be written over the newer selection"
+    );
+}
+
+#[test]
+fn switching_devices_keeps_automation_pin_notifications_independent() {
+    let mut upkeep = UpkeepState {
+        dedup: crate::notify::Dedup::default(),
+        pin_notifications: HashSet::new(),
+        cert_heals: HashMap::new(),
+        own_cert: None,
+        next_resign: Instant::now(),
+    };
+    assert!(upkeep.pin_waiting("Phone-A"));
+    assert!(!upkeep.pin_recovered("PHONE-B"), "a ready B must not claim A's recovery");
+    assert!(!upkeep.pin_waiting("phone-a"), "A's duplicate remains suppressed");
+    assert!(upkeep.pin_waiting("PHONE-B"), "B's own PIN prompt is independent");
+    assert!(upkeep.pin_recovered("phone-b"));
+    assert!(!upkeep.pin_recovered("PHONE-B"));
+    assert!(upkeep.pin_recovered("phone-a"), "B recovery must not consume A's outstanding prompt");
 }

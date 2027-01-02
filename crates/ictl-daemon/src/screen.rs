@@ -64,6 +64,8 @@ impl Default for RotationWatcher {
 struct WatcherState {
     running: bool,
     generation: u64,
+    /// The attachment [`RotationWatcher::tx`] holds the rotation of
+    attachment: u64,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -103,6 +105,27 @@ impl RotationWatcher {
         self.wake.notify_one();
     }
 
+    /// Forgets a rotation sampled for another attachment, so a page watching the phone now selected is never told
+    /// the previous phone's rotation; the sampler is woken to take one for the new attachment at once
+    pub(crate) fn scope_to(&self, attachment: u64) {
+        let mut st = self.lock();
+        if st.attachment == attachment {
+            return;
+        }
+        st.attachment = attachment;
+        self.tx.send_replace(None);
+        self.wake.notify_one();
+    }
+    /// Publishes a sample only if it still belongs to the attachment that started its poll.
+    fn publish_for(&self, attachment: u64, rotation: u32) -> bool {
+        let st = self.lock();
+        if st.attachment != attachment {
+            return false;
+        }
+        self.tx.send_if_modified(|value| value.replace(rotation) != Some(rotation));
+        true
+    }
+
     /// Subscribes a viewer page to rotation updates and starts the single sampler task if it is not already running.
     pub(crate) fn watch<F, Fut, A>(
         self: &Arc<Self>,
@@ -137,15 +160,20 @@ impl RotationWatcher {
                     if watcher.stop_if_no_receivers(my_gen) {
                         return;
                     }
+                    let sampled_attachment = watcher.lock().attachment;
                     match poll().await {
                         Some(r) => {
-                            let changed = last != Some(r);
-                            last = Some(r);
-                            watcher.tx.send_if_modified(|v| v.replace(r) != Some(r));
-                            if changed || acting(max) {
+                            if !watcher.publish_for(sampled_attachment, r) {
+                                last = None;
                                 interval = min;
                             } else {
-                                interval = (interval + step).min(max);
+                                let changed = last != Some(r);
+                                last = Some(r);
+                                if changed || acting(max) {
+                                    interval = min;
+                                } else {
+                                    interval = (interval + step).min(max);
+                                }
                             }
                         }
                         None => {
@@ -594,6 +622,8 @@ impl Daemon {
 
     /// Subscribes to shared interface rotation updates and ensures the single rotation sampler is running.
     fn watch_rotation(self: &Arc<Self>) -> tokio::sync::watch::Receiver<Option<u32>> {
+        // a rotation sampled for the phone controlled before must not be handed to this one's page
+        self.rotation.scope_to(self.gate.generation());
         let d_poll = self.clone();
         let d_act = self.clone();
         self.rotation.watch(
@@ -1164,6 +1194,76 @@ mod tests {
                     .expect("wake() must reset backed-off interval back to min");
 
                 drop((rx1, rx_late));
+            })
+            .await;
+    }
+
+    /// A page joining on the phone selected now, while the sampler was still backing off for the phone controlled
+    /// before, must not be handed that phone's rotation: a new attachment has none until one is sampled for it
+    #[tokio::test]
+    async fn a_page_on_another_phone_does_not_inherit_the_old_rotation() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let watcher = Arc::new(RotationWatcher::default());
+                let poll_done = Arc::new(tokio::sync::Notify::new());
+                let rotation = Arc::new(AtomicU32::new(90));
+                let mut rx_a = {
+                    let done = poll_done.clone();
+                    let rot = rotation.clone();
+                    watcher.watch(
+                        Duration::from_millis(5),
+                        Duration::from_millis(500),
+                        Duration::from_millis(500),
+                        move || {
+                            let done = done.clone();
+                            let rot = rot.clone();
+                            async move {
+                                done.notify_one();
+                                Some(rot.load(Ordering::SeqCst))
+                            }
+                        },
+                        |_| false,
+                    )
+                };
+                // Poll 1 publishes the landscape phone's 90; poll 2 backs the sampler off to 500 ms.
+                tokio::time::timeout(Duration::from_secs(1), poll_done.notified()).await.expect("poll #1");
+                assert_eq!(*rx_a.borrow_and_update(), Some(90));
+                tokio::time::timeout(Duration::from_secs(1), poll_done.notified()).await.expect("poll #2");
+                // That phone's page goes; the other phone is now controlled, upright, and its page joins while the
+                // sampler is still asleep on the old phone's backoff.
+                drop(rx_a);
+                rotation.store(0, Ordering::SeqCst);
+                watcher.scope_to(1);
+                let mut rx_b = {
+                    let done = poll_done.clone();
+                    let rot = rotation.clone();
+                    watcher.watch(
+                        Duration::from_millis(5),
+                        Duration::from_millis(500),
+                        Duration::from_millis(500),
+                        move || {
+                            let done = done.clone();
+                            let rot = rot.clone();
+                            async move {
+                                done.notify_one();
+                                Some(rot.load(Ordering::SeqCst))
+                            }
+                        },
+                        |_| false,
+                    )
+                };
+                assert_eq!(
+                    *rx_b.borrow_and_update(),
+                    None,
+                    "the new phone's page must not start from the previous phone's rotation"
+                );
+                tokio::time::timeout(Duration::from_millis(200), rx_b.changed())
+                    .await
+                    .expect("the new attachment must be sampled without waiting out the old backoff")
+                    .unwrap();
+                assert_eq!(*rx_b.borrow(), Some(0));
+                drop(rx_b);
             })
             .await;
     }

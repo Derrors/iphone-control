@@ -1127,6 +1127,24 @@ impl Daemon {
         }
     }
 
+    /// A task's current WaitAuth state, consuming a pending `say` as its refusal and allowing a consumed note to run again.
+    fn wait_auth_task_state(
+        task: Option<&Task>,
+        gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Result<TaskWaitState, Response> {
+        let Some(task) = task else { return Ok(TaskWaitState::Running) };
+        match task.wait_state() {
+            TaskWaitState::Ended => {
+                Err(ictl_tasks::ended_refusal().with_failure(Delivery::NotSent, FailureStage::Preflight))
+            }
+            TaskWaitState::Said => match task.said_refusal(gone) {
+                Some(r) => Err(r.with_failure(Delivery::NotSent, FailureStage::Preflight)),
+                None => Ok(TaskWaitState::Running),
+            },
+            state => Ok(state),
+        }
+    }
+
     /// Off-lock implementation of `Request::WaitAuth` (`Lane::WaitAuth`).
     ///
     /// Never holds `self.inner` or a `gate` `Pass` across sleep intervals, wakes with zero latency on client
@@ -1171,23 +1189,10 @@ impl Daemon {
             if let Err(r) = self.preflight_wait_auth_lock(&g, req, queued_at, received_gen, ctx, true) {
                 return r;
             }
-            // Must-Fix #3a: inspect owning task state before closing HID, probing, or sending `Event::AuthRequired`.
-            let phase1_held = if let Some(t) = approved_task {
-                match t.wait_state() {
-                    TaskWaitState::Ended => {
-                        return ictl_tasks::ended_refusal().with_failure(Delivery::NotSent, FailureStage::Preflight);
-                    }
-                    TaskWaitState::Said => {
-                        if let Some(r) = t.said_refusal(&mut ctx.gone) {
-                            return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
-                        }
-                        false
-                    }
-                    TaskWaitState::Held => true,
-                    TaskWaitState::Running => false,
-                }
-            } else {
-                false
+            let phase1_held = match Self::wait_auth_task_state(approved_task, &mut ctx.gone) {
+                Err(r) => return r,
+                Ok(TaskWaitState::Held) => true,
+                Ok(_) => false,
             };
             if phase1_held {
                 (None, false, true)
@@ -1212,34 +1217,39 @@ impl Daemon {
                 let init = self.probe_auth_state(&mut g, privacy_active, approved_task, expect_text).await;
                 timing.observe = timing.observe.saturating_add(t_obs.elapsed());
 
-                if expect_text.is_some()
-                    && init.lock_known
-                    && init.screen_readable
-                    && !init.locked
-                    && !init.in_auth
-                    && !init.in_unapproved_protected
-                    && init.expect_matched
-                {
-                    let resp = self.finish_wait_auth(
-                        &mut g,
-                        received_gen,
-                        approved_task,
-                        &init.fg_bundle,
-                        privacy_active,
-                        Duration::ZERO,
-                    );
-                    return resp;
+                match Self::wait_auth_task_state(approved_task, &mut ctx.gone) {
+                    Err(r) => return r,
+                    Ok(TaskWaitState::Held) => (None, false, true),
+                    Ok(_) => {
+                        if expect_text.is_some()
+                            && init.lock_known
+                            && init.screen_readable
+                            && !init.locked
+                            && !init.in_auth
+                            && !init.in_unapproved_protected
+                            && init.expect_matched
+                        {
+                            return self.finish_wait_auth(
+                                &mut g,
+                                received_gen,
+                                approved_task,
+                                &init.fg_bundle,
+                                privacy_active,
+                                Duration::ZERO,
+                            );
+                        }
+
+                        let title = approved_task
+                            .map(|t| t.title().to_owned())
+                            .unwrap_or_else(|| ictl_l10n::tr!("独立操作", "Standalone action").into());
+                        let clean_reason = ictl_ui::redact::redact_diagnostics(reason).0;
+                        self.notify(&mut g, Event::AuthRequired { title, reason: clean_reason });
+
+                        let saw = init.in_auth || init.secret_field || init.locked || init.in_unapproved_protected;
+                        let base = init.screen_readable.then_some(init.fingerprint);
+                        (base, saw, false)
+                    }
                 }
-
-                let title = approved_task
-                    .map(|t| t.title().to_owned())
-                    .unwrap_or_else(|| ictl_l10n::tr!("独立操作", "Standalone action").into());
-                let clean_reason = ictl_ui::redact::redact_diagnostics(reason).0;
-                self.notify(&mut g, Event::AuthRequired { title, reason: clean_reason });
-
-                let saw = init.in_auth || init.secret_field || init.locked || init.in_unapproved_protected;
-                let base = init.screen_readable.then_some(init.fingerprint);
-                (base, saw, false)
             }
         };
 
@@ -1311,7 +1321,7 @@ impl Daemon {
                     ))
                     .with_failure(Delivery::NotSent, FailureStage::Preflight);
                 }
-                () = wait_opt_notified(task_notified) => true,
+                () = wait_opt_notified(task_notified.as_mut()) => true,
                 () = tokio::time::sleep(step_sleep) => false,
             };
             let dt = t_sleep.elapsed();
@@ -1348,13 +1358,19 @@ impl Daemon {
                 }
             }
 
-            // Short lock probe.
+            // Race a busy inner lock against task state changes: stop/say must not wait for another request to finish.
             let t_lock = Instant::now();
-            let mut g = match crate::core::acquire_inner(&self.inner, &mut ctx.gone).await {
+            let acquired = tokio::select! {
+                biased;
+                g = crate::core::acquire_inner(&self.inner, &mut ctx.gone) => Some(g),
+                () = wait_opt_notified(task_notified.as_mut()) => None,
+            };
+            timing.lock_wait = timing.lock_wait.saturating_add(t_lock.elapsed());
+            let Some(acquired) = acquired else { continue };
+            let mut g = match acquired {
                 Ok(g) => g,
                 Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
             };
-            timing.lock_wait = timing.lock_wait.saturating_add(t_lock.elapsed());
             if self.shutting_down() {
                 return wait_auth_shutdown_refusal();
             }
@@ -1362,11 +1378,28 @@ impl Daemon {
             if let Err(r) = self.preflight_wait_auth_lock(&g, req, queued_at, received_gen, ctx, false) {
                 return r;
             }
-
+            match Self::wait_auth_task_state(approved_task, &mut ctx.gone) {
+                Err(r) => return r,
+                Ok(TaskWaitState::Held) => {
+                    saw_held = true;
+                    consecutive_clear = 0;
+                    continue;
+                }
+                Ok(_) => {}
+            }
             let t_obs = Instant::now();
             let probe = self.probe_auth_state(&mut g, privacy_active, approved_task, expect_text).await;
             timing.observe = timing.observe.saturating_add(t_obs.elapsed());
 
+            match Self::wait_auth_task_state(approved_task, &mut ctx.gone) {
+                Err(r) => return r,
+                Ok(TaskWaitState::Held) => {
+                    saw_held = true;
+                    consecutive_clear = 0;
+                    continue;
+                }
+                Ok(_) => {}
+            }
             if probe.locked || probe.in_auth || probe.in_unapproved_protected {
                 saw_auth = true;
                 consecutive_clear = 0;

@@ -244,7 +244,7 @@ impl Daemon {
             if let Some(after) = after_seq {
                 // Anti-side-channel stale cursor detection: restricted callers compare ONLY against visible/public
                 // watermarks so protected-process log counts can never be inferred by probing `after_seq`.
-                let cursor_reset = if privacy_active {
+                let mut cursor_reset = if privacy_active {
                     let highest_visible = b.lines.iter().rev().find(|it| is_visible(it)).map_or(0, |it| it.seq);
                     let exposed_pub = self.exposed_public_log_cursor.load(Ordering::Relaxed);
                     after > highest_visible.max(exposed_pub)
@@ -252,7 +252,7 @@ impl Daemon {
                     let global_latest = b.latest_seq.max(self.next_log_seq.load(Ordering::Relaxed).saturating_sub(1));
                     after > global_latest
                 };
-                let effective_after = if cursor_reset { 0 } else { after };
+                let mut effective_after = if cursor_reset { 0 } else { after };
 
                 // Anti-side-channel eviction loss calculation: restricted callers never count protected evictions.
                 let dropped = if cursor_reset {
@@ -262,12 +262,14 @@ impl Daemon {
                 } else if b.evicted_unprotected_through_seq > effective_after {
                     if effective_after == 0 {
                         b.evicted_unprotected_ord
-                    } else if let Some((last_seq, last_ord)) = b.last_public_cursor
-                        && last_seq == effective_after
-                    {
-                        b.evicted_unprotected_ord.saturating_sub(last_ord)
+                    } else if let Some(ord) = b.public_ord_at(effective_after) {
+                        b.evicted_unprotected_ord.saturating_sub(ord)
                     } else {
-                        b.evicted_unprotected_ord.max(1)
+                        // this cursor's public position isn't remembered: how much was lost can't be told, so the
+                        // caller starts over from the beginning of the buffer rather than be given a guess
+                        cursor_reset = true;
+                        effective_after = 0;
+                        0
                     }
                 } else {
                     0
@@ -326,7 +328,7 @@ impl Daemon {
                     if let Some((pseq, pord)) = pub_cursor {
                         self.exposed_public_log_cursor.fetch_max(pseq, Ordering::Relaxed);
                         if pseq == cursor {
-                            b.last_public_cursor = Some((pseq, pord));
+                            b.remember_public_cursor(pseq, pord);
                         }
                     }
                 }
@@ -377,7 +379,7 @@ impl Daemon {
                 if privacy_active && let Some((pseq, pord)) = highest_public {
                     self.exposed_public_log_cursor.fetch_max(pseq, Ordering::Relaxed);
                     if pseq == highest_visible {
-                        b.last_public_cursor = Some((pseq, pord));
+                        b.remember_public_cursor(pseq, pord);
                     }
                 }
                 (text_hits, struct_hits, oldest, highest_visible, 0, more, false, 0)
@@ -663,8 +665,12 @@ pub(crate) struct Buffer {
     evicted_through_seq: u64,
     evicted_unprotected_through_seq: u64,
     evicted_unprotected_ord: u64,
-    last_public_cursor: Option<(u64, u64)>,
+    /// Public position of the cursors handed to restricted callers, oldest first (bounded)
+    public_cursors: VecDeque<(u64, u64)>,
 }
+
+/// Cursors remembered for restricted callers; a page of logs is one, and several callers page at once
+const PUBLIC_CURSORS_KEPT: usize = 64;
 
 impl Buffer {
     fn push(&mut self, seq: u64, at: Instant, e: LogEntry, protected_by_policy: bool) {
@@ -687,6 +693,22 @@ impl Buffer {
                 self.evicted_unprotected_ord = self.evicted_unprotected_ord.max(old.unprotected_ord);
             }
         }
+    }
+
+    /// Remembers the public position of a cursor handed out, so evictions are counted from it alone
+    fn remember_public_cursor(&mut self, seq: u64, unprotected_ord: u64) {
+        if self.public_cursors.back().is_some_and(|&(last, _)| last >= seq) {
+            return;
+        }
+        if self.public_cursors.len() >= PUBLIC_CURSORS_KEPT {
+            self.public_cursors.pop_front();
+        }
+        self.public_cursors.push_back((seq, unprotected_ord));
+    }
+
+    /// How many unprotected entries had gone at cursor `seq`; `None` when that cursor isn't remembered
+    fn public_ord_at(&self, seq: u64) -> Option<u64> {
+        self.public_cursors.iter().rev().find(|&&(s, _)| s == seq).map(|&(_, ord)| ord)
     }
 }
 
@@ -1732,6 +1754,90 @@ mod tests {
                 assert!(!po.cursor_reset, "{po:?}");
                 assert_eq!(po.dropped, 1, "exactly 1 unprotected entry (seq 8) was evicted after cursor 2: {po:?}");
                 assert_eq!(po.cursor, 2);
+            })
+            .await;
+    }
+
+    /// Two restricted readers page the same capture: the loss reported for a cursor is the gap after that cursor
+    /// alone, not the whole ring's evictions or the gap after a later reader's cursor; a cursor the daemon can't
+    /// place is a reset instead of a guess
+    #[tokio::test]
+    async fn app_logs_evictions_are_counted_from_each_readers_own_public_cursor() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let d = crate::core::tests::test_daemon("app-logs-two-readers");
+                let udid = "00008020-00AA11BB22CC33DD";
+                let keep_alive = tokio::spawn(std::future::pending::<()>());
+                let now = Instant::now();
+                {
+                    let mut g = d.inner.lock().await;
+                    let ep = ictl_device::Endpoint {
+                        udid: udid.into(),
+                        device_id: 24,
+                        link: ictl_device::Link::Usb,
+                        network_address: None,
+                    };
+                    g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+                    g.conn.state = crate::protocol::DeviceState::Ready;
+                    let entries: Vec<(Instant, LogEntry)> =
+                        (1..=4).map(|i| (now, entry("Safari", LogLevel::Notice, &format!("pub-{i}")))).collect();
+                    g.dev.log_capture = Some(Capture::for_test_entries_with(
+                        udid,
+                        entries,
+                        &d.next_log_seq,
+                        4,
+                        ProtectedProcesses::default(),
+                        keep_alive,
+                    ));
+                }
+                async fn page(d: &crate::core::tests::TestDaemon, after: u64) -> crate::protocol::AppLogsData {
+                    let r = d
+                        .handle(
+                            crate::protocol::Request::AppLogs {
+                                process: String::new(),
+                                grep: String::new(),
+                                since_secs: 0,
+                                limit: 10,
+                                errors_only: false,
+                                after_seq: Some(after),
+                            },
+                            Instant::now(),
+                            crate::core::CallCtx::default(),
+                        )
+                        .await;
+                    match r {
+                        crate::protocol::Response::Text { data: Some(crate::protocol::Data::AppLogs(p)), .. } => *p,
+                        other => panic!("{other:?}"),
+                    }
+                }
+                async fn add_public(d: &crate::core::tests::TestDaemon, labels: &[&str]) {
+                    let g = d.inner.lock().await;
+                    let c = g.dev.log_capture.as_ref().unwrap();
+                    let mut b = c.buf.lock().unwrap();
+                    for label in labels {
+                        let seq = d.next_log_seq.fetch_add(1, Ordering::Relaxed);
+                        b.push(seq, Instant::now(), compact(entry("Safari", LogLevel::Notice, label)), false);
+                    }
+                }
+
+                // Reader A reads seqs 1..=4: its cursor is 4.
+                let a = page(&d, 0).await;
+                assert_eq!((a.cursor, a.dropped), (4, 0), "{a:?}");
+                // Seqs 5..=7 arrive, evicting 1..=3; reader B reads from the start and gets cursor 7.
+                add_public(&d, &["pub-5", "pub-6", "pub-7"]).await;
+                let b = page(&d, 0).await;
+                assert_eq!(b.cursor, 7, "{b:?}");
+                // Seqs 8 and 9 arrive, evicting 4 and 5: only seq 5 was lost after reader A's cursor 4.
+                add_public(&d, &["pub-8", "pub-9"]).await;
+                let a_again = page(&d, 4).await;
+                assert!(!a_again.cursor_reset, "{a_again:?}");
+                assert_eq!(a_again.dropped, 1, "only seq 5 went after cursor 4: {a_again:?}");
+
+                // A cursor this capture never handed out can't be placed: a reset, not a guessed loss count.
+                let unknown = page(&d, 2).await;
+                assert!(unknown.cursor_reset, "{unknown:?}");
+                assert_eq!(unknown.dropped, 0, "{unknown:?}");
             })
             .await;
     }

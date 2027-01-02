@@ -81,6 +81,18 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             ictl_l10n::trf!("已经有守护进程在运行（{}）", "A daemon is already running ({})", socket.display())
         );
     }
+    #[cfg(unix)]
+    if let Ok(metadata) = std::fs::symlink_metadata(&socket) {
+        use std::os::unix::fs::FileTypeExt;
+        if !metadata.file_type().is_socket() {
+            bail!(
+                "{}",
+                ictl_l10n::trf!("套接字路径不是套接字：{}", "Socket path is not a socket: {}", socket.display())
+            );
+        }
+        std::fs::remove_file(&socket)?;
+    }
+    #[cfg(windows)]
     let _ = std::fs::remove_file(&socket);
     // created 0600 from the start (the umask for the bind alone): set afterwards, others could connect in between
     #[cfg(unix)]

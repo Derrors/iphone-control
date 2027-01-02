@@ -8,11 +8,26 @@
 
 ### 修复
 
+- 在控制台发起 AI 任务时，若页面尚未察觉设备已切换，现在会拒绝启动，不再静默开到另一台手机上（#537）。
+- 在控制台输入文字期间继续修改草稿或切换设备时，送达的返回不再清空新内容；同一台设备画面重连或标签页切后台回来后仍会照常清空已发送的文字（#537）。
+- 控制台加载后再接上或断开手机时，任务的应用范围按钮现在会自动变为可用或禁用，不再需要刷新页面（#537）。
+- 控制台正在跟踪的任务结束前，若另一处新开的任务列表已经到达，当前任务结束后现在会立即接上该任务（#537）。
+- 控制台只读登录不再在保护条或任务控制栏显示会修改任务的按钮，也不会发出任务控制请求（#537）。
+- 控制台上预演步骤的「预演」标记与任务控制模式现在刷新页面后仍会保留（#537）。
+- 在控制台导出任务报告时，如果任务记录不完整，现在会提示导出失败，不再下载缺了步骤的报告（#537）。
+
+## [0.6.4] - 2027-01-02
+
+修复传文件时丢失原文件或留下副本、主屏幕上 `element-at` 答错图标、控制台启动和卸载的问题，自动解锁多认出十种系统语言的密码栏。
+
+### 修复
+
 - 在主屏幕上用 `iphone-control element-at` 查某个点时，不再答成旁边的图标（iOS 27 及以上）（#531）。
 - 推送文件被取消或失败时，不再删除手机上原有的同名文件（#530）。
 - `~/.config/iphone-control/env` 里的控制台设置留空时，控制台可以正常启动（#530）。
 - `install.sh --uninstall` 会一并停止并移除控制台服务；仍有由它运行的命名实例时拒绝卸载（#530）。
 - 用 Ctrl-C 停止 `iphone-control push` 或 `pull` 时，不再在数据目录里留下文件副本；命令被强杀或崩溃时留下的，由之后的 `push` 或 `pull` 清理（#533）。
+- 手机系统语言是孟加拉语、芬兰语、希伯来语、印地语、匈牙利语、哈萨克语、马拉雅拉姆语、奥里亚语、旁遮普语或土耳其语时，自动解锁能认出 4 位和 6 位密码的密码栏（iOS 27 及以上）；iOS 26 上的希伯来语和阿拉伯语也一并修复（#535）。
 
 ## [0.6.3] - 2027-01-01
 
@@ -855,7 +870,8 @@ Linux 上也能经 Wi-Fi 控制；iOS 17–26 的 iPhone 和 iPad 也能经 Wi-F
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.6.3...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.6.4...HEAD
+[0.6.4]: https://github.com/Derrors/iphone-control/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/Derrors/iphone-control/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/Derrors/iphone-control/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/Derrors/iphone-control/compare/v0.6.0...v0.6.1

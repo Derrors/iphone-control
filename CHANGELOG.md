@@ -23,6 +23,11 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - Pinching in landscape without WebDriverAgent no longer rejects valid coordinates outside the portrait width (#544).
 - Ending an app on iOS 27 and later now reports an unconfirmed error if the app has not exited within the wait instead of claiming it was terminated (#544).
 - Tapping a partially covered element no longer rounds its tap point onto the covering alert or bar, and inspecting a point covered by the keyboard no longer names the button underneath it (#544).
+- Narrow, tall cropped screenshots now report an accurate coordinate scale so tapping elements near the bottom of the crop hits the right spot, and oversized interlaced PNG or JPEG images are rejected before decoding (#543).
+- The control page's live view now recovers reliably after a slow connection or stalled catch-up without losing the final still screen, playing frames under the wrong stream configuration, or restarting the encoder indefinitely (#543).
+- `iphone-control record` now stops and saves cleanly if the phone's video stream parameters change on any frame, and reports accurate durations on very long recordings (#543).
+- `iphone-control sign` now discovers and verifies extensions inside nested `.app` bundles, rejects IPA archives without a single real `.app` directory in `Payload/` (while ignoring macOS `._` sidecar files), and stops a superseded Apple ID login from overwriting a newer login's saved state (#543).
+- Malformed WebDriverAgent replies now return a clear error instead of dropping the request connection or treating a missing value as empty, and are not retried automatically during unlock (#543).
 
 ## [0.6.4] - 2027-01-02
 

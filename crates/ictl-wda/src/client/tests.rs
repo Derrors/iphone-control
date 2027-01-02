@@ -1439,3 +1439,27 @@ fn pinch_body_builds_tick_aligned_two_finger_w3c_actions() {
     assert!((last_move2["x"].as_f64().unwrap() - 200.0).abs() < 1e-6);
     assert!((last_move2["y"].as_f64().unwrap() - 480.0).abs() < 1e-6);
 }
+
+/// HTTP 200 但应答不是 JSON 对象（或对象里没有 value）：报协议错误，不能因为 `Value` 的可变索引而 panic
+#[tokio::test]
+async fn replies_that_are_not_a_json_object_with_a_value_are_protocol_errors() {
+    let m = Mock::with(&[
+        (200, "[]"),
+        (200, "true"),
+        (200, r#"{"bundleId":"com.apple.Preferences"}"#),
+        (200, r#"{"sessionId":"A","value":{}}"#),
+        (200, "[]"),
+        (200, r#"{"value":null}"#),
+    ]);
+    let mut c = WdaClient::new(&m);
+    // GET /wda/activeAppInfo
+    for reply in ["[]", "true", "an object without value"] {
+        let e = c.active_app().await.unwrap_err();
+        assert!(matches!(e, WdaError::Remote { ref kind, .. } if kind == "protocol"), "{reply}: {e:?}");
+    }
+    // GET /session/A/wda/homescreen: a non-object reply, then a valid no-result one
+    let path = "/wda/homescreen";
+    let e = c.in_session("GET", path, None, Duration::from_secs(1)).await.unwrap_err();
+    assert!(matches!(e, WdaError::Remote { ref kind, .. } if kind == "protocol"), "{e:?}");
+    assert_eq!(c.in_session("GET", path, None, Duration::from_secs(1)).await.unwrap(), Value::Null);
+}

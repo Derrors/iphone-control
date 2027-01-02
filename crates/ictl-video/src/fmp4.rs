@@ -140,7 +140,9 @@ pub struct Fmp4Summary {
 impl Fmp4Summary {
     /// Total media duration as a [`Duration`].
     pub fn duration(&self) -> Duration {
-        Duration::from_nanos(self.duration_ticks.saturating_mul(1_000_000_000) / u64::from(TIMESCALE))
+        let timescale = u64::from(TIMESCALE);
+        let nanos = (self.duration_ticks % timescale) * 1_000_000_000 / timescale;
+        Duration::new(self.duration_ticks / timescale, nanos as u32)
     }
 }
 
@@ -216,6 +218,38 @@ pub fn extract_parameter_sets(annexb: &[u8]) -> Result<HevcParameterSets, Fmp4Er
         }
     }
     Ok(HevcParameterSets { vps: vps.to_vec(), sps: sps.to_vec(), pps: pps.to_vec() })
+}
+
+/// True when the first VPS, SPS, or PPS NAL unit present in `annexb` differs from `config`.
+///
+/// Matches [`extract_parameter_sets`], which stores the first NAL of each parameter-set type into `hvcC`, so a frame
+/// carrying a secondary PPS (e.g. PPS 0 + PPS 1) does not spuriously trigger `ConfigChanged` against its own `hvcC`.
+fn has_changed_parameter_sets(annexb: &[u8], config: &HevcConfig) -> bool {
+    let (mut seen_vps, mut seen_sps, mut seen_pps) = (false, false, false);
+    for nal in split_annexb_nals(annexb) {
+        match hevc_nal_type(nal) {
+            Some(NAL_VPS) if !seen_vps => {
+                seen_vps = true;
+                if nal != config.vps.as_slice() {
+                    return true;
+                }
+            }
+            Some(NAL_SPS) if !seen_sps => {
+                seen_sps = true;
+                if nal != config.sps.as_slice() {
+                    return true;
+                }
+            }
+            Some(NAL_PPS) if !seen_pps => {
+                seen_pps = true;
+                if nal != config.pps.as_slice() {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Extracts [`HevcConfig`] (VPS, SPS, PPS, and parsed [`SpsInfo`]) from an Annex-B HEVC keyframe.
@@ -531,18 +565,18 @@ impl<W: Write> HevcFmp4Writer<W> {
     /// Appends one Annex-B HEVC frame timestamped at `at`.
     ///
     /// Returns [`Fmp4Error::AlreadyFinished`] if the writer has already been finalized.
-    /// If `key` is true and its VPS/SPS/PPS differ from the initialization header's `hvcC`, all prior
+    /// If the frame's first VPS, SPS, or PPS differs from the initialization header's `hvcC`, all prior
     /// buffered frames are cleanly flushed to disk first and [`Fmp4Error::ConfigChanged`] is returned.
     pub fn push_frame(&mut self, annexb: &[u8], key: bool, at: Instant) -> Result<(), Fmp4Error> {
         if self.finished {
             return Err(Fmp4Error::AlreadyFinished);
         }
         if key {
-            let ps = extract_parameter_sets(annexb)?;
-            if ps.vps != self.config.vps || ps.sps != self.config.sps || ps.pps != self.config.pps {
-                self.flush_all_pending()?;
-                return Err(Fmp4Error::ConfigChanged);
-            }
+            extract_parameter_sets(annexb)?;
+        }
+        if has_changed_parameter_sets(annexb, &self.config) {
+            self.flush_all_pending()?;
+            return Err(Fmp4Error::ConfigChanged);
         }
         let payload = annexb_to_length_prefixed(annexb)?;
 
@@ -1366,5 +1400,73 @@ mod tests {
             assert!(rr > 180 && rg < 60 && rb < 60, "rot={rot}: expected red at {red_xy:?}, got ({rr},{rg},{rb})");
             assert!(br < 50 && bg < 50 && bb < 50, "rot={rot}: expected black at {black_xy:?}, got ({br},{bg},{bb})");
         }
+    }
+
+    #[test]
+    fn summary_duration_keeps_increasing_past_the_u64_nanos_overflow() {
+        let summary = |ticks| Fmp4Summary { frames: 0, fragments: 0, duration_ticks: ticks, bytes_written: 0 };
+        // Three days at 90 kHz: ticks × 1e9 no longer fits in u64, but the duration is exact.
+        assert_eq!(summary(3 * 86_400 * u64::from(TIMESCALE)).duration(), Duration::from_secs(3 * 86_400));
+        // Sub-second remainder stays exact too.
+        assert_eq!(summary(u64::from(TIMESCALE) + 45_000).duration(), Duration::from_millis(1_500));
+        assert_eq!(summary(u64::from(TIMESCALE) - 1).duration(), Duration::from_nanos(999_988_888));
+    }
+
+    #[test]
+    fn fmp4_writer_rejects_a_changed_parameter_set_carried_on_a_delta_frame() {
+        let sps1 = synthetic_sps(0, &[], &[], 1, false, 1328, 2896, Some((0, 4, 0, 14)), 0, 0);
+        let kf1 = make_annexb_keyframe(&sps1, 0x11);
+        let delta = vec![0, 0, 0, 1, 1 << 1, 0x01, 0x22, 0x33, 0x44, 0x55];
+        let cfg = extract_hevc_config(&kf1).unwrap();
+        let t0 = Instant::now();
+        let mut w = HevcFmp4Writer::new(Vec::new(), cfg, 0).unwrap();
+        w.push_frame(&kf1, true, t0).unwrap();
+        w.push_frame(&delta, false, t0 + Duration::from_millis(33)).unwrap();
+        // A non-key access unit may still replace a parameter set: PPS 1 is in neither the sample nor hvcC.
+        let mut pps1_delta = vec![0, 0, 0, 1, NAL_PPS << 1, 0x01, 0xc2, 0x73];
+        pps1_delta.extend_from_slice(&[0, 0, 0, 1, 1 << 1, 0x01, 0x99, 0xaa, 0xbb]);
+        let err = w.push_frame(&pps1_delta, false, t0 + Duration::from_millis(66)).unwrap_err();
+        assert!(matches!(err, Fmp4Error::ConfigChanged));
+        let (buf, sum) = w.into_inner();
+        assert_eq!(sum.frames, 2, "the changed delta itself is never written");
+        assert_eq!(sum.fragments, 1, "prior samples are flushed before ConfigChanged");
+        assert_eq!(find_boxes(&buf).iter().map(|b| &b.0).collect::<Vec<_>>(), vec![b"ftyp", b"moov", b"moof", b"mdat"]);
+    }
+
+    #[test]
+    fn fmp4_writer_accepts_dual_pps_keyframe_and_still_rejects_changed_primary_pps() {
+        let sps1 = synthetic_sps(0, &[], &[], 1, false, 1328, 2896, Some((0, 4, 0, 14)), 0, 0);
+        let vps = [NAL_VPS << 1, 0x01, 0x0c, 0x01, 0xff, 0xff];
+        let pps0 = [NAL_PPS << 1, 0x01, 0xc1, 0x72];
+        let pps1 = [NAL_PPS << 1, 0x01, 0x42, 0x72];
+        let mut kf_dual_pps = Vec::new();
+        for nal in [&vps[..], &sps1[..], &pps0[..], &pps1[..], &[19 << 1, 0x01, 0xaf, 0x11, 0x22]] {
+            kf_dual_pps.extend_from_slice(&[0, 0, 0, 1]);
+            kf_dual_pps.extend_from_slice(nal);
+        }
+        let cfg = extract_hevc_config(&kf_dual_pps).unwrap();
+        assert_eq!(cfg.pps, pps0);
+        let t0 = Instant::now();
+        let mut w = HevcFmp4Writer::new(Vec::new(), cfg, 0).unwrap();
+        // Both the initial and a repeated dual-PPS keyframe must succeed (not fail on frame 1 with ConfigChanged).
+        w.push_frame(&kf_dual_pps, true, t0).unwrap();
+        w.push_frame(&kf_dual_pps, true, t0 + Duration::from_millis(33)).unwrap();
+        // A delta repeating the same primary PPS followed by the secondary PPS also succeeds.
+        let mut delta_dual = Vec::new();
+        for nal in [&pps0[..], &pps1[..], &[1 << 1, 0x01, 0x22, 0x33]] {
+            delta_dual.extend_from_slice(&[0, 0, 0, 1]);
+            delta_dual.extend_from_slice(nal);
+        }
+        w.push_frame(&delta_dual, false, t0 + Duration::from_millis(66)).unwrap();
+        // A delta carrying only a different PPS (first PPS != config.pps) is still rejected with ConfigChanged.
+        let mut delta_changed = Vec::new();
+        for nal in [&pps1[..], &[1 << 1, 0x01, 0x44, 0x55]] {
+            delta_changed.extend_from_slice(&[0, 0, 0, 1]);
+            delta_changed.extend_from_slice(nal);
+        }
+        let err = w.push_frame(&delta_changed, false, t0 + Duration::from_millis(99)).unwrap_err();
+        assert!(matches!(err, Fmp4Error::ConfigChanged));
+        let (_, sum) = w.into_inner();
+        assert_eq!(sum.frames, 3, "all three valid frames before the changed delta must be flushed");
     }
 }

@@ -105,10 +105,8 @@ fn collect(dir: &Path, out: &mut Vec<Bundle>) -> std::io::Result<()> {
         {
             let kind = BundleType::from_extension(ext);
             out.push(Bundle { dir: path.clone(), kind });
-            // 嵌套的 .app 自己会被单独当成顶层处理，不往里钻
-            if kind != BundleType::App {
-                collect(&path, out)?;
-            }
+            // a nested .app is signed inside its parent like any other directory, so it is descended into as well
+            collect(&path, out)?;
             continue;
         }
         collect(&path, out)?;
@@ -174,5 +172,36 @@ pub(crate) mod tests {
     fn unknown_extension_is_not_signed() {
         assert_eq!(BundleType::from_extension("bundle"), BundleType::Unknown);
         assert!(!BundleType::Unknown.should_be_signed());
+    }
+
+    /// A nested .app is descended into like any other directory: its bundles are collected deepest-first, and a nested
+    /// app whose child was left unsigned fails verification
+    #[test]
+    fn nested_app_is_descended_into_and_its_unsigned_child_fails_verification() {
+        let root = tempfile::tempdir().unwrap();
+        let host = root.path().join("Payload/Host.app");
+        let companion = host.join("Watch/Companion.app");
+        let ext = companion.join("PlugIns/Extension.appex");
+        for (dir, id) in [(&host, "com.example.host"), (&companion, "com.example.companion"), (&ext, "com.example.ext")]
+        {
+            std::fs::create_dir_all(dir).unwrap();
+            let mut d = plist::Dictionary::new();
+            d.insert("CFBundleIdentifier".into(), id.into());
+            plist::Value::Dictionary(d).to_file_xml(dir.join("Info.plist")).unwrap();
+        }
+
+        let bundles = collect_sorted(&host).unwrap();
+        let dirs: Vec<_> = bundles.iter().map(|b| b.dir.as_path()).collect();
+        assert_eq!(dirs, [ext.as_path(), companion.as_path(), host.as_path()], "{bundles:?}");
+        assert_eq!(bundles[0].kind, BundleType::AppExtension);
+
+        // everything but the nested app's extension carries a signature: verification must still reject the app
+        for b in bundles.iter().filter(|b| b.dir != ext) {
+            std::fs::create_dir_all(b.dir.join("_CodeSignature")).unwrap();
+            std::fs::write(b.dir.join("_CodeSignature/CodeResources"), b"x").unwrap();
+        }
+        let e = crate::verify_signed(&host, "00008110-0000000000000001", None).unwrap_err();
+        assert!(matches!(e, crate::SignError::Verify(_)), "{e}");
+        assert!(e.to_string().contains("Extension.appex"), "{e}");
     }
 }

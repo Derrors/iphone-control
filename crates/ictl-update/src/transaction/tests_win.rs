@@ -130,7 +130,7 @@ async fn a_program_that_runs_is_replaced_and_put_back() {
         let store = Store::open(&bin, base.join("receipt.json")).unwrap();
         program(&next, version);
         let new = receipt(&bin, version, &next);
-        replace(&store, &host, old, new.clone(), &next, false).await.unwrap();
+        replace(&store, &host, old, new.clone(), &next, false, false).await.unwrap();
         fs::remove_file(&next).unwrap();
         assert_eq!(digest(&bin).unwrap(), new.sha256);
         assert_eq!(ictl_protocol::daemon_snapshot(&host.socket).await.unwrap().version.as_deref(), Some(version));
@@ -142,7 +142,7 @@ async fn a_program_that_runs_is_replaced_and_put_back() {
     let store = Store::open(&bin, base.join("receipt.json")).unwrap();
     program(&next, "0.0.0");
     let broken = receipt(&bin, "0.2.3", &next);
-    assert!(replace(&store, &host, old.clone(), broken, &next, false).await.is_err());
+    assert!(replace(&store, &host, old.clone(), broken, &next, false, false).await.is_err());
     assert_eq!(digest(&bin).unwrap(), old.sha256);
     assert_eq!(ictl_protocol::daemon_snapshot(&host.socket).await.unwrap().version.as_deref(), Some("0.2.2"));
     assert_eq!(outcome(&bin).unwrap().unwrap().status, "restored");
@@ -168,7 +168,8 @@ async fn an_update_killed_between_its_renames_is_recovered() {
     let (old, new) = (receipt(&bin, "0.2.0", &bin), receipt(&bin, "0.2.1", &next));
     let store = Store::open(&bin, base.join("receipt.json")).unwrap();
     store.link(&bin, &store.dir.join(RECOVERY)).unwrap();
-    let tx = Transaction { old: old.clone(), new, was_running: true, phase: Phase::Prepared };
+    let tx =
+        Transaction { old: old.clone(), new, was_running: true, viewer_was_running: false, phase: Phase::Prepared };
     write_json(&store.journal(), &tx).unwrap();
     fs::rename(&bin, store.dir.join(format!("{ASIDE}x"))).unwrap();
     drop(store);

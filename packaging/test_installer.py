@@ -75,11 +75,17 @@ class InstallerTest(unittest.TestCase):
     def make_archive(self, bad=""):
         with tarfile.open(self.archive, "w:gz") as tar:
             exe = (b'#!/bin/sh\nif [ "$1" = --version ]; then echo iphone-control 0.2.1; exit; fi\n'
-               b'if [ "$1" = --help ]; then [ "${FIXTURE_INSTANCE_AWARE:-}" = 1 ] && echo --instance; exit 0; fi\n'
-               b'settings="$XDG_CONFIG_HOME/iphone-control/env"\n'
-               b'if [ "$1" != --instance ] && [ "${FIXTURE_INSTANCE_AWARE:-}" = 1 ] && [ -f "$settings" ]; then . "$settings"; [ -z "${IPHONE_CONTROL_INSTANCE:-}" ] || exit 92; fi\n'
+               b'if [ "${FIXTURE_INSTANCE_AWARE:-}" = 1 ]; then\n'
+               b'  [ -z "${IPHONE_CONTROL_INSTANCE_ID:-}" ] || exit 93\n'
+               b'  inst="${IPHONE_CONTROL_INSTANCE:-}"\n'
+               b'  settings="$XDG_CONFIG_HOME/iphone-control/env"\n'
+               b'  if [ -z "$inst" ] && [ -f "$settings" ]; then\n'
+               b'    inst="$(awk -F= \'$1=="IPHONE_CONTROL_INSTANCE"{print $2; exit}\' "$settings")"\n'
+               b'  fi\n'
+               b'  if [ -n "$inst" ] && [ "$inst" != default ]; then exit 92; fi\n'
+               b'fi\n'
+               b'if [ "$1" = --help ]; then exit 0; fi\n'
                b'echo "$*" >> "$INSTALL_LOG"\n'
-               b'if [ "$1" = --instance ]; then [ "$2" = default ] || exit 91; shift 2; fi\n'
                b'job="$XDG_CONFIG_HOME/iphone-control/update-job.sh"\n'
                b'case "$*" in "update schedule"|"update policy notify")\n'
                b'  printf "#!/bin/sh\\n# iphone-control update job\\nexe=\'%s\'\\n" "$0" > "$job" && chmod 600 "$job";;\n'
@@ -211,13 +217,37 @@ class InstallerTest(unittest.TestCase):
 
     def test_named_instance_setting_cannot_redirect_installer_update_commands(self):
         self.config.mkdir(parents=True)
-        (self.config / "env").write_text("IPHONE_CONTROL_INSTANCE=ipad\n")
+        (self.config / "env").write_text("IPHONE_CONTROL_INSTANCE=missing-ipad\n")
         with patch.dict(os.environ, FIXTURE_INSTANCE_AWARE="1"):
+            self.install()
+            # Calling the binary directly (even `--help`) fails when env points at a missing instance.
+            self.assertEqual(subprocess.run([self.binary, "--help"], capture_output=True).returncode, 92)
+            # Reinstall and uninstall override IPHONE_CONTROL_INSTANCE=default in the child env copy.
             self.install()
             self.install("--uninstall")
         calls = self.log.read_text().splitlines()
-        self.assertIn("--instance default update schedule", calls)
-        self.assertIn("--instance default update policy manual", calls)
+        self.assertIn("update schedule", calls)
+        self.assertIn("update check --json", calls)
+        self.assertIn("update apply", calls)
+        self.assertIn("update policy manual", calls)
+
+        # Ambient shell IPHONE_CONTROL_INSTANCE + stale IPHONE_CONTROL_INSTANCE_ID + ICTL_SOCKET
+        # are overridden only for update_cli children and never mutate os.environ.
+        self.log.write_text("")
+        ambient = {
+            "FIXTURE_INSTANCE_AWARE": "1",
+            "IPHONE_CONTROL_INSTANCE": "missing-ipad",
+            "IPHONE_CONTROL_INSTANCE_ID": "stale-id",
+            "ICTL_SOCKET": str(self.root / "custom.sock"),
+        }
+        with patch.dict(os.environ, ambient):
+            self.install()
+            self.assertEqual(os.environ["IPHONE_CONTROL_INSTANCE"], "missing-ipad")
+            self.assertEqual(os.environ["IPHONE_CONTROL_INSTANCE_ID"], "stale-id")
+            self.install()
+            self.install("--uninstall")
+            self.assertEqual(os.environ["IPHONE_CONTROL_INSTANCE"], "missing-ipad")
+            self.assertEqual(os.environ["IPHONE_CONTROL_INSTANCE_ID"], "stale-id")
 
     def test_replaced_service_is_left_alone(self):
         self.install()

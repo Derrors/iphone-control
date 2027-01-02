@@ -27,12 +27,16 @@ LEGACY_UPDATER = dict(rollback_compatible=True, rollback_from="0.2.2")
 def homebrew_candidate_is_newer(tag, formula):
     if not re.fullmatch(STABLE, tag):
         raise ValueError("only stable release tags can update the Homebrew tap")
+    if formula is None:
+        return True
     existing = re.findall(r"/releases/download/(v[^/]+)/", formula)
     if len(existing) != 4 or len(set(existing)) != 1 or not re.fullmatch(STABLE, existing[0]):
         raise ValueError("could not determine one stable version from the existing Homebrew formula")
     candidate_version = tuple(map(int, tag[1:].split(".")))
     existing_version = tuple(map(int, existing[0][1:].split(".")))
     return candidate_version > existing_version
+
+
 def config():
     repo = os.environ.get("ICTL_UPDATE_PUBLISHER", "")
     keys = os.environ.get("ICTL_UPDATE_PUBLIC_KEYS", "")
@@ -71,7 +75,8 @@ def main():
     repo, keys = config()
     tag = os.environ["GITHUB_REF_NAME"]
     if args.command == "homebrew-check":
-        print("publish" if homebrew_candidate_is_newer(args.tag, args.formula.read_text()) else "skip")
+        formula = None if not args.formula.exists() and not args.formula.is_symlink() else args.formula.read_text()
+        print("publish" if homebrew_candidate_is_newer(args.tag, formula) else "skip")
         return
     if args.command == "validate":
         cargo = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version=1"], cwd=ROOT))

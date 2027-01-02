@@ -104,11 +104,12 @@ fn run(cmd: &mut Command) -> bool {
 fn systemctl(args: &[&str]) -> bool {
     run(Command::new("systemctl").arg("--user").args(args))
 }
+
 /// Disables and stops the systemd user `unit`, refusing to go on when the manager can't: an uninstall that
 /// ignored the failure would delete the file of a service still running
-fn disable_now(unit: &str) -> anyhow::Result<()> {
+fn disable_now_with(unit: &str, mut run: impl FnMut(&[&str]) -> bool) -> anyhow::Result<()> {
     ensure!(
-        systemctl(&["disable", "--now", unit]),
+        run(&["disable", "--now", unit]),
         "{}",
         ictl_l10n::trf!(
             "停不了 systemd 用户服务 {unit}，没有删除它的文件",
@@ -119,12 +120,12 @@ fn disable_now(unit: &str) -> anyhow::Result<()> {
 }
 
 /// Disables the unit, then removes its file; a reload that fails afterwards is a partial uninstall
-fn disable_and_remove(unit: &str, file: &Path) -> anyhow::Result<()> {
-    disable_now(unit)?;
+fn disable_and_remove_with(unit: &str, file: &Path, mut run: impl FnMut(&[&str]) -> bool) -> anyhow::Result<()> {
+    disable_now_with(unit, &mut run)?;
     std::fs::remove_file(file)?;
     let file = file.display();
     ensure!(
-        systemctl(&["daemon-reload"]),
+        run(&["daemon-reload"]),
         "{}",
         ictl_l10n::trf!(
             "已删除 {file}，但 systemd 重新加载失败：卸载没有完全完成",
@@ -132,6 +133,14 @@ fn disable_and_remove(unit: &str, file: &Path) -> anyhow::Result<()> {
         )
     );
     Ok(())
+}
+
+fn disable_now(unit: &str) -> anyhow::Result<()> {
+    disable_now_with(unit, systemctl)
+}
+
+fn disable_and_remove(unit: &str, file: &Path) -> anyhow::Result<()> {
+    disable_and_remove_with(unit, file, systemctl)
 }
 
 #[cfg(unix)]
@@ -842,18 +851,51 @@ fn systemd_state(answer: &str) -> Option<bool> {
     }
 }
 
-/// `launchctl print`'s answer: a job not loaded is stopped; one loaded runs or not by its state; any other failure
-/// isn't known
-fn launchd_state(ok: bool, out: &str, err: &str) -> Option<bool> {
+/// Outcome of `launchctl print` for a launch agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchdQuery {
+    /// Service is loaded and running, or explicitly not running / not found in the active domain.
+    State(Option<bool>),
+    /// The user GUI launchd domain itself is unavailable (e.g. headless SSH session without a GUI login).
+    DomainMissing,
+}
+
+fn launchd_query(ok: bool, out: &str, err: &str) -> LaunchdQuery {
     if ok {
         // a state this doesn't know (waiting, spawn scheduled…) isn't taken for stopped
-        return match out.lines().find_map(|l| l.trim().strip_prefix("state = ")) {
+        let state = match out.lines().find_map(|l| l.trim().strip_prefix("state = ")) {
             Some("running") => Some(true),
             Some("not running") => Some(false),
             _ => None,
         };
+        return LaunchdQuery::State(state);
     }
-    (err.contains("Could not find service") || out.contains("Could not find service")).then_some(false)
+    if err.contains("Could not find service") || out.contains("Could not find service") {
+        return LaunchdQuery::State(Some(false));
+    }
+    if err.contains("Could not find domain") || out.contains("Could not find domain") {
+        return LaunchdQuery::DomainMissing;
+    }
+    LaunchdQuery::State(None)
+}
+
+#[cfg(unix)]
+fn query_launchd(label: &str) -> LaunchdQuery {
+    let Ok(out) =
+        Command::new("launchctl").arg("print").arg(format!("gui/{}/{label}", uid())).env("LC_ALL", "C").output()
+    else {
+        return LaunchdQuery::State(None);
+    };
+    launchd_query(out.status.success(), &String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr))
+}
+
+/// `launchctl print`'s answer: a job not loaded is stopped; one loaded runs or not by its state; any other failure
+/// (including a missing GUI domain) isn't known
+fn launchd_state(ok: bool, out: &str, err: &str) -> Option<bool> {
+    match launchd_query(ok, out, err) {
+        LaunchdQuery::State(s) => s,
+        LaunchdQuery::DomainMissing => None,
+    }
 }
 
 /// The service's process is running now
@@ -1152,6 +1194,23 @@ fn runs_in(text: &str, exe: &str) -> bool {
         || text.contains(&format!("exec \"{}\" --instance", xml(exe)))
 }
 
+/// Checks upfront that this host can set up a named instance's services (before `instance add` pins the default
+/// instance or writes `<name>.env`).
+pub fn check_instance_manager() -> anyhow::Result<()> {
+    let exe = stable_exe()?;
+    check_exe(&exe.to_string_lossy())?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    ensure!(
+        has_systemd_user(),
+        "{}",
+        ictl_l10n::tr!(
+            "没有可用的 systemd 用户会话，装不了实例的服务",
+            "No systemd user session, so the instance's services can't be set up"
+        )
+    );
+    Ok(())
+}
+
 /// Sets up and starts a named instance's daemon and control page (`instance add`). `name` is a valid instance name
 /// ([`ictl_protocol::instance::valid_name`]): nothing in it a unit or a shell line reads as its own
 pub fn instance_install(name: &str) -> anyhow::Result<(Service, Service)> {
@@ -1210,9 +1269,152 @@ fn instance_stopped(daemon: Option<bool>, viewer: Option<bool>) -> bool {
     matches!((daemon, viewer), (Some(false), Some(false)))
 }
 
-/// Stops a named instance's services and disables them; `true` once both are confirmed stopped. Their files (the
-/// plists, not the templates) are removed only then
-pub fn instance_stop(name: &str) -> bool {
+#[cfg(any(unix, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum StopCheck {
+    Stopped,
+    Retry,
+    Fail(String),
+}
+
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InstanceStopFallback {
+    /// Manager is reachable (or no safe fallback applies); keep polling until timeout.
+    None,
+    /// macOS launchd reported `Could not find domain` (e.g. headless SSH): confirm absent only when no registered
+    /// socket/viewer listener or process for this instance is running.
+    MacosDomainMissing(Result<bool, String>),
+    /// Linux without a systemd user session: confirm absent only when neither template unit file exists AND no
+    /// process/socket for this instance is running; if template unit files remain on disk, fail closed with guidance.
+    LinuxNoSystemd { templates: Result<Vec<PathBuf>, String>, absent: Result<bool, String> },
+}
+
+#[cfg(any(unix, test))]
+fn confirm_instance_stopped(
+    name: &str,
+    daemon: Option<bool>,
+    viewer: Option<bool>,
+    fallback: InstanceStopFallback,
+) -> StopCheck {
+    if instance_stopped(daemon, viewer) {
+        return StopCheck::Stopped;
+    }
+    if daemon == Some(true) || viewer == Some(true) {
+        return StopCheck::Retry;
+    }
+    match fallback {
+        InstanceStopFallback::None => StopCheck::Retry,
+        InstanceStopFallback::MacosDomainMissing(Ok(true)) => StopCheck::Stopped,
+        InstanceStopFallback::MacosDomainMissing(Ok(false)) => StopCheck::Fail(ictl_l10n::trf!(
+            "当前会话没有 launchd 图形域，且检测到实例 {name} 仍有进程或监听接口在运行，无法确认已停下：请先停掉相关进程后重试",
+            "No launchd GUI domain is available in this session, and a process or listener for instance {name} is still running: stop it first and retry"
+        )),
+        InstanceStopFallback::MacosDomainMissing(Err(why)) => StopCheck::Fail(ictl_l10n::trf!(
+            "当前会话没有 launchd 图形域，且无法核实实例 {name} 是否已停下（{why}）：请在图形登录会话中重试",
+            "No launchd GUI domain is available in this session, and it couldn't be verified that instance {name} stopped ({why}): retry in a GUI login session"
+        )),
+        InstanceStopFallback::LinuxNoSystemd { templates: Err(why), .. } => StopCheck::Fail(ictl_l10n::trf!(
+            "没有可用的 systemd 用户会话，且查不了模板服务文件（{why}），无法确认实例 {name} 已停下",
+            "No systemd user session is available and the template unit files couldn't be checked ({why}), so {name} can't be confirmed stopped"
+        )),
+        InstanceStopFallback::LinuxNoSystemd { templates: Ok(files), .. } if !files.is_empty() => {
+            let paths = files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+            StopCheck::Fail(ictl_l10n::trf!(
+                "没有可用的 systemd 用户会话，但模板服务文件仍在（{paths}），无法确认实例 {name} 的服务已停下：请在有 systemd 用户会话的环境（设置 XDG_RUNTIME_DIR / DBUS_SESSION_BUS_ADDRESS）中重试；如果不再使用 systemd 且确认无残留进程，可先删除上述模板文件再重试",
+                "No systemd user session is available and template unit files still exist ({paths}), so {name}'s services can't be confirmed stopped: retry from a shell with a systemd user session (XDG_RUNTIME_DIR / DBUS_SESSION_BUS_ADDRESS), or if systemd is unused and no processes remain, remove those template files and retry"
+            ))
+        }
+        InstanceStopFallback::LinuxNoSystemd { absent: Ok(true), .. } => StopCheck::Stopped,
+        InstanceStopFallback::LinuxNoSystemd { absent: Ok(false), .. } => StopCheck::Fail(ictl_l10n::trf!(
+            "没有可用的 systemd 用户会话，且检测到实例 {name} 仍有进程或监听接口在运行：请先停掉相关进程后重试",
+            "No systemd user session is available, and a process or listener for instance {name} is still running: stop it first and retry"
+        )),
+        InstanceStopFallback::LinuxNoSystemd { absent: Err(why), .. } => StopCheck::Fail(ictl_l10n::trf!(
+            "没有可用的 systemd 用户会话，且无法核实实例 {name} 是否已停下（{why}）",
+            "No systemd user session is available, and it couldn't be verified that instance {name} stopped ({why})"
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn socket_listening(socket: &Path) -> Result<bool, String> {
+    match std::os::unix::net::UnixStream::connect(socket) {
+        Ok(_) => Ok(true),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => Ok(false),
+        Err(e) => Err(format!("{}: {e}", socket.display())),
+    }
+}
+
+#[cfg(unix)]
+fn viewer_listening_for(port: u16, name: &str) -> Result<bool, String> {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+    use std::time::Duration;
+
+    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    let mut stream = match TcpStream::connect_timeout(&addr.into(), Duration::from_millis(200)) {
+        Ok(s) => s,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::AddrNotAvailable) => {
+            return Ok(false);
+        }
+        Err(e) => return Err(format!("127.0.0.1:{port}: {e}")),
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .map_err(|e| format!("127.0.0.1:{port}: {e}"))?;
+    let mut buf = [0u8; 2048];
+    let n = stream.read(&mut buf).map_err(|e| format!("127.0.0.1:{port}: {e}"))?;
+    let text = String::from_utf8_lossy(&buf[..n]);
+    let head = text.split("\r\n\r\n").next().unwrap_or(&text);
+    let is_viewer = head.lines().any(|l| {
+        l.split_once(':').is_some_and(|(k, v)| k.eq_ignore_ascii_case("x-iphone-control") && v.trim() == "viewer")
+    });
+    let matches_name = head.lines().any(|l| {
+        l.split_once(':').is_some_and(|(k, v)| {
+            k.eq_ignore_ascii_case("x-iphone-control-instance") && v.split_whitespace().next() == Some(name)
+        })
+    });
+    Ok(is_viewer && matches_name)
+}
+
+#[cfg(unix)]
+fn instance_absent_without_manager(name: &str) -> Result<bool, String> {
+    let registry = ictl_protocol::instance::registry_dir().map_err(|e| e.to_string())?;
+    if let Some(reg) = ictl_protocol::instance::read(&registry, name).map_err(|e| e.to_string())? {
+        if socket_listening(&reg.managed.socket)? {
+            return Ok(false);
+        }
+        if viewer_listening_for(reg.managed.port, name)? {
+            return Ok(false);
+        }
+    }
+    match crate::transaction::instance_process_running(name) {
+        Some(true) => Ok(false),
+        Some(false) => Ok(true),
+        None => Err(ictl_l10n::tr!("无法读取正在运行的进程列表", "cannot inspect running processes").into()),
+    }
+}
+
+#[cfg(unix)]
+fn existing_instance_templates(unit_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut present = Vec::new();
+    for unit in [INSTANCE_UNIT, INSTANCE_VIEWER_UNIT] {
+        let path = unit_dir.join(format!("{unit}.service"));
+        match path.try_exists() {
+            Ok(true) => present.push(path),
+            Ok(false) => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Ok(present)
+}
+
+/// Stops a named instance's services and disables them; returns `Ok(())` once both are confirmed stopped, or an
+/// actionable error explaining why they couldn't be confirmed stopped.
+pub fn instance_stop_checked(name: &str) -> anyhow::Result<()> {
     let (daemon, viewer) = instance_services(name);
     for s in [&viewer, &daemon] {
         match s {
@@ -1225,19 +1427,86 @@ pub fn instance_stop(name: &str) -> bool {
             #[cfg(windows)]
             Service::Task { .. } => {
                 // waited for already; not known counts as not stopped
-                if stop(s).is_err() {
-                    return false;
-                }
+                stop(s)?;
             }
         }
     }
     for _ in 0..50 {
+        #[cfg(unix)]
+        let check = match (&daemon, &viewer) {
+            (Service::Launchd { label: dl, .. }, Service::Launchd { label: vl, .. }) => {
+                let dq = query_launchd(dl);
+                let vq = query_launchd(vl);
+                let ds = match dq {
+                    LaunchdQuery::State(s) => s,
+                    LaunchdQuery::DomainMissing => None,
+                };
+                let vs = match vq {
+                    LaunchdQuery::State(s) => s,
+                    LaunchdQuery::DomainMissing => None,
+                };
+                let domain_missing = matches!(dq, LaunchdQuery::DomainMissing)
+                    && matches!(vq, LaunchdQuery::DomainMissing | LaunchdQuery::State(Some(false)))
+                    || matches!(vq, LaunchdQuery::DomainMissing)
+                        && matches!(dq, LaunchdQuery::DomainMissing | LaunchdQuery::State(Some(false)));
+                let fallback = if domain_missing {
+                    InstanceStopFallback::MacosDomainMissing(instance_absent_without_manager(name))
+                } else {
+                    InstanceStopFallback::None
+                };
+                confirm_instance_stopped(name, ds, vs, fallback)
+            }
+            (Service::Systemd { .. }, Service::Systemd { .. }) => {
+                let ds = state(&daemon);
+                let vs = state(&viewer);
+                let fallback =
+                    if !instance_stopped(ds, vs) && ds != Some(true) && vs != Some(true) && !has_systemd_user() {
+                        let dir = our_unit().parent().unwrap_or(Path::new("/")).to_owned();
+                        let templates = existing_instance_templates(&dir);
+                        let absent = if templates.as_ref().is_ok_and(|t| t.is_empty()) {
+                            instance_absent_without_manager(name)
+                        } else {
+                            Ok(false)
+                        };
+                        InstanceStopFallback::LinuxNoSystemd { templates, absent }
+                    } else {
+                        InstanceStopFallback::None
+                    };
+                confirm_instance_stopped(name, ds, vs, fallback)
+            }
+            _ => {
+                if instance_stopped(state(&daemon), state(&viewer)) {
+                    StopCheck::Stopped
+                } else {
+                    StopCheck::Retry
+                }
+            }
+        };
+        #[cfg(unix)]
+        match check {
+            StopCheck::Stopped => return Ok(()),
+            StopCheck::Fail(msg) => bail!("{msg}"),
+            StopCheck::Retry => {}
+        }
+        #[cfg(windows)]
         if instance_stopped(state(&daemon), state(&viewer)) {
-            return true;
+            return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    false
+    bail!(
+        "{}",
+        ictl_l10n::trf!(
+            "{name} 的服务没能停下，登记留着",
+            "{name}'s services couldn't be stopped, so its registration stays"
+        )
+    )
+}
+
+/// Stops a named instance's services and disables them; `true` once both are confirmed stopped. Their files (the
+/// plists, not the templates) are removed only then
+pub fn instance_stop(name: &str) -> bool {
+    instance_stop_checked(name).is_ok()
 }
 
 /// A named instance's service files removed, once [`instance_stop`] confirmed them stopped. The systemd templates
@@ -1292,14 +1561,23 @@ pub fn pause_viewer() -> anyhow::Result<Option<Service>> {
     bail!("{}", ictl_l10n::tr!("正忙：控制台服务没有停下", "busy: the viewer service didn't stop"))
 }
 
+/// Starts the control page's service again after [`pause_viewer`]; returns `false` (after printing the error) if
+/// it was paused and failed to start.
+pub fn resume_viewer_checked(paused: Option<Service>) -> bool {
+    // started as it was, not enabled: a service the user keeps from starting at login stays that way
+    let Some(s) = paused else { return true };
+    match start_managed(&s) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("{e:#}");
+            false
+        }
+    }
+}
+
 /// Starts the control page's service again after [`pause_viewer`]; a failure is only reported
 pub fn resume_viewer(paused: Option<Service>) {
-    // started as it was, not enabled: a service the user keeps from starting at login stays that way
-    if let Some(s) = paused
-        && let Err(e) = start_managed(&s)
-    {
-        eprintln!("{e:#}");
-    }
+    let _ = resume_viewer_checked(paused);
 }
 
 /// After a package manager replaced the program: a running control page service runs the new one
@@ -1393,34 +1671,184 @@ mod tests {
         assert_eq!(launchd_state(true, "no state here", ""), None);
     }
 
-    /// g5.3: a unit the manager can't disable and stop keeps its file — the uninstall fails instead of deleting
+    /// A unit the manager can't disable and stop keeps its file — the uninstall fails instead of deleting
     /// the file of a service that may still be running and saying it was removed
     #[test]
     fn a_unit_that_can_t_be_disabled_keeps_its_file() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("iphone-control-viewer.service");
         std::fs::write(&file, b"[Unit]\n").unwrap();
-        // an invalid unit name: any manager refuses it, as one that can't be reached refuses everything
-        let e = disable_and_remove("g5.3/no-such", &file).unwrap_err();
+        // Real systemctl path with an invalid unit name: manager refuses it, file stays.
+        let e = disable_and_remove("invalid/no-such", &file).unwrap_err();
         assert!(file.exists(), "removed while the service may still run: {e}");
+
+        // Deterministic unit tests for disable_and_remove_with:
+        // 1. `disable --now` fails -> error returned, file kept, daemon-reload not run.
+        let mut calls = Vec::new();
+        let err = disable_and_remove_with("iphone-control-viewer", &file, |args| {
+            calls.push(args.join(" "));
+            false
+        })
+        .unwrap_err();
+        assert!(file.exists(), "file must stay on disable failure: {err}");
+        assert_eq!(calls, vec!["disable --now iphone-control-viewer"]);
+
+        // 2. `disable --now` succeeds, `daemon-reload` fails -> file removed, error surfaced.
+        calls.clear();
+        let err = disable_and_remove_with("iphone-control-viewer", &file, |args| {
+            calls.push(args.join(" "));
+            args.first() == Some(&"disable")
+        })
+        .unwrap_err();
+        assert!(!file.exists(), "file removed once disable succeeded: {err}");
+        assert_eq!(calls, vec!["disable --now iphone-control-viewer", "daemon-reload"]);
+
+        // 3. Both succeed -> file removed and Ok(()).
+        std::fs::write(&file, b"[Unit]\n").unwrap();
+        calls.clear();
+        disable_and_remove_with("iphone-control-viewer", &file, |args| {
+            calls.push(args.join(" "));
+            true
+        })
+        .unwrap();
+        assert!(!file.exists());
+        assert_eq!(calls, vec!["disable --now iphone-control-viewer", "daemon-reload"]);
     }
 
-    /// g5.2: only an explicit stopped state confirms an instance stopped — a manager that can't be asked doesn't
-    /// (`running()`'s answer of false used to, deleting a registration whose viewer still ran)
+    /// Only an explicit stopped state confirms an instance stopped — a manager that can't be asked doesn't
+    /// (`running()`'s answer of false used to, deleting a registration whose viewer still ran), except under
+    /// tightly gated no-manager fallbacks verified against live sockets, viewer ports, and processes
     #[test]
     fn only_an_explicit_stopped_state_confirms_an_instance_stopped() {
         assert!(instance_stopped(Some(false), Some(false)));
-        assert!(!instance_stopped(Some(true), Some(false)), "the viewer still runs");
+        assert!(!instance_stopped(Some(true), Some(false)), "the daemon still runs");
         assert!(!instance_stopped(None, Some(false)), "the daemon's manager can't be asked");
         assert!(!instance_stopped(Some(false), None), "the viewer's manager can't be asked");
         // what `state` says of a manager that can't be asked at all: unknown, not stopped
         assert_eq!(systemd_state(""), None, "an unreachable systemd manager isn't a stopped one");
+        assert_eq!(
+            launchd_state(false, "", "Could not find domain for user gui: 999999"),
+            None,
+            "missing launchd domain must stay unknown for general state() callers"
+        );
+        assert_eq!(launchd_query(false, "", "Could not find domain for user gui: 999999"), LaunchdQuery::DomainMissing);
         #[cfg(target_os = "linux")]
         let unreachable =
-            Service::Launchd { label: "g5.2.none".into(), plist: PathBuf::from("/nonexistent"), ours: true };
+            Service::Launchd { label: "unreachable.none".into(), plist: PathBuf::from("/nonexistent"), ours: true };
         #[cfg(not(target_os = "linux"))]
-        let unreachable = Service::Systemd { unit: "g5.2/none".into(), ours: true };
+        let unreachable = Service::Systemd { unit: "unreachable/none".into(), ours: true };
         assert_eq!(state(&unreachable), None, "an unreachable manager isn't a stopped one");
+
+        // `confirm_instance_stopped` covers all gated fallback branches:
+        assert_eq!(
+            confirm_instance_stopped("ipad", Some(false), Some(false), InstanceStopFallback::None),
+            StopCheck::Stopped
+        );
+        assert_eq!(
+            confirm_instance_stopped("ipad", Some(true), Some(false), InstanceStopFallback::None),
+            StopCheck::Retry
+        );
+        assert_eq!(confirm_instance_stopped("ipad", None, Some(false), InstanceStopFallback::None), StopCheck::Retry);
+        // macOS `Could not find domain`: stopped ONLY when absence is confirmed; active or unreadable fails closed.
+        assert_eq!(
+            confirm_instance_stopped("ipad", None, None, InstanceStopFallback::MacosDomainMissing(Ok(true))),
+            StopCheck::Stopped
+        );
+        assert!(matches!(
+            confirm_instance_stopped("ipad", None, None, InstanceStopFallback::MacosDomainMissing(Ok(false))),
+            StopCheck::Fail(msg) if msg.contains("ipad")
+        ));
+        assert!(matches!(
+            confirm_instance_stopped("ipad", None, None, InstanceStopFallback::MacosDomainMissing(Err("boom".into()))),
+            StopCheck::Fail(msg) if msg.contains("boom")
+        ));
+        // Linux without systemd: no template files + absent -> Stopped; active -> Fail; template files present -> Fail with guidance.
+        assert_eq!(
+            confirm_instance_stopped(
+                "ipad",
+                None,
+                None,
+                InstanceStopFallback::LinuxNoSystemd { templates: Ok(Vec::new()), absent: Ok(true) }
+            ),
+            StopCheck::Stopped
+        );
+        assert!(matches!(
+            confirm_instance_stopped(
+                "ipad",
+                None,
+                None,
+                InstanceStopFallback::LinuxNoSystemd { templates: Ok(Vec::new()), absent: Ok(false) }
+            ),
+            StopCheck::Fail(msg) if msg.contains("ipad")
+        ));
+        let tpl = PathBuf::from("/home/u/.config/systemd/user/iphone-control@.service");
+        assert!(matches!(
+            confirm_instance_stopped(
+                "ipad",
+                None,
+                None,
+                InstanceStopFallback::LinuxNoSystemd { templates: Ok(vec![tpl]), absent: Ok(true) }
+            ),
+            StopCheck::Fail(msg) if msg.contains("iphone-control@.service") && msg.contains("XDG_RUNTIME_DIR")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_manager_socket_and_viewer_probes_detect_live_listeners() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("daemon.sock");
+        assert_eq!(socket_listening(&sock), Ok(false), "missing socket is not listening");
+        let listener = UnixListener::bind(&sock).unwrap();
+        assert_eq!(socket_listening(&sock), Ok(true), "active listener is detected");
+        drop(listener);
+        // Another parallel test spawning a child can briefly retain the CLOEXEC fd between fork() and exec().
+        let mut stale = socket_listening(&sock);
+        for _ in 0..50 {
+            if stale == Ok(false) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            stale = socket_listening(&sock);
+        }
+        assert_eq!(stale, Ok(false), "stale socket file gives ConnectionRefused");
+
+        let serve_once = |reply: &'static [u8]| {
+            let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = l.local_addr().unwrap().port();
+            let h = std::thread::spawn(move || {
+                if let Ok((mut c, _)) = l.accept() {
+                    let mut b = [0u8; 512];
+                    let _ = c.read(&mut b);
+                    let _ = c.write_all(reply);
+                }
+            });
+            (port, h)
+        };
+        let (p_match, h1) = serve_once(
+            b"HTTP/1.1 401 Unauthorized\r\nX-Iphone-Control: viewer\r\nX-Iphone-Control-Instance: ipad abc\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(viewer_listening_for(p_match, "ipad"), Ok(true));
+        h1.join().unwrap();
+
+        let (p_other, h2) = serve_once(
+            b"HTTP/1.1 401 Unauthorized\r\nX-Iphone-Control: viewer\r\nX-Iphone-Control-Instance: phone xyz\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(viewer_listening_for(p_other, "ipad"), Ok(false));
+        h2.join().unwrap();
+
+        let free_port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        assert_eq!(viewer_listening_for(free_port, "ipad"), Ok(false));
+
+        // Template file detection
+        assert_eq!(existing_instance_templates(dir.path()), Ok(Vec::new()));
+        let tpl = dir.path().join("iphone-control@.service");
+        std::fs::write(&tpl, b"[Unit]\n").unwrap();
+        assert_eq!(existing_instance_templates(dir.path()), Ok(vec![tpl]));
     }
 
     /// A named instance's units and agents: started only once `instance check` passes, as that instance, with the

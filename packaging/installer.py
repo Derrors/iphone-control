@@ -432,12 +432,13 @@ def owns_update_job(binary, config):
 
 
 def update_cli(binary, *arguments, **kwargs):
-    help_text = subprocess.run([binary, "--help"], check=True, stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, text=True).stdout
-    command = [binary]
-    if "--instance" in help_text:
-        command.extend(("--instance", "default"))
-    return subprocess.run([*command, *arguments], **kwargs)
+    # Override instance selection in a child env copy so an IPHONE_CONTROL_INSTANCE setting in the
+    # user's shell or config env file never redirects installer update commands to a named instance
+    # (and without mutating os.environ or probing `--help`, which fails on broken named instances).
+    env = dict(kwargs.pop("env", os.environ))
+    env["IPHONE_CONTROL_INSTANCE"] = "default"
+    env.pop("IPHONE_CONTROL_INSTANCE_ID", None)
+    return subprocess.run([binary, *arguments], env=env, **kwargs)
 
 
 @contextlib.contextmanager

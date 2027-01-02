@@ -112,12 +112,33 @@ class ReleaseTest(unittest.TestCase):
             f'url "https://github.com/{REPO}/releases/download/v1.2.3/asset-{i}.tar.gz"' for i in range(4)
         )
         self.assertTrue(release.homebrew_candidate_is_newer("v1.2.4", formula))
+        self.assertTrue(release.homebrew_candidate_is_newer("v1.2.4", None))
         self.assertFalse(release.homebrew_candidate_is_newer("v1.2.3", formula))
         self.assertFalse(release.homebrew_candidate_is_newer("v1.2.2", formula))
         with self.assertRaisesRegex(ValueError, "existing Homebrew formula"):
             release.homebrew_candidate_is_newer("v1.2.4", formula.replace("v1.2.3", "vbad"))
         with self.assertRaisesRegex(ValueError, "stable release tags"):
             release.homebrew_candidate_is_newer("v1.2.4-rc.1", formula)
+        with self.assertRaisesRegex(ValueError, "stable release tags"):
+            release.homebrew_candidate_is_newer("v1.2.4-rc.1", None)
+
+        # CLI `homebrew-check` handles first publish (missing formula), newer/same/older existing formulas,
+        # prereleases, and refuses broken symlinks.
+        missing = self.root / "Formula/iphone-control.rb"
+        self.assertEqual(self.run_cli("homebrew-check", "v1.2.4", str(missing)).strip(), "publish")
+        with self.assertRaisesRegex(ValueError, "stable release tags"):
+            self.run_cli("homebrew-check", "v1.2.4-rc.1", str(missing))
+
+        missing.parent.mkdir(parents=True)
+        missing.write_text(formula)
+        self.assertEqual(self.run_cli("homebrew-check", "v1.2.4", str(missing)).strip(), "publish")
+        self.assertEqual(self.run_cli("homebrew-check", "v1.2.3", str(missing)).strip(), "skip")
+        self.assertEqual(self.run_cli("homebrew-check", "v1.2.2", str(missing)).strip(), "skip")
+
+        broken_link = self.root / "Formula/broken.rb"
+        broken_link.symlink_to(self.root / "Formula/nonexistent.rb")
+        with self.assertRaises(FileNotFoundError):
+            self.run_cli("homebrew-check", "v1.2.4", str(broken_link))
 
     def test_validate_checks_cargo_tag_and_optional_manifests(self):
         fake_root = self.root / "repo"

@@ -246,6 +246,14 @@ pub async fn afc_pull_stream<W: Write>(
                 return Err(DeviceError::Idevice(ictl_l10n::tr!("传输已取消", "Transfer cancelled").into()));
             }
             if chunk.is_empty() {
+                // A phone that stops short of the size it declared sent a truncated file, not a whole one.
+                if total < info.size as u64 {
+                    return Err(DeviceError::InvalidInput(ictl_l10n::textf!(
+                        "设备文件 {remote} 只读到 {total} 字节，少于声明的 {} 字节",
+                        "Device file {remote} ended after {total} bytes, short of the {} bytes it declares",
+                        info.size
+                    )));
+                }
                 break;
             }
             total = total
@@ -1000,5 +1008,43 @@ mod tests {
                 "/Downloads/sub/.ictl-push-old-3.part",
             ]
         );
+    }
+
+    /// A phone that reports a file bigger than the bytes it sends must fail the pull, so the daemon drops its
+    /// temporary and keeps the previous complete local copy.
+    #[tokio::test]
+    async fn premature_eof_fails_the_pull_and_keeps_the_existing_host_file() {
+        let store = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut m = store.lock().unwrap();
+            m.insert("/Downloads".into(), MockEntry { ifmt: "S_IFDIR".into(), data: Vec::new(), reported_size: None });
+            // Stat declares two chunks; the phone sends one and then the normal empty Data reply.
+            m.insert(
+                "/Downloads/short.bin".into(),
+                MockEntry {
+                    ifmt: "S_IFREG".into(),
+                    data: vec![0xAB; AFC_CHUNK_BYTES],
+                    reported_size: Some(AFC_CHUNK_BYTES * 2),
+                },
+            );
+        }
+        let mut client = spawn_mock_afc(store.clone());
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("existing.bin");
+        std::fs::write(&target, b"complete old copy").unwrap();
+        let tmp = dir.path().join("existing.bin.tmp");
+        let mut file = std::fs::File::create(&tmp).unwrap();
+        let res = afc_pull_stream(&mut client, "/Downloads/short.bin", &mut file, MAX_AFC_FILE_BYTES, || true).await;
+        drop(file);
+        // As the daemon's temporary guard does: a failed pull drops the partial copy and leaves the old one.
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        } else {
+            std::fs::rename(&tmp, &target).unwrap();
+        }
+        assert!(res.is_err(), "a file that stops short of its declared size must not report success");
+        assert_eq!(std::fs::read(&target).unwrap(), b"complete old copy");
+        assert!(!tmp.exists());
     }
 }

@@ -1051,8 +1051,9 @@ fn should_reconnect_ax(
 /// Only complete reads (`cutoff.is_none()`) record an empty app PID; a timed-out or unreadable walk that happened to
 /// return just the root element is never misclassified as an empty app. Relies on the phone locking switching the
 /// frontmost app to SpringBoard (`springboard_front == true`), which clears the remembered PID so a post-lock stale
-/// session still heals on reconnect. Bounded by [`AX_EMPTY_PID_TTL`] so a recycled PID on a long-lived session cannot
-/// stay cached indefinitely.
+/// session still heals on reconnect. Repeated root-only reads of the same app keep the time it was first confirmed, so
+/// the TTL still expires; bounded by [`AX_EMPTY_PID_TTL`] so a recycled PID on a long-lived session cannot stay cached
+/// indefinitely.
 fn next_empty_pid(
     current: Option<(Instant, i64)>,
     len: usize,
@@ -1064,7 +1065,12 @@ fn next_empty_pid(
     if springboard_front || len > 1 {
         None
     } else if len == 1 && cutoff.is_none() {
-        Some((now, app_pid))
+        match current {
+            Some((at, pid)) if pid == app_pid && now.saturating_duration_since(at) < AX_EMPTY_PID_TTL => {
+                Some((at, app_pid))
+            }
+            _ => Some((now, app_pid)),
+        }
     } else {
         current.filter(|(at, _)| now.saturating_duration_since(*at) < AX_EMPTY_PID_TTL)
     }
@@ -1622,6 +1628,27 @@ mod wedge_tests {
         // Zero elements on a reused session (complete/unreadable) always retries even for a remembered empty app
         assert!(should_reconnect_ax(0, None, true, remembered, 500, t0));
         assert!(should_reconnect_ax(0, Some(ictl_ax::WalkCutoff::Unreadable), true, remembered, 500, t0));
+    }
+
+    /// Root-only reads arriving every 30 s must not postpone the empty-app reconnect forever: the confirmation time is
+    /// kept until the TTL expires, so one fresh session is still tried about every ten minutes.
+    #[test]
+    fn repeated_root_only_reads_still_reach_the_empty_app_reconnect() {
+        let t0 = Instant::now();
+        let mut remembered = next_empty_pid(None, 1, None, false, 500, t0);
+        assert_eq!(remembered, Some((t0, 500)));
+        let mut reconnects = Vec::new();
+        for step in 1..=25u32 {
+            let now = t0 + Duration::from_secs(30) * step;
+            if should_reconnect_ax(1, None, true, remembered, 500, now) {
+                reconnects.push(step * 30);
+                // the reconnect opens a fresh session, which forgets the remembered PID
+                remembered = None;
+            }
+            remembered = next_empty_pid(remembered, 1, None, false, 500, now);
+        }
+        assert_eq!(reconnects, [600], "exactly one fresh-session check after the TTL");
+        assert_eq!(remembered, Some((t0 + Duration::from_secs(600), 500)));
     }
 
     /// P2 regression: a walk that timed out returning only the root element (or zero elements) must NOT trigger a

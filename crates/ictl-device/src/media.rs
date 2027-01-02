@@ -636,7 +636,13 @@ impl VideoPipeline {
         }
 
         if self.asm.timestamp.is_some_and(|t| t != timestamp) {
+            let unfinished_fu = self.fu_active;
             self.reset_fu();
+            if unfinished_fu {
+                // The previous picture's fragment never ended: drop it rather than complete a partial picture.
+                self.asm.abort_current();
+                self.keyframe_wanted = true;
+            }
             let hold_startup = !self.startup_key_resolved && self.pending_startup_key.is_none();
             let queue_unconfigured = self.pending_startup_key.is_some();
             if let Some(a) = self.asm.new_timestamp_for_pipeline(timestamp, watched, hold_startup, queue_unconfigured) {
@@ -707,6 +713,10 @@ impl VideoPipeline {
         let ntype = (payload[0] >> 1) & 0x3f;
         match ntype {
             NAL_TYPE_AP => {
+                if self.fu_active {
+                    // An aggregation packet cannot continue an open fragment: the rest of this picture is corrupt.
+                    return self.corrupt_timestamp(timestamp);
+                }
                 self.reset_fu();
                 for nal in ap_nals(payload).map_while(std::result::Result::ok) {
                     self.asm.push_nal(nal);
@@ -722,6 +732,10 @@ impl VideoPipeline {
                 let fu_type = fu_header & 0x3f;
                 let frag = &payload[3..];
                 if start {
+                    if self.fu_active {
+                        // A new fragment started before the previous one ended: the picture is incomplete.
+                        return self.corrupt_timestamp(timestamp);
+                    }
                     let b0 = (payload[0] & 0x81) | (fu_type << 1);
                     let b1 = payload[1];
                     self.fu_buffer.clear();
@@ -739,10 +753,7 @@ impl VideoPipeline {
                     self.fu_buffer.extend_from_slice(frag);
                 } else {
                     // Orphan middle/end fragment without a start fragment: the leading part of this frame is missing.
-                    self.asm.abort_current();
-                    self.skip_corrupt_ts = Some(timestamp);
-                    self.keyframe_wanted = true;
-                    return false;
+                    return self.corrupt_timestamp(timestamp);
                 }
                 if end && self.fu_active {
                     self.fu_active = false;
@@ -751,11 +762,25 @@ impl VideoPipeline {
                 }
             }
             _ => {
+                if self.fu_active {
+                    // A NAL unit interrupting an open fragment means the fragment's end was lost: skip the picture.
+                    return self.corrupt_timestamp(timestamp);
+                }
                 self.reset_fu();
                 self.asm.push_nal(payload);
             }
         }
         true
+    }
+
+    /// Drops the partial picture after a fragment was interrupted, skips the rest of `timestamp` and asks for a
+    /// fresh keyframe. Always returns `false` for [`Self::depacketize`].
+    fn corrupt_timestamp(&mut self, timestamp: u32) -> bool {
+        self.reset_fu();
+        self.asm.abort_current();
+        self.skip_corrupt_ts = Some(timestamp);
+        self.keyframe_wanted = true;
+        false
     }
 
     fn take_keyframe_wanted(&mut self) -> bool {
@@ -2359,6 +2384,44 @@ mod tests {
         let f = next[0].frame.as_ref().expect("clean frame after marker-aborted FU");
         assert_eq!(nal_units(&f.data), vec![[0, 0, 0, 1, 0x02, 0x01, 0x95, 0x33].as_slice()]);
         assert!(!p.take_keyframe_wanted());
+
+        // Boundary 1: the next picture starts at a new timestamp while that FU is still open (no marker closed the
+        // previous one): the partial picture must not be delivered and a fresh keyframe must be requested.
+        let mut p_ts = VideoPipeline::new();
+        assert_eq!(p_ts.push(1, 100, true, &init, true).len(), 1);
+        assert!(!p_ts.take_keyframe_wanted());
+        assert!(p_ts.push(2, 200, false, &slice1, true).is_empty());
+        assert!(p_ts.push(3, 200, false, &fu_start_no_end, true).is_empty());
+        let next_ts = p_ts.push(4, 300, true, &[0x02, 0x01, 0x95, 0x33], true);
+        assert_eq!(next_ts.len(), 1, "the interrupted picture must not be delivered");
+        assert_eq!(next_ts[0].ack_ts, Some(300));
+        let f_ts = next_ts[0].frame.as_ref().expect("clean frame after a timestamp boundary");
+        assert_eq!(
+            nal_units(&f_ts.data),
+            vec![[0, 0, 0, 1, 0x02, 0x01, 0x95, 0x33].as_slice()],
+            "the partial picture must not leak into the next one"
+        );
+        assert!(!p_ts.fu_active);
+        assert!(p_ts.take_keyframe_wanted(), "an open FU cut off by a new timestamp must request a keyframe");
+
+        // Boundary 2: a non-FU NAL with marker=true at the same timestamp shortens the picture instead of ending it.
+        let mut p_same = VideoPipeline::new();
+        assert_eq!(p_same.push(1, 100, true, &init, true).len(), 1);
+        assert!(!p_same.take_keyframe_wanted());
+        assert!(p_same.push(2, 200, false, &slice1, true).is_empty());
+        assert!(p_same.push(3, 200, false, &fu_start_no_end, true).is_empty());
+        let interrupted = p_same.push(4, 200, true, &[0x02, 0x01, 0x95, 0x33], true);
+        assert!(interrupted.is_empty(), "a NAL interrupting an open FU must drop the partial picture without ACK");
+        assert!(!p_same.fu_active);
+        assert_eq!(p_same.skip_corrupt_ts, Some(200), "the rest of the interrupted timestamp must be skipped");
+        assert!(p_same.take_keyframe_wanted(), "a NAL interrupting an open FU must request a keyframe");
+        assert!(p_same.push(5, 200, true, &[0x02, 0x01, 0xA0, 0xCC], true).is_empty());
+        let next_same = p_same.push(6, 300, true, &[0x02, 0x01, 0x95, 0xDD], true);
+        assert_eq!(next_same.len(), 1);
+        assert_eq!(next_same[0].ack_ts, Some(300));
+        let f_same = next_same[0].frame.as_ref().expect("clean frame after the interrupted timestamp");
+        assert_eq!(nal_units(&f_same.data), vec![[0, 0, 0, 1, 0x02, 0x01, 0x95, 0xDD].as_slice()]);
+        assert!(!p_same.take_keyframe_wanted());
     }
 
     #[test]

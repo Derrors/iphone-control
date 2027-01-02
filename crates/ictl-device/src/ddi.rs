@@ -183,6 +183,11 @@ pub async fn ensure_cache(dir: &Path, base_url: &str, files: &[&str]) -> Result<
         );
         invalidate(dir, files);
     }
+    // A cache left incomplete by an interrupted download has no `.source` stamp yet: its files may come from
+    // another mirror, so drop them rather than mix them with this one (a complete cache backfills the stamp below).
+    if stamp.is_none() && !cache_complete(dir, files) {
+        invalidate(dir, files);
+    }
     let mut manifest_valid = false;
     if files.contains(&BUILD_MANIFEST) {
         let manifest_path = dir.join(BUILD_MANIFEST);
@@ -542,5 +547,48 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), PERSONALIZED_FILES.len());
         assert!(valid_manifest(&dir.join(BUILD_MANIFEST)));
         assert_eq!(std::fs::read(dir.join(PERSONALIZED_FILES[1])).unwrap(), b"fresh-payload");
+    }
+
+    /// A download from mirror A that died before its last file leaves A's earlier files behind without a `.source`
+    /// stamp; resuming against mirror B must not keep A's files and stamp that mixed set as B's.
+    #[tokio::test]
+    async fn ensure_cache_does_not_mix_an_interrupted_download_with_another_mirror() {
+        let manifest = |version: &str| {
+            let mut d = plist::Dictionary::new();
+            d.insert("ProductBuildVersion".into(), version.into());
+            let mut out = Vec::new();
+            plist::Value::Dictionary(d).to_writer_xml(&mut out).unwrap();
+            out
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // mirror A published these before it failed: the cache is incomplete and has no source stamp yet
+        std::fs::write(dir.join(BUILD_MANIFEST), manifest("22A1")).unwrap();
+        for &f in &FILES[1..4] {
+            std::fs::write(dir.join(f), format!("mirror-a-{f}")).unwrap();
+        }
+
+        let mut map_b = std::collections::HashMap::new();
+        map_b.insert(BUILD_MANIFEST.to_owned(), manifest("23B2"));
+        for &f in &FILES[1..] {
+            map_b.insert(f.to_owned(), format!("mirror-b-{f}").into_bytes());
+        }
+        let (base_url, seen, server) = start_mock_ddi_server(std::sync::Arc::new(map_b), None).await;
+        ensure_cache(dir, &base_url, &FILES).await.unwrap();
+        server.abort();
+
+        let mut got = seen.lock().unwrap().clone();
+        got.sort();
+        let mut expected: Vec<String> = FILES.iter().map(|f| (*f).to_owned()).collect();
+        expected.sort();
+        assert_eq!(got, expected, "files from an unknown source must all be fetched again");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(BUILD_MANIFEST)).unwrap(),
+            String::from_utf8(manifest("23B2")).unwrap()
+        );
+        for &f in &FILES[1..] {
+            assert_eq!(std::fs::read(dir.join(f)).unwrap(), format!("mirror-b-{f}").into_bytes(), "{f}");
+        }
+        assert_eq!(std::fs::read_to_string(dir.join(SOURCE_STAMP)).unwrap(), base_url);
     }
 }

@@ -8,11 +8,26 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### Fixes
 
+- Starting an AI task from the control page now fails instead of running on another phone if the controlled device switched before the page refreshed (#537).
+- On the control page, finishing a text input no longer clears a newer draft you started typing or text for another phone, while still clearing delivered text after a feed reconnect (#537).
+- The control page's app-scope button now enables and disables automatically as a phone connects or disconnects without reloading the page (#537).
+- The control page now attaches to an AI task that opened elsewhere even if its announcement arrived just before the previous task finished (#537).
+- Read-only logins on the control page no longer show mutating task control buttons on the guard or run bar, and cannot send task control requests (#537).
+- Dry-run rehearsal badges and task control modes on the control page now survive a page reload (#537).
+- Exporting a task report from the control page now fails with a message when the task's record is incomplete, instead of downloading a report with steps missing (#537).
+
+## [0.6.4] - 2027-01-02
+
+Fixes file transfers that lost or left behind files, `element-at` on the home screen, control page startup, uninstalling, and auto-unlock in ten more system languages.
+
+### Fixes
+
 - `iphone-control element-at` on the home screen no longer names the icon next to the one at the point (iOS 27 and later) (#531).
 - A cancelled or failed push no longer deletes the file that was already on the phone (#530).
 - The control page starts again when its settings are left blank in `~/.config/iphone-control/env` (#530).
 - `install.sh --uninstall` also stops and removes the control page's service, and refuses while named instances it runs exist (#530).
 - Stopping `iphone-control push` or `pull` with Ctrl-C no longer leaves a copy of the file in the data directory; copies left by a killed or crashed command are removed by a later `push` or `pull` (#533).
+- Auto-unlock recognizes the passcode field with a 4- or 6-digit passcode when the iPhone is set to Bengali, Finnish, Hebrew, Hindi, Hungarian, Kazakh, Malayalam, Odia, Punjabi or Turkish (iOS 27 and later), and in Hebrew and Arabic on iOS 26 (#535).
 
 ## [0.6.3] - 2027-01-01
 
@@ -855,7 +870,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.6.3...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.6.4...HEAD
+[0.6.4]: https://github.com/Derrors/iphone-control/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/Derrors/iphone-control/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/Derrors/iphone-control/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/Derrors/iphone-control/compare/v0.6.0...v0.6.1

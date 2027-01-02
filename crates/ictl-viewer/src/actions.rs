@@ -90,7 +90,7 @@ pub(super) async fn post(
             },
             _ => return (400, json!({"ok": false, "message": "mode must be a string"})),
         };
-        return match ctx.agents.start_with_mode(prompt, backend, &apps, mode).await {
+        return match ctx.agents.start_with_mode(prompt, backend, &apps, mode, device).await {
             Ok(id) => (200, json!({"ok": true, "id": id})),
             Err(m) => conflict(m),
         };

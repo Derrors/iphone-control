@@ -496,6 +496,7 @@ mod tests {
                 owner: "cli".into(),
                 apps: Vec::new(),
                 mode: ControlMode::ReadOnly,
+                udid: None,
             },
             RequestMeta::default(),
         );
@@ -519,7 +520,13 @@ mod tests {
             wrapped_default_open.request
         );
         let meta_wrapped_open = RequestEnvelope::new(
-            Request::TaskOpen { title: "t".into(), owner: "o".into(), apps: vec![], mode: ControlMode::Drive },
+            Request::TaskOpen {
+                title: "t".into(),
+                owner: "o".into(),
+                apps: vec![],
+                mode: ControlMode::Drive,
+                udid: None,
+            },
             RequestMeta { control_mode: Some(ControlMode::DryRun), ..Default::default() },
         );
         let meta_open_decoded: RequestEnvelope =

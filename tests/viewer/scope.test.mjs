@@ -96,3 +96,28 @@ test('the button is announced as the task scope, not just an app name', () => {
   assert.match(btn, /aria-labelledby="scope-label scope-name"/);
   assert.match(html, /<span class="sr-only" id="scope-label">任务范围<\/span>/);
 });
+
+test('the scope picker re-arms as the phone connects, and re-arms again when it leaves', () => {
+  const S = { mode: 'live', udid: null, video: null, deviceVideo: false, sysAlert: null, devTab: 'status' };
+  const calls = [];
+  const context = {
+    S, T: { fails: 0 }, W: {}, V: {}, down: null, appNames: {}, feedId: '', hoverDot: null,
+    document: { documentElement: { toggleAttribute: () => {} } },
+    frame: { toggleAttribute: () => {}, dataset: {} },
+    marks: { replaceChildren: () => {} }, highlight: () => {}, hideHoverDot: () => {},
+    cancelGestures: () => {}, clearInterval, clearTimeout, cancelAnimationFrame: () => {},
+    loadDeviceState: () => {}, connect: () => {}, show: () => {},
+    renderManual() { calls.push('manual'); }, syncSend() { calls.push('send'); },
+    renderScopePick() { calls.push('scope'); },
+  };
+  const { applyInfo } = handlers(['applyInfo'], context);
+  applyInfo({ udid: 'phone' });
+  assert.ok(calls.includes('scope'), 'the picker redraws when a phone connects, so the button enables without a reload');
+  assert.equal(S.udid, 'phone');
+  calls.length = 0;
+  applyInfo({ udid: 'phone' });
+  assert.deepEqual(calls, [], 'no redraw while the device is unchanged');
+  applyInfo({ udid: null });
+  assert.ok(calls.includes('scope'), 'the picker redraws again so the button disables and an open menu closes');
+  assert.equal(S.udid, null);
+});

@@ -218,6 +218,7 @@ async fn export_task(ctx: &Arc<Ctx>, raw_id: &str) -> Reply {
     }
 
     let mut report_opt: Option<ictl_tasks::replay::TaskReplayReport> = None;
+    let mut stream_incomplete = false;
     if let Ok(list) = protocol::task_list(&ctx.socket).await
         && let Some(info) = list.into_iter().find(|t| t.id == id)
     {
@@ -243,10 +244,11 @@ async fn export_task(ctx: &Arc<Ctx>, raw_id: &str) -> Reply {
                     let done = ev.event == "done";
                     events.push(ev);
                     if done {
-                        break;
+                        return Ok(());
                     }
                 }
-                Ok(())
+                // the stream ended before its terminal `done`: the connection may have been cut mid-report
+                Err(499u16)
             })
             .await;
             match drained {
@@ -268,7 +270,8 @@ async fn export_task(ctx: &Arc<Ctx>, raw_id: &str) -> Reply {
                         &json!({"ok": false, "message": ictl_l10n::tr!("任务日志超出导出上限", "Task log exceeded export size limit")}),
                     );
                 }
-                Ok(Err(_)) | Err(_) => {
+                Ok(Err(_)) => stream_incomplete = true,
+                Err(_) => {
                     return json_reply(
                         504,
                         &json!({"ok": false, "message": ictl_l10n::tr!("读取任务事件流超时", "Timed out reading task event stream")}),
@@ -287,7 +290,20 @@ async fn export_task(ctx: &Arc<Ctx>, raw_id: &str) -> Reply {
                 None => match std::fs::symlink_metadata(&offline_path) {
                     Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
                         match ictl_tasks::replay::TaskReplayReport::from_jsonl_file(&offline_path) {
-                            Ok(r) => r,
+                            Ok(r) => {
+                                if r.task.active() {
+                                    // the log itself ends before its terminal event: an "ended" attachment would lie
+                                    return Err((
+                                        502u16,
+                                        ictl_l10n::tr!(
+                                            "任务日志在结束事件前就断了，导出的报告会不完整",
+                                            "The task log ends before its terminal event; the report would be incomplete"
+                                        )
+                                        .to_owned(),
+                                    ));
+                                }
+                                r
+                            }
                             Err(ictl_tasks::replay::ReplayError::TooLarge { .. }) => {
                                 return Err((
                                     413u16,
@@ -299,6 +315,16 @@ async fn export_task(ctx: &Arc<Ctx>, raw_id: &str) -> Reply {
                         }
                     }
                     _ => {
+                        if stream_incomplete {
+                            return Err((
+                                502u16,
+                                ictl_l10n::tr!(
+                                    "任务事件流中途断开了，本地也没有完整日志",
+                                    "The task event stream ended early and no complete local log is available"
+                                )
+                                .to_owned(),
+                            ));
+                        }
                         return Err((404u16, ictl_l10n::tr!("没有这个任务", "No such task").to_owned()));
                     }
                 },

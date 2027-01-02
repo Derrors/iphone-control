@@ -15,6 +15,14 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - Read-only logins on the control page no longer show mutating task control buttons on the guard or run bar, and cannot send task control requests (#537).
 - Dry-run rehearsal badges and task control modes on the control page now survive a page reload (#537).
 - Exporting a task report from the control page now fails with a message when the task's record is incomplete, instead of downloading a report with steps missing (#537).
+- Filling a secret on iOS 27 and later no longer wipes what was already on the phone's clipboard before pasting, and keeps the user's newer clipboard copy if it changed during a paste (#544).
+- Waiting for text right after a tap inside `iphone_batch` (with `reuse_elements`) or after running a page script now checks the updated screen instead of matching elements from before the action (#544).
+- Replacing text now stops instead of typing into another field or pressing Return if focus moves away (#544).
+- Scrolling to tap or collect items now rechecks system alerts and banners before acting or reporting a match, without blocking taps on long pages (#544).
+- Waiting for text on screen no longer mistakes text you just typed into a search field for a loaded result on iOS 27 and later, while still matching field placeholders (#544).
+- Pinching in landscape without WebDriverAgent no longer rejects valid coordinates outside the portrait width (#544).
+- Ending an app on iOS 27 and later now reports an unconfirmed error if the app has not exited within the wait instead of claiming it was terminated (#544).
+- Tapping a partially covered element no longer rounds its tap point onto the covering alert or bar, and inspecting a point covered by the keyboard no longer names the button underneath it (#544).
 - Narrow, tall cropped screenshots now report an accurate coordinate scale so tapping elements near the bottom of the crop hits the right spot, and oversized interlaced PNG or JPEG images are rejected before decoding (#543).
 - The control page's live view now recovers reliably after a slow connection or stalled catch-up without losing the final still screen, playing frames under the wrong stream configuration, or restarting the encoder indefinitely (#543).
 - `iphone-control record` now stops and saves cleanly if the phone's video stream parameters change on any frame, and reports accurate durations on very long recordings (#543).

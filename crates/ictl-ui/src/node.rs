@@ -88,6 +88,7 @@ impl Source {
             let mut label = String::new();
             let mut name = String::new();
             let mut value = String::new();
+            let mut placeholder: Option<String> = None;
             let (mut x, mut y, mut w, mut h) = (0.0, 0.0, 0.0, 0.0);
             for a in e.attributes().flatten() {
                 let k = a.key.as_ref();
@@ -97,6 +98,7 @@ impl Source {
                     "label" => label = val().trim().to_owned(),
                     "name" => name = val().trim().to_owned(),
                     "value" => value = val().trim().to_owned(),
+                    "placeholderValue" => placeholder = Some(val().trim().to_owned()),
                     "x" => x = val().parse::<f64>().unwrap_or(0.0),
                     "y" => y = val().parse::<f64>().unwrap_or(0.0),
                     "width" => w = val().parse::<f64>().unwrap_or(0.0),
@@ -112,6 +114,7 @@ impl Source {
                 }
             }
             let kind = kind_attr.unwrap_or_else(|| e.name().as_ref().to_owned());
+            let value_is_placeholder = placeholder.map(|p| !value.is_empty() && value == p);
             let n = Node {
                 kind: kind.strip_prefix("XCUIElementType").unwrap_or(&kind).to_owned(),
                 label,
@@ -119,6 +122,7 @@ impl Source {
                 value,
                 frame: Rect { x, y, w, h },
                 ax_object: None,
+                value_is_placeholder,
                 children: Vec::new(),
             };
             if empty {

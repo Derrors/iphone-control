@@ -466,7 +466,7 @@ impl Daemon {
         if let Some((at, t)) = g.cache.elements.as_ref()
             && !t.incomplete
             && at.elapsed() <= crate::tools::SENSITIVE_CACHE_MAX_AGE
-            && g.cache.acted_at.is_none_or(|acted| *at >= acted)
+            && g.cache.after_last_action(*at)
         {
             return Ok(Some(t.clone()));
         }
@@ -1164,23 +1164,40 @@ impl Daemon {
                 let t_eval = Instant::now();
                 let result = self.web_eval(&mut slot, &device, target, expression, timeout, gate).await;
                 let eval_dur = t_eval.elapsed();
-                if matches!(result, Err(crate::web::EvalError::Ask(_) | crate::web::EvalError::Refused(_))) {
+                if matches!(&result, Err(crate::web::EvalError::Ask(_) | crate::web::EvalError::Refused(_))) {
                     timing.observe = timing.observe.saturating_add(eval_dur);
                 } else {
                     timing.dispatch = timing.dispatch.saturating_add(eval_dur);
                 }
+                let mutated = matches!(&result, Ok(_) | Err(crate::web::EvalError::Failed(_)));
+                let eval_screen_gen = if mutated {
+                    let mut g = self.inner.lock().await;
+                    if pass.same_lease() && g.conn.device().is_some_and(|d| d.udid.eq_ignore_ascii_case(&device.udid)) {
+                        g.cache.elements = None;
+                        g.cache.screenshot = None;
+                        g.cache.swiped_tree = None;
+                        g.cache.swiped_snap = None;
+                        g.cache.last_tap = None;
+                        g.cache.seen = Default::default();
+                        Some(g.bump_screen_gen())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 drop(slot);
                 self.check_wifi_identity(&device).await;
                 // Release the admission pass before potentially waiting on interactive user confirmation.
                 drop(pass);
                 match result {
                     Ok(v) => {
-                        let sg = self.inner.lock().await.bump_screen_gen();
-                        return text(Ok(v)).with_device(resp_dev).with_screen_gen(sg);
+                        let response = text(Ok(v)).with_device(resp_dev);
+                        return eval_screen_gen.map_or(response.clone(), |sg| response.with_screen_gen(sg));
                     }
                     Err(crate::web::EvalError::Failed(e)) => {
-                        let _ = self.inner.lock().await.bump_screen_gen();
-                        return text(Err(e)).with_device(resp_dev);
+                        let response = text(Err(e)).with_device(resp_dev);
+                        return eval_screen_gen.map_or(response.clone(), |sg| response.with_screen_gen(sg));
                     }
                     Err(crate::web::EvalError::Refused(r)) => {
                         return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
@@ -2060,6 +2077,7 @@ impl Daemon {
                 let acted = req.is_device_action();
                 let saved_before = g.cache.before_action.clone();
                 let saved_acted_at = g.cache.acted_at;
+                let saved_acted_sent_at = g.cache.acted_sent_at;
                 if acted {
                     // 这个操作之前读过的界面就是「操作前」；操作期间读的（按名字点击先读树）也是操作前，操作完都不再算
                     g.cache.before_action = g.cache.seen.take_fresh();
@@ -2137,6 +2155,7 @@ impl Daemon {
                     }
                     g.cache.before_action = saved_before;
                     g.cache.acted_at = saved_acted_at;
+                    g.cache.acted_sent_at = saved_acted_sent_at;
                     g.cache.elements = None;
                     drop(g_guard);
                     let t_wait = Instant::now();
@@ -2168,6 +2187,8 @@ impl Daemon {
                 if acted {
                     g.cache.seen = Default::default();
                     g.cache.screenshot = None;
+                    // a tree the action read before sending (a tap by name reads it first) is of the screen before it
+                    g.cache.acted_sent_at = Some(Instant::now());
                     self.record_action();
                 }
                 let did_mutate = acted
@@ -2197,7 +2218,7 @@ impl Daemon {
         if observation.is_some_and(|generation| generation == self.gate.generation())
             && g.conn.device().is_some()
             && !self.usb_route_invalidated(g)
-            && !matches!(response, Response::Error { .. })
+            && observation_completed(&response)
             && let Some(t) = admission.actor()
         {
             t.observed();
@@ -2843,6 +2864,12 @@ fn gave_way() -> Response {
         crate::protocol::Outcome::default(),
         Some(crate::protocol::Data::Busy),
     )
+}
+
+/// Whether a response to an observation request shows the screen was actually read: a check that gave way to an
+/// action (`Data::Busy`) or failed read nothing, so the agent still has to look before it acts
+pub(super) fn observation_completed(response: &Response) -> bool {
+    !matches!(response, Response::Error { .. } | Response::Text { data: Some(crate::protocol::Data::Busy), .. })
 }
 
 /// Two-branch post-gate witness separating regular requests ([`ictl_tasks::TaskPermit`]) from unconfirmed AI-task

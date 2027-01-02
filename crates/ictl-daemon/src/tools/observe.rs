@@ -569,7 +569,7 @@ impl Daemon {
         const WAIT_CACHE_MAX_AGE: Duration = Duration::from_millis(500);
         if let Some((at, cached)) = g.cache.elements.as_ref()
             && at.elapsed() <= WAIT_CACHE_MAX_AGE
-            && g.cache.acted_at.is_none_or(|acted| *at >= acted)
+            && g.cache.after_last_action(*at)
             && !cached.incomplete
             && (!disappeared || timeout.is_zero())
         {
@@ -1146,28 +1146,11 @@ fn finite_whole_frame((x, y, w, h): (f64, f64, f64, f64)) -> Option<(f64, f64, f
 }
 
 /// Tree hit lookup at `(x, y)` (WDA, and the home screen under native control): prefers [`elements::element_at`]
-/// (smallest non-occluded element `<= 35%` of screen area), falling back to the smallest non-covered visible element
-/// containing `(x, y)` when only a large view (such as a full-screen `TextView` or `Image`) sits under the point.
+/// (smallest non-occluded element `<= 35%` of screen area), falling back to the smallest element of any size that is
+/// not covered at `(x, y)` itself when only a large view (such as a full-screen `TextView` or `Image`) sits under the
+/// point.
 pub(super) fn wda_element_at(tree: &Tree, x: f64, y: f64) -> Option<&elements::Element> {
-    elements::element_at(tree, x, y).or_else(|| {
-        tree.elements
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| {
-                let r = e.visible;
-                r.w > 0.0
-                    && r.h > 0.0
-                    && x >= r.x
-                    && x <= r.x + r.w
-                    && y >= r.y
-                    && y <= r.y + r.h
-                    && !matches!(tree.tap_point(e), TapPoint::Covered { .. })
-            })
-            .min_by(|(ia, a), (ib, b)| {
-                (a.visible.w * a.visible.h).total_cmp(&(b.visible.w * b.visible.h)).then_with(|| ib.cmp(ia))
-            })
-            .map(|(_, e)| e)
-    })
+    elements::element_at(tree, x, y).or_else(|| elements::elements_at_upto(tree, x, y, None).into_iter().next())
 }
 
 /// Whether the frame of `hit` holds the point, give or take the 1 pt its rounding to whole points can take off
@@ -1480,6 +1463,8 @@ mod element_at_tests {
             r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="400" height="800">
                 <XCUIElementTypeTextView type="XCUIElementTypeTextView" label="Editor" value="Notes body" x="0" y="100" width="400" height="600"/>
                 <XCUIElementTypeButton type="XCUIElementTypeButton" label="Done" x="320" y="60" width="60" height="30"/>
+                <XCUIElementTypeButton type="XCUIElementTypeButton" label="Find" x="50" y="480" width="200" height="80"/>
+                <XCUIElementTypeKeyboard type="XCUIElementTypeKeyboard" x="0" y="530" width="400" height="270"/>
             </XCUIElementTypeApplication>"#,
             screen,
         );
@@ -1488,6 +1473,11 @@ mod element_at_tests {
         assert!(elements::element_at(&tree, 200.0, 400.0).is_none());
         assert_eq!(wda_element_at(&tree, 200.0, 400.0).map(|e| e.label.as_str()), Some("Editor"));
         assert!(wda_element_at(&tree, 50.0, 20.0).is_none());
+        // The keyboard (unlabeled, so no hit itself) covers the lower part of Find: the open part of the button is
+        // still the button, and the point under the keyboard is nothing at all, not the button's uncovered centre
+        assert_eq!(wda_element_at(&tree, 150.0, 500.0).map(|e| e.label.as_str()), Some("Find"));
+        assert!(elements::elements_at(&tree, 150.0, 550.0).is_empty());
+        assert!(wda_element_at(&tree, 150.0, 550.0).is_none());
     }
 
     /// A home screen with the icons of the iPhone17,3 row the phone mixed up, and what was asked of it

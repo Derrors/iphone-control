@@ -542,14 +542,23 @@ fn live_process_args_reads_real_argv_distinguishes_exited_and_unreadable() {
     let sh_link = spaced.join("iphone-control");
     std::os::unix::fs::symlink("/bin/sh", &sh_link).unwrap();
     let mut child = Command::new(&sh_link)
-        .args(["-c", "sleep 30", "ignored-arg0", "--socket", "/tmp/My Socket.sock", "", "mcp"])
-        .stdin(Stdio::null())
+        // a builtin that waits for its input: with an external command, some shells exec it and lose these arguments
+        .args(["-c", "read x", "ignored-arg0", "--socket", "/tmp/My Socket.sock", "", "mcp"])
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
     let pid = child.id();
-    let live = process_args(pid);
+    // Linux shows an empty command line for a moment while a process starts its program
+    let mut live = process_args(pid);
+    for _ in 0..100 {
+        if live != ProcessArgs::Unavailable {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        live = process_args(pid);
+    }
     let _ = child.kill();
     let _ = child.wait();
     match live {

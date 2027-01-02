@@ -59,6 +59,8 @@ fn is_zero_usize(v: &usize) -> bool {
 struct RawEventLine {
     #[serde(default)]
     t: Option<u64>,
+    #[serde(default)]
+    seq: Option<u64>,
     event: String,
     #[serde(default)]
     data: Value,
@@ -77,6 +79,9 @@ pub struct TaskReplayReport {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
     pub has_timings: bool,
+    /// Apps the user let the task into after it was opened (`task.apps` holds the whole scope it ended up with).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope_added: Vec<String>,
     pub steps: Vec<ReplayedStep>,
     pub timeline: Vec<TimelineItem>,
     pub stats: ReplayStats,
@@ -299,6 +304,7 @@ impl TaskReplayReport {
         let mut total_bytes = 0usize;
         let mut total_events = 0usize;
         let mut truncated = false;
+        let mut last_seq: Option<u64> = None;
 
         loop {
             buf.clear();
@@ -322,6 +328,13 @@ impl TaskReplayReport {
                     total_events += 1;
                     if total_events > MAX_REPLAY_EVENTS {
                         return Err(ReplayError::TooLarge { events: total_events, bytes: total_bytes });
+                    }
+                    // a jump in `seq` means events were skipped between these two (the log cap omits them)
+                    if let Some(seq) = line.seq.filter(|s| *s > 0) {
+                        if last_seq.is_some_and(|prev| seq > prev + 1) {
+                            truncated = true;
+                        }
+                        last_seq = Some(last_seq.map_or(seq, |prev| prev.max(seq)));
                     }
                     builder.push(line.event.as_str(), &line.data, line.t);
                 }
@@ -357,6 +370,9 @@ impl TaskReplayReport {
         self.task.owner = redact_fn(&self.task.owner);
         self.task.udid = redact_fn(&self.task.udid);
         for app in &mut self.task.apps {
+            *app = redact_fn(app);
+        }
+        for app in &mut self.scope_added {
             *app = redact_fn(app);
         }
         if let Some(summary) = &mut self.summary {
@@ -429,8 +445,15 @@ impl TaskReplayReport {
         let wall = self.wall_ms.map(format_duration_ms).unwrap_or_else(|| "-".to_owned());
         let scope = if self.task.apps.is_empty() {
             ictl_l10n::tr!("无限制", "unrestricted").to_owned()
-        } else {
+        } else if self.scope_added.is_empty() {
             self.task.apps.join(", ")
+        } else {
+            ictl_l10n::trf!(
+                "{}（任务中批准加入：{}）",
+                "{} (approved during the task: {})",
+                self.task.apps.join(", "),
+                self.scope_added.join(", ")
+            )
         };
         out.push_str(&ictl_l10n::trf!("任务 {}  [{}]\n", "Task {}  [{}]\n", self.task.id, self.task.state));
         out.push_str(&ictl_l10n::trf!("  标题: {}\n", "  Title: {}\n", self.task.title));
@@ -444,8 +467,8 @@ impl TaskReplayReport {
         ));
         if self.truncated {
             out.push_str(ictl_l10n::tr!(
-                "  注意: 日志末尾存在半行或被截断，已跳过损坏行\n",
-                "  Note: log had a truncated or malformed trailing line; valid records were replayed\n"
+                "  注意: 日志不完整（尾部截断、有损坏行，或有事件因达到上限未写入），已按现有记录重放\n",
+                "  Note: the log is incomplete (cut off, malformed, or events missing past its cap); what it has was replayed\n"
             ));
         }
 
@@ -694,6 +717,9 @@ struct ReplayBuilder {
     confirm_timeouts: usize,
     notes_count: usize,
     annotations_count: usize,
+    scope_added: Vec<String>,
+    /// The `done` event says ordinary events were dropped past the log cap.
+    capped: bool,
 }
 
 impl ReplayBuilder {
@@ -712,6 +738,8 @@ impl ReplayBuilder {
             confirm_timeouts: 0,
             notes_count: 0,
             annotations_count: 0,
+            scope_added: Vec::new(),
+            capped: false,
         }
     }
 
@@ -929,6 +957,22 @@ impl ReplayBuilder {
                     self.timeline.push(TimelineItem::State { state: state.to_owned() });
                 }
             }
+            "capped" => {
+                self.capped = true;
+            }
+            "scope" => {
+                if let Some(apps) = data["apps"].as_array() {
+                    let apps: Vec<String> = apps.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+                    if let Some(task) = self.task.as_mut() {
+                        task.apps = apps;
+                    }
+                }
+                if let Some(added) = data["added"].as_str().map(str::to_owned)
+                    && !self.scope_added.contains(&added)
+                {
+                    self.scope_added.push(added);
+                }
+            }
             "mode" => {
                 if let Some(mode) = data["mode"].as_str().and_then(ControlMode::parse) {
                     let from = data["from"].as_str().and_then(ControlMode::parse);
@@ -986,6 +1030,8 @@ impl ReplayBuilder {
                 });
                 let summary = data["summary"].as_str().unwrap_or_default().to_owned();
                 let ended = data["ended"].as_u64().or(disk_t).or(self.ended_hint);
+                // ordinary events were dropped from the log past its cap: what it shows is not the whole task
+                self.capped |= data["capped"].as_bool().unwrap_or(false);
                 if let Some(task) = self.task.as_mut() {
                     task.state = outcome.clone();
                     task.ended = ended;
@@ -998,6 +1044,7 @@ impl ReplayBuilder {
     }
 
     fn finish(self, truncated: bool) -> Result<TaskReplayReport, ReplayError> {
+        let truncated = truncated || self.capped;
         let Some(mut task) = self.task else {
             return Err(ReplayError::MissingTaskHeader);
         };
@@ -1129,6 +1176,7 @@ impl ReplayBuilder {
             wall_ms,
             truncated,
             has_timings,
+            scope_added: self.scope_added,
             steps: self.steps,
             timeline: self.timeline,
             stats,
@@ -1517,5 +1565,48 @@ mod tests {
         assert!(!tl2, "timeline entry for step 2 must also reset nested_confirm");
         assert_eq!(report.stats.human_wait_ms, 1500);
         assert_eq!(report.stats.step_total_ms, 1500);
+    }
+
+    /// A log whose ordinary events were skipped (past the cap, or a gap in `seq`) is incomplete, not complete
+    #[test]
+    fn a_log_with_skipped_events_is_marked_incomplete() {
+        let with_gap = concat!(
+            r#"{"t":1000,"seq":1,"event":"task","data":{"id":"capped000001","title":"Check","owner":"cli","udid":"U","started":1000,"apps":["com.apple.Preferences"]}}"#,
+            "\n",
+            r#"{"t":1100,"seq":2,"event":"step","data":{"id":1,"tool":"iphone_screenshot","args":{},"status":"running"}}"#,
+            "\n",
+            r#"{"t":1150,"seq":3,"event":"step","data":{"id":1,"status":"ok","ms":50,"result":"ok"}}"#,
+            "\n",
+            // events 4..9 were never written; the mandatory `done` still is
+            r#"{"t":2000,"seq":10,"event":"done","data":{"ok":true,"stopped":false,"outcome":"completed","summary":"ok","ended":2000}}"#,
+            "\n",
+        );
+        let report = TaskReplayReport::from_jsonl_reader(with_gap.as_bytes()).unwrap();
+        assert!(report.truncated, "a jump in seq means events are missing");
+        assert_eq!(report.stats.total_steps, 1, "the steps it has are still replayed");
+
+        // the same up to `done`, which now says ordinary events were skipped (a log without seq numbers)
+        let marked = concat!(
+            r#"{"t":1000,"event":"task","data":{"id":"capped000001","title":"Check","owner":"cli","udid":"U","started":1000,"apps":[]}}"#,
+            "\n",
+            r#"{"t":2000,"event":"done","data":{"ok":true,"stopped":false,"outcome":"completed","summary":"ok","ended":2000,"capped":true}}"#,
+            "\n",
+        );
+        assert!(TaskReplayReport::from_jsonl_reader(marked.as_bytes()).unwrap().truncated);
+        let events: Vec<TaskEvent> = marked
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .map(|v| TaskEvent { event: v["event"].as_str().unwrap_or_default().to_owned(), data: v["data"].clone() })
+            .collect();
+        assert!(TaskReplayReport::from_events(&events, None).unwrap().truncated, "the online path says so too");
+
+        // a log without seq numbers and an ordinary `done` is complete (legacy logs)
+        let legacy = concat!(
+            r#"{"t":1000,"event":"task","data":{"id":"legacy000001","title":"old","owner":"cli","udid":"U","started":1000,"apps":[]}}"#,
+            "\n",
+            r#"{"t":2000,"event":"done","data":{"ok":true,"stopped":false,"outcome":"completed","summary":"ok","ended":2000}}"#,
+            "\n",
+        );
+        assert!(!TaskReplayReport::from_jsonl_reader(legacy.as_bytes()).unwrap().truncated);
     }
 }

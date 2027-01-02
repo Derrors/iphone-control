@@ -27,6 +27,31 @@ pub use pinch::{
     validate_pinch_params,
 };
 
+/// Hardware buttons accepted by `iphone_press_button` and HID/WDA button handlers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Button {
+    Home,
+    Lock,
+    VolumeUp,
+    VolumeDown,
+}
+
+impl Button {
+    /// Canonical names advertised in tool schemas.
+    pub const CANONICAL_NAMES: &'static [&'static str] = &["home", "volume_up", "volume_down", "lock"];
+
+    /// Parses a hardware button name, including hyphenated spellings (`volume-up`, `volume-down`).
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "home" => Self::Home,
+            "lock" => Self::Lock,
+            "volume_up" | "volume-up" => Self::VolumeUp,
+            "volume_down" | "volume-down" => Self::VolumeDown,
+            _ => return None,
+        })
+    }
+}
+
 /// Device link type reported by usbmuxd or Wi-Fi discovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

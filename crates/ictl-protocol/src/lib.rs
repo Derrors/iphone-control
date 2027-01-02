@@ -22,6 +22,7 @@ mod tests;
 pub use client::*;
 pub use envelope::*;
 pub use ictl_fs::FileLock;
+pub use ictl_types::Button;
 pub use ictl_types::afc::{
     AFC_PULL_TEMP_PREFIX, AFC_PUSH_ALLOWED_DIRS, MAX_AFC_FILE_BYTES, is_sensitive_afc_pull_path,
 };

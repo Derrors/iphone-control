@@ -117,44 +117,12 @@ impl Task {
         st.step_timings.entry(step).or_default().merge(delta);
     }
 
-    pub(super) fn emit(&self, st: &mut TaskState, name: &str, data: Value) {
-        // `done` is the last event: readers stop at it (the page, `task events`), and a log replayed later ends there
-        if !st.status.active() && name != "done" {
-            return;
-        }
-        st.next_seq += 1;
-        let seq = st.next_seq;
-        let e = TaskEvent { event: name.into(), data };
-        // `task` (header) and `done` (terminal outcome) are always persisted even after hitting the cap so restart
-        // recovery never misclassifies a finished task as `interrupted` and lagged followers always receive `done`.
-        let essential = matches!(name, "task" | "done");
-        if !essential && st.capped {
-            let _ = self.tx.send((seq, e));
-            return;
-        }
-        let line = encode_line(seq, &e);
+    fn persist_line(&self, st: &mut TaskState, seq: u64, e: TaskEvent, line: String) {
         let line_bytes = line.len() as u64;
-        let over_limit = !essential
-            && (st.stored_events >= st.max_events || st.stored_bytes.saturating_add(line_bytes) > st.max_bytes);
-        if over_limit {
-            st.capped = true;
-            tracing::warn!(
-                "{}",
-                ictl_l10n::log_trf!(
-                    "任务 {} 日志达到上限（{} 条 / {} 字节），后续普通事件不再落盘（保留终态 done）",
-                    "Task {} log reached its limit ({} events / {} bytes); skipping further ordinary events on disk (done is still kept)",
-                    self.id,
-                    st.max_events,
-                    st.max_bytes
-                )
-            );
-            let _ = self.tx.send((seq, e));
-            return;
-        }
         if let Some(f) = self.file.as_deref() {
             if !st.evicted {
                 let generation = self.writer.as_deref().map_or(0, |w| w.current_generation());
-                st.unflushed.push_back(PendingLine { seq, event: e.clone(), line, generation });
+                st.unflushed.push_back(PendingLine { seq, event: e, line, generation });
                 st.stored_events += 1;
                 st.stored_bytes = st.stored_bytes.saturating_add(line_bytes);
                 if !st.writer_queued
@@ -169,10 +137,58 @@ impl Task {
                 }
             }
         } else {
-            st.log.push((seq, e.clone()));
+            st.log.push((seq, e));
             st.stored_events += 1;
             st.stored_bytes = st.stored_bytes.saturating_add(line_bytes);
         }
+    }
+
+    pub(super) fn emit(&self, st: &mut TaskState, name: &str, data: Value) {
+        // `done` is the last event: readers stop at it (the page, `task events`), and a log replayed later ends there
+        if !st.status.active() && name != "done" {
+            return;
+        }
+        let e = TaskEvent { event: name.into(), data };
+        // `task` (header) and `done` (terminal outcome) are always persisted even after hitting the cap so restart
+        // recovery never misclassifies a finished task as `interrupted` and lagged followers always receive `done`.
+        let essential = matches!(name, "task" | "done");
+        if !essential && st.capped {
+            st.next_seq += 1;
+            let _ = self.tx.send((st.next_seq, e));
+            return;
+        }
+        let seq = st.next_seq + 1;
+        let line = encode_line(seq, &e);
+        let line_bytes = line.len() as u64;
+        let over_events = st.stored_events >= st.max_events;
+        let over_bytes = st.stored_bytes.saturating_add(line_bytes) > st.max_bytes;
+        if !essential && (over_events || over_bytes) {
+            st.capped = true;
+            tracing::warn!(
+                "{}",
+                ictl_l10n::log_trf!(
+                    "任务 {} 日志达到上限（{} 条 / {} 字节），后续普通事件不再落盘（保留终态 done）",
+                    "Task {} log reached its limit ({} events / {} bytes); skipping further ordinary events on disk (done is still kept)",
+                    self.id,
+                    st.max_events,
+                    st.max_bytes
+                )
+            );
+            // Persist a single mandatory marker on the transition so crash recovery and replay never lose the
+            // capped state even when the byte cap tripped with `stored_bytes < max_bytes`.
+            st.next_seq += 1;
+            let cap_seq = st.next_seq;
+            let reason = if over_events { "events" } else { "bytes" };
+            let cap_ev = TaskEvent { event: "capped".into(), data: json!({"reason": reason}) };
+            let cap_line = encode_line(cap_seq, &cap_ev);
+            self.persist_line(st, cap_seq, cap_ev.clone(), cap_line);
+            let _ = self.tx.send((cap_seq, cap_ev));
+            st.next_seq += 1;
+            let _ = self.tx.send((st.next_seq, e));
+            return;
+        }
+        st.next_seq = seq;
+        self.persist_line(st, seq, e.clone(), line);
         let _ = self.tx.send((seq, e));
     }
 
@@ -210,10 +226,9 @@ impl Task {
             File { path: PathBuf, len: u64 },
             Hybrid { path: Option<PathBuf>, prefix_len: u64, tail: Vec<(u64, TaskEvent)> },
         }
-        let (source, snap_seq, rx, ended) = {
-            let st = self.lock();
+        let (source, snap_seq, rx, ended, snapshot) = {
+            let mut st = self.lock();
             let rx = self.tx.subscribe();
-            let snap_seq = st.next_seq;
             let ended = !st.status.active();
             let source = match self.file.as_deref() {
                 Some(f) if st.unflushed.is_empty() => Source::File { path: f.to_owned(), len: st.flushed_bytes },
@@ -224,9 +239,11 @@ impl Task {
                 },
                 None => Source::Hybrid { path: None, prefix_len: 0, tail: st.log.clone() },
             };
-            (source, snap_seq, rx, ended)
+            let snapshot = st.live_snapshot();
+            let snap_seq = st.next_seq;
+            (source, snap_seq, rx, ended, snapshot)
         };
-        let events = match source {
+        let mut events = match source {
             Source::Hybrid { prefix_len: 0, tail, .. } | Source::Hybrid { path: None, tail, .. } => tail,
             Source::Hybrid { path: Some(path), prefix_len, tail } => {
                 let mut prefix = tokio::task::spawn_blocking(move || read_events_prefix(&path, prefix_len))
@@ -240,6 +257,8 @@ impl Task {
                 tokio::task::spawn_blocking(move || read_events_prefix(&path, len)).await.unwrap_or_default()
             }
         };
+        // what the log no longer holds (past the cap) goes on top of it, with the highest sequence numbers
+        events.extend(snapshot);
         Subscription { events, snap_seq, rx, ended }
     }
 
@@ -263,6 +282,8 @@ impl Task {
         }
         // the steps under way end with the task, said before `done` (nothing is written after it)
         st.last = None;
+        // the question a standalone `iphone_confirm` waits on: the user's wait, as it is when they answer it
+        let waiting_confirm = st.confirm.as_ref().map(|(waiting, _)| *waiting);
         for id in std::mem::take(&mut st.in_flight) {
             let elapsed =
                 st.step_started.remove(&id).map(|t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
@@ -273,7 +294,13 @@ impl Task {
                 d["ms"] = json!(ms);
             }
             if !nested && (delta.is_some() || elapsed.is_some()) {
-                let timings = delta.unwrap_or_default().to_ms(elapsed.unwrap_or(0));
+                let mut delta = delta.unwrap_or_default();
+                if waiting_confirm == Some(id) {
+                    let waited = Duration::from_millis(elapsed.unwrap_or(0));
+                    delta.admit = delta.admit.max(waited);
+                    delta.human_wait = delta.human_wait.max(waited);
+                }
+                let timings = delta.to_ms(elapsed.unwrap_or(0));
                 d["timings_ms"] = serde_json::to_value(timings).expect("StepTimingsMs serializes");
             }
             self.emit(&mut st, "step", d);
@@ -292,13 +319,15 @@ impl Task {
         if let Some((_, tx)) = st.confirm.take() {
             let _ = tx.send(false);
         }
+        st.question = None;
         let ok = end == End::Completed;
         let stopped = matches!(end, End::Cancelled | End::Rejected);
-        self.emit(
-            &mut st,
-            "done",
-            json!({"ok": ok, "stopped": stopped, "outcome": end.name(), "summary": summary, "ended": ended}),
-        );
+        let mut done = json!({"ok": ok, "stopped": stopped, "outcome": end.name(), "summary": summary, "ended": ended});
+        if st.capped {
+            // ordinary events were dropped from the log: whoever reads it must know it is incomplete
+            done["capped"] = json!(true);
+        }
+        self.emit(&mut st, "done", done);
         self.changed.notify_waiters();
         true
     }
@@ -662,9 +691,10 @@ impl Task {
             if let Some(t) = self.confirm_timeout {
                 confirm_ev["timeout_secs"] = json!(t.as_secs());
             }
-            self.emit(&mut st, "confirm", confirm_ev);
+            self.emit(&mut st, "confirm", confirm_ev.clone());
             let (tx, rx) = oneshot::channel();
             st.confirm = Some((id, tx));
+            st.question = Some(confirm_ev);
             self.set_status(&mut st, Status::Waiting);
             break (rx, id);
         };
@@ -773,6 +803,9 @@ impl Task {
         st.step_timings.remove(&id);
         st.nested_steps.remove(&id);
         st.dry_run_steps.remove(&id);
+        if st.question.as_ref().is_some_and(|q| q["step"].as_u64() == Some(id)) {
+            st.question = None;
+        }
         let ended = !st.status.active();
         let (asked, status, result) = match (outcome, ended) {
             (_, true) => (Asked::Ended, "stopped", ictl_l10n::tr!("任务已停止。", "The task was stopped.").to_owned()),
@@ -819,7 +852,8 @@ impl Task {
             d["timings_ms"] = serde_json::to_value(timings).expect("StepTimingsMs serializes");
         }
         self.emit(st, "step", d);
-        if !ended && st.status == Status::Waiting {
+        // only when no other waiter has put up its own question meanwhile
+        if !ended && st.status == Status::Waiting && st.confirm.is_none() {
             self.set_status(st, Status::Running);
         }
         asked
@@ -972,6 +1006,7 @@ impl Task {
                 Some((waiting, tx)) if step.is_none_or(|s| s == waiting) => {
                     what["step"] = json!(waiting);
                     what["approve"] = json!(approve);
+                    st.question = None;
                     let _ = tx.send(approve);
                 }
                 other => {

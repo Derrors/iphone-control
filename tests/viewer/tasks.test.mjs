@@ -835,3 +835,20 @@ test('serializeTasks keeps the dry-run marker and the task mode so the rehearsal
   assert.match(stepHtml(saved.steps[0]), /step-dryrun/, 'the badge renders after the round-trip');
   assert.doesNotMatch(stepHtml(saved.steps[1]), /step-dryrun/);
 });
+
+test('reconnecting past log cap during takeover with an open confirm preserves takeover state', () => {
+  const { made, FakeES } = streams();
+  const task = { id: 't1', status: 'running', mode: 'drive', steps: [] };
+  const context = {
+    ACTIVE, EventSource: FakeES, tr: String, show: noop, renderAll: noop, renderTurns: noop, renderRunbar: noop,
+    scrollConvo: noop, refreshStatusSoon: noop, drawMark: noop, finish: noop, streamClosed: noop,
+  };
+  const { follow, pendingConfirm } = handlers(['upsertStep', 'pendingConfirm', 'follow'], context);
+  follow(task, 'abc');
+  // Live snapshot emits confirm BEFORE state/mode: confirm attaches the open prompt, then state restores takeover.
+  made[0].emit('confirm', { step: 7, action: 'Send message', detail: 'hi' });
+  made[0].emit('state', { state: 'takeover' });
+  made[0].emit('mode', { mode: 'drive' });
+  assert.equal(task.status, 'takeover', 'takeover must not be overwritten by confirm');
+  assert.equal(pendingConfirm(task)?.id, 7, 'open confirmation stays attached for answering during takeover');
+});

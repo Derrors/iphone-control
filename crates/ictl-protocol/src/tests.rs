@@ -1907,6 +1907,24 @@ fn pinch_tap_method_envelope_and_afc_wire_contracts() {
     );
 }
 
+/// Button names and gesture durations live in the shared preflight, so the daemon and the MCP batch preflight
+/// refuse the same requests
+#[test]
+fn button_names_and_gesture_durations_are_checked_shared() {
+    let swipe = |seconds: f64, hold: f64| Request::Swipe { from: (1.0, 2.0), to: (3.0, 4.0), seconds, hold };
+    swipe(0.3, 0.0).check_required_text().unwrap();
+    swipe(4.0, MAX_GESTURE_SECONDS - 4.0).check_required_text().unwrap();
+    for bad in [swipe(-0.1, 0.0), swipe(0.5, -1.0), swipe(MAX_GESTURE_SECONDS, 1.0), swipe(0.3, f64::NAN)] {
+        assert!(bad.check_required_text().is_err(), "must reject {bad:?}");
+    }
+    assert!(Request::LongPress { x: 1.0, y: 2.0, seconds: 1.0 }.check_required_text().is_ok());
+    assert!(Request::LongPress { x: 1.0, y: 2.0, seconds: MAX_GESTURE_SECONDS + 0.5 }.check_required_text().is_err());
+    for button in ["home", "lock", "volume_up", "volume-up", "volume_down", "volume-down"] {
+        assert!(Request::PressButton { button: button.into() }.check_required_text().is_ok(), "{button}");
+    }
+    assert!(Request::PressButton { button: "hom".into() }.check_required_text().is_err());
+}
+
 #[test]
 fn sparse_tree_wire_compat_and_zero_size_growth() {
     // 1. Memory layout zero-growth assertions: `sparse_tree: Option<bool>` packs into the existing

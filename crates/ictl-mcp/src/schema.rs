@@ -567,7 +567,7 @@ iOS 27+ 原生控制经剪贴板粘贴,守护进程自动点「允许粘贴」�
                 false,
             ),
             schema(
-                with_then(json!({"button": {"type": "string", "enum": ["home", "volume_up", "volume_down", "lock"],
+                with_then(json!({"button": {"type": "string", "enum": protocol::Button::CANONICAL_NAMES,
                     "description": ictl_l10n::tr!("home、volume_up、volume_down 或 lock", "home, volume_up, volume_down or lock")}})),
                 &["button"],
             ),

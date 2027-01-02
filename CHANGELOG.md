@@ -35,6 +35,14 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - `iphone-control update` and `iphone-control update recover` now preserve recovery state if a failed package upgrade may already have replaced the program, avoid restarting an already updated default daemon or starting removed named instances, and still recover healthy named instances or the default daemon when another part fails (#540).
 - `iphone-control service uninstall`, `service viewer uninstall`, and `instance remove` now keep the unit file or instance registration if the service manager cannot confirm the service stopped, and `instance add` checks for a systemd user session on Linux before making changes (#540).
 - `install.sh` now recognizes systemd services whose binary path contains spaces and always runs updater commands against the default instance even when `IPHONE_CONTROL_INSTANCE` is set (#540).
+- Answering one confirmation prompt no longer clears the waiting state while another confirmation prompt is still open (#538).
+- Reconnecting to a long-running task past its log cap now still receives the open confirmation prompt, current state (including takeover), and control mode (#538).
+- Task logs that hit their size or event cap are now marked incomplete in replays and exported HTML reports, including after a daemon crash (#538).
+- Apps approved out of scope during a task are now recorded in the task log and preserved in replays, HTML reports, and after a daemon restart (#538).
+- Steps left open when the daemon restarts are now marked stopped before the interrupted task ends, and stopping a task while waiting on a confirmation prompt counts that time as human wait (#538).
+- Unreadable task logs at startup no longer evict the oldest valid task history (#538).
+- `iphone_batch` now rejects invalid hardware button names and out-of-range swipe or long-press durations before step 1 runs, and stops with a readback error when `when(present)` with an `else` branch encounters an unverified miss (#538).
+- `iphone_confirm` now rejects missing or non-string `action` or `detail` arguments before prompting, and malformed `then_region` arrays fail preflight instead of shifting coordinates (#538).
 
 ## [0.6.4] - 2027-01-02
 

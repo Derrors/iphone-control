@@ -22,33 +22,15 @@ use crate::{DeviceError, Result, Rotation, ScreenSize, limit, media::ScreenMedia
 pub const HID_MAX: f64 = 65535.0;
 
 /// HID 硬件按键
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Button {
-    Home,
-    Lock,
-    VolumeUp,
-    VolumeDown,
-}
+pub use ictl_types::Button;
 
-impl Button {
-    pub fn parse(name: &str) -> Option<Self> {
-        Some(match name {
-            "home" => Self::Home,
-            "lock" => Self::Lock,
-            "volume_up" | "volume-up" => Self::VolumeUp,
-            "volume_down" | "volume-down" => Self::VolumeDown,
-            _ => return None,
-        })
-    }
-
-    /// (usage page, usage code, 按住毫秒)
-    fn usage(self) -> (u64, u64, u64) {
-        match self {
-            Self::Home => (0x0C, 0x40, 80),
-            Self::Lock => (0x0C, 0x30, 200),
-            Self::VolumeUp => (0x0C, 0xE9, 80),
-            Self::VolumeDown => (0x0C, 0xEA, 80),
-        }
+/// (usage page, usage code, 按住毫秒)
+fn button_usage(button: Button) -> (u64, u64, u64) {
+    match button {
+        Button::Home => (0x0C, 0x40, 80),
+        Button::Lock => (0x0C, 0x30, 200),
+        Button::VolumeUp => (0x0C, 0xE9, 80),
+        Button::VolumeDown => (0x0C, 0xEA, 80),
     }
 }
 
@@ -636,7 +618,7 @@ impl HidSession {
     }
 
     pub async fn press(&mut self, button: Button) -> Result<()> {
-        let (page, code, hold) = button.usage();
+        let (page, code, hold) = button_usage(button);
         limit(ictl_l10n::text!("HID 按键", "HID key press"), Duration::from_secs(10), async {
             self.wait_indigo_ready().await;
             // held from when the phone has it: released in the same instant, as a stalled link delivers the two, the
@@ -2772,8 +2754,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn hid_session_press_modifier_and_close_emit_wire_releases() {
         use std::sync::atomic::Ordering;
-        let (home_page, home_code, _) = Button::Home.usage();
-        let (lock_page, lock_code, _) = Button::Lock.usage();
+        let (home_page, home_code, _) = button_usage(Button::Home);
+        let (lock_page, lock_code, _) = button_usage(Button::Lock);
 
         // 1. HidSession::press cancelled mid-Down write -> `close()` drains Down and emits ButtonState::Up on wire.
         let mut w = WireSession::open().await;
@@ -2885,7 +2867,7 @@ mod tests {
             indigo_ready_at: Some(tokio::time::Instant::now() + INDIGO_SETTLE),
             answers: true,
         };
-        let home_hold = Duration::from_millis(Button::Home.usage().2);
+        let home_hold = Duration::from_millis(button_usage(Button::Home).2);
         let t0 = tokio::time::Instant::now();
         cold.press(Button::Home).await.unwrap();
         let cold_elapsed = t0.elapsed();

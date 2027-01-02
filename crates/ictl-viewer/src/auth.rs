@@ -102,6 +102,22 @@ pub fn load(data_dir: &Path) -> anyhow::Result<Vec<Entry>> {
     locked(data_dir, || load_unlocked(data_dir))
 }
 
+/// Like [`load`], returning the tokens and the stamp from a single open file so startup cannot pair an older
+/// token list with a newer file's stamp.
+fn load_stamped(data_dir: &Path) -> anyhow::Result<(Vec<Entry>, Option<Stamp>)> {
+    make_dir(data_dir)?;
+    if let Some(got) = read_stamped(data_dir)? {
+        return Ok(got);
+    }
+    locked(data_dir, || {
+        if let Some(got) = read_stamped(data_dir)? {
+            return Ok(got);
+        }
+        load_unlocked(data_dir)?;
+        Ok(read_stamped(data_dir)?.unwrap_or_default())
+    })
+}
+
 /// [`load`] with the lock held
 fn load_unlocked(data_dir: &Path) -> anyhow::Result<Vec<Entry>> {
     if let Some(v) = read(data_dir)? {
@@ -441,8 +457,22 @@ impl Auth {
 
     /// The tokens in `data_dir` ([`load`]), for the viewer `scope` says
     pub fn load_for(data_dir: &Path, scope: Scope) -> anyhow::Result<Self> {
-        let known = load(data_dir)?.into_iter().map(|e| Known::of(e, &scope)).collect();
-        Ok(Self::with(Some(data_dir.to_owned()), Tokens { known, modified: stamp(data_dir), generation: 1 }, scope))
+        Self::load_for_inner(
+            data_dir,
+            scope,
+            #[cfg(test)]
+            || {},
+        )
+    }
+
+    fn load_for_inner(data_dir: &Path, scope: Scope, #[cfg(test)] after_read: impl FnOnce()) -> anyhow::Result<Self> {
+        // Entries and stamp from one open file: a concurrent save in between can't pair one file's tokens with
+        // another's stamp, which would keep the newer tokens unread until a restart.
+        let (entries, modified) = load_stamped(data_dir)?;
+        let known = entries.into_iter().map(|e| Known::of(e, &scope)).collect();
+        #[cfg(test)]
+        after_read();
+        Ok(Self::with(Some(data_dir.to_owned()), Tokens { known, modified, generation: 1 }, scope))
     }
 
     /// These tokens and no file
@@ -802,6 +832,39 @@ mod tests {
         assert!(!auth.knows(&who), "noticed all the same");
     }
 
+    /// A token added or removed by another process between reading `viewer-tokens.json` and finishing `Auth::load_for`
+    /// must not be hidden by pairing the older token list with the newer file's stamp.
+    #[test]
+    fn a_token_added_while_startup_reads_the_file_is_not_lost() {
+        let tmp = tempfile::tempdir().unwrap();
+        load(tmp.path()).unwrap();
+
+        // 1. Concurrent `add` landing right after `load_stamped` read the old file: the cached stamp belongs to the
+        //    old inode, so the first lookup reloads and accepts the new token (reverting to `stamp(data_dir)` after
+        //    reading pairs the old list with the new inode and rejects `added` permanently).
+        let mut added = None;
+        let auth = Auth::load_for_inner(tmp.path(), Scope::default_instance(8200), || {
+            added = Some(add(tmp.path(), "tv", Role::View).unwrap());
+        })
+        .unwrap();
+        let added = added.unwrap();
+        assert!(
+            matches!(auth.try_token(&added.token), Verdict::Ok(_)),
+            "token added during startup load must be reloaded and accepted"
+        );
+
+        // 2. Concurrent `remove` landing in the same window must likewise be noticed immediately rather than keeping
+        //    the removed token usable.
+        let auth2 = Auth::load_for_inner(tmp.path(), Scope::default_instance(8200), || {
+            remove(tmp.path(), "tv").unwrap();
+        })
+        .unwrap();
+        assert_eq!(
+            auth2.try_token(&added.token),
+            Verdict::Wrong,
+            "token removed during startup load must be rejected after reload"
+        );
+    }
     #[test]
     fn tokens_are_added_renewed_and_removed_by_name() {
         let tmp = tempfile::tempdir().unwrap();

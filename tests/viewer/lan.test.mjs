@@ -189,3 +189,86 @@ test('a read-only login sets data-readonly and blocks actions, tasks, say, and w
   assert.equal(page.S.readOnly, false);
   assert.equal(page.doc.documentElement.hasAttribute('data-readonly'), false);
 });
+
+// A read-only login following an AI task: neither the guard nor the runbar may offer mutating buttons
+// (pause/resume/takeover/handback/stop) and liveControl must not send anything; navigation to confirmation stays.
+test('a read-only login gets no mutating guard or runbar buttons and sends no control request', async () => {
+  const page = bootViewer({
+    secureContext: false,
+    fetch: url => {
+      if (url === '/api/updates' || url.startsWith('/api/info')) return new Promise(() => {});
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+    },
+  });
+  const sent = [];
+  page.ctx.fetch = async path => {
+    sent.push(path);
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  page.S.mode = 'live';
+  page.applyInfo({
+    udid: 'PHONE-GUARD',
+    state: 'Ready',
+    link: 'usb',
+    width: 390,
+    height: 844,
+    display: { id: 'd1', width: 390, height: 844 },
+    login: { name: 'tv', role: 'view' },
+  });
+  assert.equal(page.S.readOnly, true);
+
+  const mutating = ['pause', 'resume', 'takeover', 'handback', 'stop', 'set-mode'];
+  const assertNoMutating = (html, where) => {
+    for (const action of mutating) {
+      assert.ok(!html.includes(`data-action="${action}"`), `${where} must not render ${action} for read-only login`);
+    }
+  };
+
+  const task = { id: 't1', status: 'running', source: 'live', agent: 'claude', remoteId: 'abc', steps: [], pendingControl: null };
+  page.S.tasks.push(task);
+
+  for (const status of ['running', 'paused', 'takeover']) {
+    task.status = status;
+    page.ctx.renderGuard();
+    page.ctx.renderRunbar();
+    assertNoMutating(page.el('guard').innerHTML, `guard(${status})`);
+    assertNoMutating(page.el('runbar').innerHTML, `runbar(${status})`);
+    if (status === 'takeover') {
+      assert.equal(page.el('dock-handback').hidden, true, 'dock handback stays hidden for read-only login');
+    }
+  }
+  task.status = 'paused';
+  page.ctx.renderGuard();
+  assert.equal(page.el('guard').hidden, false, 'the guard bar still shows for the followed task');
+
+  task.status = 'waiting';
+  page.ctx.renderGuard();
+  page.ctx.renderRunbar();
+  assert.ok(page.el('guard').innerHTML.includes('data-action="goto-confirm"'), 'guard navigation to confirmation stays available');
+  assert.ok(page.el('runbar').innerHTML.includes('data-action="goto-confirm"'), 'runbar navigation to confirmation stays available');
+  assertNoMutating(page.el('guard').innerHTML, 'guard(waiting)');
+  assertNoMutating(page.el('runbar').innerHTML, 'runbar(waiting)');
+
+  task.status = 'paused';
+  await page.ctx.liveControl(task, 'resume');
+  assert.equal(sent.length, 0, 'liveControl must not send any request in read-only mode');
+
+  // Switching to an operate login automatically restores both guard and runbar buttons and requests.
+  page.applyInfo({
+    udid: 'PHONE-GUARD',
+    state: 'Ready',
+    link: 'usb',
+    width: 390,
+    height: 844,
+    display: { id: 'd1', width: 390, height: 844 },
+    login: { name: 'owner', role: 'operate' },
+  });
+  assert.equal(page.S.readOnly, false);
+  assert.ok(page.el('guard').innerHTML.includes('data-action="resume"'), 'resume returns in guard for operate login');
+  assert.ok(page.el('guard').innerHTML.includes('data-action="takeover"'), 'take-over returns in guard for operate login');
+  assert.ok(page.el('runbar').innerHTML.includes('data-action="resume"'), 'resume returns in runbar for operate login');
+  assert.ok(page.el('runbar').innerHTML.includes('data-action="takeover"'), 'take-over returns in runbar for operate login');
+  assert.ok(page.el('runbar').innerHTML.includes('data-action="stop"'), 'stop returns in runbar for operate login');
+  await page.ctx.liveControl(task, 'resume');
+  assert.deepEqual(sent, ['/api/agent/tasks/abc/resume']);
+});

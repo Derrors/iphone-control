@@ -10,7 +10,9 @@ impl From<WdaError> for ScreenError {
     fn from(e: WdaError) -> Self {
         match e {
             WdaError::Unavailable(_) => Self::Unavailable(Box::new(e)),
-            WdaError::Remote { .. } => Self::Step(Box::new(e)),
+            // Malformed 200 replies (`kind == "protocol"`) may have already run on the phone; treat as `Other`
+            // so unlock stops instead of retrying the step.
+            WdaError::Remote { ref kind, .. } if kind != "protocol" => Self::Step(Box::new(e)),
             e => Self::Other(Box::new(e)),
         }
     }
@@ -437,5 +439,15 @@ mod tests {
         assert!(matches!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg_alpha).await, Err(UnlockError::NotDigits)));
         let (cfg_short, _d3) = cfg(Some("123"));
         assert!(matches!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg_short).await, Err(UnlockError::NotDigits)));
+    }
+
+    #[test]
+    fn protocol_error_maps_to_other_so_unlock_does_not_retry() {
+        let proto = WdaError::Remote { kind: "protocol".into(), message: "missing value".into() };
+        assert!(matches!(ScreenError::from(proto), ScreenError::Other(_)));
+        let remote = WdaError::Remote { kind: "unknown error".into(), message: "step refused".into() };
+        assert!(matches!(ScreenError::from(remote), ScreenError::Step(_)));
+        let unavail = WdaError::Unavailable("connection reset".into());
+        assert!(matches!(ScreenError::from(unavail), ScreenError::Unavailable(_)));
     }
 }

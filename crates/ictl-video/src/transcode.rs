@@ -264,6 +264,8 @@ struct GopBuffer {
     seq: u64,
     key_seq: u64,
     config: Option<HubConfig>,
+    /// Recent `(seq, config)` pairs: a frame belongs to the config recorded at or before its sequence number.
+    configs: Vec<(u64, HubConfig)>,
     frames: Vec<(bool, Bytes)>,
     bytes: usize,
     valid: bool,
@@ -293,11 +295,20 @@ impl GopBuffer {
         let generation = self.config.as_ref().map_or(1, |c| c.generation + 1);
         let cfg = HubConfig { generation, avcc: Arc::new(avcc), size, label };
         self.config = Some(cfg.clone());
+        self.configs.push((self.seq, cfg.clone()));
+        if self.configs.len() > 4 {
+            self.configs.remove(0);
+        }
         self.frames.clear();
         self.bytes = 0;
         self.key_seq = 0;
         self.valid = false;
         (self.seq, cfg)
+    }
+
+    /// The decoder config that was in effect when the event with sequence `seq` was recorded.
+    fn config_at(&self, seq: u64) -> Option<&HubConfig> {
+        self.configs.iter().rev().find(|(at, _)| *at <= seq).map(|(_, cfg)| cfg)
     }
 
     fn record_frame(&mut self, key: bool, data: impl AsRef<[u8]>) -> (u64, Bytes) {
@@ -472,6 +483,7 @@ async fn run_shared_transcoder<R, W>(
     let mut session: Option<Transcoder> = None;
     let mut tracker = CrashTracker::default();
     let mut asked: Option<Instant> = None;
+    let mut wake_pending = false;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
         tokio::select! {
@@ -529,6 +541,10 @@ async fn run_shared_transcoder<R, W>(
                 }
                 Some(Ok(Packet::Frame { key, data })) => {
                     tracker.on_frame(Instant::now());
+                    if key {
+                        // A keyframe from the running session already answers a pending wake.
+                        wake_pending = false;
+                    }
                     let (seq, data) = gop.lock().unwrap_or_else(|p| p.into_inner()).record_frame(key, data);
                     let _ = tx.send((seq, HubEvent::Frame { key, data }));
                 }
@@ -553,15 +569,35 @@ async fn run_shared_transcoder<R, W>(
             _ = wake_key.notified() => {
                 // Only restart ffmpeg when this subscriber is alone; with sibling tabs active, let them keep the
                 // shared stream running smoothly and let the lagging tab resume on the next GOP keyframe.
-                if tx.receiver_count() <= 1 && asked.is_none_or(|t| t.elapsed() >= ASK_EVERY) {
-                    session = None;
-                    if !ask(&mut daemon_w, &mut asked).await {
-                        return;
+                if tx.receiver_count() <= 1 {
+                    if asked.is_none_or(|t| t.elapsed() >= ASK_EVERY) {
+                        wake_pending = false;
+                        session = None;
+                        if !ask(&mut daemon_w, &mut asked).await {
+                            return;
+                        }
+                    } else {
+                        // The request cooldown has not expired: keep the wake for the pump timer.
+                        wake_pending = true;
                     }
                 }
             }
             _ = tick.tick() => {
-                if session.is_none()
+                if wake_pending {
+                    // A wake queued during the cooldown still restarts ffmpeg once it expires, even while the
+                    // running session emits nothing; recheck that this subscriber is still alone.
+                    if tx.receiver_count() > 1 {
+                        wake_pending = false;
+                    } else if asked.is_none_or(|t| t.elapsed() >= ASK_EVERY) {
+                        wake_pending = false;
+                        session = None;
+                        if !ask(&mut daemon_w, &mut asked).await {
+                            return;
+                        }
+                    }
+                }
+                if !wake_pending
+                    && session.is_none()
                     && asked.is_none_or(|t| t.elapsed() >= ASK_EVERY)
                     && !ask(&mut daemon_w, &mut asked).await
                 {
@@ -726,10 +762,14 @@ pub async fn serve_subscriber(sub: HevcSubscription, acks: Arc<Acks>, client: im
                                 if lagged && (flow.behind(now) || out_tx.capacity() < QUEUE) {
                                     continue;
                                 }
-                                // If the encoder changed config while this tab was lagged, emit the latest config first.
-                                let latest_cfg = shared.gop.lock().unwrap_or_else(|p| p.into_inner()).config.clone();
-                                if let Some(cfg) = latest_cfg {
-                                    if cfg.generation != sent_config_gen {
+                                // Emit the config this keyframe was encoded with, not a newer one from a restarted
+                                // encoder: decoding it under another SPS/PPS fails. A superseded one is skipped.
+                                let cfg_at = shared.gop.lock().unwrap_or_else(|p| p.into_inner()).config_at(seq).cloned();
+                                match cfg_at {
+                                    Some(cfg) if cfg.generation != sent_config_gen => {
+                                        if cfg.generation < sent_config_gen {
+                                            continue;
+                                        }
                                         let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, &ack_guard.id, true)
                                         else {
                                             continue;
@@ -740,8 +780,9 @@ pub async fn serve_subscriber(sub: HevcSubscription, acks: Arc<Acks>, client: im
                                         }
                                         sent_config_gen = cfg.generation;
                                     }
-                                } else if sent_config_gen == 0 {
-                                    continue;
+                                    Some(_) => {}
+                                    None if sent_config_gen == 0 => continue,
+                                    None => {}
                                 }
                                 need_key = false;
                                 lagged = false;
@@ -2178,5 +2219,106 @@ mod tests {
         serve2.abort();
         daemon1.abort();
         daemon2.abort();
+    }
+
+    #[tokio::test]
+    async fn serve_subscriber_sends_each_queued_keyframe_under_its_own_config() {
+        let (shared, tx) = make_test_shared();
+        let rx = tx.subscribe();
+        let snap = shared.gop.lock().unwrap().snapshot();
+        let sub = HevcSubscription { shared: shared.clone(), rx, snap };
+        let acks = Arc::new(Acks::default());
+        let (mut client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let serve_task = tokio::spawn(serve_subscriber(sub, acks, server_side));
+
+        // The producer emits config A, keyframe A, then restarts and emits config B, keyframe B, all queued in
+        // the broadcast ring before the subscriber drains any of them.
+        {
+            let mut g = shared.gop.lock().unwrap();
+            let (s_ca, cfg_a) = g.record_config(vec![1, 0x42, 0x00, 0x1e], (430, 932), "x264");
+            let (s_ka, ka) = g.record_frame(true, vec![0xaa, 0xaa]);
+            let (s_cb, cfg_b) = g.record_config(vec![1, 0x64, 0x00, 0x28], (430, 932), "x264");
+            let (s_kb, kb) = g.record_frame(true, vec![0xbb, 0xbb]);
+            for (seq, ev) in [
+                (s_ca, HubEvent::Config(cfg_a)),
+                (s_ka, HubEvent::Frame { key: true, data: ka }),
+                (s_cb, HubEvent::Config(cfg_b)),
+                (s_kb, HubEvent::Frame { key: true, data: kb }),
+            ] {
+                let _ = tx.send((seq, ev));
+            }
+        }
+
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            got.push(tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap());
+        }
+        assert_eq!(got.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(), vec![0, 1, 0, 1]);
+        let description = |payload: &[u8]| {
+            serde_json::from_slice::<serde_json::Value>(payload).unwrap()["description"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(description(&got[0].1), "0142001e", "keyframe A must be decoded under config A");
+        assert_eq!(got[1].1, vec![0xaa, 0xaa]);
+        assert_eq!(description(&got[2].1), "01640028", "keyframe B must be decoded under config B");
+        assert_eq!(got[3].1, vec![0xbb, 0xbb]);
+
+        shared.alive.store(false, Ordering::Release);
+        let _ = tx.send((u64::MAX, HubEvent::Ended));
+        tokio::time::timeout(Duration::from_secs(2), serve_task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_shared_transcoder_services_a_wake_queued_during_the_request_cooldown() {
+        let (mut daemon_feed, hub_src) = tokio::io::duplex(64 * 1024);
+        let (hub_daemon_w, mut daemon_ctrl) = tokio::io::duplex(1024);
+        let (tx, _rx) = broadcast::channel(HUB_BROADCAST);
+        let gop = Arc::new(Mutex::new(GopBuffer::default()));
+        let alive = Arc::new(AtomicBool::new(true));
+        let wake_key = Arc::new(Notify::new());
+        // A process that stays alive and silent until its input closes, like a session that emits no keyframe.
+        let (program, args): (&str, Vec<String>) = if cfg!(windows) {
+            ("cmd", vec!["/C".into(), "more > nul".into()])
+        } else {
+            ("sh", vec!["-c".into(), "cat > /dev/null".into()])
+        };
+        let cmd = crate::ffmpeg::HevcCommand {
+            ffmpeg: std::path::PathBuf::from(program),
+            args,
+            label: "test",
+            encoder: None,
+            stand_in: false,
+            points: None,
+            qp: 20,
+            low: false,
+            hw_decode: false,
+        };
+        let pump = tokio::spawn(run_shared_transcoder(
+            Encoders::dummy_x264_for_test(),
+            cmd,
+            hub_src,
+            hub_daemon_w,
+            tx,
+            gop,
+            alive,
+            wake_key.clone(),
+        ));
+
+        // The startup tick asks the daemon for a keyframe; a keyframe then starts the ffmpeg session.
+        let mut byte = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(2), daemon_ctrl.read_exact(&mut byte))
+            .await
+            .expect("startup keyframe request")
+            .unwrap();
+        assert_eq!(byte[0], SCREEN_KEYFRAME);
+        write_screen_msg(&mut daemon_feed, ScreenMsg::Key, &[0, 0, 0, 1, 0x26, 0x01, 0xaa]).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // The sole subscriber wakes key within ASK_EVERY while that session runs and no frame follows.
+        wake_key.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), daemon_ctrl.read_exact(&mut byte))
+            .await
+            .expect("a wake during the cooldown must still restart ffmpeg once the cooldown expires")
+            .unwrap();
+        assert_eq!(byte[0], SCREEN_KEYFRAME);
+        pump.abort();
     }
 }

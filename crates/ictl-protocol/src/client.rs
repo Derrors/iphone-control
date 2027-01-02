@@ -61,15 +61,15 @@ fn stream_request_line(req: &Request, expect_udid: Option<&str>, low_bandwidth: 
 /// JSON-escaped; point-resolution/crop JPEG screenshots < 1 MiB) while strictly bounding client memory.
 pub const MAX_REPLY_LINE: usize = 16 * 1024 * 1024;
 
-/// Reads a single `\n`-terminated line (or EOF) from `reader`, rejecting any line exceeding `max_bytes` with
-/// `io::ErrorKind::InvalidData` without silently truncating or buffering unbounded bytes. Preserves any bytes buffered
-/// after `\n` for subsequent streaming reads.
-async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+/// Reads a single `\n`-terminated line (or EOF) from `reader` into `buf`, rejecting any line exceeding `max_bytes`
+/// with `io::ErrorKind::InvalidData` without silently truncating or buffering unbounded bytes. Preserves any bytes
+/// buffered after `\n` for subsequent streaming reads. On a short read, the partial line stays in `buf`.
+async fn read_line_bounded_into<R: tokio::io::AsyncBufRead + Unpin>(
+    buf: &mut Vec<u8>,
     reader: &mut R,
     max_bytes: usize,
 ) -> std::io::Result<Option<String>> {
     use tokio::io::AsyncBufReadExt;
-    let mut buf = Vec::new();
     loop {
         let available = reader.fill_buf().await?;
         if available.is_empty() {
@@ -100,7 +100,17 @@ async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
         buf.extend_from_slice(available);
         reader.consume(n);
     }
-    String::from_utf8(buf).map(Some).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    let line = std::mem::take(buf);
+    Ok(Some(String::from_utf8(line).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?))
+}
+
+/// Like [`read_line_bounded_into`] with a fresh buffer (the line is fully read before the caller can drop the read)
+async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    read_line_bounded_into(&mut buf, reader, max_bytes).await
 }
 
 async fn read_stream_reply<R: tokio::io::AsyncRead + Unpin>(
@@ -472,21 +482,25 @@ pub struct TaskOpened {
 /// this is also its lease: dropping it ends the task as abandoned unless it ended before
 pub struct TaskStream {
     reader: tokio::io::BufReader<crate::ipc::OwnedReadHalf>,
+    /// Partial bytes of a line whose read was dropped before completion (e.g. a heartbeat `select`);
+    /// the next `next()` call resumes from here instead of a mid-line offset.
+    pending: Vec<u8>,
     _w: crate::ipc::OwnedWriteHalf,
 }
 
 impl TaskStream {
-    /// The next event; `None` when the task ended (after its `done`), the daemon went away, or the stream broke
+    /// The next event; `None` when the task ended (after its `done`), the daemon went away, or the stream broke.
+    /// If this future is dropped mid-read, the partial line stays in `self.pending` for the next call.
     pub async fn next(&mut self) -> Option<TaskEvent> {
         self.next_event().await.ok().flatten()
     }
 
     /// The next event as framed by the daemon: `Ok(None)` only when the daemon closed the stream at a line boundary.
-    /// A line that isn't an event, one over [`MAX_REPLY_LINE`], a partial trailing line and any transport error are
-    /// errors, so a broken stream is never taken for its end (a report made of what arrived would be incomplete
-    /// without saying so)
+    /// Partial bytes read before a cancelled poll stay in `self.pending` for the next call. A line that isn't an
+    /// event, one over [`MAX_REPLY_LINE`], a partial trailing line and any transport error are errors, so a broken
+    /// stream is never taken for its end (a report made of what arrived would be incomplete without saying so).
     pub async fn next_event(&mut self) -> std::io::Result<Option<TaskEvent>> {
-        let Some(line) = read_line_bounded(&mut self.reader, MAX_REPLY_LINE).await? else {
+        let Some(line) = read_line_bounded_into(&mut self.pending, &mut self.reader, MAX_REPLY_LINE).await? else {
             return Ok(None);
         };
         serde_json::from_str(&line)
@@ -522,7 +536,7 @@ pub(crate) async fn open_stream_with_timeout(
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out waiting for daemon stream reply"))??
     .ok_or_else(|| std::io::Error::other("the daemon closed the connection"))?;
     let resp = serde_json::from_str(&first).map_err(std::io::Error::other)?;
-    Ok((resp, TaskStream { reader, _w: w }))
+    Ok((resp, TaskStream { reader, pending: Vec::new(), _w: w }))
 }
 
 /// Opens a task bound to the device the daemon controls now ([`Request::TaskOpen`]). `Err` is a message
@@ -533,19 +547,27 @@ pub async fn open_task(
     owner: &str,
     apps: &[String],
 ) -> Result<(TaskOpened, TaskStream), String> {
-    open_task_with_mode(socket, title, owner, apps, crate::ControlMode::Drive).await
+    open_task_with_mode(socket, title, owner, apps, crate::ControlMode::Drive, None).await
 }
 
 /// Like [`open_task`], with an explicit progressive safety [`crate::ControlMode`]. Non-`Drive` modes are automatically
 /// wrapped in [`MODE_GUARDED`] so older daemons fail closed instead of opening a `drive` task.
+/// `udid`: when `Some`, the daemon must currently control this device or the open is refused.
 pub async fn open_task_with_mode(
     socket: &std::path::Path,
     title: &str,
     owner: &str,
     apps: &[String],
     mode: crate::ControlMode,
+    udid: Option<&str>,
 ) -> Result<(TaskOpened, TaskStream), String> {
-    let req = Request::TaskOpen { title: title.to_owned(), owner: owner.to_owned(), apps: apps.to_vec(), mode };
+    let req = Request::TaskOpen {
+        title: title.to_owned(),
+        owner: owner.to_owned(),
+        apps: apps.to_vec(),
+        mode,
+        udid: udid.map(str::to_owned),
+    };
     match open_stream(socket, &req).await.map_err(|e| e.to_string())? {
         (Response::Text { text, .. }, s) => Ok((serde_json::from_str(&text).map_err(|e| e.to_string())?, s)),
         (Response::Error { message, .. }, _) => Err(message),
@@ -828,7 +850,7 @@ mod tests {
         assert_eq!(bad_json.kind(), std::io::ErrorKind::InvalidData);
     }
 
-    /// g5.16: `TaskStream::next_event` keeps the stream's framing after the handshake: a partial trailing line and an
+    /// `TaskStream::next_event` keeps the stream's framing after the handshake: a partial trailing line and an
     /// oversized line are errors rather than the end, and only a clean close at a line boundary is `Ok(None)`
     #[tokio::test]
     async fn task_stream_next_event_reports_a_broken_stream_instead_of_its_end() {

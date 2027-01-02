@@ -839,4 +839,103 @@ mod tests {
             ops_shutdown.now.saturating_duration_since(started)
         );
     }
+
+    /// The phone's clipboard is not wiped to make room for a secret that may not go out: only an earlier paste's
+    /// pending restore is put back before the send, and the cleanup that empties it runs after the send.
+    #[tokio::test]
+    async fn native_secret_fill_keeps_the_users_clipboard_until_the_secret_went_out() {
+        struct ClipboardOps {
+            now: Instant,
+            clipboard: Option<String>,
+            taken_by_send: Vec<Option<String>>,
+            events: Vec<&'static str>,
+            prompt_once: bool,
+            fail_send: bool,
+            secret_pending: bool,
+        }
+
+        impl native::NativePasteOps for ClipboardOps {
+            async fn restore_pasteboard(&mut self) {
+                self.events.push("restore");
+            }
+            async fn scrub_pasteboard(&mut self) {
+                self.events.push("scrub");
+                if self.secret_pending {
+                    self.clipboard = None;
+                    self.secret_pending = false;
+                }
+            }
+            async fn send_paste(&mut self, text: &str) -> crate::error::Result<()> {
+                self.events.push("send");
+                self.taken_by_send.push(self.clipboard.clone());
+                if self.fail_send {
+                    return Err(Error::action(Delivery::NotSent, FailureStage::Send, "paste not written"));
+                }
+                self.clipboard = Some(text.to_owned());
+                self.secret_pending = true;
+                Ok(())
+            }
+            async fn paste_prompt(
+                &mut self,
+                _before: &AxScreen,
+            ) -> std::result::Result<native::PastePromptCheck, native::AxRetryErr> {
+                let allow = self.prompt_once.then_some((200.0, 400.0));
+                Ok(native::PastePromptCheck { allow, checked: true, overlays_complete: true })
+            }
+            async fn snapshot_screen(
+                &mut self,
+                _overlays: bool,
+            ) -> crate::error::Result<std::result::Result<(AxScreen, Tree), native::AxRetryErr>> {
+                Ok(Ok(make_screen(vec![ax_el(10, 1, 2, "App", "", false, false, true)])))
+            }
+            async fn unstick_ax(&mut self, _renewed: &mut bool, _err: &native::AxRetryErr) -> bool {
+                false
+            }
+            async fn tap_prompt(&mut self, _x: f64, _y: f64) -> crate::error::Result<()> {
+                self.prompt_once = false;
+                Ok(())
+            }
+            fn now(&self) -> Instant {
+                self.now
+            }
+            async fn sleep(&mut self, dur: Duration) {
+                self.now += dur;
+            }
+        }
+
+        let (before, _) = make_screen(vec![ax_el(10, 1, 2, "App", "", false, false, true)]);
+        let secret = "UltraSecretNative#42";
+        let note = Some("note the user copied".to_owned());
+
+        // 1. Success: the send still finds the note on the clipboard, which is scrubbed only afterwards.
+        let mut ops = ClipboardOps {
+            now: Instant::now(),
+            clipboard: note.clone(),
+            taken_by_send: Vec::new(),
+            events: Vec::new(),
+            prompt_once: true,
+            fail_send: false,
+            secret_pending: false,
+        };
+        native::run_native_fill_secret_paste(secret, &before, &mut ops).await.unwrap();
+        assert_eq!(ops.taken_by_send, vec![note.clone()], "the pre-paste cleanup must not empty the clipboard");
+        assert_eq!(ops.events, vec!["restore", "send", "scrub"], "only a pending restore is put back before the send");
+        assert!(ops.clipboard.is_none(), "the secret must be scrubbed off the clipboard after the paste");
+
+        // 2. The send fails before anything is written: the user's copy is untouched.
+        let mut failed = ClipboardOps {
+            now: Instant::now(),
+            clipboard: note.clone(),
+            taken_by_send: Vec::new(),
+            events: Vec::new(),
+            prompt_once: false,
+            fail_send: true,
+            secret_pending: false,
+        };
+        let err = native::run_native_fill_secret_paste(secret, &before, &mut failed).await.unwrap_err();
+        assert_eq!(err.response().failure_stage(), Some(FailureStage::Send));
+        assert_eq!(failed.taken_by_send, vec![note.clone()], "a fill that fails before the send must not empty it");
+        assert_eq!(failed.events, vec!["restore", "send"], "no scrub when the secret never went out");
+        assert_eq!(failed.clipboard, note, "the clipboard must still hold what the user copied");
+    }
 }

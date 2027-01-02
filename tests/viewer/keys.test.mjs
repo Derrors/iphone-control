@@ -137,6 +137,7 @@ function makeKeyboardHarness(overrides = {}) {
     loadInfo() { loadInfoCount += 1; },
     renderManual() {},
     syncSend() {},
+    renderScopePick() {},
     highlight() {},
     hideHoverDot() {},
     connect() {},

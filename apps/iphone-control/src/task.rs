@@ -461,7 +461,7 @@ impl Backend<'_> {
     ) -> anyhow::Result<(protocol::TaskOpened, Lease)> {
         Ok(match self {
             Self::Local(socket) => {
-                let (o, s) = protocol::open_task_with_mode(socket, title, owner, apps, mode)
+                let (o, s) = protocol::open_task_with_mode(socket, title, owner, apps, mode, None)
                     .await
                     .map_err(anyhow::Error::msg)?;
                 (o, Lease::Local(s))

@@ -221,6 +221,15 @@ const READBACK_EVERY: Duration = Duration::from_millis(300);
 /// Field types that can be replaced: readable text. A password field can't be read back, so it is refused
 const REPLACEABLE: [&str; 3] = ["TextField", "SearchField", "TextView"];
 
+/// Whether `field` still has the keyboard focus: a replacement's untargeted keys would otherwise land in whichever
+/// field took it over. None or a failed answer counts as moved
+async fn still_focused<T: ictl_wda::http::Transport>(
+    w: &mut WdaClient<T>,
+    field: &ictl_wda::client::FocusedField,
+) -> bool {
+    matches!(w.active_element().await, Ok(Some(id)) if id == field.id)
+}
+
 /// Replaces the focused field's text through WDA: the focused element (`/element/active`), WDA's clear, the new
 /// text as keys, and the same element read back; Return only once it holds exactly `text`. Unlike native control
 /// (select all, then paste over the selection), the old text is gone once cleared: a failure after that says so
@@ -286,6 +295,15 @@ pub(super) async fn wda_replace<T: ictl_wda::http::Transport>(
             })?;
         }
         if !text.is_empty() {
+            // Only re-check focus when `w.clear` ran above (clearing can move/dismiss focus); when `old` was already
+            // empty, `focused_field` just confirmed focus right before this block.
+            if !old.is_empty() && !still_focused(w, &field).await {
+                let message = ictl_l10n::trf!(
+                    "{gone}，输入新文字前焦点已离开这个输入框{not_submitted}；截图确认",
+                    "{gone}, and the field lost focus before the new text was typed{not_submitted}; check with a screenshot"
+                );
+                return Err(Failed(Error::action(Delivery::Unknown, FailureStage::Send, message)));
+            }
             w.keys(text).await.map_err(|e| {
                 let message = ictl_l10n::trf!(
                     "{gone}，输入新文字失败（{e}）{not_submitted}；截图确认",
@@ -321,20 +339,17 @@ pub(super) async fn wda_replace<T: ictl_wda::http::Transport>(
             }
         }
         // the app dropped the last characters (as typing sees, `verify_typed`): only repair once two consecutive
-        // reads agree on the prefix and the original field still holds focus
+        // reads agree on the prefix and the original field still holds focus before every key
         if now != text
             && stable
             && let Some(rest) = repairable_suffix(text, &now)
         {
             for c in rest.chars() {
-                match w.active_element().await.map_err(unread)? {
-                    Some(id) if id == field.id => {}
-                    _ => {
-                        return Err(Failed(Error::readback(ictl_l10n::trf!(
-                            "{gone}，替换后焦点已改变，请查看屏幕确认{not_submitted}",
-                            "{gone}, and focus changed after replacement; inspect the screen{not_submitted}"
-                        ))));
-                    }
+                if !still_focused(w, &field).await {
+                    return Err(Failed(Error::readback(ictl_l10n::trf!(
+                        "{gone}，替换后焦点已改变，请查看屏幕确认{not_submitted}",
+                        "{gone}, and focus changed after replacement; inspect the screen{not_submitted}"
+                    ))));
                 }
                 w.keys(&c.to_string()).await.map_err(unread)?;
                 tokio::time::sleep(Duration::from_millis(150)).await;
@@ -363,6 +378,25 @@ pub(super) async fn wda_replace<T: ictl_wda::http::Transport>(
         }
     }
     if submit {
+        if !still_focused(w, &field).await {
+            let n = text.chars().count();
+            let message = if secret_field {
+                ictl_l10n::trf!(
+                    "已替换为 {n} 个字符{note}，但焦点已离开这个输入框，没有按回车；截图确认",
+                    "Replaced the field with {n} characters{note}, but the field lost focus, so Return wasn't pressed; check with a screenshot"
+                )
+            } else {
+                ictl_l10n::trf!(
+                    "已替换为「{text}」{note}，但焦点已离开这个输入框，没有按回车；截图确认",
+                    "Replaced the field with “{text}”{note}, but the field lost focus, so Return wasn't pressed; check with a screenshot"
+                )
+            };
+            return Err(Failed(if old == text {
+                Error::action(Delivery::NotSent, FailureStage::Readback, message)
+            } else {
+                Error::action(Delivery::Sent, FailureStage::Send, message)
+            }));
+        }
         w.keys("\n").await.map_err(|e| {
             let n = text.chars().count();
             let message = if secret_field {
@@ -523,8 +557,12 @@ pub(in crate::tools) fn newly_typed(before: &str, now: &str, text: &str) -> bool
         if text.is_empty() || now.len().checked_sub(before.len()) != Some(text.len()) {
             return false;
         }
-        now.match_indices(text)
-            .any(|(i, _)| before.get(..i) == Some(&now[..i]) && before.get(i..) == Some(&now[i + text.len()..]))
+        // Any place the text could have gone in, not only the non-overlapping matches `match_indices` reports:
+        // appending "aba" to "ab" reads "ababa", where the text is at 0 and at 2, inside that match
+        (0..=before.len()).filter(|&i| before.is_char_boundary(i)).any(|i| {
+            let (head, tail) = before.split_at(i);
+            now.strip_prefix(head).and_then(|rest| rest.strip_suffix(tail)) == Some(text)
+        })
     }
     if text.bytes().all(|b| b.is_ascii_digit()) {
         let digits = |s: &str| s.split_whitespace().collect::<String>();

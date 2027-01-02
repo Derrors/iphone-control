@@ -270,20 +270,25 @@ pub fn scan(dir: &Path) -> io::Result<Scan> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Scan::default()),
-        Err(e) => return Err(e),
+        Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", dir.display()))),
     };
     let mut scan = Scan::default();
     for e in entries {
         let e = e?;
         let file = e.file_name();
         let Some(file) = file.to_str() else { continue };
+        let path = e.path();
         if let Some(name) = file.strip_suffix(".env").filter(|n| valid_name(n)) {
-            if let Some(r) = read(dir, name)? {
+            if let Some(r) =
+                read(dir, name).map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", path.display())))?
+            {
                 scan.registered.push(r);
             }
         } else if let Some(name) = file.strip_suffix(".pending").filter(|n| valid_name(n)) {
-            let p: Pending = serde_json::from_slice(&std::fs::read(e.path())?)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            let bytes =
+                std::fs::read(&path).map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", path.display())))?;
+            let p: Pending = serde_json::from_slice(&bytes)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {err}", path.display())))?;
             if p.name == name {
                 scan.pending.push(p);
             }
@@ -577,7 +582,12 @@ mod tests {
         assert!(s.any() && s.registered.is_empty());
         assert_eq!(s.reserved_by("AA"), Some("ipad"));
         std::fs::write(dir.join("ipad.pending"), b"half").unwrap();
-        assert!(scan(&dir).is_err());
+        let pending_err = scan(&dir).unwrap_err().to_string();
+        assert!(pending_err.contains("ipad.pending"), "{pending_err}");
+        std::fs::remove_file(dir.join("ipad.pending")).unwrap();
+        std::fs::write(dir.join("ipad.env"), b"broken").unwrap();
+        let env_err = scan(&dir).unwrap_err().to_string();
+        assert!(env_err.contains("ipad.env"), "{env_err}");
     }
 
     #[cfg(unix)]

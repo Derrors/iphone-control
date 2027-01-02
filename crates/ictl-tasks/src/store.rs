@@ -952,6 +952,10 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
     let mut undelivered: Vec<(u64, String)> = Vec::new();
     let mut last_note: u64 = 0;
     let mut mode = ictl_protocol::ControlMode::Drive;
+    let mut open_steps: Vec<u64> = Vec::new();
+    let mut updated_scope: Option<Vec<String>> = None;
+    let mut saw_capped = false;
+    let mut prev_explicit_seq: Option<u64> = None;
 
     loop {
         buf.clear();
@@ -967,6 +971,10 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
                 if let Ok(line) = serde_json::from_slice::<DiskLine>(&buf) {
                     let seq = match line.seq {
                         Some(s) if s > 0 => {
+                            if prev_explicit_seq.is_some_and(|prev| s > prev + 1) {
+                                saw_capped = true;
+                            }
+                            prev_explicit_seq = Some(prev_explicit_seq.map_or(s, |prev| prev.max(s)));
                             fallback_seq = fallback_seq.max(s);
                             s
                         }
@@ -990,6 +998,21 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
                         "step" => {
                             if let Some(id) = line.data["id"].as_u64() {
                                 max_step = Some(max_step.map_or(id, |m| m.max(id)));
+                                // a step is under way from its open event until its closing one; a late thought is
+                                // no closing event
+                                if matches!(line.data["status"].as_str(), Some("ok" | "error" | "rejected" | "stopped"))
+                                {
+                                    open_steps.retain(|&s| s != id);
+                                } else if line.data.get("tool").is_some() {
+                                    open_steps.retain(|&s| s != id);
+                                    open_steps.push(id);
+                                }
+                            }
+                        }
+                        "scope" => {
+                            if let Some(apps) = line.data["apps"].as_array() {
+                                updated_scope =
+                                    Some(apps.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect());
                             }
                         }
                         "mode" => {
@@ -1002,7 +1025,13 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
                                 mode = m;
                             }
                         }
+                        "capped" => {
+                            saw_capped = true;
+                        }
                         "done" => {
+                            if line.data["capped"].as_bool().unwrap_or(false) {
+                                saw_capped = true;
+                            }
                             done = Some(TaskEvent { event: line.event, data: line.data });
                         }
                         "note" => {
@@ -1081,13 +1110,14 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
             next_seq: last_seq,
             stored_events,
             stored_bytes: valid_bytes,
-            capped: stored_events >= MAX_LOG_EVENTS || valid_bytes >= MAX_LOG_BYTES,
+            capped: saw_capped || stored_events >= MAX_LOG_EVENTS || valid_bytes >= MAX_LOG_BYTES,
             max_events: MAX_LOG_EVENTS,
             max_bytes: MAX_LOG_BYTES,
             next_step: max_step.unwrap_or(0) + 1,
             thought: None,
             last: None,
-            in_flight: Vec::new(),
+            // the steps that never got their closing event: the task's end stops them
+            in_flight: open_steps,
             taps_by_text: Vec::new(),
             recheck: false,
             confirm: None,
@@ -1098,15 +1128,19 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
             // the user's messages the agent hadn't been given: logged as not delivered when the task is interrupted
             said: undelivered,
             last_note,
-            scope: first["apps"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
-                .unwrap_or_default(),
+            // the apps the task was opened with, plus any the user let it into afterwards
+            scope: updated_scope.unwrap_or_else(|| {
+                first["apps"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+                    .unwrap_or_default()
+            }),
             protected_approved: Vec::new(),
             step_timings: std::collections::HashMap::new(),
             step_started: std::collections::HashMap::new(),
             nested_steps: std::collections::HashSet::new(),
             dry_run_steps: std::collections::HashSet::new(),
+            question: None,
         })),
         tx: broadcast::channel(16).0,
         changed: Notify::new(),
@@ -1129,6 +1163,7 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
         let mut st = task.lock();
         st.status = Status::Ended(status);
         st.ended = done.as_ref().and_then(|d| d.data["ended"].as_u64()).or(modified_ms);
+        st.in_flight.clear();
     }
     RestoreResult::Restored(Box::new(task))
 }

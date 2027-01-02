@@ -433,6 +433,120 @@ fn swipe_hold_defaults_to_zero() {
     );
 }
 
+/// A misspelt button or an impossible gesture duration is refused in any step, before the first one runs
+#[tokio::test]
+async fn batch_preflight_checks_button_names_and_gesture_durations() {
+    use tokio::io::AsyncBufReadExt;
+    let bad = |step: Value| batch_steps(&args(json!({"steps": [{"tool": "iphone_tap", "x": 100, "y": 200}, step]})));
+    let e = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+        bad(json!({"tool": "iphone_press_button", "button": "hom"})).unwrap_err()
+    });
+    assert!(e.contains("第 2 步") && e.contains("button"), "{e}");
+    for step in [
+        json!({"tool": "iphone_swipe", "from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4, "hold": -1}),
+        json!({"tool": "iphone_swipe", "from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4, "seconds": 9, "hold": 2}),
+        json!({"tool": "iphone_swipe", "from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4, "seconds": 11}),
+        json!({"tool": "iphone_long_press", "x": 1, "y": 2, "seconds": 11}),
+    ] {
+        assert!(bad(step.clone()).is_err(), "{step}");
+    }
+    // every button the phone takes still passes, and a gesture at the limit is fine
+    for b in ["home", "lock", "volume_up", "volume-up", "volume_down", "volume-down"] {
+        assert!(bad(json!({"tool": "iphone_press_button", "button": b})).is_ok(), "{b}");
+    }
+    assert!(
+        bad(json!({"tool": "iphone_swipe", "from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4, "seconds": 4, "hold": 6}))
+            .is_ok()
+    );
+    // a templated value gets the same rules once resolved
+    let vars = |v: &str| std::collections::BTreeMap::from([("b".to_owned(), v.to_owned())]);
+    assert!(
+        resolve_request_step("iphone_press_button", &args(json!({"button": "{{b}}"})), false, &vars("hom")).is_err()
+    );
+    assert!(
+        resolve_request_step("iphone_press_button", &args(json!({"button": "{{b}}"})), false, &vars("home")).is_ok()
+    );
+
+    // and the batch sends nothing at all when a later step is invalid
+    let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = _dir.path().join("s.sock");
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_bg = seen.clone();
+    let daemon = tokio::spawn(async move {
+        while let Ok((mut peer, _)) = listener.accept().await {
+            let mut line = String::new();
+            if tokio::io::BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            seen_bg.lock().unwrap().push(line);
+        }
+    });
+    let server = McpServer::new(socket, false, None);
+    let req = CallToolRequestParams::new("iphone_batch").with_arguments(args(json!({
+        "steps": [
+            {"tool": "iphone_tap", "x": 100, "y": 200},
+            {"tool": "iphone_press_button", "button": "hom"}
+        ]
+    })));
+    let CallToolResponse::Complete(result) = server.call_tool_inner(req).await.unwrap() else { panic!() };
+    assert_eq!(result.is_error, Some(true));
+    daemon.abort();
+    assert!(seen.lock().unwrap().is_empty(), "no step may run: {:?}", seen.lock().unwrap());
+}
+
+/// The MCP schema enum for `iphone_press_button` matches the shared `Button` definition and passes protocol preflight.
+#[test]
+fn button_schema_enum_matches_shared_button_definition() {
+    let tool = crate::schema::tools().into_iter().find(|t| t.name == "iphone_press_button").expect("tool exists");
+    let schema = serde_json::Value::Object((*tool.input_schema).clone());
+    let enum_vals: Vec<&str> = schema["properties"]["button"]["enum"]
+        .as_array()
+        .expect("button enum")
+        .iter()
+        .map(|v| v.as_str().expect("string"))
+        .collect();
+    assert_eq!(enum_vals, protocol::Button::CANONICAL_NAMES);
+    for &b in protocol::Button::CANONICAL_NAMES {
+        assert!(protocol::Button::parse(b).is_some(), "{b}");
+        assert!(protocol::Request::PressButton { button: b.into() }.check_required_text().is_ok(), "{b}");
+    }
+}
+
+/// A malformed `then_region` is refused before the action it would have taken is sent
+#[tokio::test]
+async fn a_malformed_then_region_sends_nothing() {
+    use tokio::io::AsyncBufReadExt;
+    let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = _dir.path().join("s.sock");
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_bg = seen.clone();
+    let daemon = tokio::spawn(async move {
+        while let Ok((mut peer, _)) = listener.accept().await {
+            let mut line = String::new();
+            if tokio::io::BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            seen_bg.lock().unwrap().push(line);
+        }
+    });
+    let server = McpServer::new(socket, false, None);
+    // a null (or anything else) in a five-item region used to be dropped, shifting [10, 20, 30, 40] into place
+    for region in [json!([10, null, 20, 30, 40]), json!([10, 20, 30, 40, 50]), json!([10, "w", 20, 30])] {
+        let req = CallToolRequestParams::new("iphone_tap").with_arguments(args(json!({
+            "x": 80, "y": 100, "then": "screenshot", "then_region": region
+        })));
+        let CallToolResponse::Complete(result) = server.call_tool_inner(req).await.unwrap() else { panic!() };
+        assert_eq!(result.is_error, Some(true), "{region}");
+        let sc = result.structured_content.unwrap();
+        assert_eq!(sc["delivery"], "not_sent", "{region}: {sc}");
+        assert_eq!(sc["stage"], "preflight", "{region}: {sc}");
+    }
+    daemon.abort();
+    assert!(seen.lock().unwrap().is_empty(), "the tap must not be sent: {:?}", seen.lock().unwrap());
+}
+
 /// one_gesture 把全是坐标点击的批量并成一个 TapSequence；混了别的步骤就报错，一步都不执行
 #[test]
 fn one_gesture_turns_taps_into_one_sequence() {
@@ -3646,8 +3760,8 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
     assert_eq!(seen_rf_app[1].meta.expect_app.as_deref(), Some("com.example.shop"));
     assert_eq!(seen_rf_app.len(), 2, "subsequent tap must not run after read_field app_changed");
 
-    // 7c. `absence_unverified: true` fails closed for `assert(absent, timeout=0)` and `when(absent)`, while leaving
-    //     `when(present)` unaffected (normal `unmatched`).
+    // 7c. `absence_unverified: true` fails closed for `assert(absent, timeout=0)`, `when(absent)`, and
+    //     `when(present)` with `else_steps`, while leaving `when(present)` without `else_steps` as normal `unmatched`.
     let (res_unv_assert, _) =
         run_batch(json!({"steps": [{"tool": "assert", "text": "Ad", "state": "absent", "timeout": 0}]}), |_| {
             Response::text_data(
@@ -3717,12 +3831,49 @@ async fn batch_v2_runtime_assert_when_read_field_interpolation_and_guards() {
         },
     )
     .await;
-    assert_ne!(res_unv_when_pres.is_error, Some(true), "when(present) miss on incomplete tree must stay unmatched");
+    // When `else_steps` is present, an unverified miss can't prove absence either, so the else branch must not run.
+    assert_eq!(res_unv_when_pres.is_error, Some(true), "when(present) with else_steps must stop on an unverified miss");
     let sc_uwp = res_unv_when_pres.structured_content.unwrap();
-    assert_eq!(sc_uwp["batch"]["steps"][0]["status"], "unmatched");
-    assert_eq!(sc_uwp["batch"]["completed_steps"], 2);
-    assert_eq!(sc_uwp["batch"]["skipped_steps"], 1);
-    assert_eq!(seen_unv_when_pres.len(), 1);
+    assert_eq!(sc_uwp["delivery"], "not_sent");
+    assert_eq!(sc_uwp["stage"], "readback");
+    assert_eq!(sc_uwp["batch"]["stopped_reason"], "step_error");
+    assert_eq!(sc_uwp["batch"]["steps"][0]["status"], "error");
+    assert_eq!(sc_uwp["batch"]["failed_step"], 1);
+    assert_eq!(sc_uwp["batch"]["skipped_steps"], 2);
+    assert_eq!(seen_unv_when_pres.len(), 1, "neither branch may run when else_steps depends on unverified absence");
+
+    // Without `else_steps`, `when(present)` on an incomplete tree stays `unmatched` so optional guards keep working.
+    let (res_unv_when_pres_no_else, seen_unv_when_pres_no_else) = run_batch(
+        json!({
+            "steps": [
+                {
+                    "tool": "when",
+                    "text": "Ad",
+                    "state": "present",
+                    "then_steps": [{"tool": "iphone_tap", "x": 10, "y": 20}]
+                },
+                {"tool": "wait", "seconds": 0}
+            ]
+        }),
+        |_| {
+            Response::text_data(
+                "No element matching Ad (screen tree incomplete or empty; absence unverified)",
+                Outcome { screen_gen: Some(3), ..Default::default() },
+                Some(Data::Element { element: None, absence_unverified: true }),
+            )
+        },
+    )
+    .await;
+    assert_ne!(
+        res_unv_when_pres_no_else.is_error,
+        Some(true),
+        "when(present) without else_steps must stay unmatched on incomplete tree"
+    );
+    let sc_uwp_ne = res_unv_when_pres_no_else.structured_content.unwrap();
+    assert_eq!(sc_uwp_ne["batch"]["steps"][0]["status"], "unmatched");
+    assert_eq!(sc_uwp_ne["batch"]["completed_steps"], 2);
+    assert_eq!(sc_uwp_ne["batch"]["skipped_steps"], 1);
+    assert_eq!(seen_unv_when_pres_no_else.len(), 1);
 
     // 7d. Pure read-only batches with `then: "elements"` must NOT send redundant `Request::Settle` (Must-Fix #4).
     let list_ok = || {

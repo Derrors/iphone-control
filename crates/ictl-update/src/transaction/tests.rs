@@ -193,7 +193,7 @@ impl Fixture {
     }
 
     async fn apply(&self) -> Result<()> {
-        replace(&self.store, &self.host, self.old.clone(), self.new.clone(), &self.candidate, false).await
+        replace(&self.store, &self.host, self.old.clone(), self.new.clone(), &self.candidate, false, false).await
     }
 
     fn assert_installed(&self, expected: &Receipt) {
@@ -330,7 +330,8 @@ async fn interrupted_worker() {
             members: RefCell::default(),
         },
     };
-    replace(&store, &host, old, new, &c, false).await.unwrap();
+    let viewer_was_running = std::env::var_os("ICTL_TEST_VIEWER_RUNNING").is_some();
+    replace(&store, &host, old, new, &c, false, viewer_was_running).await.unwrap();
 }
 
 #[tokio::test]
@@ -352,6 +353,7 @@ async fn recovers_after_process_death_using_only_durable_records() {
             .args(["--exact", "transaction::tests::interrupted_worker", "--nocapture"])
             .env("ICTL_TEST_INTERRUPTED", binary.parent().unwrap())
             .env("ICTL_TEST_PHASE", phase)
+            .env("ICTL_TEST_VIEWER_RUNNING", "1")
             .stdout(out.try_clone().unwrap())
             .stderr(out)
             .status()
@@ -364,6 +366,7 @@ async fn recovers_after_process_death_using_only_durable_records() {
         );
         let store = Store::open(&binary, receipt_file).unwrap();
         let mut tx: Transaction = read_json(&store.journal()).unwrap().unwrap();
+        assert!(tx.viewer_was_running, "{phase}: journal must preserve viewer_was_running across crash");
         assert_eq!(
             digest(&store.binary).unwrap(),
             if phase == "prepared" { &f.old.sha256 } else { &f.new.sha256 }.as_str()
@@ -391,11 +394,27 @@ async fn recovers_after_process_death_using_only_durable_records() {
 #[test]
 fn only_the_recorded_named_daemons_are_let_past() {
     let ps = "1000 10 iphone-control\n1000 11 iphone-control\n1000 12 bash\n1001 13 iphone-control\n";
-    let args = |_| Some("iphone-control --instance ipad daemon".to_owned());
+    let args = |_| {
+        ProcessArgs::Args(
+            ["iphone-control", "--instance", "ipad", "daemon"].into_iter().map(std::ffi::OsString::from).collect(),
+        )
+    };
     assert!(busy_client(ps, 1000, Some(10), &[11], args).is_ok());
     let e = busy_client(ps, 1000, Some(10), &[], args).unwrap_err().to_string();
     assert!(e.contains("11"), "{e}");
     assert!(busy_client(ps, 1000, None, &[11], args).is_err(), "the default daemon isn't let past by itself");
+    // A process that already exited between `ps` and inspection is skipped; an unreadable live process fails closed.
+    assert!(busy_client(ps, 1000, Some(10), &[], |_| ProcessArgs::Exited).is_ok());
+    let e = busy_client(ps, 1000, Some(10), &[], |_| ProcessArgs::Unavailable).unwrap_err().to_string();
+    assert!(e.contains("11"), "{e}");
+}
+
+#[test]
+fn a_suppressed_background_version_is_skipped_before_viewers_are_paused() {
+    assert!(suppressed_background_version(true, Some("0.2.1"), "0.2.1"));
+    assert!(!suppressed_background_version(true, Some("0.2.1"), "0.2.2"));
+    assert!(!suppressed_background_version(true, None, "0.2.1"));
+    assert!(!suppressed_background_version(false, Some("0.2.1"), "0.2.1"));
 }
 
 #[test]
@@ -415,7 +434,13 @@ async fn confirmed_checkpoint_finishes_metadata_and_unknown_disk_is_preserved() 
     let f = Fixture::new("0.2.1");
     f.store.link(&f.store.binary, &f.store.dir.join("recovery")).unwrap();
     f.store.link(&f.candidate, &f.store.binary).unwrap();
-    let mut tx = Transaction { old: f.old.clone(), new: f.new.clone(), was_running: false, phase: Phase::Confirmed };
+    let mut tx = Transaction {
+        old: f.old.clone(),
+        new: f.new.clone(),
+        was_running: false,
+        viewer_was_running: false,
+        phase: Phase::Confirmed,
+    };
     // what 0.2.2 left for `update rollback` goes with the next confirmed installation
     for name in LEGACY_PREVIOUS {
         fs::write(f.store.dir.join(name), "left by 0.2.2").unwrap();
@@ -445,29 +470,208 @@ fn a_release_without_unattended_mark_is_not_a_failure() {
     assert_eq!(failure_status(&anyhow::anyhow!("archive digest mismatch")), "failed");
 }
 
-/// Idle MCP servers of this version don't keep an update waiting; anything else named iphone-control does
+/// Linux exposes the real argv in `/proc/<pid>/cmdline`; executable and socket paths with spaces stay single words
 #[test]
 fn only_mcp_servers_idle_without_the_lease() {
     for args in [
-        "iphone-control mcp",
-        "/home/u/.local/bin/iphone-control mcp",
-        "iphone-control --socket /run/x.sock mcp",
-        "iphone-control --data-dir=/d --socket=/s mcp --url https://h:8200",
-        "iphone-control --instance ipad mcp --local",
-        "iphone-control --instance=ipad mcp",
+        &["iphone-control", "mcp"][..],
+        &["/home/u/My Apps/bin/iphone-control", "mcp"],
+        &["iphone-control", "--socket", "/run/user/1000/My Socket.sock", "mcp", "--local"],
+        &["/home/u/My Apps/bin/iphone-control", "--socket=/run/user/1000/My Socket.sock", "mcp"],
+        &["iphone-control", "--data-dir=/home/u/My Data", "--instance", "ipad", "mcp"],
     ] {
-        assert!(idles_without_lease(args), "{args}");
+        let args = args.iter().map(|arg| std::ffi::OsString::from(*arg)).collect::<Vec<_>>();
+        assert!(idles_without_lease(&args), "{args:?}");
     }
     for args in [
-        "iphone-control",
-        "iphone-control viewer",
-        "iphone-control mcp-config",
-        "iphone-control setup",
-        "iphone-control --socket mcp viewer",
-        "iphone-control task run claude mcp",
+        &["iphone-control"][..],
+        &["iphone-control", "viewer"],
+        &["iphone-control", "mcp-config"],
+        &["iphone-control", "--socket", "mcp", "viewer"],
+        &["iphone-control", "task", "run", "claude", "mcp"],
     ] {
-        assert!(!idles_without_lease(args), "{args}");
+        let args = args.iter().map(|arg| std::ffi::OsString::from(*arg)).collect::<Vec<_>>();
+        assert!(!idles_without_lease(&args), "{args:?}");
     }
+}
+
+#[test]
+fn parse_os_process_args_preserves_spaces_and_empty_arguments() {
+    let os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+
+    // Linux `/proc/<pid>/cmdline` format: NUL-terminated args, preserving interior empty args.
+    let linux = b"/home/u/My Apps/iphone-control\0--socket\0/tmp/My Socket.sock\0\0mcp\0";
+    assert_eq!(
+        parse_proc_cmdline(linux),
+        Some(os(&["/home/u/My Apps/iphone-control", "--socket", "/tmp/My Socket.sock", "", "mcp"]))
+    );
+    assert_eq!(parse_proc_cmdline(b""), None);
+    assert_eq!(parse_proc_cmdline(b"\0"), None);
+    assert_eq!(parse_proc_cmdline(b"\0mcp\0"), None, "empty argv[0] is rejected");
+
+    // macOS `KERN_PROCARGS2` format: native i32 argc, exec_path\0, padding NULs, argv[0..argc]\0, envp...
+    let mut mac = Vec::new();
+    mac.extend_from_slice(&5i32.to_ne_bytes());
+    mac.extend_from_slice(b"/Users/u/My Apps/iphone-control\0\0\0\0");
+    mac.extend_from_slice(b"/Users/u/My Apps/iphone-control\0--socket\0/tmp/My Socket.sock\0\0mcp\0");
+    mac.extend_from_slice(b"HOME=/Users/u\0PATH=/usr/bin\0");
+    assert_eq!(
+        parse_kern_procargs2(&mac),
+        Some(os(&["/Users/u/My Apps/iphone-control", "--socket", "/tmp/My Socket.sock", "", "mcp"]))
+    );
+    assert_eq!(parse_kern_procargs2(&[]), None);
+    assert_eq!(parse_kern_procargs2(&0i32.to_ne_bytes()), None);
+    assert_eq!(parse_kern_procargs2(&(-1i32).to_ne_bytes()), None);
+    let mut truncated = Vec::new();
+    truncated.extend_from_slice(&3i32.to_ne_bytes());
+    truncated.extend_from_slice(b"/bin/x\0/bin/x\0only-two\0");
+    assert_eq!(parse_kern_procargs2(&truncated), None, "truncated before argc args");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn live_process_args_reads_real_argv_distinguishes_exited_and_unreadable() {
+    // 1. Current process argv matches std::env::args_os().
+    let expected: Vec<OsString> = std::env::args_os().collect();
+    assert_eq!(process_args(std::process::id()), ProcessArgs::Args(expected));
+
+    // 2. Spawned child in a path with spaces + spaced --socket + empty argument.
+    let dir = tempfile::tempdir().unwrap();
+    let spaced = dir.path().join("My Apps");
+    fs::create_dir_all(&spaced).unwrap();
+    let sh_link = spaced.join("iphone-control");
+    std::os::unix::fs::symlink("/bin/sh", &sh_link).unwrap();
+    let mut child = Command::new(&sh_link)
+        // a builtin that waits for its input: with an external command, some shells exec it and lose these arguments
+        .args(["-c", "read x", "ignored-arg0", "--socket", "/tmp/My Socket.sock", "", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    // Linux shows an empty command line for a moment while a process starts its program
+    let mut live = process_args(pid);
+    for _ in 0..100 {
+        if live != ProcessArgs::Unavailable {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        live = process_args(pid);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    match live {
+        ProcessArgs::Args(args) => {
+            assert_eq!(args[0], sh_link.as_os_str());
+            assert_eq!(args[4], OsString::from("--socket"));
+            assert_eq!(args[5], OsString::from("/tmp/My Socket.sock"));
+            assert_eq!(args[6], OsString::from(""));
+            assert_eq!(args[7], OsString::from("mcp"));
+        }
+        other => panic!("expected live child args, got {other:?}"),
+    }
+
+    // 3. Reaped child PID must report Exited (not Unavailable).
+    assert_eq!(process_args(pid), ProcessArgs::Exited);
+
+    // 4. Live root PID 1 (when unprivileged) must report Unavailable (not Exited).
+    if unsafe { libc::geteuid() } != 0 {
+        let pid1 = process_args(1);
+        assert!(
+            matches!(pid1, ProcessArgs::Unavailable | ProcessArgs::Args(_)),
+            "live PID 1 must never be misclassified as Exited (got {pid1:?})"
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(pid1, ProcessArgs::Unavailable, "macOS sysctl on PID 1 fails EINVAL while kill(1,0) is EPERM");
+    }
+}
+
+#[test]
+fn instance_process_detection_matches_only_target_instance_and_fails_closed() {
+    let os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+    assert!(args_target_instance(&os(&["iphone-control", "--instance", "ipad", "daemon"]), "ipad"));
+    assert!(args_target_instance(
+        &os(&["iphone-control", "--socket", "/tmp/a b.sock", "--instance=ipad", "viewer"]),
+        "ipad"
+    ));
+    assert!(!args_target_instance(&os(&["iphone-control", "--instance", "phone", "daemon"]), "ipad"));
+    assert!(!args_target_instance(&os(&["iphone-control", "daemon"]), "ipad"));
+    assert!(!args_target_instance(&os(&["iphone-control", "viewer", "--instance", "ipad"]), "ipad"));
+
+    let ps = "1000 10 iphone-control\n1000 11 iphone-control\n1000 12 iphone-control\n1001 13 iphone-control\n";
+    assert_eq!(
+        instance_process_in_ps(ps, 1000, 10, "ipad", |pid| match pid {
+            11 => ProcessArgs::Args(os(&["iphone-control", "daemon"])),
+            12 => ProcessArgs::Exited,
+            _ => unreachable!(),
+        }),
+        Some(false)
+    );
+    assert_eq!(
+        instance_process_in_ps(ps, 1000, 10, "ipad", |pid| match pid {
+            11 => ProcessArgs::Args(os(&["iphone-control", "--instance", "ipad", "viewer"])),
+            _ => ProcessArgs::Exited,
+        }),
+        Some(true)
+    );
+    assert_eq!(
+        instance_process_in_ps(ps, 1000, 10, "ipad", |pid| match pid {
+            11 => ProcessArgs::Unavailable,
+            _ => ProcessArgs::Exited,
+        }),
+        None,
+        "unreadable live process must fail closed"
+    );
+}
+
+#[test]
+fn transaction_json_defaults_viewer_was_running_for_older_journals() {
+    let f = Fixture::new("0.2.1");
+    let raw = serde_json::json!({
+        "old": f.old,
+        "new": f.new,
+        "was_running": true,
+        "phase": "prepared",
+    });
+    let tx: Transaction = serde_json::from_value(raw).unwrap();
+    assert!(tx.was_running);
+    assert!(!tx.viewer_was_running);
+}
+
+#[test]
+fn single_instance_viewer_recovery_treats_uninstalled_viewer_as_settled_and_keeps_errors() {
+    // 1. Paused right now: delegates directly to resume (never queries find_viewer).
+    assert!(recover_single_instance_viewer_with(
+        Some("svc"),
+        false,
+        || panic!("find_viewer must not run when paused is Some"),
+        |s| s == Some("svc"),
+    ));
+    assert!(!recover_single_instance_viewer_with(Some("svc"), true, || Ok(None), |_| false));
+
+    // 2. Viewer was paused before a crash (`viewer_was_running == true`):
+    //    - Installed and resumes cleanly -> Ok (true).
+    assert!(recover_single_instance_viewer_with(None, true, || Ok(Some("svc")), |s| s == Some("svc")));
+    //    - Installed but fails to start -> Err (false, caller writes pending record).
+    assert!(!recover_single_instance_viewer_with(None, true, || Ok(Some("svc")), |_| false));
+    //    - Explicitly uninstalled (`Ok(None)`) -> Ok (true, no pending record, no error).
+    assert!(recover_single_instance_viewer_with(
+        None::<&str>,
+        true,
+        || Ok(None),
+        |_| panic!("resume must not run when viewer service is uninstalled"),
+    ));
+    //    - Lookup error (`Err`) -> fail closed (false, caller writes pending record).
+    assert!(!recover_single_instance_viewer_with(None::<&str>, true, || Err("permission denied".into()), |_| true));
+
+    // 3. Viewer was not running -> settled immediately without querying or starting.
+    assert!(recover_single_instance_viewer_with(
+        None::<&str>,
+        false,
+        || panic!("find_viewer must not run when viewer was not running"),
+        |_| panic!("resume must not run when viewer was not running"),
+    ));
 }
 
 #[test]
